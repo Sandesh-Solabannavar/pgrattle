@@ -38,7 +38,7 @@ pair() {
       a int[], ta text[], m mood, s small, r int4range, ip inet, bo bool, bi bit(3), g int generated always as (i * 2) stored);
     create table load(id int generated always as identity primary key, v int, t text); create table keyless(a int, b text); alter table keyless replica identity full;
     create table picked(id int primary key, v int not null, hidden text, unique (id, v)); alter table picked replica identity using index picked_id_v_key; create table parts(id int, v text, primary key (id)) partition by range (id);
-    create table other(id int primary key); create schema \"My s\"; create table \"My s\".\"T 1\"(\"Id\" int primary key, \"Va l\" text);"
+    create table other(id int primary key); create table late(id int primary key); create schema \"My s\"; create table \"My s\".\"T 1\"(\"Id\" int primary key, \"Va l\" text);"
   at $a -c "$tables create table parts_1 partition of parts for values from (0) to (100); create table parts_2 partition of parts for values from (100) to (1000);
     insert into kinds select g, g, g / 7.0, g / 3.0, repeat('ü', g), 'v' || g, 'c', '\\x00ff', '2024-01-01'::date + g, '2024-01-01 10:00+02'::timestamptz + g * interval '1 hour',
       g * interval '1 day 2 hours', '00000000-0000-0000-0000-000000000001', '{\"a\": [1, null]}', '{\"b\":  1}', array[g, null], array['x,y', '\"', ''], 'ok', g, int4range(g, g + 5), '10.0.0.1/8', true, b'101' from generate_series(1, 20) g;
@@ -70,12 +70,19 @@ pair() {
   (for i in $(seq 100); do at $a -c "insert into load(v, t) select g, 'kill $i' from generate_series(1, 50) g; update load set v = v + 1 where id = $i"; done > /dev/null) & writer=$!
   sleep 0.7; stop "$1" $a; start "$1" $a; wait $writer; same "after the publisher was killed" "$load"
   at $a -c "alter publication most add table other; insert into other values (1), (2)"; at $b -c "alter subscription sub refresh publication"; at $a -c "insert into other values (3)"; same "another table" 'select * from other order by 1'
+  # One is added while the subscriber is in the middle of a transaction with a row for it, which has to wait for a lock.
+  at $a -c "alter publication most add table late"; at $b -c "begin; lock table keyless; select pg_sleep(1.5); commit" > /dev/null & local holder=$!
+  sleep 0.5; at $a -c "begin; insert into keyless values (10, 'held'); insert into late values (1); commit"; sleep 0.5; at $b -c "alter subscription sub refresh publication"
+  wait $holder; at $a -c "insert into late values (2)"; same "a table added in the middle" 'select * from late order by 1'
+  # A checkpoint goes on with another file of the log. Whoever has read all of the one before has to follow.
+  local i; for i in 3 4 5; do sleep 0.3; at $a -c checkpoint -c "insert into late values ($i)"; same "after a checkpoint" 'select * from late order by 1'; done
+  is "all of the log" "$(grep -ac 'could not read the write-ahead log' "$d/$a.log" "$d/$b.log" | cut -d: -f2)" $'0\n0'
   # A clash stops it until someone steps in.
   at $b -c "insert into other values (10); alter subscription sub set (disable_on_error = true)" | grep ERROR; sleep 0.5; at $a -c "insert into other values (10), (11)"
   for _ in $(seq 100); do [[ $(at $b -c 'select subenabled from pg_subscription') == f ]] && break; sleep 0.1; done
   is "a clash" "$(at $b -c 'select subenabled, (select apply_error_count > 0 from pg_stat_subscription_stats), (select count(*) from other where id > 9) from pg_subscription')" 'f|t|1'
   at $b -c "delete from other where id = 10; alter subscription sub enable"; same "after a clash" 'select * from other order by 1'
-  is "states" "$(at $b -c 'select srsubstate, count(*) from pg_subscription_rel group by 1')" 'r|7'
+  is "states" "$(at $b -c 'select srsubstate, count(*) from pg_subscription_rel group by 1')" 'r|8'
   is "the slot" "$(at $a -c "select slot_name, plugin, slot_type, database, temporary, active from pg_replication_slots; select application_name, state from pg_stat_replication")" $'sub|pgoutput|logical|postgres|f|t\nsub|streaming'
   is "dropping it" "$(at $b -c 'drop subscription sub'; at $a -c 'select count(*) from pg_replication_slots')" $'NOTICE:  dropped replication slot "sub" on publisher\n0'
   # Each follows the other, without sending back what came from there.
