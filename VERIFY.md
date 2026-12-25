@@ -28,11 +28,11 @@ tests/regress.sh run/pgrattle            # 30 seconds. Add -v to see each differ
 tests/contrib.sh run/pgrattle            # 15 seconds
 ```
 
-At the end: `45645 of 54121 statements (84.3%), 42 of 231 tests whole` and `2447 of 2666 statements (91.8%), 54 of 102 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
+At the end: `48079 of 54121 statements (88.8%), 61 of 231 tests whole` and `2449 of 2666 statements (91.9%), 54 of 102 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
 
-- **How we count.** PostgreSQL itself counts whole tests, by which we pass 42 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
+- **How we count.** PostgreSQL itself counts whole tests, by which we pass 61 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
 - Many statements print nothing, and count if they give no error.
-- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 45,667. A slow machine may need that too.
+- A test stops after 9 seconds. Only `stats` and `oidjoins` do with us. With `T=60` they go on, and the sum is 48,099. A slow machine may need that too.
 - The tests are 18.6's, though we compare with 18.7 elsewhere.
 
 ## 3. Our own tests
@@ -43,11 +43,12 @@ tests/run.sh run/pgrattle                # 50 seconds, or name some suites
 
 | Suite | What it checks |
 |---|---|
-| `expected`, `compat` | 23 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
+| `expected`, `compat` | 33 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
 | `fuzz` | 906 statements made at random. None gives other rows than PostgreSQL. It refuses 10 that PostgreSQL runs, for a division by zero or a number out of range, and runs 1 or 2 that PostgreSQL refuses. |
 | `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change |
 | `crash`, `crash-16mb` | The server is killed with `kill -9` during transfers, three times each. No commit that a client was told of is lost, and the sums are right. |
 | `again` | All kinds of objects are the same after a restart from the log and from a base file |
+| `prepared` | Two-phase commit, across restarts and kills too, is the same as with PostgreSQL |
 | `inverted` | Inverted indexes find what a full read finds, also after kills |
 | `spill` | Sorts, joins and groups with 16 MB for tables give the same as with 4 GB |
 | `login` | Passwords, `pg_hba.conf` and TLS, against psql and OpenSSL |
@@ -55,7 +56,7 @@ tests/run.sh run/pgrattle                # 50 seconds, or name some suites
 
 - `dev/expected.sh && git diff` makes the expected output again with PostgreSQL 18.7, in a minute. It shows that we didn't change it in our favour.
 - `ROUNDS=20 tests/run.sh run/pgrattle crash` kills it more often. **A kill isn't a power cut**, which we haven't tested.
-- `dev/rustcheck.sh test` runs 77 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported none. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
+- `dev/rustcheck.sh test` runs 78 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported none. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
 
 ## 4. Clients
 
