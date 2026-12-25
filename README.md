@@ -1,8 +1,13 @@
 # pgrattle
 
+Research experiment. Not a product, and not a complete port of PostgreSQL.
+
+> [!WARNING]
+> pgrattle is not security audited, and no person has reviewed its code or its cryptography. Do not use it in production, for data that you can't lose, or on a network that you don't trust.
+
 A server that speaks PostgreSQL 18's protocol and SQL, written in native [Rattle](https://github.com/anthropics/rattle), Anthropic's language: 90,894 lines in 92 `.rt` files. `psql`, `pg_dump`, `pgbench`, Django, SQLAlchemy, asyncpg, Sequelize, Knex and TypeORM work with it.
 
-**This is an experiment, not a product. Don't keep data in it that you can't lose.**
+What to know first:
 
 - Claude, an AI model, wrote it in two days, from 24 to 25 December 2026. No person has reviewed the code.
 - It isn't a complete port. 84% of the statements in PostgreSQL's own regression tests give the expected output. [What it lacks](#what-it-lacks) has the rest.
