@@ -1,0 +1,288 @@
+//! Transactions that `PREPARE TRANSACTION` leaves for later, when any session may commit them or roll them back. The
+//! log and the base file have them, so they are still there after a crash, with all their locks.
+
+use crate::ast::Strength;
+use crate::db::{self, Cluster, Object, Out, Reader, Undo};
+use crate::heap::{Guard, Heap, Tid};
+use crate::peers;
+use crate::roles;
+use crate::serial::Shared;
+use crate::session::Session;
+use crate::settings;
+use crate::txn::{Level, Own};
+use crate::types::{Res, Val, err, err_hint};
+use crate::wal;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+/// How many there may be at a time, as `max_prepared_transactions` says.
+pub const MOST: usize = 100;
+const MOST_NAME: usize = 200;
+
+/// In place of a session's number, for what such a transaction has locked.
+static NEXT: AtomicU32 = AtomicU32::new(FIRST_NUMBER);
+pub const FIRST_NUMBER: u32 = 1 << 31;
+
+const STRENGTHS: [Strength; 4] = [Strength::KeyShare, Strength::Share, Strength::NoKeyUpdate, Strength::Update];
+
+/// What is kept of one on disk, beside its changes.
+#[derive(Clone, Default, Drop)]
+pub struct Record {
+    pub gid: String,
+    pub own: Own,
+    pub owner: u32,
+    pub database: u32,
+    pub at: i64,
+    is_serializable: bool,
+    /// The tables that it has locked, and whether alone.
+    pub tables: Vec<(u32, bool)>,
+    /// The rows that it has locked, by heap and place.
+    pub rows: Vec<(u32, Tid, Strength)>,
+    /// Its advisory locks, and whether they are shared.
+    pub keys: Vec<((i64, bool), bool)>,
+}
+
+#[derive(Drop)]
+pub struct Promise {
+    pub record: Record,
+    pub number: u32,
+    pub undo: Vec<Undo>,
+    pub guards: Vec<(Arc<Guard>, bool)>,
+    pub rows: Vec<(Arc<Heap>, Tid)>,
+    /// What it has read, if it is serializable.
+    /// shortcut: that isn't kept on disk. After a restart, whoever has read what it has changed fails instead, which
+    /// lets some through that saw things in an order that never was. Keep it in the record if that matters.
+    reads: Option<Shared>,
+    /// Whether someone is ending it.
+    is_busy: AtomicBool,
+}
+
+impl Record {
+    pub fn write(&self, out: &mut Out) {
+        out.text(&self.gid);
+        out.long(self.own.xid.cast_signed());
+        out.list(&self.own.others, |out, x| out.long(x.cast_signed()));
+        out.num(self.owner);
+        out.num(self.database);
+        out.long(self.at);
+        out.flag(self.is_serializable);
+        out.list(&self.tables, |out, (id, is_alone)| {
+            out.num(*id);
+            out.flag(*is_alone);
+        });
+        out.list(&self.rows, |out, (heap, at, strength)| {
+            out.num(*heap);
+            out.long(at.cast_signed());
+            out.num(*strength as u32);
+        });
+        out.list(&self.keys, |out, ((key, is_pair), is_shared)| {
+            out.long(*key);
+            out.flag(*is_pair);
+            out.flag(*is_shared);
+        });
+    }
+
+    pub fn read(r: &mut Reader) -> Record {
+        Record {
+            gid: r.text(),
+            own: Own { xid: r.long().cast_unsigned(), others: r.list(|r| r.long().cast_unsigned()) },
+            owner: r.num(),
+            database: r.num(),
+            at: r.long(),
+            is_serializable: r.flag(),
+            tables: r.list(|r| (r.num(), r.flag())),
+            rows: r.list(|r| (r.num(), r.long().cast_unsigned(), STRENGTHS.get(r.num() as usize).copied().unwrap_or(Strength::Update))),
+            keys: r.list(|r| ((r.long(), r.flag()), r.flag())),
+        }
+    }
+}
+
+impl Promise {
+    pub fn new(record: Record, reads: Option<Shared>) -> Promise {
+        Promise { record, number: NEXT.fetch_add(1, Ordering::Relaxed), undo: Vec::new(), guards: Vec::new(), rows: Vec::new(), reads, is_busy: AtomicBool::new(false) }
+    }
+
+    fn xids(&self) -> Vec<u64> {
+        let own = &self.record.own;
+        own.others.iter().copied().chain([own.xid]).collect()
+    }
+}
+
+/// What those that are serializable have read, each with its ids, and the ids of those of which that isn't known.
+pub fn reads() -> (Vec<(Shared, Own)>, Own) {
+    let (mut known, mut unknown) = (Vec::new(), Vec::new());
+    for p in cluster().promises.lock().iter().filter(|p| p.record.is_serializable) {
+        match &p.reads {
+            Some(reads) => known.push((reads.clone(), p.record.own.clone())),
+            None => unknown.extend(p.xids()),
+        }
+    }
+    unknown.sort_unstable();
+    (known, Own { xid: 0, others: unknown })
+}
+
+/// The number of those in a database.
+pub fn count_in(database: u32) -> usize {
+    cluster().promises.lock().iter().filter(|p| p.record.database == database).count()
+}
+
+/// The rows of `pg_prepared_xacts`.
+pub fn rows() -> Vec<Vec<Val<'static>>> {
+    let row = |r: &Record| {
+        let first = r.own.others.first().copied().unwrap_or(r.own.xid);
+        vec![Val::Int(first as i64), Val::text(r.gid.clone()), Val::Time(r.at), Val::Int(r.owner as i64), Val::Int(r.database as i64)]
+    };
+    cluster().promises.lock().iter().map(|p| row(&p.record)).collect()
+}
+
+fn cluster() -> &'static Cluster {
+    match db::cluster() {
+        Some(c) => c,
+        None => crate::safe::bug("no server runs"),
+    }
+}
+
+/// Ends the server, as the log may or may not hold something that only recovery can find out.
+#[unconfined]
+pub fn give_up<T>(e: &crate::types::PgErr) -> T {
+    eprintln!("PANIC: {}", e.msg);
+    std::process::exit(2)
+}
+
+impl Session {
+    /// `PREPARE TRANSACTION`. If it fails, the transaction has ended.
+    pub fn promise(&mut self, gid: &str) -> Res<()> {
+        let result = self.try_promise(gid);
+        if result.is_err() {
+            self.end(false)?;
+        }
+        result
+    }
+
+    fn try_promise(&mut self, gid: &str) -> Res<()> {
+        if gid.len() >= MOST_NAME {
+            return err("22023", format!("transaction identifier \"{gid}\" is too long"));
+        }
+        // One without changes gets an id too, and what has waited for the end may bring more.
+        self.xid();
+        let turn = self.before_commit()?;
+        let own = self.writer().own;
+        let refuse = |code: &'static str, why: &str| err(code, format!("cannot PREPARE a transaction that has {why}"));
+        if self.has_kept_cursor() {
+            return refuse("55000", "created a cursor WITH HOLD");
+        }
+        if crate::session::has_notes() {
+            return refuse("0A000", "executed LISTEN, UNLISTEN, or NOTIFY");
+        }
+        let db = self.db;
+        let me = self.peer.pid;
+        let txn = self.txn();
+        let is_temporary = |o: &Object| o.is_temporary();
+        if txn.locks.iter().any(|(t, _)| t.is_temporary) || txn.undo.iter().any(|(id, old)| old.as_ref().is_some_and(is_temporary) || db.object(*id).as_ref().is_some_and(is_temporary)) {
+            return refuse("0A000", "operated on temporary objects");
+        }
+        let mut heaps: Vec<Arc<Heap>> = Vec::new();
+        for (heap, _) in txn.held.lock().iter() {
+            if !heaps.iter().any(|h| Arc::ptr_eq(h, heap)) {
+                heaps.push(heap.clone());
+            }
+        }
+        let mut rows = Vec::new();
+        for heap in &heaps {
+            rows.extend(heap.held_by(&own).into_iter().map(|(at, strength)| (heap.clone(), at, strength)));
+        }
+        let record = Record {
+            gid: gid.to_string(),
+            own: own.clone(),
+            owner: roles::current(),
+            database: db.id,
+            at: crate::session::now(),
+            is_serializable: txn.level == Level::Serializable,
+            tables: txn.locks.iter().map(|(t, is_alone)| (t.id, *is_alone)).collect(),
+            rows: rows.iter().map(|(heap, at, strength)| (heap.id, *at, *strength)).collect(),
+            keys: peers::keys_of(me)?,
+        };
+        let mut new = Promise::new(record, crate::serial::reads());
+        new.guards = txn.locks.iter().map(|(t, is_alone)| (t.guard.clone(), *is_alone)).collect();
+        new.rows = rows.into_iter().map(|(heap, at, _)| (heap, at)).collect();
+        new.undo = std::mem::take(&mut txn.undo);
+        let number = new.number;
+        let mut out = Out(Vec::new());
+        new.record.write(&mut out);
+        let new = Arc::new(new);
+        let logged = {
+            let _gate = db.storage.gate.read();
+            let mut all = cluster().promises.lock();
+            let refusal = if all.iter().any(|p| p.record.gid == gid) {
+                err("42710", format!("transaction identifier \"{gid}\" is already in use"))
+            } else if all.len() >= MOST {
+                err_hint("53200", "maximum number of prepared transactions reached".to_string(), &format!("Increase \"max_prepared_transactions\" (currently {MOST})."))
+            } else {
+                Ok(())
+            };
+            if let Err(e) = refusal {
+                drop(all);
+                // What it changed is still to be taken back.
+                if let Some(p) = Arc::into_inner(new) {
+                    self.txn().undo = p.undo;
+                }
+                return Err(e);
+            }
+            let logged = db.storage.wal.append(wal::PREPARE, own.xid, 0, &[], &out.0);
+            all.push(new.clone());
+            logged
+        };
+        drop(turn);
+        if let Err(e) = logged.and_then(|end| db.storage.wal.sync(end)) {
+            give_up::<()>(&e);
+        }
+        // From here on, this session is as any other to it.
+        db.hand_over(&own, number);
+        new.guards.iter().for_each(|(guard, _)| guard.hand_over(me, number));
+        peers::hand_over_keys(me, number);
+        self.leave_promised();
+        Ok(())
+    }
+
+    /// `COMMIT PREPARED` and `ROLLBACK PREPARED`.
+    pub fn keep_promise(&mut self, gid: &str, is_commit: bool) -> Res<()> {
+        let found = cluster().promises.lock().iter().find(|p| p.record.gid == gid).cloned();
+        let Some(p) = found else { return err("42704", format!("prepared transaction with identifier \"{gid}\" does not exist")) };
+        let me = self.user();
+        if p.record.owner != me && !roles::is_superuser(&settings::current().user) {
+            return err_hint("42501", "permission denied to finish prepared transaction".to_string(), "Must be superuser or the user that prepared the transaction.");
+        }
+        let db = self.db;
+        if p.record.database != db.id {
+            return err_hint("0A000", "prepared transaction belongs to another database".to_string(), "Connect to the database where the transaction was prepared to finish it.");
+        }
+        if p.is_busy.swap(true, Ordering::AcqRel) {
+            return err("55000", format!("prepared transaction with identifier \"{gid}\" is busy"));
+        }
+        let (storage, own) = (&db.storage, &p.record.own);
+        let forget = || cluster().promises.lock().retain(|o| !Arc::ptr_eq(o, &p));
+        let logged = {
+            // Either way it is in the log before anyone can see that it has ended, also a checkpoint.
+            let _gate = storage.gate.read();
+            let logged = storage.wal.append(if is_commit { wal::COMMIT } else { wal::ABORT }, own.xid, 0, &own.others, &[]);
+            if let (Ok(end), true) = (&logged, is_commit) {
+                storage.txns.commit(own, *end);
+            }
+            forget();
+            logged
+        };
+        match logged.and_then(|end| storage.wal.sync(end).map(|_| end)) {
+            Ok(end) if is_commit => storage.txns.make_visible(end),
+            Ok(_) => {
+                p.undo.iter().rev().for_each(|(id, old)| drop(db.put(*id, old.clone(), 0)));
+                p.xids().into_iter().for_each(|xid| storage.txns.abort(xid));
+            }
+            Err(e) => give_up(&e),
+        }
+        db.settle(own);
+        p.rows.iter().for_each(|(heap, at)| heap.release(*at, own));
+        p.guards.iter().for_each(|(guard, is_alone)| guard.leave(p.number, *is_alone));
+        peers::unlock_all(p.number, false);
+        Ok(())
+    }
+}

@@ -8,7 +8,7 @@ start() {
     echo "did not start: $(cat "$d/log")"
 }
 stop() { kill $server; wait $server 2>/dev/null; }
-q() { PGCONNECT_TIMEOUT=5 psql -X -w "host=127.0.0.1 port=$port $1" -Atc "${2:-select current_user}" 2>&1 | tr '\n' ' '; }
+q() { PGCONNECT_TIMEOUT=5 psql -X -w "host=127.0.0.1 port=$port dbname=postgres $1" -Atc "${2:-select current_user}" 2>&1 | tr '\n' ' '; }
 is() { # is NAME WANTED GOT
     [[ $3 == $2 ]] || { echo "$1: wanted $2"; echo "  got ${3:0:400}"; failed=1; }
 }
@@ -23,6 +23,7 @@ is "a second server" "*in use by another server*" "$(timeout 5 "$bin" -D "$d/dat
 is "roles" "CREATE ROLE *" "$(q user=postgres "create role ann login password 'pass ü'; set password_encryption = md5; create role old login password 'old'; reset password_encryption;
     create role nologin password 'x'; create role late login password 'x' valid until '2020-01-01'; create role ever login password 'x' valid until 'infinity';
     create role one login password 'x' connection limit 1; create role empty login; create role staff; grant staff to ann")"
+is "a database" "CREATE DATABASE " "$(q user=postgres "create database shop")"
 is "hidden passwords" "*permission denied*" "$(q user=ann "select rolpassword from pg_authid")"
 is "hidden passwords" "*permission denied*" "$(q user=ann "select passwd from pg_shadow")"
 is "hidden passwords" "\*\*\*\*\*\*\*\* " "$(q user=ann "select distinct rolpassword from pg_roles")"
@@ -52,6 +53,7 @@ is "no rule" '*no pg_hba.conf entry for host "127.0.0.1", user "postgres"*' "$(q
 rules "host all all nonsense trust"
 is "broken rules" '*could not load pg_hba.conf*' "$(q user=postgres)"
 rules "host all all all trust"
+is "no such database" '*database "none" does not exist*' "$(q "user=postgres dbname=none")"
 is "connection limit" '*too many connections for role "one"*' "$( (q user=one "select pg_sleep(1)" > /dev/null) & sleep 0.4; q user=one)"
 is "no TLS" '*server does not support SSL*' "$(q "user=postgres sslmode=require")"
 stop

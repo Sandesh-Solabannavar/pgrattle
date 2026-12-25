@@ -37,6 +37,21 @@ cross 'an advisory lock and a row' 'select from pg_advisory_xact_lock(1)' 'updat
 is 'a long wait is no deadlock' "$(db -c 'select count(*) from d')" 1; wait
 db -c 'drop table d, e'
 
+# What a transaction makes, changes and drops is there for others once it has committed, and not before.
+db -c 'create table old_one (a int); insert into old_one values (1)' -c 'create view old_view as select 1 as a' -c 'create function old_f() returns int language sql as $$ select 1 $$'
+look() { db -c "select concat_ws(',', to_regclass('new_one'), to_regclass('old_view'), old_f(), (select count(*) from pg_attribute where attrelid = to_regclass('old_one') and attnum > 0),
+  (select count(*) from pg_roles where rolname = 'new_role'), to_regtype('new_type'), to_regnamespace('new_schema'))" 2>&1; }
+changes='create table new_one (a int); insert into new_one values (7); drop view old_view; create or replace function old_f() returns int language sql as $$ select 2 $$;
+  create role new_role; create type new_type as enum (); create schema new_schema; alter table old_one add b int;'
+for end in rollback commit; do
+  (printf '%s\n' 'begin;' "$changes" "select 'own: ' || old_f() || (select a from new_one) || (select count(*) from old_one where b is null);" '\! sleep 1' "$end;" | db > /tmp/own.$$) & sleep 0.5
+  is "others don't see DDL before a $end" "$(look)" 'old_view,1,1,0'; wait
+  is 'but its own transaction does' "$(cat /tmp/own.$$)" 'own: 271'
+  [ $end = rollback ] && is "and it is gone after a rollback" "$(look)" 'old_view,1,1,0'
+done
+is 'and all do after the commit' "$(look),$(db -c 'select a from new_one')" 'new_one,2,2,1,new_type,new_schema,7'
+db -c 'drop table old_one, new_one' -c 'drop function old_f' -c 'drop role new_role' -c 'drop type new_type' -c 'drop schema new_schema'; rm /tmp/own.$$
+
 reads() { printf '%s\n' "begin isolation level $1;" 'select n from c where id = 2;' '\! sleep 1' 'select n from c where id = 2;' 'commit;' | db; }
 db -c 'update c set n = 10 where id = 2'
 (sleep 0.4; db -c 'update c set n = 20 where id = 2') & got=$(reads 'repeatable read' | paste -sd,); wait
@@ -140,6 +155,21 @@ db -c 'vacuum v'
 is 'nor any index' "$(db -c 'set enable_seqscan = off' -c 'select (select count(*) from v where k > -1000000), (select count(*) from v where g >= 0), (select count(*) from v where id > 0)')" '5000|5000|5000'
 rm -f /tmp/moves.$$ /tmp/looks.$$ /tmp/moved.$$ /tmp/vacuums.$$
 db -c 'drop table v'
+# A foreign key relies on a row whose update leaves the key alone, wherever the new version goes.
+db -c 'create table fp (id int primary key, v int)' -c 'create index on fp (v)' -c 'insert into fp select i, i from generate_series(1, 100) i' -c 'create table fc (id int references fp)'
+(printf '%s\n' 'begin;' 'update fp set v = 0 where id = 5;' '\! sleep 1' 'commit;' | db) & sleep 0.4
+is 'a foreign key needn'"'"'t wait for other columns' "$(db -c "set lock_timeout = '200ms'" -c 'insert into fc values (5)' 2>&1)" ''; wait
+(printf '%s\n' 'begin;' 'update fp set id = 206 where id = 6;' '\! sleep 1' 'commit;' | db) & sleep 0.4
+is 'but it does for the key' "$(db -c 'insert into fc values (6)' 2>&1 | grep -c 'violates foreign key')" 1; wait
+db -c 'drop table fc, fp'
+# Whoever wants a name that an open transaction has taken, or given up, has to see how that ends.
+for end in commit rollback; do
+  db -c 'create table given (a int)'
+  (printf '%s\n' 'begin;' 'create table wanted (a int);' 'drop table given;' '\! sleep 1' "$end;" | db) & sleep 0.4
+  got=$( (db -c 'create table wanted (b int)' 2>&1 | grep -c exists) & (db -c 'create table given (b int)' 2>&1 | grep -c exists | sed 's/$/ given/') & wait); wait
+  is "names after a $end" "$(sort <<< "$got" | paste -sd,)" "$([[ $end == commit ]] && echo '0 given,1' || echo '0,1 given')"
+  db -c 'drop table wanted, given'
+done
 # Serializable transactions: each of two reads what the other changes, so that only one may commit.
 db -c 'drop table if exists w' 2> /dev/null
 db -c 'create table w (id int primary key, g int, n int)' -c 'create index on w (g)' -c 'insert into w select i, i % 10, 100 from generate_series(1, 2000) i'
@@ -162,6 +192,13 @@ pair 'select a.n from w a join w b on b.id = a.g + 20 where a.id = 31' 'update w
 is 'and what a join looks up' "$got" 1
 pair 'select n from w where id = 41' 'delete from w where id = 42' 'select n from w where id = 42' 'select 1'
 is 'one that only reads always commits' "$got" 0
+# One that is prepared can't fail any more, so the other has to.
+for end in commit rollback; do
+  db -c 'begin isolation level serializable' -c 'select n from w where id = 52' -c 'update w set n = 1 where id = 51' -c "prepare transaction 'one'" > /dev/null
+  got=$(db -c 'begin isolation level serializable' -c 'select n from w where id = 51' -c 'update w set n = 1 where id = 52' -c commit 2>&1 | grep -c 'could not serialize' || true)
+  got+=$(db -c 'begin isolation level serializable' -c 'select n from w where id = 53' -c 'update w set n = 1 where id = 54' -c commit 2>&1 | grep -c 'could not serialize' || true)
+  db -c "$end prepared 'one'"; is "a prepared one, before its $end" "$got" 10
+done
 # Each adds one more than the greatest number there is, so that none may be there twice, and a gap means a lost one.
 db -c 'drop table if exists y' 2> /dev/null; db -c 'create table y (n int, c int)' -c 'insert into y values (0, 0)'
 add() {

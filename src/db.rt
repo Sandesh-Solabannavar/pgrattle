@@ -12,22 +12,24 @@ use crate::heap::{Check, Column, Foreign, Heap, Index, IndexKey, NotNull, Right,
 use crate::plan::Binder;
 use crate::policy::{Policy, Rule};
 use crate::rules::Rewrite;
-use crate::safe::{at, len32, part};
+use crate::safe::{at, len32, low32, part};
 use crate::settings;
 use crate::things::{Sort, Thing};
 use crate::store::Frame;
 use crate::tree::{Key, Tree};
+use crate::twophase::{Promise, Record};
 use crate::txn::{FIRST, Own, Txns};
 use crate::types::{Res, Ty, Val, err};
 use crate::wal::{self, Wal, u32_at, u64_at};
 use std::collections::{HashMap, HashSet};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,6 +102,8 @@ impl View {
             clustered: 0,
             replica: (b'd', 0),
             kin: Kin::default(),
+            of: 0,
+            remote: None,
             guard: Arc::default(),
         }
     }
@@ -122,6 +126,7 @@ pub struct Sequence {
     /// The table and column that it goes with, and whether as an identity.
     pub part_of: Option<(u32, usize, bool)>,
     pub is_temporary: bool,
+    pub is_unlogged: bool,
     pub state: Arc<SeqState>,
 }
 
@@ -189,6 +194,27 @@ pub struct Role {
     pub settings: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug, Drop)]
+pub struct Database {
+    pub id: u32,
+    pub name: String,
+    pub owner: u32,
+    pub rights: Option<Vec<Right>>,
+    /// Whether anyone who may create databases may copy it.
+    pub is_template: bool,
+    pub allows_connections: bool,
+    /// How many sessions it may have, or -1.
+    pub limit: i64,
+    /// `b`, `c` or `i`, the locale of the provider, and those of the C library.
+    pub provider: u8,
+    pub locale: String,
+    pub collate: String,
+    pub ctype: String,
+    pub encoding: i64,
+    /// What sessions start with: the role that it is for, or 0, a setting and its value.
+    pub settings: Vec<(u32, String, String)>,
+}
+
 /// A role's membership in another.
 #[derive(Clone, PartialEq, Debug, Drop)]
 pub struct Member {
@@ -238,6 +264,10 @@ pub struct Function {
     pub cost: f64,
     pub rows: f64,
     pub settings: Vec<(String, String)>,
+    /// The types that transforms are to be used for.
+    pub transforms: Vec<u32>,
+    /// The function that helps to plan it, or 0.
+    pub support: u32,
     /// What makes it an aggregate, if it is one.
     pub agg: Option<Arc<Aggregate>>,
     /// What a call is bound by, as with the system's own functions.
@@ -319,8 +349,7 @@ pub enum Object {
     Role(Arc<Role>),
     Comment(Arc<Comment>),
     Thing(Arc<Thing>),
-    /// The database itself, once its rights are other than usual. It has no name, as it is there under every one.
-    Database(Arc<Schema>),
+    Database(Arc<Database>),
 }
 
 /// What a name in a `FROM` can be.
@@ -332,10 +361,31 @@ pub enum Relation {
     System(&'static SystemRel),
 }
 
+/// The catalog as a session sees it: as it is, or without what others have changed and not committed.
+#[derive(Drop)]
+enum Seen<'a> {
+    Now(RwLockReadGuard<'a, State>),
+    Kept(Arc<State>),
+}
+
+impl Deref for Seen<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        match self {
+            Seen::Now(state) => state,
+            Seen::Kept(state) => state,
+        }
+    }
+}
+
+/// A change of a transaction that is open: its id, the object's, what was there before, and the session's number.
+type Open = (u64, u32, Option<Object>, u32);
+
 /// A change of an object, by what it was before. That takes it back.
 pub type Undo = (u32, Option<Object>);
 
-#[derive(Default, Drop)]
+#[derive(Clone, Default, Drop)]
 struct State {
     objects: HashMap<u32, Object>,
     /// Tables, their indexes, views and sequences, by schema and name.
@@ -347,6 +397,7 @@ struct State {
     operators: HashMap<String, Vec<Oper>>,
     schemas: HashMap<String, u32>,
     roles: HashMap<String, u32>,
+    databases: HashMap<String, u32>,
     /// By name, whatever their schemas.
     functions: HashMap<String, Vec<u32>>,
     /// By table, in the order in which they fire.
@@ -356,8 +407,10 @@ struct State {
     rules: HashMap<u32, Vec<Arc<Rewrite>>>,
     /// By parent, the oldest first.
     children: HashMap<u32, Vec<Arc<Table>>>,
-    /// What open transactions changed, in order: each one's id, the object's, and what was there before.
-    open: Vec<(u64, u32, Option<Object>)>,
+    /// What is noted of relations, by what the note is about.
+    notes: HashMap<(u32, u32), u32>,
+    /// What open transactions changed, in order.
+    open: Vec<Open>,
 }
 
 /// Where the files are.
@@ -371,10 +424,14 @@ struct Files {
     forgotten: u64,
 }
 
+/// What all databases of a server share.
 #[derive(Drop)]
-pub struct Db {
+pub struct Cluster {
     pub storage: Storage,
-    state: RwLock<State>,
+    /// Roles and databases, and comments on them.
+    shared: RwLock<State>,
+    /// What each database holds. One may be in the making still, or have lost its name already.
+    databases: RwLock<Vec<&'static Db>>,
     next_oid: AtomicU32,
     next_heap: AtomicU32,
     /// Changes with the catalog, so that a kept plan knows when it is stale.
@@ -388,18 +445,40 @@ pub struct Db {
     pub folder: String,
     /// Whoever makes a checkpoint holds this.
     files: Mutex<Files>,
+    /// The transactions that are prepared. Whoever changes this holds the gate shared.
+    pub promises: Mutex<Vec<Arc<Promise>>>,
     /// Where the log was at the last checkpoint.
     checked: AtomicU64,
-    /// The sessions that are open: number, user, and what they run.
-    pub sessions: Mutex<Vec<(u32, String, String)>>,
     pub started: i64,
     /// Keeps other servers out of the folder.
     lock: File,
 }
 
+#[derive(Drop)]
+pub struct Db {
+    /// Its oid, or 0 for where a session is until it has said which database it wants.
+    pub id: u32,
+    state: RwLock<State>,
+    /// Held while someone comes in, and while it is copied, renamed or dropped.
+    pub door: Mutex<()>,
+    cluster: &'static Cluster,
+}
+
+impl Deref for Db {
+    type Target = Cluster;
+
+    fn deref(&self) -> &Cluster {
+        self.cluster
+    }
+}
+
 thread_local! {
     static STORING: Cell<bool> = const { Cell::new(false) };
     static PLANNING: Cell<bool> = const { Cell::new(false) };
+    /// The database that this thread works in.
+    static CURRENT: Cell<Option<&'static Db>> = const { Cell::new(None) };
+    /// What `look` found last for a database, and for what all share: which one, the version and the view, if one is needed.
+    static VIEWS: RefCell<Vec<(u32, u64, Option<Arc<State>>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether SQL is written to be kept, so that it has to mean the same in any session and after a rename.
@@ -420,27 +499,40 @@ pub fn is_storing() -> bool {
 }
 
 pub fn storing<T: Drop>(write: impl FnOnce() -> T + Drop) -> T {
-    STORING.with(|s| s.set(true));
+    let was = STORING.with(|s| s.replace(true));
     let out = crate::settings::in_iso(write);
-    STORING.with(|s| s.set(false));
+    STORING.with(|s| s.set(was));
     out
 }
 
-static DB: OnceLock<Arc<Db>> = OnceLock::new();
+static CLUSTER: OnceLock<Cluster> = OnceLock::new();
+/// Where threads are that have entered no database.
+static NOWHERE: OnceLock<Db> = OnceLock::new();
 
-pub fn get() -> Option<Arc<Db>> {
-    DB.get().cloned()
+pub fn get() -> Option<&'static Db> {
+    CURRENT.with(|c| c.get()).or_else(|| NOWHERE.get())
 }
 
-/// The database that is open. Only code that runs statements may ask, so there is one.
+/// The database that this thread works in. Only code that runs statements may ask, so there is one.
 pub fn the() -> &'static Db {
-    match DB.get() {
+    match get() {
         Some(db) => db,
         None => crate::safe::bug("no database is open"),
     }
 }
 
-const MAGIC: &[u8] = b"pgrattle base 13\n";
+/// Makes this thread work in a database.
+pub fn enter(db: &'static Db) {
+    CURRENT.with(|c| c.set(Some(db)));
+}
+
+/// The classes of comments that aren't any, but say which tablespace a relation is in, and what a table's access method is.
+pub const PLACE: u32 = 1;
+pub const METHOD: u32 = 2;
+/// Those of real comments are higher.
+pub const NOTES: u32 = 3;
+
+const MAGIC: &[u8] = b"pgrattle base 15\n";
 
 impl Object {
     pub fn id(&self) -> u32 {
@@ -470,7 +562,8 @@ impl Object {
             Object::Table(o) => o.rights.as_ref(),
             Object::View(o) => o.rights.as_ref(),
             Object::Sequence(o) => o.rights.as_ref(),
-            Object::Schema(o) | Object::Database(o) => o.rights.as_ref(),
+            Object::Schema(o) => o.rights.as_ref(),
+            Object::Database(o) => o.rights.as_ref(),
             Object::Function(o) => o.rights.as_ref(),
             Object::Enum(o) => o.rights.as_ref(),
             Object::Composite(o) => o.rights.as_ref(),
@@ -493,7 +586,8 @@ impl Object {
             Object::Domain(o) => o.owner,
             Object::Range(o) => o.owner,
             Object::Base(o) => o.owner,
-            Object::Schema(o) | Object::Database(o) => o.owner,
+            Object::Schema(o) => o.owner,
+            Object::Database(o) => o.owner,
             Object::Function(o) => o.owner,
             Object::Thing(o) if o.owner != 0 => o.owner,
             Object::Thing(_) | Object::Role(_) | Object::Comment(_) | Object::Trigger(_) | Object::Policy(_) | Object::Rewrite(_) => return None,
@@ -521,8 +615,7 @@ impl Object {
     /// What messages call it.
     pub fn word(&self) -> &'static str {
         match self {
-            Object::Table(t) if t.view.is_some() => "materialized view",
-            Object::Table(_) => "table",
+            Object::Table(t) => t.word(),
             Object::View(_) => "view",
             Object::Sequence(_) => "sequence",
             Object::Enum(_) | Object::Composite(_) | Object::Range(_) | Object::Base(_) => "type",
@@ -540,6 +633,16 @@ impl Object {
     }
 
     /// The schema and name of a relation.
+    /// Whether all databases share it.
+    pub fn is_shared(&self) -> bool {
+        match self {
+            Object::Role(_) | Object::Database(_) => true,
+            Object::Thing(t) => t.sort == Sort::Space,
+            Object::Comment(c) => matches!(c.class, 1260 | 1262 | 1213),
+            _ => false,
+        }
+    }
+
     fn relation(&self) -> Option<(u32, &str)> {
         match self {
             Object::Table(o) => Some((o.schema, &o.name)),
@@ -559,7 +662,64 @@ impl Object {
     }
 }
 
+/// What this thread's session sees. `id` is the database's, or 0 for what all share.
+fn look<'a>(state: &'a RwLock<State>, version: &AtomicU64, id: u32) -> Seen<'a> {
+    let state = state.read();
+    if state.open.is_empty() {
+        return Seen::Now(state);
+    }
+    // Whoever changes it holds it alone until the version is another one.
+    let version = version.load(Ordering::Acquire);
+    let known = VIEWS.with(|v| v.borrow().iter().find(|v| v.0 == id && v.1 == version).map(|v| v.2.clone()));
+    let view = known.unwrap_or_else(|| {
+        let view = state.without_others(crate::peers::me().pid).map(Arc::new);
+        VIEWS.with(|v| {
+            let mut v = v.borrow_mut();
+            v.retain(|v| v.0 != id);
+            v.push((id, version, view.clone()));
+        });
+        view
+    });
+    match view {
+        Some(view) => Seen::Kept(view),
+        None => Seen::Now(state),
+    }
+}
+
 impl State {
+    /// A copy as it would be if only this session's open transaction had changed something, unless that is how it is.
+    /// shortcut: it copies all, each time that the catalog changes while someone else has changes open. With over 10,000
+    /// objects, keep only what differs.
+    fn without_others(&self, pid: u32) -> Option<State> {
+        let (mut mine, mut others) = (HashSet::new(), HashMap::new());
+        for (_, id, old, who) in self.open.iter().rev() {
+            // Nobody else looks at temporary ones.
+            let is_temporary = |o: Option<&Object>| o.is_some_and(|o| o.is_temporary());
+            if *who == pid {
+                mine.insert(*id);
+            } else if !mine.contains(id) && !is_temporary(old.as_ref()) && !is_temporary(self.objects.get(id)) {
+                others.insert(*id, old.clone());
+            }
+        }
+        if others.is_empty() {
+            return None;
+        }
+        let mut out = self.clone();
+        out.open.retain(|o| o.3 == pid);
+        for id in others.keys() {
+            if let Some(now) = out.objects.remove(id) {
+                out.unlink(&now);
+            }
+        }
+        for (id, old) in others {
+            if let Some(old) = old {
+                out.link(&old);
+                out.objects.insert(id, old);
+            }
+        }
+        Some(out)
+    }
+
     fn unlink(&mut self, o: &Object) {
         if let Some((schema, name)) = o.relation() {
             self.relations.remove(&(schema, name.to_string()));
@@ -603,8 +763,14 @@ impl State {
                     all.retain(|o| o.oid != t.id);
                 }
             }
+            Object::Comment(c) if c.class < NOTES => {
+                self.notes.remove(&(c.class, c.object));
+            }
             Object::Role(r) => {
                 self.roles.remove(r.name.as_str());
+            }
+            Object::Database(d) => {
+                self.databases.remove(d.name.as_str());
             }
             Object::Function(f) => {
                 if let Some(all) = self.functions.get_mut(f.name.as_str()) {
@@ -675,6 +841,8 @@ impl State {
                 match t.sort {
                     Sort::Cast => crate::things::HAS_CASTS.store(true, Ordering::Relaxed),
                     Sort::Publication => crate::things::HAS_PUBLICATIONS.store(true, Ordering::Relaxed),
+                    Sort::EventTrigger => crate::events::HAS_EVENTS.store(true, Ordering::Relaxed),
+                    Sort::Space => crate::space::HAS_SPACES.store(true, Ordering::Relaxed),
                     Sort::DefaultRights => crate::things::HAS_DEFAULTS.store(true, Ordering::Relaxed),
                     _ => {}
                 }
@@ -682,8 +850,14 @@ impl State {
                     self.operators.entry(t.title().to_string()).or_default().push(crate::operators::oper_of(t));
                 }
             }
+            Object::Comment(c) if c.class < NOTES => {
+                self.notes.insert((c.class, c.object), c.text.parse().unwrap_or(0));
+            }
             Object::Role(r) => {
                 self.roles.insert(r.name.clone(), r.id);
+            }
+            Object::Database(d) => {
+                self.databases.insert(d.name.clone(), d.id);
             }
             Object::Function(f) => self.functions.entry(f.name.clone()).or_default().push(f.id),
             Object::Trigger(t) => {
@@ -707,13 +881,33 @@ impl State {
 }
 
 impl Db {
-    pub fn object(&self, id: u32) -> Option<Object> {
-        self.state.read().objects.get(&id).cloned()
+    #[inline]
+    fn seen(&self) -> Seen<'_> {
+        look(&self.state, &self.version, self.id)
     }
 
-    /// All but the system's own tables, which its catalogs already have.
+    #[inline]
+    fn seen_shared(&self) -> Seen<'_> {
+        look(&self.shared, &self.version, 0)
+    }
+
+    pub fn object(&self, id: u32) -> Option<Object> {
+        let own = self.seen().objects.get(&id).cloned();
+        own.or_else(|| self.seen_shared().objects.get(&id).cloned())
+    }
+
+    /// All but the system's own tables, which its catalogs already have. What all databases share is there too.
     pub fn all(&self) -> Vec<Object> {
-        let mut out: Vec<Object> = self.state.read().objects.values().filter(|o| !matches!(o, Object::Table(t) if t.id < FIRST_OID)).cloned().collect();
+        let mut out = self.own();
+        out.retain(|o| !matches!(o, Object::Table(t) if t.id < FIRST_OID));
+        out.extend(self.seen_shared().objects.values().cloned());
+        out.sort_by_key(|o| o.id());
+        out
+    }
+
+    /// What only this database has, with the system's tables that aren't made up.
+    pub fn own(&self) -> Vec<Object> {
+        let mut out: Vec<Object> = self.seen().objects.values().cloned().collect();
         out.sort_by_key(|o| o.id());
         out
     }
@@ -726,7 +920,7 @@ impl Db {
     }
 
     fn every_table(&self) -> Vec<Arc<Table>> {
-        let state = self.state.read();
+        let state = self.seen();
         let tables = state.objects.values().filter_map(|o| if let Object::Table(t) = o { Some(t.clone()) } else { None });
         let mut out: Vec<Arc<Table>> = tables.collect();
         out.sort_by_key(|t| t.id);
@@ -734,28 +928,33 @@ impl Db {
     }
 
     pub fn table_by_id(&self, id: u32) -> Option<Arc<Table>> {
-        match self.state.read().objects.get(&id) {
+        match self.seen().objects.get(&id) {
             Some(Object::Table(t)) => Some(t.clone()),
             _ => None,
         }
     }
 
     pub fn function(&self, id: u32) -> Option<Arc<Function>> {
-        match self.state.read().objects.get(&id) {
+        match self.seen().objects.get(&id) {
             Some(Object::Function(f)) => Some(f.clone()),
             _ => None,
         }
     }
 
     pub fn thing(&self, id: u32) -> Option<Arc<Thing>> {
-        match self.state.read().objects.get(&id) {
+        match self.seen().objects.get(&id) {
+            Some(Object::Thing(t)) => return Some(t.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        match self.seen_shared().objects.get(&id) {
             Some(Object::Thing(t)) => Some(t.clone()),
             _ => None,
         }
     }
 
     pub fn operators_named(&self, schema: Option<&str>, name: &str) -> Vec<Oper> {
-        let Some(all) = self.state.read().operators.get(name).cloned() else { return Vec::new() };
+        let Some(all) = self.seen().operators.get(name).cloned() else { return Vec::new() };
         let path = match schema {
             Some(schema) => self.schema_oid(schema).into_iter().collect(),
             None => catalog::search_path(),
@@ -764,11 +963,32 @@ impl Db {
     }
 
     pub fn operator_with(&self, is_it: impl Fn(&Oper) -> bool + Drop) -> Option<Oper> {
-        self.state.read().operators.values().flatten().find(|o| is_it(o)).copied()
+        self.seen().operators.values().flatten().find(|o| is_it(o)).copied()
     }
 
     pub fn thing_named(&self, sort: Sort, schema: u32, name: &str) -> Option<u32> {
-        self.state.read().things.get(&(sort, schema, name.to_string())).copied()
+        let state = if sort == Sort::Space { self.seen_shared() } else { self.seen() };
+        state.things.get(&(sort, schema, name.to_string())).copied()
+    }
+
+    /// The tablespace that a relation is said to be in, or 0.
+    pub fn place_of(&self, relation: u32) -> u32 {
+        self.seen().notes.get(&(PLACE, relation)).copied().unwrap_or(0)
+    }
+
+    /// The access method that was chosen for a table, or 0.
+    pub fn method_of(&self, table: u32) -> u32 {
+        self.seen().notes.get(&(METHOD, table)).copied().unwrap_or(0)
+    }
+
+    /// What is in a tablespace: databases, and relations of them.
+    pub fn placed_in(&self, space: u32) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for db in self.databases() {
+            out.extend(db.state.read().notes.iter().filter(|n| n.0.0 == PLACE && *n.1 == space).map(|n| (db.id, n.0.1)));
+        }
+        out.sort();
+        out
     }
 
     /// The functions of a name, by the order of the search path or in one schema. One hides those after it that take
@@ -786,7 +1006,7 @@ impl Db {
                 catalog::search_path().into_iter().filter(|s| temporary == 0 || *s != temporary).collect()
             }
         };
-        let state = self.state.read();
+        let state = self.seen();
         let Some(ids) = state.functions.get(name) else { return out };
         for schema in path {
             for id in ids {
@@ -821,28 +1041,32 @@ impl Db {
     }
 
     pub fn triggers_of(&self, table: u32) -> Vec<Arc<Trigger>> {
-        self.state.read().triggers.get(&table).cloned().unwrap_or_default()
+        self.seen().triggers.get(&table).cloned().unwrap_or_default()
     }
 
     pub fn children(&self, table: u32) -> Vec<Arc<Table>> {
-        self.state.read().children.get(&table).cloned().unwrap_or_default()
+        self.seen().children.get(&table).cloned().unwrap_or_default()
     }
 
     pub fn rules_of(&self, table: u32) -> Vec<Arc<Rewrite>> {
         if !self.has_rules.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.state.read().rules.get(&table).cloned().unwrap_or_default()
+        self.seen().rules.get(&table).cloned().unwrap_or_default()
     }
 
     pub fn policies_of(&self, table: u32) -> Vec<Arc<Policy>> {
-        self.state.read().policies.get(&table).cloned().unwrap_or_default()
+        self.seen().policies.get(&table).cloned().unwrap_or_default()
     }
 
     /// Puts an object in the place of the one with its oid, or removes that one. Gives how to take it back.
     /// `xid` is the transaction that does so, or 0 if nothing is to be taken back.
     pub fn put(&self, id: u32, new: Option<Object>, xid: u64) -> Undo {
-        let mut state = self.state.write();
+        let is_shared = match &new {
+            Some(new) => new.is_shared(),
+            None => !self.state.read().objects.contains_key(&id),
+        };
+        let mut state = if is_shared { self.shared.write() } else { self.state.write() };
         let old = state.objects.remove(&id);
         if let Some(old) = &old {
             state.unlink(old);
@@ -861,7 +1085,7 @@ impl Db {
             state.objects.insert(id, new);
         }
         if xid != 0 {
-            state.open.push((xid, id, old.clone()));
+            state.open.push((xid, id, old.clone(), crate::peers::me().pid));
         }
         if !state.functions.is_empty() || !state.triggers.is_empty() {
             self.has_routines.store(true, Ordering::Release);
@@ -869,22 +1093,35 @@ impl Db {
         if !state.rules.is_empty() {
             self.has_rules.store(true, Ordering::Release);
         }
-        drop(state);
         self.version.fetch_add(1, Ordering::AcqRel);
+        drop(state);
         (id, old)
     }
 
-    /// A transaction has ended, so what it changed is there to stay, or taken back.
-    pub fn settle(&self, own: &Own) {
-        self.state.write().open.retain(|o| !own.has(o.0));
+    /// A session leaves its transaction to another, or to nobody, so it no longer sees what that has changed.
+    pub fn hand_over(&self, own: &Own, to: u32) {
+        for state in [&self.state, &self.shared] {
+            let mut state = state.write();
+            state.open.iter_mut().filter(|o| own.has(o.0)).for_each(|o| o.3 = to);
+            self.version.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
-    /// The objects as committed transactions left them, and what open ones did.
+    /// A transaction has ended, so what it changed is there for all to see, or taken back.
+    pub fn settle(&self, own: &Own) {
+        for state in [&self.state, &self.shared] {
+            let mut state = state.write();
+            state.open.retain(|o| !own.has(o.0));
+            self.version.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The objects as committed transactions left them, and what open ones did. That of no database is what all share.
     fn as_committed(&self) -> (Vec<Object>, Vec<(u64, u32, Option<Object>)>) {
-        let state = self.state.read();
+        let state = if self.id == 0 { self.shared.read() } else { self.state.read() };
         let mut objects = state.objects.clone();
         let mut open = Vec::new();
-        for (xid, id, old) in state.open.iter().rev() {
+        for (xid, id, old, _) in state.open.iter().rev() {
             open.push((*xid, *id, objects.remove(id)));
             if let Some(old) = old {
                 objects.insert(*id, old.clone());
@@ -899,13 +1136,25 @@ impl Db {
 
     /// Puts a new object there, unless something else has its name.
     pub fn add(&self, new: Object, xid: u64) -> Res<Undo> {
+        if xid != 0 {
+            match &new {
+                Object::Role(r) => self.wait_for(xid, |o| matches!(o, Object::Role(o) if o.name == r.name))?,
+                Object::Schema(s) => self.wait_for(xid, |o| matches!(o, Object::Schema(o) if o.name == s.name))?,
+                o => {
+                    if let Some((schema, name)) = o.relation() {
+                        self.wait_for_name(xid, schema, name)?;
+                    }
+                }
+            }
+        }
         let is_taken = {
-            let state = self.state.read();
+            let state = if new.is_shared() { self.shared.read() } else { self.state.read() };
             let name = new.relation().map(|(schema, name)| (schema, name.to_string()));
             match &new {
                 Object::Function(_) | Object::Trigger(_) | Object::Policy(_) | Object::Rewrite(_) => false,
                 Object::Schema(s) => state.schemas.contains_key(s.name.as_str()),
                 Object::Role(r) => state.roles.contains_key(r.name.as_str()),
+                Object::Database(d) => state.databases.contains_key(d.name.as_str()),
                 Object::Thing(t) => state.things.contains_key(&(t.sort, t.schema, t.name.clone())),
                 Object::Enum(e) => {
                     let key = (e.schema, e.name.clone());
@@ -937,6 +1186,7 @@ impl Db {
             let (code, what, name) = match &new {
                 Object::Schema(s) => ("42P06", "schema", s.name.clone()),
                 Object::Role(r) => ("42710", "role", r.name.clone()),
+                Object::Database(d) => ("42P04", "database", d.name.clone()),
                 Object::Enum(e) => ("42710", "type", e.name.clone()),
                 Object::Composite(c) => ("42710", "type", c.name.clone()),
                 Object::Domain(d) => ("42710", "type", d.name.clone()),
@@ -947,6 +1197,11 @@ impl Db {
             return err(code, format!("{what} \"{name}\" already exists"));
         }
         Ok(self.put(new.id(), Some(new), xid))
+    }
+
+    /// Where the log was at the last checkpoint.
+    pub fn last_checkpoint(&self) -> u64 {
+        self.checked.load(Ordering::Relaxed)
     }
 
     /// The first of some oids that belong together.
@@ -964,7 +1219,7 @@ impl Db {
 
     /// The object that has a name, and the schema where it was found.
     pub fn lookup(&self, name: &Name) -> Option<Object> {
-        let state = self.state.read();
+        let state = self.seen();
         let schemas = match &name.schema {
             Some(schema) => vec![self.schema_in(&state, schema)?],
             None => {
@@ -983,7 +1238,7 @@ impl Db {
     }
 
     fn lookup_in(&self, schemas: &[u32], name: &str) -> Option<Object> {
-        let state = self.state.read();
+        let state = self.seen();
         let id = schemas.iter().find_map(|s| state.relations.get(&(*s, name.to_string())))?;
         state.objects.get(id).cloned()
     }
@@ -994,6 +1249,30 @@ impl Db {
             return if temporary == 0 { None } else { Some(temporary) };
         }
         state.schemas.get(name).copied()
+    }
+
+    /// Waits for others that have made, changed or dropped something of a name and may yet take that back. `is_it`
+    /// finds the name.
+    fn wait_for(&self, own: u64, is_it: impl Fn(&Object) -> bool + Drop) -> Res<()> {
+        loop {
+            let other = {
+                let me = crate::peers::me().pid;
+                let rival = |state: &State| {
+                    let is_it = |o: Option<&Object>| o.is_some_and(&is_it);
+                    state.open.iter().find(|(_, id, old, who)| *who != me && (is_it(old.as_ref()) || is_it(state.objects.get(id)))).map(|o| o.0)
+                };
+                rival(&self.state.read()).or_else(|| rival(&self.shared.read()))
+            };
+            let Some(other) = other else { return Ok(()) };
+            self.storage.txns.wait(own, other)?;
+            crate::peers::me().check()?;
+            thread::yield_now();
+        }
+    }
+
+    /// The same for a relation.
+    pub fn wait_for_name(&self, own: u64, schema: u32, name: &str) -> Res<()> {
+        self.wait_for(own, |o| o.relation() == Some((schema, name)) || matches!(o, Object::Table(t) if t.schema == schema && t.indexes.iter().any(|i| i.name == name)))
     }
 
     pub fn is_taken(&self, schema: u32, name: &str) -> bool {
@@ -1072,16 +1351,24 @@ impl Db {
     }
 
     pub fn role(&self, id: u32) -> Option<Arc<Role>> {
-        match self.state.read().objects.get(&id) {
+        match self.seen_shared().objects.get(&id) {
             Some(Object::Role(r)) => Some(r.clone()),
             _ => None,
         }
     }
 
     pub fn role_named(&self, name: &str) -> Option<Arc<Role>> {
-        let state = self.state.read();
+        let state = self.seen_shared();
         match state.objects.get(state.roles.get(name)?) {
             Some(Object::Role(r)) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn database_named(&self, name: &str) -> Option<Arc<Database>> {
+        let state = self.seen_shared();
+        match state.objects.get(state.databases.get(name)?) {
+            Some(Object::Database(d)) => Some(d.clone()),
             _ => None,
         }
     }
@@ -1128,7 +1415,7 @@ impl Db {
             None => catalog::search_path(),
         };
         for schema in path {
-            let found = self.state.read().types.get(&(schema, name.to_string())).copied();
+            let found = self.seen().types.get(&(schema, name.to_string())).copied();
             if let Some(oid) = found {
                 return self.type_of(oid);
             }
@@ -1147,7 +1434,7 @@ impl Db {
         }
         let path = catalog::search_path();
         let is_seen = {
-            let state = self.state.read();
+            let state = self.seen();
             let first = path.iter().find(|s| {
                 let key = (**s, name.to_string());
                 state.relations.contains_key(&key) || state.types.contains_key(&key)
@@ -1202,21 +1489,36 @@ impl Db {
         }
     }
 
-    pub fn database(&self) -> Arc<Schema> {
-        match self.object(crate::system::DATABASE) {
-            Some(Object::Database(d)) => d,
-            _ => Arc::new(Schema { id: crate::system::DATABASE, name: String::new(), owner: FIRST_ROLE, rights: None }),
+    /// What the catalog says of this database.
+    pub fn database(&self) -> Arc<Database> {
+        match self.seen_shared().objects.get(&self.id) {
+            Some(Object::Database(d)) => d.clone(),
+            _ => crate::safe::bug("a database without an entry"),
         }
     }
 
     pub fn schema_oid(&self, name: &str) -> Option<u32> {
-        self.schema_in(&self.state.read(), name)
+        self.schema_in(&self.seen(), name)
     }
 
     pub fn an_enum(&self, id: u32) -> Option<Arc<Enum>> {
         match self.object(id) {
             Some(Object::Enum(e)) => Some(e),
             _ => None,
+        }
+    }
+
+    /// Whether this transaction has given an enum that was there before it a label, which nothing may use yet: were the
+    /// transaction taken back, an index could still have it.
+    pub fn is_new_label(&self, id: u32, value: i64) -> bool {
+        let state = self.seen();
+        if state.open.is_empty() {
+            return false;
+        }
+        let me = crate::peers::me().pid;
+        match state.open.iter().find(|o| o.1 == id && o.3 == me) {
+            Some((_, _, Some(Object::Enum(old)), _)) => !old.labels.iter().any(|l| l.value as i64 == value),
+            _ => false,
         }
     }
 
@@ -1281,10 +1583,12 @@ impl Db {
 
     /// A comment on an object, of any kind if the class is 0.
     pub fn comment(&self, class: u32, object: u32, column: u32) -> Option<Arc<Comment>> {
-        self.state.read().objects.values().find_map(|o| match o {
+        let find = |state: &State| state.objects.values().find_map(|o| match o {
             Object::Comment(c) if (c.class == class || class == 0) && c.object == object && c.column == column => Some(c.clone()),
             _ => None,
-        })
+        });
+        let own = find(&self.seen());
+        own.or_else(|| find(&self.seen_shared()))
     }
 
     /// Binds a stored expression over a table's columns, as defaults, checks and indexes have.
@@ -1315,15 +1619,15 @@ impl Db {
     }
 
     /// Opens a data folder. `memory` is how many bytes of pages may be in memory.
-    pub fn open(folder: &str, memory: usize) -> Res<Arc<Db>> {
+    pub fn open(folder: &str, memory: usize) -> Res<()> {
         match Db::recover(folder, memory) {
-            Ok(db) => db,
+            Ok(result) => result,
             Err(e) => err("58030", format!("could not open the data folder \"{folder}\": {e}")),
         }
     }
 
     #[unconfined]
-    fn recover(folder: &str, memory: usize) -> io::Result<Res<Arc<Db>>> {
+    fn recover(folder: &str, memory: usize) -> io::Result<Res<()>> {
         // It holds passwords, so it is for its owner only.
         fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
         let lock = File::create(format!("{folder}/lock"))?;
@@ -1359,15 +1663,21 @@ impl Db {
         let txns = Txns::new();
         txns.load(head.floor, head.next, &head.committed);
         // The first pass finds which transactions committed.
-        let (mut end, mut next) = (head.start, head.next);
+        let (mut end, mut next, mut promises) = (head.start, head.next, head.promises);
         for (i, n) in logs.iter().enumerate() {
             let path = format!("{folder}/wal.{n}");
             let before = end;
             let read = wal::replay(&path, end, &mut |r, _| {
                 next = next.max(r.xid + 1);
-                if r.kind == wal::COMMIT {
-                    txns.commit_again(r.xid);
-                    (0..r.body.len() / 8).for_each(|i| txns.commit_again(u64_at(r.body, i * 8)));
+                match r.kind {
+                    wal::COMMIT => {
+                        txns.commit_again(r.xid);
+                        (0..r.body.len() / 8).for_each(|i| txns.commit_again(u64_at(r.body, i * 8)));
+                        promises.retain(|p| p.own.xid != r.xid);
+                    }
+                    wal::PREPARE => promises.push(Record::read(&mut Reader { bytes: r.body, at: 0 })),
+                    wal::ABORT => promises.retain(|p| p.own.xid != r.xid),
+                    _ => {}
                 }
                 Ok(())
             })?;
@@ -1388,10 +1698,11 @@ impl Db {
         let log = logs.last().copied().unwrap_or(newest) + 1;
         let file = File::create(format!("{folder}/wal.{log}"))?;
         File::open(folder)?.sync_all()?;
-        let db = Arc::new(Db {
+        let cluster = CLUSTER.get_or_init(|| Cluster {
             lock,
             storage: Storage { txns, wal: Wal::new(file, end), gate: RwLock::new(()) },
-            state: RwLock::new(State::default()),
+            shared: RwLock::new(State::default()),
+            databases: RwLock::new(Vec::new()),
             next_oid: AtomicU32::new(head.next_oid),
             next_heap: AtomicU32::new(head.next_heap),
             version: AtomicU64::new(1),
@@ -1400,63 +1711,133 @@ impl Db {
             has_column_rights: AtomicBool::new(false),
             folder: folder.to_string(),
             files: Mutex::new(Files { log, floor: head.floor, forgotten: head.floor }),
+            promises: Mutex::new(Vec::new()),
             checked: AtomicU64::new(end),
-            sessions: Mutex::new(Vec::new()),
             started: crate::session::now(),
         });
-        // Expressions of tables look up types by way of this.
-        let _ = DB.set(db.clone());
+        let all = NOWHERE.get_or_init(|| Db { id: 0, state: RwLock::new(State::default()), door: Mutex::new(()), cluster });
         if newest == 0 {
-            db.first_objects();
+            all.first_objects();
         }
-        let mut files = Found::default();
-        if let Err(e) = db.load(&base, head.end, &mut files) {
+        let mut files = Found { promised: promises.iter().map(|p| p.own.clone()).collect(), ..Found::default() };
+        if let Err(e) = all.load(&base, head.end, &mut files) {
             return Ok(Err(e));
         }
         // The second pass brings the pages up to date, whoever changed them, and the catalog.
         let mut at = head.start;
         for n in &logs {
-            match wal::replay(&format!("{folder}/wal.{n}"), at, &mut |r, lsn| db.redo(r, lsn, &mut files))? {
+            match wal::replay(&format!("{folder}/wal.{n}"), at, &mut |r, lsn| all.redo(r, lsn, &mut files))? {
                 Ok(end) => at = end,
                 Err(e) => return Ok(Err(e)),
             }
         }
-        db.storage.txns.end_recovery(next);
+        cluster.storage.txns.end_recovery(next);
+        files.promised.iter().for_each(|own| cluster.storage.txns.resume(own));
+        // Some were never finished, or are gone.
+        cluster.databases.write().retain(|d| matches!(all.object(d.id), Some(Object::Database(_))));
         files.added.values_mut().for_each(|a| {
             a.sort_unstable();
             a.dedup();
         });
         // Once all rows are back, the indexes can follow.
-        for table in db.every_table() {
-            let enter = || {
-                table.enter_again(files.freed.get(&table.heap.id), files.added.get(&table.heap.id).map_or(&[], |a| a.as_slice()))?;
-                for index in table.indexes.iter().filter(|i| !i.tree.is_ready()) {
-                    table.build(index, &db.storage.txns, &Own::default())?;
-                }
-                Ok(())
-            };
-            // Functions that make keys need a session.
-            let again = if db.has_routines.load(Ordering::Relaxed) && !table.indexes.is_empty() {
-                let peer = crate::peers::Peer::new(0, 0, "", "", "", false, None);
-                let mut s = crate::session::Session::new(Arc::new(peer), 0);
-                let result = s.as_owner(table.owner, |s| s.lend(enter));
-                s.close();
-                result
-            } else {
-                enter()
-            };
-            if let Err(e) = again {
+        for db in cluster.databases() {
+            enter(db);
+            if let Err(e) = db.every_table().iter().try_for_each(|t| db.make_indexes(t, &files, 0, &Own::default())) {
                 return Ok(Err(e));
             }
         }
+        for record in promises {
+            enter(cluster.content(record.database));
+            if let Err(e) = the().resume(record, &mut files) {
+                return Ok(Err(e));
+            }
+        }
+        CURRENT.with(|c| c.set(None));
+        crate::peers::adopt(Arc::new(crate::peers::Peer::new(0, 0, "postgres", "postgres", "", false, None)));
         drop(files);
-        db.checkpoint(true)?;
-        Ok(Ok(db))
+        cluster.checkpoint(true)?;
+        Ok(Ok(()))
+    }
+
+    /// After a crash, brings a table's indexes up to date, or builds them again. `number` is whose view of the catalog
+    /// counts, and `own` are the ids of its transaction.
+    fn make_indexes(&self, table: &Table, files: &Found, number: u32, own: &Own) -> Res<()> {
+        let enter = || {
+            table.enter_again(files.freed.get(&table.heap.id), files.added.get(&table.heap.id).map_or(&[], |a| a.as_slice()))?;
+            for index in table.indexes.iter().filter(|i| !i.tree.is_ready()) {
+                table.build(index, &self.storage.txns, own)?;
+            }
+            Ok(())
+        };
+        // Functions that make keys need a session.
+        if self.has_routines.load(Ordering::Relaxed) && !table.indexes.is_empty() {
+            let mut s = crate::session::Session::new(Arc::new(crate::peers::Peer::new(number, 0, "", "", "", false, None)), 0);
+            let result: Res<()> = s.as_owner(table.owner, |s| s.lend(enter));
+            s.close();
+            result
+        } else {
+            enter()
+        }
+    }
+
+    /// Brings back a prepared transaction, with what it has changed in the catalog and all its locks.
+    fn resume(&self, record: Record, files: &mut Found) -> Res<()> {
+        let own = record.own.clone();
+        let mut p = Promise::new(record, None);
+        let me = Arc::new(crate::peers::Peer::new(p.number, 0, "", "", "", false, None));
+        crate::peers::adopt(me.clone());
+        for (xid, id, late) in std::mem::take(&mut files.later) {
+            match late {
+                Late::Object(bytes) if own.has(xid) => p.undo.push(self.redo_object(id, &bytes, files, xid)?),
+                Late::Number(n, is_given) if p.undo.iter().any(|u| u.0 == id) => {
+                    if let Some(Object::Sequence(s)) = self.object(id) {
+                        *s.state.0.lock() = (n, is_given, 0);
+                    }
+                }
+                late => files.later.push((xid, id, late)),
+            }
+        }
+        for (id, old) in &p.undo {
+            match (old, self.object(*id)) {
+                (_, Some(Object::Table(t))) => {
+                    self.make_indexes(&t, files, p.number, &own)?;
+                    crate::peers::adopt(me.clone());
+                }
+                // Both give out the same numbers from here on, unless it has set another one.
+                (Some(Object::Sequence(old)), Some(Object::Sequence(s))) => {
+                    let (before, now) = (*old.state.0.lock(), *s.state.0.lock());
+                    if before == now {
+                        self.put(*id, Some(Object::Sequence(Arc::new(Sequence { state: old.state.clone(), ..(*s).clone() }))), 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (id, is_alone) in &p.record.tables {
+            let of_id = |u: &Undo| match &u.1 {
+                Some(Object::Table(t)) if t.id == *id => Some(t.clone()),
+                _ => None,
+            };
+            if let Some(t) = self.table_by_id(*id).or_else(|| p.undo.iter().find_map(of_id)) {
+                t.guard.take(p.number, *is_alone);
+                p.guards.push((t.guard.clone(), *is_alone));
+            }
+        }
+        for (heap, at, strength) in &p.record.rows {
+            if let Some(heap) = files.heaps.get(heap) {
+                for at in [*at, heap.latest(&self.storage.txns, *at)] {
+                    heap.hold(at, own.xid, *strength);
+                    p.rows.push((heap.clone(), at));
+                }
+            }
+        }
+        crate::peers::take_keys(p.number, self.id, &p.record.keys);
+        self.promises.lock().push(Arc::new(p));
+        Ok(())
     }
 
     /// What `initdb` makes.
     fn first_objects(&self) {
-        let everyone = |right: u8| Right { role: 0, right, can_grant: false, by: FIRST_ROLE, column: 0 };
         let owner = |right: u8, role: u32| Right { role, right, can_grant: false, by: role, column: 0 };
         let role = Role {
             id: FIRST_ROLE,
@@ -1476,11 +1857,35 @@ impl Db {
             let role = Role { id: *id, name: name.to_string(), inherits: true, limit: -1, ..Role::default() };
             self.put(*id, Some(Object::Role(Arc::new(role))), 0);
         }
-        let of_db = 6171;
-        let rights = vec![owner(b'U', of_db), owner(b'C', of_db), Right { by: of_db, ..everyone(b'U') }];
-        let schema = Schema { id: PUBLIC, name: "public".to_string(), owner: of_db, rights: Some(rights) };
-        self.put(PUBLIC, Some(Object::Schema(Arc::new(schema))), 0);
-        crate::large::make_tables(self);
+        for (id, name) in [(1, "template1"), (4, "template0"), (5, "postgres")] {
+            let is_template = id != 5;
+            // Nobody may make anything in a template that everyone copies.
+            let rights = is_template.then(|| vec![Right { role: 0, right: b'c', can_grant: false, by: FIRST_ROLE, column: 0 }, owner(b'C', FIRST_ROLE), owner(b'T', FIRST_ROLE), owner(b'c', FIRST_ROLE)]);
+            let locale = || "C.UTF-8".to_string();
+            let database = Database {
+                id,
+                name: name.to_string(),
+                owner: FIRST_ROLE,
+                rights,
+                is_template,
+                allows_connections: id != 4,
+                limit: -1,
+                provider: b'b',
+                locale: locale(),
+                collate: locale(),
+                ctype: locale(),
+                encoding: 6,
+                settings: Vec::new(),
+            };
+            self.put(id, Some(Object::Database(Arc::new(database))), 0);
+            let db = self.content(id);
+            let of_db = 6171;
+            let rights = vec![owner(b'U', of_db), owner(b'C', of_db), Right { role: 0, ..owner(b'U', of_db) }];
+            let schema = Schema { id: PUBLIC, name: "public".to_string(), owner: of_db, rights: Some(rights) };
+            db.put(PUBLIC, Some(Object::Schema(Arc::new(schema))), 0);
+            enter(db);
+            crate::large::make_tables(db);
+        }
     }
 
     /// Reads a base file from after its head: the heaps' pages, the objects, and what open transactions did.
@@ -1515,57 +1920,80 @@ impl Db {
         if let Some(store) = crate::store::get() {
             store.claim(places);
         }
+        // What all databases share comes first.
         for _ in 0..r.num() {
-            let object = self.decode(&r.blob(), files)?;
-            self.put(object.id(), Some(object), 0);
-        }
-        // Tables may use functions, and those the types of tables, which are only known now.
-        for o in self.all() {
-            if matches!(o, Object::Function(_)) {
-                self.put(o.id(), Some(self.decode(&encode(&o), files)?), 0);
+            let db = self.content(r.num());
+            enter(db);
+            for _ in 0..r.num() {
+                let object = db.decode(&r.blob(), files)?;
+                db.put(object.id(), Some(object), 0);
             }
-        }
-        for _ in 0..r.num() {
-            let (xid, id, bytes) = (r.long().cast_unsigned(), r.num(), r.blob());
-            if self.storage.txns.is_committed(xid) {
-                self.redo_object(id, &bytes, files)?;
+            // Tables may use functions, and those the types of tables, which are only known now.
+            for o in db.own() {
+                if matches!(o, Object::Function(_)) {
+                    db.put(o.id(), Some(db.decode(&encode(&o), files)?), 0);
+                }
+            }
+            for _ in 0..r.num() {
+                let (xid, id, bytes) = (r.long().cast_unsigned(), r.num(), r.blob());
+                if self.storage.txns.is_committed(xid) {
+                    db.redo_object(id, &bytes, files, 0)?;
+                } else if files.promised.iter().any(|own| own.has(xid)) {
+                    files.later.push((xid, id, Late::Object(bytes)));
+                }
             }
         }
         Ok(())
     }
 
-    /// Puts an object there that a committed transaction made, or removes one if there are no bytes.
-    fn redo_object(&self, id: u32, bytes: &[u8], files: &mut Found) -> Res<()> {
+    /// Puts an object there that a transaction made, or removes one if there are no bytes. As for `put`, `xid` is 0 if
+    /// that has committed.
+    fn redo_object(&self, id: u32, bytes: &[u8], files: &mut Found, xid: u64) -> Res<Undo> {
         if bytes.is_empty() {
-            self.put(id, None, 0);
-            return Ok(());
+            return Ok(self.put(id, None, xid));
         }
-        let object = self.decode(bytes, files)?;
+        let object = match (self.decode(bytes, files)?, self.object(id)) {
+            // Whoever locks one version of a table locks them all.
+            (Object::Table(t), Some(Object::Table(old))) => Object::Table(Arc::new(Table { guard: old.guard.clone(), ..(*t).clone() })),
+            (object, _) => object,
+        };
         let last = match &object {
             Object::Table(t) => t.indexes.iter().map(|i| i.id).chain([t.id + 2]).max().unwrap_or(0),
             Object::Enum(e) => e.labels.iter().map(|l| l.oid).max().unwrap_or(e.id + 1),
             o => o.id() + 2,
         };
         self.next_oid.fetch_max(last + 1, Ordering::Relaxed);
-        self.put(object.id(), Some(object), 0);
-        Ok(())
+        Ok(self.put(object.id(), Some(object), xid))
     }
 
     fn redo(&self, r: &wal::Record, lsn: u64, files: &mut Found) -> Res<()> {
         match r.kind {
-            wal::COMMIT => Ok(()),
+            wal::COMMIT | wal::PREPARE | wal::ABORT => Ok(()),
             wal::SEQUENCE => {
                 // Numbers that were given out stay so, whatever became of who took them.
-                if let Some(Object::Sequence(s)) = self.object(r.table) {
+                if !files.promised.is_empty() {
+                    files.later.push((0, r.table, Late::Number(u64_at(r.body, 0).cast_signed(), u64_at(r.body, 8) != 0)));
+                }
+                if let Some(Object::Sequence(s)) = self.content(low32(u64_at(r.body, 16))).object(r.table) {
                     *s.state.0.lock() = (u64_at(r.body, 0).cast_signed(), u64_at(r.body, 8) != 0, 0);
                 }
                 Ok(())
             }
-            wal::PUT | wal::REMOVE => if self.storage.txns.is_committed(r.xid) { self.redo_object(r.table, r.body, files) } else { Ok(()) },
+            wal::PUT | wal::REMOVE => {
+                let bytes = part(r.body, 8, r.body.len());
+                if self.storage.txns.is_committed(r.xid) {
+                    let db = self.content(low32(u64_at(r.body, 0)));
+                    enter(db);
+                    db.redo_object(r.table, bytes, files, 0)?;
+                } else if files.promised.iter().any(|own| own.has(r.xid)) {
+                    files.later.push((r.xid, r.table, Late::Object(bytes.to_vec())));
+                }
+                Ok(())
+            }
             _ => {
                 let first = u64_at(r.body, 0);
                 match r.kind {
-                    wal::INSERT | wal::ENTER => files.added.entry(r.table).or_default().push(first),
+                    wal::INSERT | wal::MOVE | wal::ENTER => files.added.entry(r.table).or_default().push(first),
                     wal::FREE => {
                         let slots = part(r.body, 8, r.body.len()).chunks_exact(5);
                         let slots = slots.map(|s| first << 16 | *at(s, 0) as u64 | (*at(s, 1) as u64) << 8);
@@ -1573,8 +2001,71 @@ impl Db {
                     }
                     _ => {}
                 }
-                if r.kind == wal::ENTER { Ok(()) } else { files.heap(self, r.table).redo(r, lsn) }
+                if r.kind == wal::ENTER {
+                    return Ok(());
+                }
+                files.heap(self, r.table).redo(r, lsn)?;
+                // Only who waits for the end of a prepared transaction asks where a row has gone.
+                if r.kind == wal::MOVE && files.promised.iter().any(|own| own.has(r.xid)) {
+                    files.heap(self, r.table).link(r);
+                }
+                Ok(())
             }
+        }
+    }
+
+    /// Vacuums tables of which much has died. Who wants one alone needn't wait for that.
+    fn tidy(&self) {
+        for table in self.every_table() {
+            if !table.is_worn() || table.lock(false, false, false).is_err() {
+                continue;
+            }
+            // Whoever had it alone may have changed it.
+            if let Some(now) = self.table_by_id(table.id) {
+                if let Err(e) = now.vacuum(&self.storage, &|| now.is_wanted()) {
+                    eprintln!("ERROR: could not vacuum \"{}\": {}", now.name, e.msg);
+                }
+            }
+            table.unlock(false);
+        }
+    }
+}
+
+/// The part of the server that has no database of its own.
+pub fn cluster() -> Option<&'static Cluster> {
+    CLUSTER.get()
+}
+
+impl Cluster {
+    pub fn databases(&self) -> Vec<&'static Db> {
+        self.databases.read().clone()
+    }
+
+    /// What a database holds, which is nothing if there is none with that oid yet.
+    pub fn content(&self, id: u32) -> &'static Db {
+        if id == 0 {
+            return NOWHERE.get().unwrap_or_else(|| crate::safe::bug("no database is open"));
+        }
+        let mut all = self.databases.write();
+        if let Some(db) = all.iter().find(|d| d.id == id) {
+            return db;
+        }
+        let Some(cluster) = CLUSTER.get() else { crate::safe::bug("no database is open") };
+        // shortcut: what is left of a dropped one stays in memory until the server ends, about a kilobyte each.
+        let new: &'static Db = Box::leak(Box::new(Db { id, state: RwLock::new(State::default()), door: Mutex::new(()), cluster }));
+        all.push(new);
+        new
+    }
+
+    /// Lets go of all that a database held, once nobody can come in any more.
+    pub fn forget(&self, id: u32) {
+        let gone = {
+            let mut all = self.databases.write();
+            let place = all.iter().position(|d| d.id == id);
+            place.map(|i| all.remove(i))
+        };
+        if let Some(db) = gone {
+            *db.state.write() = State::default();
         }
     }
 
@@ -1591,16 +2082,22 @@ impl Db {
         File::open(&self.folder)?.sync_all()?;
         // Most of the log is written before anyone has to wait.
         storage.wal.sync(storage.wal.end()).map_err(fail)?;
-        let (start, oldest) = {
+        let (start, oldest, promises) = {
             let _gate = storage.gate.write();
-            (storage.wal.switch(file).map_err(fail)?, storage.txns.oldest())
+            (storage.wal.switch(file).map_err(fail)?, storage.txns.oldest(), self.promises.lock().clone())
         };
         files.log = next;
         // Every page that was changed before `start` is written once from here on.
-        let (objects, mut open) = self.as_committed();
-        open.retain(|o| !o.2.as_ref().is_some_and(|o| self.is_temporary(o)));
+        let mut content = Vec::new();
+        for db in NOWHERE.get().into_iter().chain(self.databases()) {
+            let (mut objects, mut open) = db.as_committed();
+            objects.retain(|o| !db.is_temporary(o));
+            open.retain(|o| !o.2.as_ref().is_some_and(|o| db.is_temporary(o)));
+            content.push((db.id, objects, open));
+        }
         let (mut heaps, mut trees): (Vec<Arc<Heap>>, Vec<Arc<Tree>>) = (Vec::new(), Vec::new());
-        for o in objects.iter().chain(open.iter().filter_map(|o| o.2.as_ref())) {
+        let every = content.iter().flat_map(|(_, objects, open)| objects.iter().chain(open.iter().filter_map(|o| o.2.as_ref())));
+        for o in every {
             if let Object::Table(t) = o {
                 if !t.is_temporary && !heaps.iter().any(|h| Arc::ptr_eq(h, &t.heap)) {
                     heaps.push(t.heap.clone());
@@ -1649,6 +2146,7 @@ impl Db {
         out.long(floor.cast_signed());
         out.long(next_xid.cast_signed());
         out.blob(&committed);
+        out.list(&promises, |out, p| p.record.write(out));
         out.num(len32(heaps.len()));
         for (heap, pages) in heaps.iter().zip(&places) {
             out.num(heap.id);
@@ -1674,12 +2172,14 @@ impl Db {
                 out.long(place.cast_signed());
             });
         }
-        let kept: Vec<&Object> = objects.iter().filter(|o| !self.is_temporary(o)).collect();
-        out.list(&kept, |out, o| out.blob(&encode(o)));
-        out.list(&open, |out, (xid, id, o)| {
-            out.long(xid.cast_signed());
-            out.num(*id);
-            out.blob(&o.as_ref().map_or(Vec::new(), encode));
+        out.list(&content, |out, (db, objects, open)| {
+            out.num(*db);
+            out.list(objects, |out, o| out.blob(&encode(o)));
+            out.list(open, |out, (xid, id, o)| {
+                out.long(xid.cast_signed());
+                out.num(*id);
+                out.blob(&o.as_ref().map_or(Vec::new(), encode));
+            });
         });
         let sum = wal::checksum(&out.0);
         let temporary = format!("{}/new", self.folder);
@@ -1707,22 +2207,14 @@ impl Db {
         Ok(())
     }
 
-    /// Vacuums tables of which much has died, for as long as the server runs. Who wants one alone needn't wait for that.
+    /// Vacuums each database's tables now and then, for as long as the server runs.
     #[unconfined]
     pub fn tidy(&self) {
         loop {
             thread::sleep(Duration::from_secs(20));
-            for table in self.every_table() {
-                if !table.is_worn() || table.lock(false, false, false).is_err() {
-                    continue;
-                }
-                // Whoever had it alone may have changed it.
-                if let Some(now) = self.table_by_id(table.id) {
-                    if let Err(e) = now.vacuum(&self.storage, &|| now.is_wanted()) {
-                        eprintln!("ERROR: could not vacuum \"{}\": {}", now.name, e.msg);
-                    }
-                }
-                table.unlock(false);
+            for db in self.databases() {
+                enter(db);
+                db.tidy();
             }
         }
     }
@@ -1746,6 +2238,9 @@ impl Db {
         }
     }
 
+}
+
+impl Db {
     fn decode(&self, bytes: &[u8], files: &mut Found) -> Res<Object> {
         let mut r = Reader { bytes, at: 1 };
         let id = r.num();
@@ -1769,6 +2264,7 @@ impl Db {
                         n => Some(n as u8),
                     },
                     is_local: r.flag(),
+                    remote: r.list(|r| (r.text(), r.text())),
                 });
                 let named: Vec<(String, Ty)> = columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
                 let mut table = Table {
@@ -1794,13 +2290,15 @@ impl Db {
             clustered: 0,
             replica: (b'd', 0),
                     kin: Kin::default(),
+                    of: 0,
+                    remote: None,
                     guard: Arc::default(),
                 };
                 for _ in 0..r.num() {
                     let index = Index {
                         id: r.num(),
                         name: r.text(),
-                        shown: r.list(|r| IndexKey { text: r.text(), ty: r.ty(), desc: r.flag(), nulls_first: r.flag(), class: r.num(), options: r.text(), kind: Kind::numbered(r.num()) }),
+                        shown: r.list(|r| IndexKey { text: r.text(), ty: r.ty(), desc: r.flag(), nulls_first: r.flag(), class: r.num(), options: r.text(), stats: if r.flag() { Some(r.num().cast_signed()) } else { None }, kind: Kind::numbered(r.num()) }),
                         include: r.list(|r| r.num() as usize),
                         filter_text: r.option(),
                         is_unique: r.flag(),
@@ -1849,7 +2347,7 @@ impl Db {
                 match r.num() as u8 {
                     0 => {}
                     strategy => {
-                        let shown = r.list(|r| SplitKey { text: r.text(), ty: r.ty(), collation: r.option(), class: r.option() });
+                        let shown = r.list(|r| SplitKey { text: r.text(), ty: r.ty(), collation: r.option(), class: r.num(), hasher: r.num() });
                         let mut keys = Vec::new();
                         for key in &shown {
                             keys.push(self.bind_over(&table.name, &named, &key.text)?.0);
@@ -1865,6 +2363,11 @@ impl Db {
                     _ => Some(Bound::Hash(r.long().cast_unsigned(), r.long().cast_unsigned())),
                 }
                 .map(Arc::new);
+                table.of = r.num();
+                table.remote = match r.num() {
+                    0 => None,
+                    server => Some(crate::foreign::Remote { server, options: r.list(|r| (r.text(), r.text())) }),
+                };
                 // A guard goes on from the version of the table before this one.
                 if let Some(old) = self.table_by_id(id) {
                     table.guard = old.guard.clone();
@@ -1906,6 +2409,8 @@ impl Db {
                     cost: f64::from_bits(r.long().cast_unsigned()),
                     rows: f64::from_bits(r.long().cast_unsigned()),
                     settings: r.list(|r| (r.text(), r.text())),
+                    transforms: r.list(|r| r.num()),
+                    support: r.num(),
                     agg: if r.flag() {
                         Some(Arc::new(Aggregate {
                             kind: r.num() as u8,
@@ -1984,6 +2489,7 @@ impl Db {
                 cycles: r.flag(),
                 part_of: if r.flag() { Some((r.num(), r.num() as usize, r.flag())) } else { None },
                 is_temporary: false,
+                is_unlogged: r.flag(),
                 state: Arc::new(SeqState(Mutex::new((r.long(), r.flag(), 0)))),
             })),
             b'y' => {
@@ -2008,7 +2514,7 @@ impl Db {
                 columns: r.list(|r| (r.text(), r.ty())),
                 rights: r.rights(),
             })),
-            b'B' => Object::Base(Arc::new(BaseType { id, schema: r.num(), name: r.text(), owner: r.num(), kind: r.text(), rights: r.rights() })),
+            b'B' => Object::Base(Arc::new(BaseType { id, schema: r.num(), name: r.text(), owner: r.num(), kind: r.text(), rights: r.rights(), parts: r.list(|r| (r.text(), r.text())) })),
             b'G' => Object::Range(Arc::new(RangeType {
                 id,
                 schema: r.num(),
@@ -2035,7 +2541,21 @@ impl Db {
                 }
                 .finish(),
             )),
-            b'D' => Object::Database(Arc::new(Schema { id, name: String::new(), owner: r.num(), rights: r.rights() })),
+            b'D' => Object::Database(Arc::new(Database {
+                id,
+                name: r.text(),
+                owner: r.num(),
+                rights: r.rights(),
+                is_template: r.flag(),
+                allows_connections: r.flag(),
+                limit: r.long(),
+                provider: r.num() as u8,
+                locale: r.text(),
+                collate: r.text(),
+                ctype: r.text(),
+                encoding: r.long(),
+                settings: r.list(|r| (r.num(), r.text(), r.text())),
+            })),
             b'n' => Object::Schema(Arc::new(Schema { id, name: r.text(), owner: r.num(), rights: r.rights() })),
             b'r' => Object::Role(Arc::new(Role {
                 id,
@@ -2108,27 +2628,27 @@ fn action_number(a: Action) -> u32 {
 
 /// Reads what `Out` wrote.
 #[derive(Drop)]
-struct Reader<'a> {
+pub struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl Reader<'_> {
-    fn num(&mut self) -> u32 {
+    pub fn num(&mut self) -> u32 {
         self.at += 4;
         u32_at(self.bytes, self.at - 4)
     }
 
-    fn long(&mut self) -> i64 {
+    pub fn long(&mut self) -> i64 {
         self.at += 8;
         u64_at(self.bytes, self.at - 8).cast_signed()
     }
 
-    fn flag(&mut self) -> bool {
+    pub fn flag(&mut self) -> bool {
         self.num() != 0
     }
 
-    fn text(&mut self) -> String {
+    pub fn text(&mut self) -> String {
         let len = self.num() as usize;
         self.at += len;
         String::from_utf8_lossy(part(self.bytes, self.at - len, self.at)).to_string()
@@ -2149,7 +2669,7 @@ impl Reader<'_> {
         Ty::from_oid(oid).with_typmod(typmod.cast_signed())
     }
 
-    fn list<T>(&mut self, read: impl Fn(&mut Self) -> T + Drop) -> Vec<T> {
+    pub fn list<T>(&mut self, read: impl Fn(&mut Self) -> T + Drop) -> Vec<T> {
         let count = self.num();
         let mut out = Vec::new();
         for _ in 0..count {
@@ -2179,18 +2699,18 @@ impl Reader<'_> {
 }
 
 #[derive(Drop)]
-struct Out(Vec<u8>);
+pub struct Out(pub Vec<u8>);
 
 impl Out {
-    fn num(&mut self, n: u32) {
+    pub fn num(&mut self, n: u32) {
         self.0.extend_from_slice(&n.to_le_bytes());
     }
 
-    fn long(&mut self, n: i64) {
+    pub fn long(&mut self, n: i64) {
         self.0.extend_from_slice(&n.to_le_bytes());
     }
 
-    fn flag(&mut self, b: bool) {
+    pub fn flag(&mut self, b: bool) {
         self.num(b as u32);
     }
 
@@ -2199,8 +2719,15 @@ impl Out {
         self.0.extend_from_slice(bytes);
     }
 
-    fn text(&mut self, t: &str) {
+    pub fn text(&mut self, t: &str) {
         self.blob(t.as_bytes());
+    }
+
+    fn pairs(&mut self, list: &[(String, String)]) {
+        self.list(list, |o, p| {
+            o.text(&p.0);
+            o.text(&p.1);
+        });
     }
 
     fn option(&mut self, t: Option<&str>) {
@@ -2232,7 +2759,7 @@ impl Out {
         self.num(ty.typmod().cast_unsigned());
     }
 
-    fn list<T>(&mut self, list: &[T], mut write: impl FnMut(&mut Self, &T) + Drop) {
+    pub fn list<T>(&mut self, list: &[T], mut write: impl FnMut(&mut Self, &T) + Drop) {
         self.num(len32(list.len()));
         for item in list {
             write(self, item);
@@ -2286,6 +2813,7 @@ pub fn encode(object: &Object) -> Vec<u8> {
                 o.option(c.collation.as_deref());
                 o.num(c.identity.unwrap_or(0) as u32);
                 o.flag(c.is_local);
+                o.pairs(&c.remote);
             });
             o.flag(t.is_unlogged);
             o.list(&t.options, |o, p| {
@@ -2302,6 +2830,10 @@ pub fn encode(object: &Object) -> Vec<u8> {
                     o.flag(k.nulls_first);
                     o.num(k.class);
                     o.text(&k.options);
+                    o.flag(k.stats.is_some());
+                    if let Some(n) = k.stats {
+                        o.num(n.cast_unsigned());
+                    }
                     o.num(k.kind.number());
                 });
                 o.list(&i.include, |o, c| o.num(len32(*c)));
@@ -2362,7 +2894,8 @@ pub fn encode(object: &Object) -> Vec<u8> {
                     o.text(&k.text);
                     o.ty(k.ty);
                     o.option(k.collation.as_deref());
-                    o.option(k.class.as_deref());
+                    o.num(k.class);
+                    o.num(k.hasher);
                 });
             }
             match t.kin.bound.as_deref() {
@@ -2382,6 +2915,11 @@ pub fn encode(object: &Object) -> Vec<u8> {
                     o.long(modulus.cast_signed());
                     o.long(remainder.cast_signed());
                 }
+            }
+            o.num(t.of);
+            o.num(t.remote.as_ref().map_or(0, |r| r.server));
+            if let Some(r) = &t.remote {
+                o.pairs(&r.options);
             }
         }
         Object::View(v) => {
@@ -2423,6 +2961,7 @@ pub fn encode(object: &Object) -> Vec<u8> {
                 o.num(len32(column));
                 o.flag(is_identity);
             }
+            o.flag(s.is_unlogged);
             let mut state = s.state.0.lock();
             let (last, is_called, _) = *state;
             // The log has to say anew how far numbers are given out, since this may count from here.
@@ -2476,6 +3015,10 @@ pub fn encode(object: &Object) -> Vec<u8> {
             o.num(b.owner);
             o.text(&b.kind);
             o.rights(&b.rights);
+            o.list(&b.parts, |o, p| {
+                o.text(&p.0);
+                o.text(&p.1);
+            });
         }
         Object::Range(g) => {
             start(b'G', g.id);
@@ -2510,8 +3053,22 @@ pub fn encode(object: &Object) -> Vec<u8> {
         }
         Object::Database(s) => {
             start(b'D', s.id);
+            o.text(&s.name);
             o.num(s.owner);
             o.rights(&s.rights);
+            o.flag(s.is_template);
+            o.flag(s.allows_connections);
+            o.long(s.limit);
+            o.num(s.provider as u32);
+            o.text(&s.locale);
+            o.text(&s.collate);
+            o.text(&s.ctype);
+            o.long(s.encoding);
+            o.list(&s.settings, |o, (role, name, value)| {
+                o.num(*role);
+                o.text(name);
+                o.text(value);
+            });
         }
         Object::Schema(s) => {
             start(b'n', s.id);
@@ -2569,6 +3126,8 @@ pub fn encode(object: &Object) -> Vec<u8> {
                 o.text(&s.0);
                 o.text(&s.1);
             });
+            o.list(&f.transforms, |o, t| o.num(*t));
+            o.num(f.support);
             o.flag(f.agg.is_some());
             if let Some(a) = &f.agg {
                 o.num(a.kind as u32);
@@ -2653,13 +3212,14 @@ struct Head {
     floor: u64,
     next: u64,
     committed: Vec<u8>,
+    promises: Vec<Record>,
     /// Where the rest of the file starts.
     end: usize,
 }
 
 fn read_head(base: &[u8]) -> Res<Head> {
     if base.is_empty() {
-        return Ok(Head { next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), end: 0 });
+        return Ok(Head { next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), end: 0 });
     }
     let end = base.len().saturating_sub(8);
     if !base.starts_with(MAGIC) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {
@@ -2673,6 +3233,7 @@ fn read_head(base: &[u8]) -> Res<Head> {
         floor: r.long().cast_unsigned(),
         next: r.long().cast_unsigned(),
         committed: r.blob(),
+        promises: r.list(Record::read),
         end: r.at,
     })
 }
@@ -2685,6 +3246,17 @@ struct Found {
     /// The versions of each heap that indexes may not have yet, and the slots that a vacuum has freed.
     added: HashMap<u32, Vec<Tid>>,
     freed: HashMap<u32, HashSet<Tid>>,
+    /// The ids of prepared transactions, and what is to be done for them once all else is: each with its id, or 0 if
+    /// it counts whoever did it, and the object's.
+    promised: Vec<Own>,
+    later: Vec<(u64, u32, Late)>,
+}
+
+#[derive(Drop)]
+enum Late {
+    Object(Vec<u8>),
+    /// A sequence's number, and whether it was given out.
+    Number(i64, bool),
 }
 
 impl Found {

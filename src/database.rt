@@ -1,0 +1,460 @@
+//! `CREATE`, `ALTER` and `DROP DATABASE`, and who may come into one.
+
+use crate::db::{self, Cluster, Database, Db, FIRST_OID, Object, Role, SeqState, Sequence, encode};
+use crate::heap::Table;
+use crate::peers;
+use crate::roles;
+use crate::session::Session;
+use crate::types::{Res, err, err_detail, err_hint, placed, unsupported};
+use crate::wal;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Options: names, values, of which none is for `DEFAULT`, and where they are in the statement.
+pub type Options = Vec<(String, Option<String>, usize)>;
+
+#[derive(Clone, Debug, Drop)]
+pub enum Change {
+    Rename(String),
+    Owner(String),
+    Options(Options),
+    /// None for the value takes a setting back, and for the name all of them.
+    Set(Option<String>, Option<String>),
+    Refresh,
+}
+
+fn missing<T: Drop>(name: &str) -> Res<T> {
+    err("3D000", format!("database \"{name}\" does not exist"))
+}
+
+fn needed(name: &str) -> Res<Arc<Database>> {
+    match db::the().database_named(name) {
+        Some(d) => Ok(d),
+        None => missing(name),
+    }
+}
+
+fn cluster() -> &'static Cluster {
+    match db::cluster() {
+        Some(c) => c,
+        None => crate::safe::bug("no server runs"),
+    }
+}
+
+/// How many other sessions a database has.
+fn guests(id: u32) -> usize {
+    let me = peers::me().pid;
+    peers::all().iter().filter(|p| p.is_in(id) && p.pid != me).count()
+}
+
+/// Waits a while for others to leave, as those that just said goodbye may still be there.
+#[unconfined]
+fn check_empty(id: u32, what: String) -> Res<()> {
+    for _ in 0..100 {
+        if guests(id) == 0 || crate::twophase::count_in(id) > 0 {
+            break;
+        }
+        peers::me().check()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let some = |n: usize, what: &str| if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") };
+    let (sessions, promises) = (some(guests(id), "other session"), some(crate::twophase::count_in(id), "prepared transaction"));
+    let detail = match (guests(id), crate::twophase::count_in(id)) {
+        (0, 0) => return Ok(()),
+        (n, 0) => format!("There {} {sessions} using the database.", if n == 1 { "is" } else { "are" }),
+        (0, n) => format!("There {} {promises} using the database.", if n == 1 { "is" } else { "are" }),
+        _ => format!("There are {sessions} and {promises} using the database."),
+    };
+    err_detail("55006", format!("{what} is being accessed by other users"), detail)
+}
+
+/// Finds the database that a client wants. Nobody can take it away while the client holds its door.
+pub fn open_door(name: &str, role: &Role) -> Res<(&'static Db, MutexGuard<'static, ()>, Arc<Database>)> {
+    let find = || db::the().database_named(name);
+    let Some(found) = find() else { return missing(name) };
+    let content = cluster().content(found.id);
+    let guard = content.door.lock();
+    // It may have gone, or changed, while this waited.
+    let Some(d) = find().filter(|d| d.id == found.id) else { return missing(name) };
+    if !d.allows_connections {
+        return err("55000", format!("database \"{name}\" is not currently accepting connections"));
+    }
+    if !roles::may_database(role.id, &d, b'c') {
+        return err_detail("42501", format!("permission denied for database \"{name}\""), "User does not have CONNECT privilege.".to_string());
+    }
+    if !role.is_super && usize::try_from(d.limit).is_ok_and(|most| peers::all().iter().filter(|p| p.is_in(d.id)).count() >= most) {
+        return err("53300", format!("too many connections for database \"{name}\""));
+    }
+    Ok((content, guard, d))
+}
+
+/// A locale by the name that PostgreSQL gives it. Text always sorts by its characters' numbers here, which only these do.
+fn plain_locale(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "c" => Some("C"),
+        "posix" => Some("POSIX"),
+        "c.utf-8" | "c.utf8" => Some("C.UTF-8"),
+        _ => None,
+    }
+}
+
+fn switch(name: &str, value: &Option<String>) -> Res<bool> {
+    match value.as_deref().unwrap_or("true").to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => err("42601", format!("{} requires a Boolean value", name.to_ascii_lowercase())),
+    }
+}
+
+fn limit(value: &Option<String>) -> Res<i64> {
+    let Some(value) = value else { return Ok(-1) };
+    match value.parse::<i64>() {
+        Ok(n) if n >= -1 => Ok(n),
+        Ok(n) => err("22023", format!("invalid connection limit: {n}")),
+        Err(_) => err("42601", "connection_limit requires an integer value".to_string()),
+    }
+}
+
+/// Fails if an option is there twice, or isn't one.
+fn check_options(options: &Options, known: &[&str]) -> Res<()> {
+    for (i, (name, _, place)) in options.iter().enumerate() {
+        if !known.contains(&name.as_str()) {
+            return placed(err("42601", format!("option \"{name}\" not recognized")), *place);
+        }
+        if options.iter().take(i).any(|o| o.0 == *name) {
+            return placed(err("42601", "conflicting or redundant options".to_string()), *place);
+        }
+    }
+    Ok(())
+}
+
+impl Session {
+    fn may_create_databases(&self) -> bool {
+        self.db.role(self.user()).is_some_and(|r| r.is_super || r.can_create_db)
+    }
+
+    #[unconfined]
+    pub fn create_database(&mut self, name: &str, options: &Options) -> Res<String> {
+        let tag = "CREATE DATABASE".to_string();
+        self.outside(&tag)?;
+        self.check_writable(&tag)?;
+        check_options(options, &[
+            "tablespace", "owner", "template", "encoding", "locale", "builtin_locale", "lc_collate", "lc_ctype", "icu_locale", "icu_rules", "locale_provider", "allow_connections",
+            "connection_limit", "is_template", "collation_version", "strategy", "oid",
+        ])?;
+        let given = |wanted: &str| options.iter().find(|o| o.0 == wanted).and_then(|o| o.1.clone());
+        let place = |wanted: &str| options.iter().find(|o| o.0 == wanted).map_or(0, |o| o.2);
+        let is_given = |wanted: &str| options.iter().any(|o| o.0 == wanted);
+        if is_given("oid") {
+            return unsupported("CREATE DATABASE with an OID");
+        }
+        if let Some(space) = given("tablespace").filter(|s| s != "pg_default") {
+            return err("42704", format!("tablespace \"{space}\" does not exist"));
+        }
+        let owner = match given("owner") {
+            Some(owner) => roles::needed(&owner)?.id,
+            None => self.user(),
+        };
+        if !self.may_create_databases() {
+            return err("42501", "permission denied to create database".to_string());
+        }
+        roles::check_can_be(owner)?;
+        let most = limit(&given("connection_limit"))?;
+        let encoding = match given("encoding") {
+            None => None,
+            Some(e) => match e.parse::<i64>() {
+                Ok(-1) => None,
+                Ok(n) if (0..crate::rare::ENCODINGS.len() as i64).contains(&n) => Some(n),
+                Ok(n) => return placed(err("42704", format!("{n} is not a valid encoding code")), place("encoding")),
+                Err(_) => match crate::rare::encoding(&e) {
+                    Some(n) => Some(n as i64),
+                    None => return placed(err("42704", format!("{e} is not a valid encoding name")), place("encoding")),
+                },
+            },
+        };
+        let from = given("template").unwrap_or("template1".to_string());
+        let Some(source) = self.db.database_named(&from) else { return err("3D000", format!("template database \"{from}\" does not exist")) };
+        let content = cluster().content(source.id);
+        let _door = content.door.lock();
+        let Some(source) = self.db.database_named(&from).filter(|d| d.id == source.id) else { return err("3D000", format!("template database \"{from}\" does not exist")) };
+        if !source.is_template && !roles::has_rights_of(self.user(), source.owner) {
+            return err("42501", format!("permission denied to copy database \"{from}\""));
+        }
+        if let Some(s) = given("strategy").filter(|s| !matches!(s.to_ascii_lowercase().as_str(), "wal_log" | "file_copy")) {
+            return err_hint("22023", format!("invalid create database strategy \"{s}\""), "Valid strategies are \"wal_log\" and \"file_copy\".");
+        }
+        let provider = match given("locale_provider").map(|p| p.to_ascii_lowercase()).as_deref() {
+            None => source.provider,
+            Some("builtin") => b'b',
+            Some("libc") => b'c',
+            Some("icu") => return err("0A000", "ICU is not supported in this build".to_string()),
+            Some(other) => return err("42P17", format!("unrecognized locale provider: {other}")),
+        };
+        if is_given("icu_locale") || is_given("icu_rules") {
+            return err("42P17", format!("{} cannot be specified unless locale provider is ICU", if is_given("icu_locale") { "ICU locale" } else { "ICU rules" }));
+        }
+        let named = |option: &str, old: &str| -> Res<String> {
+            let Some(wanted) = given(option).or_else(|| given("locale")) else { return Ok(old.to_string()) };
+            match plain_locale(&wanted) {
+                Some(locale) => Ok(locale.to_string()),
+                None => err("42809", format!("invalid {} locale name: \"{wanted}\"", option.to_ascii_uppercase())),
+            }
+        };
+        let (collate, ctype) = (named("lc_collate", &source.collate)?, named("lc_ctype", &source.ctype)?);
+        let locale = match (provider, given("builtin_locale").or_else(|| given("locale"))) {
+            (b'b', Some(wanted)) => match plain_locale(&wanted).filter(|l| *l != "POSIX") {
+                Some(locale) => locale.to_string(),
+                None => return err("42809", format!("invalid locale name \"{wanted}\" for builtin provider")),
+            },
+            (b'b', None) if source.provider != b'b' => return err("42P17", "LOCALE or BUILTIN_LOCALE must be specified".to_string()),
+            (b'b', None) => source.locale.clone(),
+            _ => String::new(),
+        };
+        let encoding = encoding.unwrap_or(source.encoding);
+        if encoding != 6 {
+            // shortcut: all text is UTF-8. Another encoding needs conversions between a client's and the server's.
+            return unsupported(&format!("a database with the encoding {}", crate::safe::at(&crate::rare::ENCODINGS, encoding as usize)));
+        }
+        if from != "template0" {
+            for (what, new, old) in [("collation", &collate, &source.collate), ("LC_CTYPE", &ctype, &source.ctype)] {
+                if new != old {
+                    let hint = format!("Use the same {what} as in the template database, or use template0 as template.");
+                    return err_hint("22023", format!("new {what} ({new}) is incompatible with the {what} of the template database ({old})"), &hint);
+                }
+            }
+            if provider != source.provider {
+                let word = |p: u8| if p == b'b' { "builtin" } else { "libc" };
+                let hint = "Use the same locale provider as in the template database, or use template0 as template.";
+                return err_hint("22023", format!("new locale provider ({}) does not match locale provider of the template database ({})", word(provider), word(source.provider)), hint);
+            }
+        }
+        check_empty(source.id, format!("source database \"{from}\""))?;
+        let id = self.db.new_oids(1);
+        let flag = |name: &str, usual: bool| if is_given(name) { switch(name, &given(name)) } else { Ok(usual) };
+        let new = Database {
+            id,
+            name: name.to_string(),
+            owner,
+            rights: None,
+            is_template: flag("is_template", false)?,
+            allows_connections: flag("allow_connections", true)?,
+            limit: most,
+            provider,
+            locale,
+            collate,
+            ctype,
+            encoding,
+            settings: Vec::new(),
+        };
+        self.add(Object::Database(Arc::new(new)))?;
+        let to = cluster().content(id);
+        let _new = to.door.lock();
+        let own = self.writer().own;
+        if let Err(e) = self.copy_all(content, to).and_then(|_| self.end(true)) {
+            cluster().forget(id);
+            return Err(e);
+        }
+        to.settle(&own);
+        Ok(tag)
+    }
+
+    /// Copies all that a database holds into a new one. Nobody else is in either.
+    fn copy_all(&mut self, from: &'static Db, to: &'static Db) -> Res<()> {
+        // What makes the keys of indexes has to look things up where they are already.
+        let home = self.move_into(from);
+        let result = self.copy_objects(from, to);
+        self.move_into(home);
+        result
+    }
+
+    /// Works in another database for a while. Gives the one where it was.
+    fn move_into(&mut self, db: &'static Db) -> &'static Db {
+        db::enter(db);
+        // What is planned in one is of no use in another.
+        db.version.fetch_add(1, Ordering::AcqRel);
+        std::mem::replace(&mut self.db, db)
+    }
+
+    fn copy_objects(&mut self, from: &'static Db, to: &'static Db) -> Res<()> {
+        let xid = self.xid();
+        let mut all = from.own();
+        all.retain(|o| !from.is_temporary(o));
+        // A table needs its types, and a function may need the rows of tables, which are only known after them.
+        all.sort_by_key(|o| (matches!(o, Object::Table(_) | Object::View(_)), o.id()));
+        let again: Vec<Object> = all.iter().filter(|o| matches!(o, Object::Function(_))).cloned().collect();
+        for o in all.into_iter().chain(again) {
+            peers::me().check()?;
+            let new = match &o {
+                Object::Table(t) => Object::Table(Arc::new(self.copy_table(t)?)),
+                Object::Sequence(s) => {
+                    let (last, is_called, _) = *s.state.0.lock();
+                    Object::Sequence(Arc::new(Sequence { state: Arc::new(SeqState(Mutex::new((last, is_called, 0)))), ..Sequence::clone(s) }))
+                }
+                _ => o,
+            };
+            let _gate = from.storage.gate.read();
+            from.storage.wal.append(wal::PUT, xid, new.id(), &[to.id as u64], &encode(&new))?;
+            to.put(new.id(), Some(new), xid);
+        }
+        Ok(())
+    }
+
+    fn copy_table(&mut self, old: &Table) -> Res<Table> {
+        let mut t = Table::clone(old);
+        t.guard = Arc::default();
+        t.heap = self.db.new_heap(old.heap.is_logged);
+        let mut bare = t.clone();
+        bare.indexes.clear();
+        bare.checks.clear();
+        let writer = self.writer();
+        let storage = &self.db.storage;
+        self.lend(|| old.heap.each_live(&storage.txns, &writer.own, &mut |_, bytes| bare.insert(storage, &writer, bytes).map(|_| ())))?;
+        self.fresh_indexes(&mut t)?;
+        Ok(t)
+    }
+
+    #[unconfined]
+    pub fn drop_database(&mut self, name: &str, if_exists: bool, is_forced: bool) -> Res<String> {
+        let tag = "DROP DATABASE".to_string();
+        self.outside(&tag)?;
+        self.check_writable(&tag)?;
+        let Some(found) = self.db.database_named(name) else {
+            if !if_exists {
+                return missing(name);
+            }
+            self.notice(format!("database \"{name}\" does not exist, skipping"));
+            return Ok(tag);
+        };
+        let _door = cluster().content(found.id).door.lock();
+        let found = needed(name)?;
+        self.check_owns(&Object::Database(found.clone()))?;
+        if found.is_template {
+            return err("42809", "cannot drop a template database".to_string());
+        }
+        if found.id == self.db.id {
+            return err("55006", "cannot drop the currently open database".to_string());
+        }
+        if is_forced {
+            for p in peers::all().iter().filter(|p| p.is_in(found.id)) {
+                let role = roles::oid_of(&p.user).unwrap_or(0);
+                let is_super = self.db.role(role).is_some_and(|r| r.is_super);
+                if is_super && !roles::is_superuser(&crate::settings::current().user) || !roles::has_rights_of(self.user(), role) && !roles::has_rights_of(self.user(), 4200) {
+                    return err("42501", "permission denied to terminate process".to_string());
+                }
+                peers::stop(p.pid, 2);
+            }
+        }
+        check_empty(found.id, format!("database \"{name}\""))?;
+        self.remove(found.id)?;
+        self.end(true)?;
+        cluster().forget(found.id);
+        Ok(tag)
+    }
+
+    #[unconfined]
+    pub fn alter_database(&mut self, name: &str, change: &Change) -> Res<String> {
+        let tag = "ALTER DATABASE".to_string();
+        self.check_writable(&tag)?;
+        let old = needed(name)?;
+        let object = Object::Database(old.clone());
+        self.check_owns(&object)?;
+        let mut new = Database::clone(&old);
+        match change {
+            Change::Rename(to) => {
+                let _door = cluster().content(old.id).door.lock();
+                if !self.may_create_databases() {
+                    return err("42501", "permission denied to rename database".to_string());
+                }
+                if self.db.database_named(to).is_some() {
+                    return err("42P04", format!("database \"{to}\" already exists"));
+                }
+                if old.id == self.db.id {
+                    return err("0A000", "current database cannot be renamed".to_string());
+                }
+                check_empty(old.id, format!("database \"{name}\""))?;
+                new.name = to.clone();
+                self.store(Object::Database(Arc::new(new)))?;
+                return Ok(tag);
+            }
+            Change::Owner(to) => {
+                let to = roles::needed(to)?.id;
+                if to != old.owner {
+                    roles::check_can_be(to)?;
+                    if !self.may_create_databases() {
+                        return err("42501", "permission denied to change owner of database".to_string());
+                    }
+                    self.hand_over(&object, to)?;
+                }
+                return Ok(tag);
+            }
+            Change::Options(options) => {
+                check_options(options, &["is_template", "allow_connections", "connection_limit", "tablespace"])?;
+                for (option, value, _) in options {
+                    match option.as_str() {
+                        "is_template" => new.is_template = switch(option, value)?,
+                        "allow_connections" => {
+                            new.allows_connections = switch(option, value)?;
+                            if !new.allows_connections && old.id == self.db.id {
+                                return err("22023", "cannot disallow connections for current database".to_string());
+                            }
+                        }
+                        "connection_limit" => new.limit = limit(value)?,
+                        _ if value.as_deref() == Some("pg_default") => {}
+                        _ => return err("42704", format!("tablespace \"{}\" does not exist", value.as_deref().unwrap_or("default"))),
+                    }
+                }
+            }
+            Change::Set(setting, value) => return self.set_in_database(&old, 0, setting.as_deref(), value.as_deref()).map(|_| tag),
+            Change::Refresh => {
+                self.notice("version has not changed".to_string());
+                return Ok(tag);
+            }
+        }
+        self.store(Object::Database(Arc::new(new)))?;
+        Ok(tag)
+    }
+
+    /// Changes what sessions of a role, or of all, start with in a database.
+    fn set_in_database(&mut self, old: &Database, role: u32, setting: Option<&str>, value: Option<&str>) -> Res<()> {
+        let mut new = Database::clone(old);
+        let Some(setting) = setting else {
+            new.settings.retain(|s| s.0 != role);
+            return self.store(Object::Database(Arc::new(new)));
+        };
+        self.check_start_setting(setting, value)?;
+        let place = new.settings.iter().position(|s| s.0 == role && s.1 == setting);
+        match (place, value) {
+            (Some(i), Some(value)) => crate::safe::at_mut(&mut new.settings, i).2 = value.to_string(),
+            (Some(i), None) => drop(new.settings.remove(i)),
+            (None, Some(value)) => new.settings.push((role, setting.to_string(), value.to_string())),
+            (None, None) => {}
+        }
+        self.store(Object::Database(Arc::new(new)))
+    }
+
+    /// `ALTER ROLE … IN DATABASE … SET`. No role stands for all.
+    pub fn alter_role_in(&mut self, role: Option<&Role>, database: &str, setting: Option<&str>, value: Option<&str>) -> Res<()> {
+        let found = needed(database)?;
+        if role.is_none() {
+            self.check_owns(&Object::Database(found.clone()))?;
+        }
+        self.set_in_database(&found, role.map_or(0, |r| r.id), setting, value)
+    }
+
+    /// What of a role is in databases other than this one, as `2 objects in database x`.
+    pub fn uses_elsewhere(&self, role: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        for db in cluster().databases().into_iter().filter(|d| d.id != self.db.id) {
+            let uses = |o: &Object| {
+                o.owned().is_some_and(|(owner, rights)| owner == role || rights.iter().any(|r| r.role == role || r.by == role)) || matches!(o, Object::Policy(p) if p.roles.contains(&role))
+            };
+            // shortcut: large objects of other databases don't count, as only a session there can read who owns them.
+            let count = db.own().iter().filter(|o| o.id() >= FIRST_OID && uses(o)).count();
+            if let (1.., Some(Object::Database(d))) = (count, self.db.object(db.id)) {
+                out.push(format!("{count} object{} in database {}", if count == 1 { "" } else { "s" }, d.name));
+            }
+        }
+        out
+    }
+}

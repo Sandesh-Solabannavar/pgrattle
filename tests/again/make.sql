@@ -45,3 +45,21 @@ alter table ag_u alter column c set storage external, alter column a set statist
 insert into ag_u values (4);
 create table ag_d(a int unique deferrable initially deferred, b int constraint ag_nn not null no inherit);
 insert into ag_d values (1, 1), (2, 2); update ag_d set a = 3 - a;
+-- Another database, made from one that has something, and one that has gone.
+create role keeper;
+create database source;
+\c source
+create type mood as enum ('sad', 'glad');
+create table noted (id serial primary key, m mood, note text);
+create function plain(n noted) returns text language sql immutable as 'select upper(n.note)';
+create index on noted (length(note));
+insert into noted (m, note) select 'glad', 'note ' || g from generate_series(1, 3000) g;
+create database target template source owner keeper;
+alter database target set work_mem = '3MB';
+comment on database target is 'a copy';
+create database gone template source;
+\c target
+delete from noted where id > 2500;
+insert into noted (m, note) values ('sad', 'only here');
+\c postgres
+drop database gone;
