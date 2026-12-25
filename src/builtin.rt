@@ -1,0 +1,802 @@
+//! Built-in functions that are seldom called by name: casts, comparisons and hashes that operators and indexes stand
+//! for, and those on the server's files and log.
+
+use crate::catalog;
+use crate::datetime::DAY;
+use crate::db;
+use crate::eval::{CallInfo, Ctx, F};
+use crate::funcs::{Emit, R, SetF, SetFn, flag, has, int, list, num, raw, say, text, truth, ty, words};
+use crate::info::{LETTERS, hash_bytes};
+use crate::json::{self, Json};
+use crate::numeric::Number;
+use crate::peers;
+use crate::roles;
+use crate::safe::{at, low32, part};
+use crate::types::{Dec, FULL, List, NUMERIC, Res, Ty, Val, cast, err, err_hint, parse};
+use std::cmp::Ordering;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::linux::fs::MetadataExt;
+use std::sync::Arc;
+
+// Hashes, which are PostgreSQL's own, so that both put a row into the same partition.
+
+fn four(n: u32, seed: u64) -> u64 {
+    hash_bytes(&n.to_le_bytes(), seed)
+}
+
+fn eight(n: i64, seed: u64) -> u64 {
+    let high = low32(n.cast_unsigned() >> 32);
+    four(low32(n.cast_unsigned()) ^ if n >= 0 { high } else { !high }, seed)
+}
+
+/// Turns each half by itself.
+fn turned(n: u64) -> u64 {
+    (low32(n >> 32).rotate_left(1) as u64) << 32 | low32(n).rotate_left(1) as u64
+}
+
+fn hash_number(n: &Number, seed: u64) -> u64 {
+    let (digits, weight, _, _) = n.parts();
+    if !n.is_finite() {
+        return seed;
+    }
+    if digits.is_empty() {
+        return seed.wrapping_sub(1);
+    }
+    let bytes: Vec<u8> = digits.iter().flat_map(|d| (*d as i16).to_le_bytes()).collect();
+    hash_bytes(&bytes, seed) ^ weight.cast_unsigned()
+}
+
+fn hash_json(j: &Json, seed: u64, all: &mut u64) {
+    let both = |n: u64| n << 32 | n;
+    let word = match j {
+        Json::Arr(items) => {
+            *all ^= both(0x4000_0000);
+            items.iter().for_each(|j| hash_json(j, seed, all));
+            return;
+        }
+        Json::Obj(fields) => {
+            *all ^= both(0x2000_0000);
+            for (key, j) in fields {
+                *all = turned(*all) ^ hash_bytes(key.as_bytes(), seed);
+                hash_json(j, seed, all);
+            }
+            return;
+        }
+        Json::Null => seed.wrapping_add(1),
+        Json::Bool(b) if seed != 0 => four(*b as u32, seed),
+        Json::Bool(b) => if *b { 2 } else { 4 },
+        Json::Str(s) => hash_bytes(s.as_bytes(), seed),
+        Json::Num(n) => parse(n, NUMERIC).map_or(seed, |v| hash_number(&Number::of(&v), seed)),
+    };
+    *all = turned(*all) ^ word;
+}
+
+fn unhashed<T>(ty: Ty) -> Res<T> {
+    err("42883", format!("could not identify a hash function for type {}", ty.name()))
+}
+
+/// The hash of a value. Without a seed, its lower half is that of the function that gives 32 bits.
+pub fn hash(v: &Val, ty: Ty, seed: u64) -> Res<u64> {
+    let ty = ty.base();
+    let within = |l: &List, first: u64, ty_at: &dyn Fn(usize) -> Ty| -> Res<u64> {
+        let mut all = first;
+        for (i, v) in l.vals.iter().enumerate() {
+            let one = if v.is_null() { 0 } else { hash(v, ty_at(i), seed)? };
+            all = all.wrapping_mul(31).wrapping_add(one);
+        }
+        Ok(all)
+    };
+    Ok(match (v, ty) {
+        (Val::Int(n), Ty::Int8) => eight(*n, seed),
+        (Val::Int(n), Ty::Other(_)) => {
+            // A row's place: its page's two halves and its line, each in the order of the machine.
+            if ty.name() != "tid" {
+                return unhashed(ty);
+            }
+            let mut b = Vec::new();
+            crate::binary::show_binary(v, ty, &mut b)?;
+            b.chunks_mut(2).for_each(|two| two.reverse());
+            hash_bytes(&b, seed)
+        }
+        (Val::Int(n) | Val::Date(n), _) => four(low32(n.cast_unsigned()), seed),
+        (Val::Time(n), _) => eight(*n, seed),
+        (Val::Bool(b), _) => four(*b as u32, seed),
+        (Val::Float(f), _) if *f == 0.0 => seed,
+        (Val::Float(f), _) => hash_bytes(&(if f.is_nan() { f64::NAN.abs() } else { *f }).to_le_bytes(), seed),
+        (Val::Text(t), Ty::Byte) => four(crate::types::byte_of(t).cast_signed() as i32 as u32, seed),
+        (Val::Text(t), Ty::Char(_)) => hash_bytes(t.trim_end_matches(' ').as_bytes(), seed),
+        (Val::Text(t), Ty::Jsonb) => match json::read(t)? {
+            Json::Arr(l) if l.is_empty() => seed,
+            Json::Obj(l) if l.is_empty() => seed,
+            j => {
+                // A value alone counts as an array.
+                let mut all = if matches!(j, Json::Arr(_) | Json::Obj(_)) { 0 } else { 0x4000_0000_4000_0000 };
+                hash_json(&j, seed, &mut all);
+                all
+            }
+        },
+        (Val::Text(_), Ty::Uuid) => {
+            let mut b = Vec::new();
+            crate::binary::show_binary(v, ty, &mut b)?;
+            hash_bytes(&b, seed)
+        }
+        (Val::Text(_), Ty::Json | Ty::Bit(_) | Ty::Varbit(_)) => return unhashed(ty),
+        (Val::Text(t), Ty::Other(1033)) => {
+            let sum = acl_sum(t);
+            if seed == 0 { sum as u64 } else { four(sum, seed) }
+        }
+        (Val::Text(_), Ty::Other(_)) => return unhashed(ty),
+        (Val::Text(t), _) => hash_bytes(t.as_bytes(), seed),
+        (Val::Fold(t), _) => hash_bytes(crate::bases::folded(t).as_bytes(), seed),
+        (Val::Bytes(b), Ty::Bytea) => hash_bytes(b, seed),
+        (Val::Bytes(_), _) => {
+            let mut b = Vec::new();
+            crate::binary::show_binary(v, ty, &mut b)?;
+            match ty.oid() {
+                829 | 774 => {}
+                869 | 650 => drop(b.drain(2..4)),
+                _ => return unhashed(ty),
+            }
+            hash_bytes(&b, seed)
+        }
+        // Places in the log and long transaction numbers.
+        (Val::Num(d), Ty::Other(_)) => eight(low64(d.v), seed),
+        (Val::Num(_) | Val::Big(_), _) => hash_number(&Number::of(v), seed),
+        (Val::Interval(i), _) => eight(low64(i.span()), seed),
+        (Val::List(l), Ty::Timetz(_)) => {
+            let west = int(&l.vals, 1);
+            eight(int(&l.vals, 0) - west * 1_000_000, seed) ^ four(low32(west.cast_unsigned()), seed)
+        }
+        (Val::List(l), Ty::Vector(_)) => {
+            let bytes: Vec<u8> = l.vals.iter().flat_map(|v| low32(int(std::slice::from_ref(v), 0).cast_unsigned()).to_le_bytes()).collect();
+            hash_bytes(&bytes, seed)
+        }
+        (Val::List(l), Ty::Array(_)) => within(l, 1, &|_| l.elem())?,
+        (Val::List(l), Ty::Record(_)) => within(l, 0, &|i| *at(&l.tys, i))?,
+        (Val::List(_), Ty::Range(range)) => hash_range(v, crate::ranges::sub_of(range), seed)?,
+        (Val::List(l), Ty::Multi(multi)) => {
+            let sub = crate::ranges::sub_of(crate::ranges::range_of(multi));
+            let mut all = 1u64;
+            for v in &l.vals {
+                all = all.wrapping_mul(31).wrapping_add(hash_range(v, sub, seed)?);
+            }
+            all
+        }
+        (Val::Null, _) => 0,
+        (Val::List(_), _) => return unhashed(ty),
+    })
+}
+
+fn low64(n: i128) -> i64 {
+    (n & u64::MAX as i128) as u64 as i64
+}
+
+fn hash_range(v: &Val, sub: Ty, seed: u64) -> Res<u64> {
+    let (flags, low, high) = crate::ranges::bounds(v);
+    let end = |v: Option<Val>| v.map_or(Ok(0), |v| hash(&v, sub, seed));
+    Ok(turned(four(flags, seed) ^ end(low)?) ^ end(high)?)
+}
+
+/// The sum of an access right's parts, of which PostgreSQL makes its hash.
+fn acl_sum(item: &str) -> u32 {
+    let Some((grantee, rest)) = item.rsplit_once('=') else { return 0 };
+    let Some((letters, grantor)) = rest.split_once('/') else { return 0 };
+    let id = |name: &str| roles::oid_of(name.trim_matches('"')).unwrap_or(0);
+    let rights = letters.chars().filter_map(|c| LETTERS.iter().position(|l| l.0 as char == c)).fold(0u32, |all, i| all | 1 << i);
+    rights.wrapping_add(id(grantee)).wrapping_add(id(grantor))
+}
+
+fn hashes(src: &str) -> Option<F> {
+    const PLAIN: [&str; 26] = [
+        "bool", "bpchar", "bytea", "char", "cid", "date", "enum", "float4", "float8", "inet", "int2", "int4", "int8", "macaddr", "macaddr8", "name", "oid",
+        "oidvector", "tid", "xid", "xid8", "_aclitem", "_array", "_multirange", "_numeric", "_range",
+    ];
+    const LAST: [&str; 9] = ["_record", "interval", "jsonb", "pg_lsn", "time", "timestamp", "timestamptz", "timetz", "uuid"];
+    let is_long = src.ends_with("extended");
+    let base = src.strip_suffix("extended").map_or(src, |s| s.trim_end_matches('_'));
+    let known = base.strip_prefix("hash").is_some_and(|b| PLAIN.contains(&b) || b == "_record") || base.strip_suffix("_hash").is_some_and(|b| LAST.contains(&b));
+    if !known {
+        return None;
+    }
+    Some(if is_long {
+        |i, _, v| num(hash(at(v, 0), ty(i, 0), int(v, 1).cast_unsigned())?.cast_signed())
+    } else {
+        |i, _, v| num(low32(hash(at(v, 0), ty(i, 0), 0)?).cast_signed() as i64)
+    })
+}
+
+// Comparisons of two types.
+
+/// How two values of types that compare as text, or as points in time, are in order.
+fn ordered(i: &CallInfo, v: &[Val]) -> Res<Ordering> {
+    let is_moment = |t: Ty| matches!(t, Ty::Date | Ty::Timestamp(_) | Ty::Timestamptz(_));
+    if !is_moment(ty(i, 0)) || !is_moment(ty(i, 1)) {
+        return Ok(at(v, 0).order(at(v, 1)));
+    }
+    let zoned = matches!(ty(i, 0), Ty::Timestamptz(_)) || matches!(ty(i, 1), Ty::Timestamptz(_));
+    let to = if zoned { Ty::Timestamptz(FULL) } else { Ty::Timestamp(FULL) };
+    Ok(cast(at(v, 0).owned(), ty(i, 0), to, false)?.order(&cast(at(v, 1).owned(), ty(i, 1), to, false)?))
+}
+
+fn comparison(src: &str) -> Option<F> {
+    const MOMENTS: [&str; 3] = ["date", "timestamp", "timestamptz"];
+    let op = ["eq", "ne", "lt", "le", "gt", "ge"].into_iter().find(|op| {
+        src == format!("name{op}text") || src == format!("text{op}name")
+            || src.split_once(&format!("_{op}_")).is_some_and(|(a, b)| MOMENTS.contains(&a) && MOMENTS.contains(&b))
+    })?;
+    Some(match op {
+        "eq" => |i, _, v| truth(ordered(i, v)?.is_eq()),
+        "ne" => |i, _, v| truth(ordered(i, v)?.is_ne()),
+        "lt" => |i, _, v| truth(ordered(i, v)?.is_lt()),
+        "le" => |i, _, v| truth(ordered(i, v)?.is_le()),
+        "gt" => |i, _, v| truth(ordered(i, v)?.is_gt()),
+        _ => |i, _, v| truth(ordered(i, v)?.is_ge()),
+    })
+}
+
+/// Whether a value lies within a frame whose bound is `offset` from another.
+fn in_range<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let (value, base, offset, is_back, is_less) = (at(v, 0), at(v, 1), at(v, 2), flag(v, 3), flag(v, 4));
+    if crate::window::is_negative(offset) || matches!((ty(i, 0), offset), (Ty::Time(_) | Ty::Timetz(_), Val::Interval(by)) if by.us < 0) {
+        return err("22013", "invalid preceding or following size in window function".to_string());
+    }
+    let not_a_number = |v: &Val| matches!(v, Val::Float(f) if f.is_nan()) || matches!(v, Val::Num(_) | Val::Big(_)) && Number::of(v).is_nan();
+    match (not_a_number(value), not_a_number(base)) {
+        (true, true) => return truth(true),
+        (true, false) => return truth(!is_less),
+        (false, true) => return truth(is_less),
+        _ => {}
+    }
+    if let (Val::Int(b), Val::Int(by)) = (base, offset) {
+        // Beyond all numbers is beyond the value.
+        if (if is_back { b.checked_sub(*by) } else { b.checked_add(*by) }).is_none() {
+            return truth(is_less != is_back);
+        }
+    }
+    let end = match (base, offset) {
+        (Val::List(l), Val::Interval(by)) => {
+            let us = if is_back { -by.us } else { by.us };
+            List::row(l.tys.clone(), vec![Val::Time(int(&l.vals, 0).saturating_add(us)), at(&l.vals, 1).clone()])
+        }
+        (Val::Date(d), _) => crate::window::moved(&Val::Time(d.saturating_mul(DAY)), offset, is_back, Ty::Timestamp(FULL))?,
+        _ => crate::window::moved(base, offset, is_back, ty(i, 0))?,
+    };
+    // Something without an end from something without an end the other way: all are within.
+    if not_a_number(&end) {
+        return truth(true);
+    }
+    let order = if let Val::Date(d) = value { Val::Time(d.saturating_mul(DAY)).order(&end) } else { value.order(&end) };
+    truth(if is_less { order.is_le() } else { order.is_ge() })
+}
+
+/// What a type's name with lengths, given as text, has as its number. An interval's are numbers already.
+fn typmod(name: &str, given: &[Option<String>]) -> R {
+    let given: Vec<&str> = given.iter().flatten().map(|s| s.as_str()).collect();
+    if name == "interval" {
+        let numbers: Vec<i64> = given.iter().filter_map(|n| n.trim().parse().ok()).collect();
+        return match numbers.as_slice() {
+            [0x7fff] => num(-1),
+            [fields] => num((fields & 0x7fff) << 16 | 0xffff),
+            [fields, digits] => num((fields & 0x7fff) << 16 | digits.min(&6) & 0xffff),
+            _ => err("22023", "invalid INTERVAL type modifier".to_string()),
+        };
+    }
+    let mut numbers = Vec::new();
+    for n in given {
+        numbers.push(int(&[parse(n, Ty::Int4)?], 0));
+    }
+    let plain = crate::catalog::type_named(None, name).unwrap_or(NUMERIC);
+    num(crate::sql::modified(plain, &numbers, 0)?.typmod() as i64)
+}
+
+// The server's files. A path is from the data folder on, unless it is a whole one.
+
+/// A path without what leads nowhere, such as `a/../b`.
+fn clean(path: &str) -> String {
+    let is_whole = path.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for step in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        match (step, out.last()) {
+            ("..", Some(last)) if *last != ".." => drop(out.pop()),
+            ("..", None) if is_whole => {}
+            _ => out.push(step),
+        }
+    }
+    match (is_whole, out.is_empty()) {
+        (true, _) => format!("/{}", out.join("/")),
+        (false, true) => ".".to_string(),
+        _ => out.join("/"),
+    }
+}
+
+/// The path as it is shown, and where that is.
+fn place(path: &str) -> Res<(String, String)> {
+    const READERS: u32 = 4569;
+    let (shown, folder) = (clean(path), &db::the().folder);
+    let full = if shown.starts_with('/') { shown.clone() } else { format!("{folder}/{shown}") };
+    if !roles::has_rights_of(roles::current(), READERS) {
+        let is_within = shown == *folder || shown.strip_prefix(folder.as_str()).is_some_and(|rest| rest.starts_with('/'));
+        if shown.starts_with('/') && !is_within {
+            return err("42501", "absolute path not allowed".to_string());
+        }
+        if shown == ".." || shown.starts_with("../") {
+            return err("42501", "path must be in or below the data directory".to_string());
+        }
+    }
+    Ok((shown, full))
+}
+
+fn failed<T>(what: &str, path: &str, e: &std::io::Error) -> Res<T> {
+    let code = match e.kind() {
+        std::io::ErrorKind::NotFound => "58P01",
+        std::io::ErrorKind::PermissionDenied => "42501",
+        _ => "58030",
+    };
+    err(code, format!("could not {what} \"{path}\": {}", crate::system::os_error(e)))
+}
+
+fn is_missing(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// Reads a file, or a part of it. The arguments are its name, where from, how much, and whether it may be missing.
+#[unconfined]
+fn read(v: &[Val]) -> Res<Option<Vec<u8>>> {
+    let has_part = v.len() >= 3;
+    if has_part && int(v, 2) < 0 {
+        return err("22023", "requested length cannot be negative".to_string());
+    }
+    if has_part && int(v, 2) > 0x3fff_fffb {
+        return err("22023", "requested length too large".to_string());
+    }
+    let may_miss = flag(v, if has_part { 3 } else { 1 });
+    let (shown, full) = place(text(v, 0))?;
+    let mut file = match fs::File::open(&full) {
+        Ok(f) => f,
+        Err(e) if may_miss && is_missing(&e) => return Ok(None),
+        Err(e) => return failed("open file", &shown, &e).or_else(|mut e: Box<crate::types::PgErr>| {
+            e.msg = e.msg.replacen("\": ", "\" for reading: ", 1);
+            Err(e)
+        }),
+    };
+    let mut out = Vec::new();
+    let done = if has_part {
+        let from = int(v, 1);
+        let start = if from >= 0 { SeekFrom::Start(from.cast_unsigned()) } else { SeekFrom::End(from) };
+        if let Err(e) = file.seek(start) {
+            return failed("seek in file", &shown, &e);
+        }
+        file.take(int(v, 2).cast_unsigned()).read_to_end(&mut out)
+    } else {
+        file.read_to_end(&mut out)
+    };
+    match done {
+        Ok(_) => Ok(Some(out)),
+        Err(e) => failed("read file", &shown, &e),
+    }
+}
+
+fn read_text<'a>(_: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let Some(b) = read(v)? else { return Ok(Val::Null) };
+    say(crate::binary::utf8(&b)?)
+}
+
+/// A moment by the seconds since 1970.
+fn since_1970(seconds: i64) -> Val<'static> {
+    Val::Time((seconds - 946_684_800).saturating_mul(1_000_000))
+}
+
+#[unconfined]
+fn about_file(v: &[Val]) -> R {
+    let (shown, full) = place(text(v, 0))?;
+    let m = match fs::metadata(&full) {
+        Ok(m) => m,
+        Err(e) if flag(v, 1) && is_missing(&e) => return Ok(Val::Null),
+        Err(e) => return failed("stat file", &shown, &e),
+    };
+    let zoned = Ty::Timestamptz(FULL);
+    Ok(List::row(
+        vec![Ty::Int8, zoned, zoned, zoned, zoned, Ty::Bool],
+        vec![Val::Int(m.len() as i64), since_1970(m.st_atime()), since_1970(m.st_mtime()), since_1970(m.st_ctime()), Val::Null, Val::Bool(m.is_dir())],
+    ))
+}
+
+/// The names in a folder, in no order that anyone may count on.
+#[unconfined]
+fn names(shown: &str, full: &str, may_miss: bool) -> Res<Vec<String>> {
+    let entries = match fs::read_dir(full) {
+        Ok(e) => e,
+        Err(e) if may_miss && is_missing(&e) => return Ok(Vec::new()),
+        Err(e) => return failed("open directory", shown, &e),
+    };
+    Ok(entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+}
+
+/// Gives the plain files of a folder in the data folder whose names begin with something, each with its size and age.
+#[unconfined]
+fn files(folder: &str, start: &str, may_miss: bool, emit: Emit) -> Res<bool> {
+    let full = format!("{}/{folder}", db::the().folder);
+    for name in names(folder, &full, may_miss)? {
+        if name.starts_with('.') || !name.starts_with(start) {
+            continue;
+        }
+        let Ok(m) = fs::metadata(format!("{full}/{name}")) else { continue };
+        if m.is_file() && !emit(vec![Val::text(name), Val::Int(m.len() as i64), since_1970(m.st_mtime())])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// The log. Places in it count the bytes since the first one, as PostgreSQL's do, but its files are cut elsewhere.
+
+const SEGMENT: i128 = 16 << 20;
+
+fn lsn(n: u64) -> Val<'static> {
+    Val::Num(Dec { v: n as i128, scale: 0 })
+}
+
+fn lsn_ty() -> Ty {
+    Ty::from_oid(3220)
+}
+
+/// What PostgreSQL would call the file that has a place in the log.
+fn segment(place: i128) -> String {
+    let n = place.div_euclid(SEGMENT);
+    format!("{:08X}{:08X}{:08X}", 1, n / 256, n % 256)
+}
+
+fn place_of(v: &[Val]) -> i128 {
+    if let Some(Val::Num(d)) = v.first() { d.v } else { 0 }
+}
+
+fn not_recovering<T>() -> Res<T> {
+    err_hint("55000", "recovery is not in progress".to_string(), "Recovery control functions can only be executed during recovery.")
+}
+
+#[unconfined]
+fn checkpoint_time() -> Val<'static> {
+    let db = db::the();
+    let all = names("", &db.folder, true).unwrap_or_default();
+    let newest = all.iter().filter(|n| n.starts_with("base.")).filter_map(|n| fs::metadata(format!("{}/{n}", db.folder)).ok()).map(|m| m.st_mtime()).max();
+    newest.map_or(Val::Time(db.started), since_1970)
+}
+
+fn control(what: &str) -> R {
+    let db = db::the();
+    let whole = |n: i64| (Ty::Int4, Val::Int(n));
+    let (xid, zoned) = (Ty::from_oid(28), Ty::Timestamptz(FULL));
+    let known = |n: u64| (xid, Val::text(low32(n).to_string()));
+    let setting = |name: &str| crate::settings::current().get(name).unwrap_or_default();
+    let row: Vec<(Ty, Val<'static>)> = match what {
+        "system" => {
+            // shortcut: made of the data folder's path, until something needs one that moves with the folder.
+            let id = hash_bytes(db.folder.as_bytes(), 1) >> 1;
+            vec![whole(1800), whole(202_506_291), (Ty::Int8, Val::Int(id.cast_signed())), (zoned, checkpoint_time())]
+        }
+        "checkpoint" => {
+            let (checked, oldest) = (db.last_checkpoint(), db.storage.txns.oldest());
+            let id = |n: u32| (Ty::Oid, Val::Int(n as i64));
+            vec![
+                (lsn_ty(), lsn(checked)), (lsn_ty(), lsn(checked)), (Ty::Text, Val::text(segment(checked as i128))), whole(1), whole(1), (Ty::Bool, Val::Bool(true)),
+                (Ty::Text, Val::text(format!("{}:{}", oldest >> 32, low32(oldest)))), id(db.new_oids(0)), known(1), known(0), known(3), id(1), known(oldest),
+                known(1), id(1), known(0), known(0), (zoned, checkpoint_time()),
+            ]
+        }
+        "recovery" => vec![(lsn_ty(), lsn(0)), whole(0), (lsn_ty(), lsn(0)), (lsn_ty(), lsn(0)), (Ty::Bool, Val::Bool(false))],
+        _ => {
+            let checksums = (setting("data_checksums") == "on") as i64;
+            let sizes = [8, 8192, 131_072, 8192, 16_777_216, 64, 32, 1996, 2048];
+            let mut row: Vec<_> = sizes.into_iter().map(whole).collect();
+            row.extend([(Ty::Bool, Val::Bool(true)), whole(checksums), (Ty::Bool, Val::Bool(true))]);
+            row
+        }
+    };
+    let (tys, vals) = row.into_iter().unzip();
+    Ok(List::row(tys, vals))
+}
+
+/// The index that an argument names, which has to be of a kind.
+fn index_of(v: &[Val], method: &str, shown: &str) -> Res<(Arc<crate::heap::Table>, Arc<crate::heap::Index>)> {
+    let id = low32(int(v, 0).cast_unsigned());
+    let name = || catalog::reg_name(2205, id);
+    match db::the().index_by_id(id) {
+        Some(found) if found.1.method == method => Ok(found),
+        Some(_) => err("42809", format!("\"{}\" is not a {shown} index", name())),
+        None => err("42809", format!("\"{}\" is not an index", name())),
+    }
+}
+
+fn is_encoding_known(name: &str) -> Res<bool> {
+    let plain: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    Ok(matches!(plain.as_str(), "utf8" | "unicode" | "sqlascii"))
+}
+
+/// `n` items of an array, drawn at random. An item of an array of arrays is a whole one of those.
+fn drawn(l: &List, n: usize, first: i64) -> Val<'static> {
+    let Some((len, _)) = l.dims.first() else { return List::array(l.elem(), Vec::new()) };
+    if n == 0 {
+        return List::array(l.elem(), Vec::new());
+    }
+    let len = *len as usize;
+    let each = l.vals.len() / len.max(1);
+    let mut order: Vec<usize> = (0..len).collect();
+    for i in 0..n {
+        let j = crate::math::random_between(i as i64, len as i64 - 1);
+        order.swap(i, j as usize);
+    }
+    let vals = part(&order, 0, n).iter().flat_map(|i| part(&l.vals, i * each, (i + 1) * each).iter().cloned()).collect();
+    let mut dims = l.dims.clone();
+    if let Some(d) = dims.first_mut() {
+        *d = (n as i64, first);
+    }
+    Val::List(Arc::new(List { tys: l.tys.clone(), dims, vals }))
+}
+
+pub fn find(p: &catalog::Proc, src: &str) -> Option<F> {
+    let f: F = match src {
+        "xidneq" => |_, _, v| truth(at(v, 0).order(at(v, 1)).is_ne()),
+        "btint2cmp" | "btboolcmp" => |_, _, v| num(int(v, 0) - int(v, 1)),
+        "btcharcmp" => |_, _, v| {
+            let byte = |i: usize| crate::types::byte_of(text(v, i)) as i64;
+            num(byte(0) - byte(1))
+        },
+        "btequalimage" | "btvarstrequalimage" => |_, _, _| truth(true),
+        "gin_cmp_tslexeme" | "gin_compare_jsonb" => |_, _, v| num(at(v, 0).order(at(v, 1)) as i64),
+        "int4inc" => |_, _, v| crate::types::check_int(int(v, 0) + 1, Ty::Int4),
+        "int8_sum" => |_, _, v| Ok(match (has(v, 0), has(v, 1)) {
+            (false, false) => Val::Null,
+            (true, false) => at(v, 0).owned(),
+            (is_there, _) => {
+                let more = Number::from(int(v, 1));
+                (if is_there { Number::of(at(v, 0)).add(&more)? } else { more }).val()
+            }
+        }),
+        "timetzdate_pl" => return None,
+        "overlaps_timetz" => return crate::funcs::find_plain("overlaps_time"),
+        "array_shuffle" => |_, _, v| Ok(match list(v, 0) {
+            Some(l) if l.dims.first().is_some_and(|d| d.0 > 1) => drawn(l, at(&l.dims, 0).0 as usize, at(&l.dims, 0).1),
+            _ => at(v, 0).owned(),
+        }),
+        "array_sample" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            let (n, most) = (int(v, 1), l.dims.first().map_or(0, |d| d.0));
+            if !(0..=most).contains(&n) {
+                return err("22023", format!("sample size must be between 0 and {most}"));
+            }
+            Ok(drawn(l, n as usize, 1))
+        },
+        "to_ascii_default" | "to_ascii_enc" | "to_ascii_encname" => |_, _, _| err("0A000", "encoding conversion from UTF8 to ASCII not supported".to_string()),
+        "aclitem_eq" => |_, _, v| truth(text(v, 0) == text(v, 1)),
+        "aclinsert" => |_, _, _| err("0A000", "aclinsert is no longer supported".to_string()),
+        "aclremove" => |_, _, _| err("0A000", "aclremove is no longer supported".to_string()),
+        "length_in_encoding" => |_, _, v| {
+            if !is_encoding_known(text(v, 1))? {
+                return err("22023", format!("invalid encoding name \"{}\"", text(v, 1)));
+            }
+            num(crate::binary::utf8(crate::funcs::bytes(v, 0))?.chars().count() as i64)
+        },
+        // Types.
+        "array_in" => |_, _, v| parse(text(v, 0), Ty::Array(low32(int(v, 1).cast_unsigned())).with_typmod(int(v, 2) as i32)),
+        "domain_in" | "enum_in" | "record_in" | "range_in" | "multirange_in" => |_, _, v| {
+            let ty = Ty::from_oid(low32(int(v, 1).cast_unsigned())).with_typmod(int(v, 2) as i32);
+            Ok(cast(at(v, 0).owned(), Ty::Unknown, ty, false)?.owned())
+        },
+        "anyrange_in" | "anymultirange_in" | "anycompatiblerange_in" | "anycompatiblemultirange_in" => |i, _, _| {
+            err("0A000", format!("cannot accept a value of type {}", i.ret.name()))
+        },
+        _ if src.ends_with("in") && p.args.len() == 3 && p.args.first() == Some(&2275) => |i, _, v| {
+            let to = i.ret.with_typmod(if has(v, 2) { int(v, 2) as i32 } else { -1 });
+            Ok(cast(at(v, 0).owned(), Ty::Unknown, to, false)?.owned())
+        },
+        _ if src.ends_with("typmodin") => match src {
+            "numerictypmodin" => |_, _, v| typmod("numeric", &words(v, 0)),
+            "bpchartypmodin" => |_, _, v| typmod("bpchar", &words(v, 0)),
+            "varchartypmodin" => |_, _, v| typmod("varchar", &words(v, 0)),
+            "bittypmodin" => |_, _, v| typmod("bit", &words(v, 0)),
+            "varbittypmodin" => |_, _, v| typmod("varbit", &words(v, 0)),
+            "timetypmodin" => |_, _, v| typmod("time", &words(v, 0)),
+            "timetztypmodin" => |_, _, v| typmod("timetz", &words(v, 0)),
+            "timestamptypmodin" => |_, _, v| typmod("timestamp", &words(v, 0)),
+            "timestamptztypmodin" => |_, _, v| typmod("timestamptz", &words(v, 0)),
+            "intervaltypmodin" => |_, _, v| typmod("interval", &words(v, 0)),
+            _ => return None,
+        },
+        _ if src.starts_with("in_range_") => in_range,
+        // Those that only make sense as something else than a call.
+        _ if src.starts_with("RI_FKey_") || src == "unique_key_recheck" => |i, _, _| {
+            err("39P01", format!("function \"{}\" was not called by trigger manager", crate::funcs::symbol(i.proc).unwrap_or(i.name)))
+        },
+        "tsvector_update_trigger_byid" | "tsvector_update_trigger_bycolumn" => |_, _, _| err("XX000", "tsvector_update_trigger: not fired by trigger manager".to_string()),
+        "suppress_redundant_updates_trigger" => |_, _, _| err("39P01", "suppress_redundant_updates_trigger: must be called as trigger".to_string()),
+        "pg_extension_config_dump" => |_, _, _| err("0A000", "pg_extension_config_dump() can only be called from an SQL script executed by CREATE EXTENSION".to_string()),
+        _ if src.starts_with("binary_upgrade_") => |_, _, _| err("55P04", "function can only be called when server is in binary upgrade mode".to_string()),
+        // Files.
+        "pg_read_file_all" | "pg_read_file_all_missing" | "pg_read_file_off_len" | "pg_read_file_off_len_missing" => read_text,
+        "pg_read_binary_file_all" | "pg_read_binary_file_all_missing" | "pg_read_binary_file_off_len" | "pg_read_binary_file_off_len_missing" => {
+            |_, _, v| read(v)?.map_or(Ok(Val::Null), raw)
+        }
+        "pg_stat_file" | "pg_stat_file_1arg" => |_, _, v| about_file(v),
+        // The server writes its messages to where it was told to when it started, not to files of its own.
+        "pg_current_logfile" | "pg_current_logfile_1arg" => |_, _, v| match text(v, 0) {
+            "" | "stderr" | "csvlog" | "jsonlog" => Ok(Val::Null),
+            format => err_hint("22023", format!("log format \"{format}\" is not supported"), "The supported log formats are \"stderr\", \"csvlog\", and \"jsonlog\"."),
+        },
+        // The log.
+        "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_logical_emit_message_text" | "pg_logical_emit_message_bytea" => |_, _, _| Ok(lsn(db::the().storage.wal.end())),
+        "pg_current_wal_flush_lsn" => |_, _, _| Ok(lsn(db::the().storage.wal.flushed())),
+        "pg_switch_wal" => |_, _, _| {
+            let wal = &db::the().storage.wal;
+            wal.sync(wal.end())?;
+            Ok(lsn(wal.end()))
+        },
+        "pg_walfile_name" => |_, _, v| say(segment(place_of(v))),
+        "pg_walfile_name_offset" => |_, _, v| {
+            let place = place_of(v);
+            Ok(List::row(vec![Ty::Text, Ty::Int4], vec![Val::text(segment(place)), Val::Int(place.rem_euclid(SEGMENT) as i64)]))
+        },
+        "pg_split_walfile_name" => |_, _, v| {
+            let name = text(v, 0);
+            if name.len() != 24 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return err("22023", format!("invalid WAL file name \"{name}\""));
+            }
+            let piece = |i: usize| i64::from_str_radix(crate::safe::text_part(name, i * 8, i * 8 + 8), 16).unwrap_or(0);
+            Ok(List::row(vec![NUMERIC, Ty::Int8], vec![Number::from(piece(1) * 256 + piece(2)).val(), Val::Int(piece(0))]))
+        },
+        "pg_control_system" => |_, _, _| control("system"),
+        "pg_control_checkpoint" => |_, _, _| control("checkpoint"),
+        "pg_control_recovery" => |_, _, _| control("recovery"),
+        "pg_control_init" => |_, _, _| control("init"),
+        "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" | "pg_last_xact_replay_timestamp" => |_, _, _| Ok(Val::Null),
+        "pg_wal_replay_pause" | "pg_wal_replay_resume" | "pg_get_wal_replay_pause_state" | "pg_promote" => |_, _, _| not_recovering(),
+        "pg_get_wal_summarizer_state" => |_, _, _| Ok(List::row(vec![Ty::Int8, lsn_ty(), lsn_ty(), Ty::Int4], vec![Val::Int(0), lsn(0), lsn(0), Val::Null])),
+        "pg_last_committed_xact" | "pg_xact_commit_timestamp" | "pg_xact_commit_timestamp_origin" => |_, _, _| {
+            err_hint("55000", "could not get commit timestamp data".to_string(), "Make sure the configuration parameter \"track_commit_timestamp\" is set.")
+        },
+        // Nobody can make a slot or an origin, so none is ever there.
+        "pg_drop_replication_slot" | "pg_replication_slot_advance" | "pg_copy_physical_replication_slot_a" | "pg_copy_physical_replication_slot_b" => |_, _, v| {
+            err("42704", format!("replication slot \"{}\" does not exist", text(v, 0)))
+        },
+        "pg_create_logical_replication_slot" | "pg_copy_logical_replication_slot_a" | "pg_copy_logical_replication_slot_b" | "pg_copy_logical_replication_slot_c" => |_, _, _| {
+            err("55000", "logical decoding requires \"wal_level\" >= \"logical\"".to_string())
+        },
+        "pg_replication_origin_oid" => |_, _, _| Ok(Val::Null),
+        "pg_replication_origin_session_is_setup" => |_, _, _| truth(false),
+        "pg_replication_origin_drop" | "pg_replication_origin_advance" | "pg_replication_origin_progress" | "pg_replication_origin_session_setup" => |_, _, v| {
+            err("42704", format!("replication origin \"{}\" does not exist", text(v, 0)))
+        },
+        "pg_replication_origin_session_progress" | "pg_replication_origin_xact_setup" | "pg_replication_origin_session_reset" => |_, _, _| {
+            err("55000", "no replication origin is configured".to_string())
+        },
+        "pg_replication_origin_xact_reset" => |_, _, _| Ok(Val::Null),
+        // Sessions.
+        "pg_blocking_pids" => |_, _, v| {
+            let all = peers::all();
+            let found = all.iter().find(|p| p.pid as i64 == int(v, 0)).map_or(Vec::new(), |p| p.blockers(&all));
+            Ok(List::array(Ty::Int4, found.into_iter().map(|n| Val::Int(n as i64)).collect()))
+        },
+        "pg_isolation_test_session_is_blocked" => |_, _, v| {
+            let all = peers::all();
+            let found = all.iter().find(|p| p.pid as i64 == int(v, 0)).map_or(Vec::new(), |p| p.blockers(&all));
+            truth(list(v, 1).is_some_and(|l| l.vals.iter().any(|n| matches!(n, Val::Int(n) if found.iter().any(|f| *f as i64 == *n)))))
+        },
+        // A transaction that is serializable and read only never has to wait here.
+        "pg_safe_snapshot_blocking_pids" => |_, _, _| Ok(List::array(Ty::Int4, Vec::new())),
+        "pg_log_backend_memory_contexts" => |_, _, v| {
+            let is_there = peers::all().iter().any(|p| p.pid as i64 == int(v, 0));
+            if !is_there {
+                crate::session::tell("WARNING", "01000", format!("PID {} is not a PostgreSQL server process", int(v, 0)));
+            }
+            truth(is_there)
+        },
+        "mxid_age" => |_, _, v| num(text(v, 0).parse::<i64>().map_or(0, |n| if n == 0 { i32::MAX as i64 } else { 1 - n })),
+        // Indexes that are only remembered have nothing that waits to be put in order.
+        "brin_summarize_new_values" => |_, _, v| index_of(v, "brin", "BRIN").and_then(|_| num(0)),
+        "brin_summarize_range" | "brin_desummarize_range" => |i, _, v| {
+            let page = int(v, 1);
+            if !(0..=u32::MAX as i64).contains(&page) {
+                return err("22003", format!("block number out of range: {page}"));
+            }
+            index_of(v, "brin", "BRIN")?;
+            if i.ret == Ty::Void { say("") } else { num(0) }
+        },
+        "gin_clean_pending_list" => |_, _, v| index_of(v, "gin", "GIN").and_then(|_| num(0)),
+        "pg_get_replica_identity_index" => |_, _, v| {
+            let id = low32(int(v, 0).cast_unsigned());
+            let db::Relation::Table(t) = (match db::the().object(id) {
+                Some(db::Object::Table(t)) => db::Relation::Table(t),
+                _ => return Ok(Val::Null),
+            }) else { return Ok(Val::Null) };
+            let found = match t.replica.0 {
+                b'i' => t.indexes.iter().find(|i| i.id == t.replica.1),
+                b'd' => t.indexes.iter().find(|i| i.is_primary),
+                _ => None,
+            };
+            Ok(found.map_or(Val::Null, |i| Val::Int(i.id as i64)))
+        },
+        "pg_indexam_progress_phasename" => |_, _, v| Ok(match (int(v, 0), int(v, 1)) {
+            (_, 1) => Val::text("initializing".to_string()),
+            (403, n @ 2..=5) => Val::text(["scanning table", "sorting live tuples", "sorting dead tuples", "loading tuples in tree"].get((n - 2) as usize).unwrap_or(&"").to_string()),
+            _ => Val::Null,
+        }),
+        // The system has no collations of its own to bring in.
+        "pg_import_system_collations" => |_, _, _| num(0),
+        _ => return comparison(src).or_else(|| hashes(src)).or_else(|| src.strip_prefix("bt").and_then(crate::funcs::comparison)).or_else(|| casts(p)),
+    };
+    Some(f)
+}
+
+/// The functions named like a type, that cast to it or cut a value of it to a length.
+fn casts(p: &catalog::Proc) -> Option<F> {
+    if catalog::type_row(p.ret)?.name != p.name {
+        return None;
+    }
+    let from = *p.args.first()?;
+    if p.args.len() == 1 && catalog::casts_by_function(from, p.ret) {
+        return Some(|i, _, v| {
+            // A cast to a type without its length cuts nothing off.
+            Ok(cast(at(v, 0).owned(), ty(i, 0), i.ret, true)?.owned())
+        });
+    }
+    if from == p.ret && p.args.get(1) == Some(&23) {
+        return Some(|i, _, v| Ok(cast(at(v, 0).owned(), ty(i, 0), i.ret.with_typmod(int(v, 1) as i32), flag(v, 2) || v.len() < 3)?.owned()));
+    }
+    None
+}
+
+pub fn find_set(src: &str) -> Option<SetF> {
+    let f: SetFn = match src {
+        "pg_ls_dir" | "pg_ls_dir_1arg" => |_, _, v, emit| {
+            let (shown, full) = place(text(v, 0))?;
+            let mut all = names(&shown, &full, flag(v, 1))?;
+            if flag(v, 2) {
+                all.extend([".".to_string(), "..".to_string()]);
+            }
+            crate::funcs::each(all.into_iter().map(Val::text).collect(), emit)
+        },
+        "pg_ls_waldir" => |_, _, _, emit| files(".", "wal.", false, emit),
+        "pg_ls_logdir" => |_, _, _, emit| files("log", "", false, emit),
+        "pg_ls_tmpdir_noargs" | "pg_ls_tmpdir_1arg" => |_, _, v, emit| {
+            let id = int(v, 0);
+            if !v.is_empty() && !matches!(id, 1663 | 1664) {
+                return err("42704", format!("tablespace with OID {id} does not exist"));
+            }
+            files(".", "temp.", false, emit)
+        },
+        // Nothing of these kinds is ever kept.
+        "pg_ls_archive_statusdir" | "pg_ls_summariesdir" | "pg_ls_logicalsnapdir" | "pg_ls_logicalmapdir" | "pg_available_wal_summaries" | "pg_wal_summary_contents"
+        | "pg_extension_update_paths" => |_, _, _, _| Ok(true),
+        "pg_ls_replslotdir" => |_, _, v, _| err("42704", format!("replication slot \"{}\" does not exist", text(v, 0))),
+        "pg_logical_slot_get_changes" | "pg_logical_slot_get_binary_changes" | "pg_logical_slot_peek_changes" | "pg_logical_slot_peek_binary_changes" => |_, _, _, _| {
+            err("55000", "logical decoding requires \"wal_level\" >= \"logical\"".to_string())
+        },
+        "pg_get_catalog_foreign_keys" => |_, _, _, emit| {
+            let list = |names: &str| List::array(Ty::Text, names.split(' ').map(|n| Val::text(n.to_string())).collect());
+            let id = |n: &str| Val::Int(n.parse().unwrap_or(0));
+            for f in catalog::lines(include_str!("catalog/foreign_keys.tsv")) {
+                let row = vec![id(at(&f, 0)), list(at(&f, 1)), id(at(&f, 2)), list(at(&f, 3)), Val::Bool(*at(&f, 4) == "t"), Val::Bool(*at(&f, 5) == "t")];
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        _ => return None,
+    };
+    Some(SetF(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_are_those_of_postgresql() {
+        let hashed = |v: Val, ty: Ty| low32(hash(&v, ty, 0).unwrap()).cast_signed();
+        assert_eq!(hashed(Val::Int(1), Ty::Int4), -1_905_060_026);
+        assert_eq!(hashed(Val::Int(1), Ty::Int8), -1_905_060_026);
+        assert_eq!(clean("/abc/./../def/ghi//"), "/def/ghi");
+        assert_eq!(clean("abc/../../x"), "../x");
+    }
+}
