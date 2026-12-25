@@ -103,7 +103,7 @@ What to keep in mind: we chose the benchmark, and tuned pgrattle for it but not 
 
 | | |
 |---|---|
-| `src/` | The server. `catalog/` has PostgreSQL's system catalogs as data, and `ext/` the extensions. |
+| `src/` | The server, in Rattle. GitHub doesn't know the language, so its language bar leaves these files out. `catalog/` has PostgreSQL's system catalogs as data, and `ext/` the extensions. |
 | `tests/` | The tests, and what PostgreSQL 18.7 gives for them |
 | `bench/`, `results/` | The benchmark, and all that we measured |
 | `dev/` | Downloads, builds, and tools that make some of the files in `src/catalog` and `tests/`. `rustcheck.sh` checks the source with rustc through `shim.rs`, only because its messages are quick. No Rust is in the server. |
