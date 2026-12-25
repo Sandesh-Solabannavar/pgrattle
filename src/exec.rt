@@ -8,12 +8,12 @@ use crate::batch::threads;
 use crate::db::{self, Db};
 use crate::ast::Op;
 use crate::eval::{Ctx, Keys, NO_ROW, Row, Rows, Sub, eval, is_true, row_key};
-use crate::expr::{Agg, AggFunc, SetCall, SubKind, X, is_volatile, walk};
+use crate::expr::{Agg, AggFunc, SetCall, SubKind, X, is_same, is_volatile, walk};
 use crate::funcs::{self, AggF};
 use crate::heap::{Index, Locked, Page, Range, Table, Tid, Writer, page_of, settle, slot_of, tid};
 use crate::spill::{MOST_LEVELS, Parts, Sorter, room, sort_key, unpack_row, weight};
 use crate::invert::{self, Need};
-use crate::plan::{Apply, FromCall, IndexJoin, Join, LockTarget, Path, Plan, Query, SYSTEM_COLUMNS, Search, SortKey, Wanted, is_tiny};
+use crate::plan::{Apply, FromCall, IndexJoin, Join, LockTarget, Path, Plan, Query, SYSTEM_COLUMNS, Search, SortKey, Wanted, is_tiny, runs_queries};
 use crate::settings;
 use crate::walk::{Walk, inner_index};
 use crate::system;
@@ -22,6 +22,7 @@ use crate::types::{Dec, List, PgErr, Res, Ty, Val, err, to_f32};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as Memory};
 use std::thread;
@@ -152,27 +153,60 @@ impl IntMap {
     }
 }
 
-/// Numbers keys of any types. A lone integer has a faster table.
+/// A hash of integers: the two halves of a product are folded together, so that each bit counts for all.
+#[derive(Default, Drop)]
+struct Fold(u64);
+
+impl Hasher for Fold {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|b| self.write_i64(*b as i64));
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        let (low, high) = (self.0 ^ n.cast_unsigned() ^ 0x9e37_79b9_7f4a_7c15).carrying_mul(0xd6e8_feb8_6659_fd93, 0);
+        self.0 = low ^ high;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Numbers keys of any types. One integer has a faster table, and so have two.
 #[derive(Drop)]
 pub struct KeyMap {
     pub ints: IntMap,
+    pairs: HashMap<(i64, i64), u32, BuildHasherDefault<Fold>>,
     others: HashMap<Vec<u8>, u32>,
 }
 
 #[derive(Drop)]
 enum Key {
     Int(i64),
+    Pair(i64, i64),
     Bytes(Vec<u8>),
+}
+
+impl Key {
+    /// A number that is the same for the same key.
+    fn mix(&self) -> u64 {
+        match self {
+            Key::Int(i) => crate::wal::checksum(&i.to_le_bytes()),
+            Key::Pair(a, b) => crate::wal::checksum(&((*b as i128) << 64 ^ *a as i128).to_le_bytes()),
+            Key::Bytes(b) => crate::wal::checksum(b),
+        }
+    }
 }
 
 impl KeyMap {
     fn new() -> KeyMap {
-        KeyMap { ints: IntMap::new(), others: HashMap::new() }
+        KeyMap { ints: IntMap::new(), pairs: HashMap::default(), others: HashMap::new() }
     }
 
     fn get(&self, key: &Key) -> Option<u32> {
         match key {
             Key::Int(i) => self.ints.get(*i),
+            Key::Pair(a, b) => self.pairs.get(&(*a, *b)).copied(),
             Key::Bytes(b) => self.others.get(b).copied(),
         }
     }
@@ -180,6 +214,7 @@ impl KeyMap {
     fn put(&mut self, key: Key, value: u32) -> Option<u32> {
         match key {
             Key::Int(i) => self.ints.put(i, value),
+            Key::Pair(a, b) => self.pairs.insert((a, b), value),
             Key::Bytes(b) => self.others.insert(b, value),
         }
     }
@@ -204,6 +239,8 @@ pub enum Acc {
     Distinct(HashMap<Vec<u8>, Val<'static>>),
     /// The arguments of each call and then what they are ordered by, one call after the other.
     All(Vec<Val<'static>>),
+    /// The ranks of the values that an ordered aggregate gets, and its other argument.
+    Ranks(Vec<i64>, Val<'static>),
     /// A sum, or something like it, and of how many values.
     Fold(Val<'static>, i64),
     /// Text, each with its separator in front, and how long the first of those is.
@@ -239,13 +276,34 @@ pub fn new_acc(agg: &Agg) -> Acc {
 /// Whether threads may each take a part of an aggregate's rows, in any order.
 fn can_split(agg: &Agg) -> bool {
     match (new_acc(agg), agg.func) {
-        (Acc::All(_), AggFunc::Other(f)) => matches!(f, AggF::PercentileCont | AggF::PercentileDisc | AggF::Mode) || f == AggF::ArrayAgg && agg.order.is_empty(),
+        // Values that are ordered by themselves come out the same whoever took them.
+        (Acc::All(_), AggFunc::Other(AggF::ArrayAgg)) => match (agg.order.as_slice(), &agg.arg) {
+            ([], _) => true,
+            ([(x, _, _)], Some(arg)) => is_same(x, arg),
+            _ => false,
+        },
+        (Acc::All(_), AggFunc::Other(f)) => matches!(f, AggF::PercentileCont | AggF::PercentileDisc | AggF::Mode),
         _ => true,
+    }
+}
+
+/// Whether an aggregate needs only the ranks of what it is ordered by, and gives that back.
+fn needs_ranks(f: AggF, agg: &Agg) -> bool {
+    let Some(info) = &agg.info else { return false };
+    let ret = if agg.arg_ty.elem().is_some() { info.ret.elem() } else { Some(info.ret) };
+    match f {
+        AggF::PercentileCont => ret == Some(Ty::Float8),
+        AggF::PercentileDisc => ret.is_some_and(Ty::is_int),
+        AggF::Mode => info.ret.is_int(),
+        _ => false,
     }
 }
 
 /// Keeps all rows only where it has to.
 fn other_acc(f: AggF, agg: &Agg) -> Acc {
+    if needs_ranks(f, agg) {
+        return Acc::Ranks(Vec::new(), Val::Null);
+    }
     let (Some(info), true) = (&agg.info, agg.own.is_none() && !agg.distinct && agg.order.is_empty()) else { return Acc::All(Vec::new()) };
     match f {
         AggF::StringAgg => Acc::Text(Vec::new(), None),
@@ -346,6 +404,12 @@ fn merge(into: &mut Acc, from: Acc, func: AggFunc) -> Res<()> {
         }
         (Acc::Distinct(a), Acc::Distinct(b)) => a.extend(b),
         (Acc::All(a), Acc::All(b)) => a.extend(b),
+        (Acc::Ranks(a, x), Acc::Ranks(b, y)) => {
+            if x.is_null() {
+                *x = y;
+            }
+            a.extend_from_slice(&b);
+        }
         (Acc::Fold(a, n), Acc::Fold(b, m)) => {
             if let (AggFunc::Other(f), true) = (func, m > 0) {
                 fold(a, f, &b)?;
@@ -369,6 +433,9 @@ pub fn finish(acc: &Acc, agg: &Agg, c: &Ctx) -> Res<Val<'static>> {
         Acc::Count(n) => Val::Int(*n),
         Acc::Best(v) => v.owned(),
         Acc::All(vals) => return finish_all(vals, agg, c),
+        // PostgreSQL checks a constant fraction even if there are no rows.
+        Acc::Ranks(_, Val::Null) if !agg.more.is_empty() && let Some(x @ X::Const(_)) = &agg.arg => return finish_ranks(Vec::new(), &eval(x, &NO_ROW, c)?, agg),
+        Acc::Ranks(ranks, direct) => return finish_ranks(ranks.clone(), direct, agg),
         Acc::Fold(Val::Interval(sum), n) if agg.func == AggFunc::Other(AggF::AvgInterval) => Val::Interval(sum.divided(*n as f64)?),
         Acc::Fold(v, _) => v.clone(),
         Acc::Text(_, None) => Val::Null,
@@ -415,6 +482,18 @@ pub fn take(acc: &mut Acc, agg: &Agg, row: &Row, c: &Ctx) -> Res<()> {
             if !agg.keeps_nulls && item(vals, start).is_null() {
                 vals.truncate(start);
             }
+        }
+        (Some(x), Acc::Ranks(ranks, direct)) => {
+            let by = match agg.more.first() {
+                Some(by) => {
+                    if direct.is_null() {
+                        *direct = eval(x, row, c)?.owned();
+                    }
+                    by
+                }
+                None => x,
+            };
+            ranks.extend(rank(&eval(by, row, c)?));
         }
         (Some(x), Acc::Fold(sum, n)) => {
             let v = eval(x, row, c)?;
@@ -514,6 +593,32 @@ pub fn rank(v: &Val) -> Option<i64> {
     }
 }
 
+/// Computes an aggregate from ranks.
+fn finish_ranks(mut ranks: Vec<i64>, direct: &Val, agg: &Agg) -> Res<Val<'static>> {
+    let (AggFunc::Other(f), Some(info)) = (agg.func, &agg.info) else { return err("XX000", "an aggregate has no types".to_string()) };
+    ranks.sort_unstable();
+    if agg.order.first().is_some_and(|o| o.1) {
+        ranks.reverse();
+    }
+    if f != AggF::Mode {
+        return funcs::percentiles(f, info, direct, ranks.len(), &|i| {
+            let rank = *item(&ranks, i);
+            match f {
+                AggF::PercentileDisc => Val::Int(rank),
+                _ if rank == i64::MAX => Val::Float(f64::NAN),
+                _ => Val::Float(f64::from_bits((if rank < 0 { i64::MIN - rank } else { rank }).cast_unsigned())),
+            }
+        });
+    }
+    let mut best: &[i64] = &[];
+    for same in ranks.chunk_by(|a, b| a == b) {
+        if same.len() > best.len() {
+            best = same;
+        }
+    }
+    Ok(best.first().map_or(Val::Null, |i| Val::Int(*i)))
+}
+
 /// Orders the rows of an aggregate, and computes it.
 fn finish_all(vals: &[Val<'static>], agg: &Agg, c: &Ctx) -> Res<Val<'static>> {
     let AggFunc::Other(f) = agg.func else { return err("XX000", "an aggregate has no function".to_string()) };
@@ -550,12 +655,26 @@ fn finish_all(vals: &[Val<'static>], agg: &Agg, c: &Ctx) -> Res<Val<'static>> {
     funcs::aggregate(f, info, c, &rows, agg)
 }
 
-/// The smallest key above all those that start with `prefix`.
 /// Whether threads can evaluate an expression side by side with the same result.
 pub fn is_shareable(x: &X) -> bool {
     let mut is_plain = !is_volatile(x) && !crate::expr::calls_routine(x);
-    walk(x, &mut |x| is_plain &= !matches!(x, X::Sub(_, _, _)));
+    walk(x, &mut |x| if let X::Sub(p, _, _) = x {
+        is_plain &= p.is_steady && can_share(&p.query.plan);
+    });
     is_plain
+}
+
+/// Whether threads can run a plan, each by itself.
+fn can_share(plan: &Plan) -> bool {
+    let mut all = match plan {
+        Plan::Agg { aggs, .. } => aggs.iter().all(|a| a.own.is_none()),
+        Plan::Apply(_) | Plan::Join(_) | Plan::IndexJoin(_) | Plan::Sort { .. } | Plan::Limit { .. } | Plan::Distinct(..) | Plan::Append(_) | Plan::Gate(..) => true,
+        Plan::Once | Plan::Values(_) | Plan::Scan { .. } | Plan::Family { .. } | Plan::Filter(..) | Plan::Project(..) => true,
+        _ => false,
+    };
+    plan.each_x(&mut |x| all = all && is_shareable(x));
+    plan.each_input(&mut |p| all = all && can_share(p));
+    all
 }
 
 fn key_of_row(row: &Row) -> Vec<u8> {
@@ -1233,6 +1352,8 @@ impl<'a> Exec<'a> {
             return self.call_set(set, &NO_ROW, &mut |row| sink(&Row::Vals(&row)));
         }
         let mut parts: Vec<(usize, Vec<Vec<Val<'static>>>)> = Vec::new();
+        // The columns of a function's row follow each other. It must run only once for them.
+        let mut whole = Val::Null;
         for call in calls {
             parts.push(match call {
                 FromCall::Set(set) => {
@@ -1242,6 +1363,12 @@ impl<'a> Exec<'a> {
                         Ok(true)
                     })?;
                     (set.columns.len(), rows)
+                }
+                FromCall::One(X::Field(x, i), _, _) => {
+                    if *i == 0 {
+                        whole = eval(x, &NO_ROW, self.constants)?.owned();
+                    }
+                    (1, vec![vec![if let Val::List(l) = &whole { l.vals.get(*i).cloned().unwrap_or(Val::Null) } else { Val::Null }]])
                 }
                 FromCall::One(x, _, _) => (1, vec![vec![eval(x, &NO_ROW, self.constants)?.owned()]]),
             });
@@ -1474,38 +1601,66 @@ impl<'a> Exec<'a> {
         Ok(out)
     }
 
-    /// Runs a subquery, and gives what its expression needs of its rows.
-    /// The keys of a plan's rows, except for those with a null. None if they take too much memory.
-    pub fn keys(&self, plan: &Plan) -> Res<Option<HashSet<Vec<u8>>>> {
-        let mut keys = HashSet::new();
-        let (mut size, room) = (0, crate::spill::room());
-        self.run(plan, &mut |row| {
-            let vals: Vec<Val> = (0..row.width()).map(|i| row.get(i)).collect();
-            if let Some(key) = row_key(&vals) {
-                size += 48 + key.len();
-                keys.insert(key);
-            }
-            Ok(size < room)
-        })?;
-        Ok(if size < room { Some(keys) } else { None })
+    /// The keys of a plan's rows of so many columns, except for those with a null. None if they take too much memory.
+    pub fn keys(&self, plan: &Plan, width: usize) -> Res<Option<KeyMap>> {
+        let columns: Vec<X> = (0..width).map(X::Col).collect();
+        let used = AtomicUsize::new(0);
+        let work = |source: &mut dyn FnMut(Sink) -> Res<bool>| -> Res<Vec<Key>> {
+            let mut out = Vec::new();
+            source(&mut |row| {
+                let Some(key) = self.key(&columns, row, true)? else { return Ok(true) };
+                let size = if let Key::Bytes(key) = &key { 48 + key.len() } else { 40 };
+                out.push(key);
+                Ok(used.fetch_add(size, Memory::Relaxed) + size <= room())
+            })?;
+            Ok(out)
+        };
+        let parts = match self.in_parts(plan, work)? {
+            Some(parts) => parts,
+            None => vec![work(&mut |sink| self.run(plan, sink))?],
+        };
+        if used.load(Memory::Relaxed) > room() {
+            return Ok(None);
+        }
+        let mut keys = KeyMap::new();
+        parts.into_iter().flatten().for_each(|k| drop(keys.put(k, 0)));
+        Ok(Some(keys))
     }
 
+    /// Whether a row of values is among such keys.
+    pub fn has_key(&self, keys: &KeyMap, values: &[X]) -> Res<bool> {
+        Ok(self.key(values, &NO_ROW, true)?.is_some_and(|k| keys.get(&k).is_some()))
+    }
+
+    /// Runs a subquery, and gives what its expression needs of its rows.
     pub fn sub(&self, query: &Query, kind: &SubKind) -> Res<Sub> {
         match kind {
             SubKind::Exists => Ok(Sub::Exists(!self.run(&query.plan, &mut |_| Ok(false))?)),
             SubKind::Set(_) => {
-                let (mut set, mut has_null) = (HashSet::new(), false);
-                self.run(&query.plan, &mut |row| {
-                    let v = row.get(0);
-                    if v.is_null() {
-                        has_null = true;
-                    } else {
-                        let mut key = Vec::new();
-                        v.sort_key(&mut key);
-                        set.insert(key);
-                    }
-                    Ok(true)
-                })?;
+                let work = |source: &mut dyn FnMut(Sink) -> Res<bool>| -> Res<(HashSet<Vec<u8>>, bool)> {
+                    let (mut set, mut has_null) = (HashSet::new(), false);
+                    source(&mut |row| {
+                        let v = row.get(0);
+                        if v.is_null() {
+                            has_null = true;
+                        } else {
+                            let mut key = Vec::new();
+                            v.sort_key(&mut key);
+                            set.insert(key);
+                        }
+                        Ok(true)
+                    })?;
+                    Ok((set, has_null))
+                };
+                let mut parts = match self.in_parts(&query.plan, work)? {
+                    Some(parts) => parts,
+                    None => vec![work(&mut |sink| self.run(&query.plan, sink))?],
+                };
+                let (mut set, mut has_null) = parts.pop().unwrap_or_default();
+                for (more, also) in parts {
+                    set.extend(more);
+                    has_null |= also;
+                }
                 Ok(Sub::Set(set, has_null))
             }
             SubKind::Any(test, is_all) => {
@@ -1576,6 +1731,19 @@ impl<'a> Exec<'a> {
                 }
             }
         }
+        if let [a, b] = list {
+            let (a, b) = (eval(a, row, c)?, eval(b, row, c)?);
+            if let (Val::Int(a), Val::Int(b)) = (&a, &b) {
+                return Ok(Some(Key::Pair(*a, *b)));
+            }
+            if skip_nulls && (a.is_null() || b.is_null()) {
+                return Ok(None);
+            }
+            let mut key = Vec::with_capacity(24);
+            a.sort_key(&mut key);
+            b.sort_key(&mut key);
+            return Ok(Some(Key::Bytes(key)));
+        }
         let mut key = Vec::with_capacity(list.len() * 12);
         for x in list {
             let v = eval(x, row, c)?;
@@ -1587,31 +1755,21 @@ impl<'a> Exec<'a> {
         Ok(Some(Key::Bytes(key)))
     }
 
-    /// Hashes a join's inner side. None if it takes too much memory for that.
-    pub fn side(&self, join: &Join) -> Res<Option<Side>> {
+    /// Lets threads read a plan's rows, each its own part of them. None if they can't share the plan.
+    fn in_parts<T: Send + Drop>(&self, plan: &Plan, work: impl Fn(&mut dyn FnMut(Sink) -> Res<bool>) -> Res<T> + Sync + Drop) -> Res<Option<Vec<T>>> {
         let mut sides = Vec::new();
-        if join.inner_keys.is_empty() || !join.inner_keys.iter().all(is_shareable) || !self.prepare(&join.inner, &mut sides)? {
-            return self.side_of(join, &mut |sink| self.run(&join.inner, sink), if join.inner_keys.is_empty() { usize::MAX } else { room() });
+        if threads() == 1 || !self.prepare(plan, &mut sides)? {
+            return Ok(None);
         }
-        // Threads read the rows, and then one enters them.
-        let (next_page, used) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let next_page = AtomicUsize::new(0);
         let share = Some(Share { way: Way::Pages(&next_page), sides: &sides });
+        self.together(&|| work(&mut |sink| self.run_share(plan, share, sink))).map(Some)
+    }
+
+    /// Does something on all threads, and gives what each made of it.
+    fn together<T: Send + Drop>(&self, work: &(impl Fn() -> Res<T> + Sync)) -> Res<Vec<T>> {
         let me = crate::peers::me();
-        let work = || -> Res<Vec<(Option<Key>, Vec<Val<'static>>)>> {
-            let mut out = Vec::new();
-            self.run_share(&join.inner, share, &mut |row| {
-                let key = self.key(&join.inner_keys, row, true)?;
-                if key.is_none() && !join.is_full {
-                    return Ok(true);
-                }
-                let new: Vec<Val<'static>> = join.inner_columns.iter().map(|&i| row.get(i).owned()).collect();
-                let size = weight(&new) + 64;
-                out.push((key, new));
-                Ok(used.fetch_add(size, Memory::Relaxed) + size <= room())
-            })?;
-            Ok(out)
-        };
-        let parts = thread::scope(|s| {
+        thread::scope(|s| {
             let mut workers = Vec::new();
             for _ in 1..threads() {
                 workers.push(s.spawn(|| {
@@ -1623,8 +1781,32 @@ impl<'a> Exec<'a> {
             for worker in workers {
                 parts.push(worker.join());
             }
-            parts.into_iter().collect::<Res<Vec<_>>>()
-        })?;
+            parts.into_iter().collect()
+        })
+    }
+
+    /// Hashes a join's inner side. None if it takes too much memory for that.
+    pub fn side(&self, join: &Join) -> Res<Option<Side>> {
+        let used = AtomicUsize::new(0);
+        // Threads read the rows, and then one enters them.
+        let work = |source: &mut dyn FnMut(Sink) -> Res<bool>| -> Res<Vec<(Option<Key>, Vec<Val<'static>>)>> {
+            let mut out = Vec::new();
+            source(&mut |row| {
+                let key = self.key(&join.inner_keys, row, true)?;
+                if key.is_none() && !join.is_full {
+                    return Ok(true);
+                }
+                let new: Vec<Val<'static>> = join.inner_columns.iter().map(|&i| row.get(i).owned()).collect();
+                let size = weight(&new) + 64;
+                out.push((key, new));
+                Ok(used.fetch_add(size, Memory::Relaxed) + size <= room())
+            })?;
+            Ok(out)
+        };
+        let can_share = !join.inner_keys.is_empty() && join.inner_keys.iter().all(is_shareable);
+        let Some(parts) = (if can_share { self.in_parts(&join.inner, work)? } else { None }) else {
+            return self.side_of(join, &mut |sink| self.run(&join.inner, sink), if join.inner_keys.is_empty() { usize::MAX } else { room() });
+        };
         if used.load(Memory::Relaxed) > room() {
             return Ok(None);
         }
@@ -1675,10 +1857,7 @@ impl<'a> Exec<'a> {
 
     /// Splits both sides of a join by their keys into files, and then joins what is in each pair of them.
     fn join_in_parts(&self, join: &Join, outer: Source, inner: Source, level: u32, sink: Sink) -> Res<bool> {
-        let hash = |key: &Key| match key {
-            Key::Int(i) => crate::wal::checksum(&i.to_le_bytes()),
-            Key::Bytes(b) => crate::wal::checksum(b),
-        };
+        let hash = |key: &Key| key.mix();
         let (mut inners, mut outers) = (Parts::new(level), Parts::new(level));
         inner(&mut |row| {
             match self.key(&join.inner_keys, row, true)? {
@@ -1921,10 +2100,13 @@ impl<'a> Exec<'a> {
     fn prepare(&self, plan: &Plan, sides: &mut Vec<Side>) -> Res<bool> {
         match plan {
             Plan::Scan { table, path, filter, .. } => Ok(filter.iter().all(is_shareable)
-                && table.heap.page_count() >= PARALLEL_PAGES
+                && table.heap.page_count() >= if filter.iter().any(runs_queries) { PARALLEL_PAGES / 16 } else { PARALLEL_PAGES }
                 && self.lookup(table, path)?.is_none()),
             Plan::Filter(input, x) => Ok(is_shareable(x) && self.prepare(input, sides)?),
             Plan::Project(input, list) => Ok(list.iter().all(is_shareable) && self.prepare(input, sides)?),
+            Plan::IndexJoin(join) => {
+                Ok(join.on.iter().chain(&join.filter).chain(&join.keys).all(is_shareable) && self.prepare(&join.outer, sides)?)
+            }
             Plan::Join(join) if !join.is_full && join.on.iter().chain(&join.outer_keys).all(is_shareable) => {
                 if !self.prepare(&join.outer, sides)? {
                     return Ok(false);
@@ -1953,10 +2135,7 @@ impl<'a> Exec<'a> {
                 let group = match out.map.get(&key) {
                     Some(g) => g,
                     None if out.used > most => {
-                        let hash = match &key {
-                            Key::Int(i) => crate::wal::checksum(&i.to_le_bytes()),
-                            Key::Bytes(b) => crate::wal::checksum(b),
-                        };
+                        let hash = key.mix();
                         later.push(hash, row)?;
                         return Ok(true);
                     }
@@ -1985,13 +2164,38 @@ impl<'a> Exec<'a> {
 
     /// Gives the groups, and then those of the rows that had no room.
     fn give_groups(&self, result: Groups, later: Parts, groups: &[X], aggs: &[Agg], sink: Sink) -> Res<bool> {
-        for (g, key) in result.keys.iter().enumerate() {
-            let mut out: Vec<Val<'static>> = key.clone();
+        let row = |g: usize, key: &Vec<Val<'static>>| -> Res<Vec<Val<'static>>> {
+            let mut out = key.clone();
             for (i, agg) in aggs.iter().enumerate() {
                 out.push(finish(item(&result.accs, g * aggs.len() + i), agg, self.constants)?);
             }
-            if !sink(&Row::Vals(&out))? {
-                return Ok(false);
+            Ok(out)
+        };
+        // Ordering what each group holds is work for all threads.
+        let is_long = aggs.iter().any(|a| matches!(new_acc(a), Acc::All(_) | Acc::Ranks(..)) && a.own.is_none());
+        let count = if is_long && result.keys.len() >= 64 { threads() } else { 1 };
+        if count > 1 {
+            let next = AtomicUsize::new(0);
+            let work = || -> Res<Vec<(usize, Vec<Val<'static>>)>> {
+                let mut out = Vec::new();
+                loop {
+                    let g = next.fetch_add(1, Memory::Relaxed);
+                    let Some(key) = result.keys.get(g) else { return Ok(out) };
+                    out.push((g, row(g, key)?));
+                }
+            };
+            let mut rows = self.together(&work)?.into_iter().flatten().collect::<Vec<_>>();
+            rows.sort_unstable_by_key(|r| r.0);
+            for (_, row) in &rows {
+                if !sink(&Row::Vals(row))? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for (g, key) in result.keys.iter().enumerate() {
+                if !sink(&Row::Vals(&row(g, key)?))? {
+                    return Ok(false);
+                }
             }
         }
         drop(result);
@@ -2117,6 +2321,7 @@ fn combine(mut all: Groups, part: Groups, aggs: &[Agg]) -> Res<Groups> {
         if !key.is_empty() {
             let bytes = match key.as_slice() {
                 [Val::Int(i)] => Key::Int(*i),
+                [Val::Int(a), Val::Int(b)] => Key::Pair(*a, *b),
                 values => {
                     let mut out = Vec::new();
                     for v in values {

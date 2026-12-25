@@ -28,12 +28,12 @@ tests/regress.sh run/pgrattle            # 30 seconds. Add -v to see each differ
 tests/contrib.sh run/pgrattle            # 15 seconds
 ```
 
-At the end: `50278 of 53936 statements (93.2%), 67 of 231 tests whole` and `2452 of 2666 statements (92.0%), 54 of 102 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
+At the end: `50302 of 53936 statements (93.3%), 67 of 231 tests whole` and `2452 of 2666 statements (92.0%), 54 of 102 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
 
 - **How we count.** PostgreSQL itself counts whole tests, by which we pass 67 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
 - PostgreSQL has other expected files for servers that lack something, and we take the one that fits best. So `collate.windows.win1252`, which is for Windows, counts as a whole: like PostgreSQL on Linux, we skip it.
 - Many statements print nothing, and count if they give no error.
-- A test stops after 9 seconds. Only `stats` and `oidjoins` do with us. With `T=60` they go on, and the sum is 50,300. A slow machine may need that too.
+- A test stops after 9 seconds. Only `stats` and `oidjoins` do with us. With `T=60` they go on, and the sum is 50,324. A slow machine may need that too.
 - The tests are 18.6's, though we compare with 18.7 elsewhere.
 
 ## 3. Our own tests
@@ -44,7 +44,7 @@ tests/run.sh run/pgrattle                # 50 seconds, or name some suites
 
 | Suite | What it checks |
 |---|---|
-| `expected`, `compat` | 37 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
+| `expected`, `compat` | 40 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
 | `fuzz` | 906 statements made at random. None gives other rows than PostgreSQL. It refuses 10 that PostgreSQL runs, for a division by zero or a number out of range, and runs 1 or 2 that PostgreSQL refuses. |
 | `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change |
 | `crash`, `crash-16mb` | The server is killed with `kill -9` during transfers, three times each. No commit that a client was told of is lost, and the sums are right. |
@@ -53,11 +53,13 @@ tests/run.sh run/pgrattle                # 50 seconds, or name some suites
 | `inverted` | Inverted indexes find what a full read finds, also after kills |
 | `spill` | Sorts, joins and groups with 16 MB for tables give the same as with 4 GB |
 | `login` | Passwords, `pg_hba.conf` and TLS, against psql and OpenSSL |
+| `settings` | `postgresql.conf`, `ALTER SYSTEM`, arguments, Unix sockets, and `ANALYZE` by itself |
+| `replication` | Logical replication from pgrattle to PostgreSQL, the other way round and between two of ours, with a kill on the way, and `test_decoding`'s lines against PostgreSQL's |
 | `limits` | Extreme values, broken messages and noise don't stop the server |
 
 - `dev/expected.sh && git diff` makes the expected output again with PostgreSQL 18.7, in a minute. It shows that we didn't change it in our favour.
 - `ROUNDS=20 tests/run.sh run/pgrattle crash` kills it more often. **A kill isn't a power cut**, which we haven't tested.
-- `dev/rustcheck.sh test` runs 81 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported none. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
+- `dev/rustcheck.sh test` runs 86 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported none. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
 
 ## 4. Clients
 
@@ -72,6 +74,7 @@ Django with its admin, SQLAlchemy with Alembic, asyncpg, Sequelize, Knex, TypeOR
 ```sh
 bench/all.sh run/pgrattle                # 35 minutes, on a machine that does nothing else. The results go to run/results.
 bench/wide.sh run/pgrattle               # 1 minute
+bench/wide.sh run/pgrattle tpch.sql      # 15 seconds
 ```
 
 For a quick look at part of it: `SCALE=5 SECONDS_EACH=3 ROUNDS=1 DATA=/dev/shm bench/bench.sh run/short.tsv run/deps/pgrust run/pgrattle`, in 2 minutes.
@@ -80,6 +83,7 @@ For a quick look at part of it: `SCALE=5 SECONDS_EACH=3 ROUNDS=1 DATA=/dev/shm b
 - The transactions are `pgbench`'s own, and the queries are in [analytic.sql](bench/analytic.sql). [memory.tsv](results/memory.tsv) has each run, and a hash of each query's answer. The hashes are the same for all three, apart from `filter_sum`, which adds up balances that the transactions before it changed at random.
 - "On disk" is the median of six runs of 15 seconds, one for each order of the servers: [disk-1.tsv](results/disk-1.tsv) to `disk-6.tsv`. A disk's speed varies a lot, so take that as rough.
 - `wide.sh` runs 163 statements of many kinds once each on PostgreSQL and pgrattle, and lists them from our worst to our best. We used these to find slow spots, so they aren't neutral either. PostgreSQL's time for some is less than a millisecond, which is mostly noise.
+- `tpch.sql` has the 22 queries of TPC-H at about its scale 0.1, over tables that the file itself makes. Its rows aren't those of TPC-H's generator, and nothing about it follows TPC's rules, so don't call these TPC-H results. We used it to find slow joins.
 
 ## What nobody has checked
 

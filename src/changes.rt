@@ -1,0 +1,746 @@
+//! What logical replication needs of the log: each transaction's changes, which it has right before their commit, and the
+//! slots, which say from where on it still has to be kept.
+
+use crate::db::{Out, Reader};
+use crate::heap::Storage;
+use crate::heap::Table;
+use crate::origin::From;
+use crate::roles;
+use crate::safe::{at, low32, part};
+use crate::session::Session;
+use crate::txn::Own;
+use crate::types::{Res, Ty, err, err_detail, err_hint};
+use crate::wal::{self, u32_at, u64_at};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
+
+/// Whether the server was started with `-c wal_level=logical`.
+pub static IS_LOGICAL: AtomicBool = AtomicBool::new(false);
+
+/// How many slots need changes. Without any, nobody notes them.
+static NEEDED: AtomicUsize = AtomicUsize::new(0);
+
+static SLOTS: RwLock<Vec<Arc<Slot>>> = RwLock::new(Vec::new());
+
+/// Where each file of the log begins, and its number. The last is the one that is written.
+static LOGS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Keeps the changes of transactions that commit at the same time apart in the log.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// A record's length has 32 bits, so that longer changes take several.
+const PIECE: usize = 256 << 20;
+const MAGIC: &str = "pgrattle slot 1";
+
+pub const INSERT: u8 = b'I';
+pub const UPDATE: u8 = b'U';
+pub const DELETE: u8 = b'D';
+pub const TRUNCATE: u8 = b'T';
+pub const MESSAGE: u8 = b'M';
+/// How a table was when what follows changed it.
+const SHAPE: u8 = b'S';
+
+/// The changes of a transaction so far.
+/// shortcut: they stay in memory until the commit. Put them into a file if transactions get larger than that allows.
+#[derive(Default, Drop)]
+pub struct Batch {
+    bytes: Vec<u8>,
+    /// The tables that it has described, with their heaps and the catalog's versions then.
+    shapes: Vec<(u32, u32, u64)>,
+}
+
+pub type Changes = Arc<Mutex<Batch>>;
+
+/// Whether transactions have to note their changes.
+pub fn is_needed() -> bool {
+    NEEDED.load(Ordering::Relaxed) > 0
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&crate::safe::len32(bytes.len()).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+impl Batch {
+    pub fn take(&mut self) -> Vec<u8> {
+        self.shapes.clear();
+        std::mem::take(&mut self.bytes)
+    }
+
+    /// Where to go back to if what follows is undone.
+    pub fn mark(&self) -> (usize, usize) {
+        (self.bytes.len(), self.shapes.len())
+    }
+
+    pub fn cut(&mut self, to: (usize, usize)) {
+        self.bytes.truncate(to.0);
+        self.shapes.truncate(to.1);
+    }
+
+    /// The number of a table's description, which is made if it isn't the same as before.
+    fn shape(&mut self, t: &Table) -> u32 {
+        let db = crate::db::the();
+        let key = (t.id, t.heap.id, db.version.load(Ordering::Acquire));
+        if let Some(i) = self.shapes.iter().rposition(|s| *s == key) {
+            return low32(i as u64);
+        }
+        let mut out = Out(Vec::new());
+        out.num(t.id);
+        out.text(&crate::catalog::schema_name(t.schema).unwrap_or_default());
+        out.text(&t.name);
+        out.num(t.replica.0 as u32);
+        let keys = crate::cluster::identity(t).unwrap_or_default();
+        let columns: Vec<_> = t.columns.iter().enumerate().collect();
+        out.list(&columns, |out, (i, c)| {
+            out.text(&c.name);
+            out.ty(c.ty);
+            out.flag(keys.contains(i));
+            out.flag(c.is_generated);
+            out.flag(c.is_virtual);
+        });
+        self.bytes.push(SHAPE);
+        put(&mut self.bytes, &out.0);
+        self.shapes.push(key);
+        low32(self.shapes.len() as u64 - 1)
+    }
+
+    /// Notes a changed row, as it was and as it is. `old` is empty if nothing that tells the row apart has changed.
+    pub fn note(&mut self, kind: u8, t: &Table, old: &[u8], new: &[u8]) {
+        let shape = self.shape(t);
+        self.bytes.push(kind);
+        self.bytes.extend_from_slice(&shape.to_le_bytes());
+        put(&mut self.bytes, old);
+        put(&mut self.bytes, new);
+    }
+
+    pub fn truncate(&mut self, tables: &[Arc<Table>], flags: u8) {
+        let mut out = vec![flags];
+        for t in tables.iter().filter(|t| !t.is_unlogged && !t.is_temporary) {
+            let shape = self.shape(t);
+            out.extend_from_slice(&shape.to_le_bytes());
+        }
+        self.bytes.push(TRUNCATE);
+        put(&mut self.bytes, &out);
+    }
+
+    pub fn message(&mut self, prefix: &str, content: &[u8]) {
+        self.bytes.push(MESSAGE);
+        put(&mut self.bytes, prefix.as_bytes());
+        put(&mut self.bytes, content);
+    }
+}
+
+/// Puts a transaction's commit into the log, with its changes and where the subscription is that they are from, and lets
+/// others that write go on from its rows. Gives up to where the log has to be on disk for it to last. The caller holds the
+/// gate.
+pub fn commit(storage: &Storage, own: &Own, database: u32, origin: From, changes: &[u8], is_loose: bool) -> Res<u64> {
+    let _turn = if changes.is_empty() { None } else { Some(TURN.lock()) };
+    let time = if origin.time == 0 { crate::session::now() } else { origin.time }.cast_unsigned();
+    for from in (0..changes.len()).step_by(PIECE) {
+        let piece = part(changes, from, changes.len().min(from + PIECE));
+        storage.wal.append(wal::CHANGES, own.xid, database, &[time, if is_loose { LOOSE } else { origin.id } as u64, origin.place], piece)?;
+    }
+    if origin.id != 0 {
+        storage.wal.append(wal::ORIGIN, own.xid, origin.id, &[origin.place], &[])?;
+    }
+    let end = storage.wal.append(wal::COMMIT, own.xid, 0, &own.others, &[])?;
+    if origin.id != 0 {
+        crate::origin::note(origin.id, origin.place, end);
+    }
+    storage.txns.commit(own, end);
+    Ok(end)
+}
+
+/// A table as it was for a change.
+#[derive(Drop)]
+pub struct Shape {
+    pub id: u32,
+    pub schema: String,
+    pub name: String,
+    pub replica: u8,
+    pub columns: Vec<Piece>,
+    pub tys: Vec<Ty>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Piece {
+    pub name: String,
+    pub ty: Ty,
+    pub is_key: bool,
+    pub is_generated: bool,
+    pub is_virtual: bool,
+}
+
+#[derive(Drop)]
+pub enum Event<'a> {
+    /// The kind, the table, and the row as it was and as it is. Each is empty if it isn't known.
+    Row(u8, &'a Arc<Shape>, &'a [u8], &'a [u8]),
+    Truncate(Vec<Arc<Shape>>, u8),
+    Message(&'a str, &'a [u8]),
+}
+
+/// Shows each change of a transaction.
+pub fn each(bytes: &[u8], f: &mut dyn FnMut(Event) -> Res<()>) -> Res<()> {
+    let mut shapes: Vec<Arc<Shape>> = Vec::new();
+    let mut place = 0;
+    let mut next = |place: &mut usize| {
+        let len = u32_at(bytes, *place) as usize;
+        *place += 4 + len;
+        part(bytes, *place - len, *place)
+    };
+    while place < bytes.len() {
+        let kind = *at(bytes, place);
+        place += 1;
+        match kind {
+            SHAPE => {
+                let mut r = Reader::new(next(&mut place));
+                let (id, schema, name, replica) = (r.num(), r.text(), r.text(), crate::safe::low8(r.num() as u64));
+                let columns = r.list(|r| Piece { name: r.text(), ty: r.ty(), is_key: r.flag(), is_generated: r.flag(), is_virtual: r.flag() });
+                let tys = columns.iter().map(|c| c.ty).collect();
+                shapes.push(Arc::new(Shape { id, schema, name, replica, columns, tys }));
+            }
+            TRUNCATE => {
+                let body = next(&mut place);
+                let list = part(body, 1, body.len()).chunks_exact(4).map(|n| at(&shapes, u32_at(n, 0) as usize).clone()).collect();
+                f(Event::Truncate(list, *at(body, 0)))?;
+            }
+            MESSAGE => {
+                let prefix = std::str::from_utf8(next(&mut place)).unwrap_or_default();
+                f(Event::Message(prefix, next(&mut place)))?;
+            }
+            _ => {
+                let shape = u32_at(bytes, place) as usize;
+                place += 4;
+                let old = next(&mut place);
+                f(Event::Row(kind, at(&shapes, shape), old, next(&mut place)))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Reading the log.
+
+/// A transaction that the log has.
+#[derive(Drop)]
+pub struct Commit {
+    pub xid: u64,
+    /// Where its commit is in the log, and where that ends.
+    pub from: u64,
+    pub end: u64,
+    pub at: i64,
+    /// The origin that it came from, or 0, and its place there. A message on its own has `LOOSE`.
+    pub origin: u32,
+    pub place: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// In place of an origin, for a message that isn't part of a transaction.
+pub const LOOSE: u32 = u32::MAX;
+
+impl Commit {
+    pub fn is_loose(&self) -> bool {
+        self.origin == LOOSE
+    }
+}
+
+/// Goes through the log for the transactions of one database.
+#[derive(Drop)]
+pub struct Log {
+    pub at: u64,
+    database: u32,
+    /// The file that it is in, and where the next one begins.
+    file: Option<(BufReader<File>, u64)>,
+    pending: Option<Commit>,
+}
+
+fn broken<T>(e: impl std::fmt::Display + Drop) -> Res<T> {
+    err("58030", format!("could not read the write-ahead log: {e}"))
+}
+
+impl Log {
+    pub fn new(at: u64, database: u32) -> Log {
+        Log { at, database, file: None, pending: None }
+    }
+
+    /// Up to where nothing is left that it hasn't given.
+    pub fn place(&self) -> u64 {
+        self.pending.as_ref().map_or(self.at, |p| p.from)
+    }
+
+    #[unconfined]
+    fn open(&mut self) -> Res<()> {
+        let logs = LOGS.lock();
+        let end_after = |i: usize| logs.get(i + 1).map_or(u64::MAX, |l| l.0);
+        let Some(i) = logs.iter().rposition(|l| l.0 <= self.at) else {
+            return err("55000", "the slot's part of the write-ahead log is gone".to_string());
+        };
+        let (start, number) = *at(&logs, i);
+        let end = end_after(i);
+        if let Some((_, old)) = &mut self.file {
+            if self.at < *old {
+                *old = end;
+                return Ok(());
+            }
+        }
+        let folder = crate::db::cluster().map_or(String::new(), |c| c.folder.clone());
+        let opened = File::open(format!("{folder}/wal.{number}")).and_then(|mut file| {
+            file.seek(SeekFrom::Start(self.at - start))?;
+            Ok(file)
+        });
+        match opened {
+            Ok(file) => self.file = Some((BufReader::with_capacity(1 << 20, file), end)),
+            Err(e) => return broken(e),
+        }
+        Ok(())
+    }
+
+    /// The next transaction that has changes, if its commit is before `limit`, which the log is on disk up to.
+    #[unconfined]
+    pub fn next(&mut self, limit: u64) -> Res<Option<Commit>> {
+        // The file may have ended since the last time.
+        self.open()?;
+        while self.at < limit {
+            if self.file.as_ref().is_none_or(|f| self.at >= f.1) {
+                self.open()?;
+            }
+            let Some((file, _)) = &mut self.file else { return Ok(None) };
+            let mut head = [0u8; wal::HEADER];
+            if let Err(e) = file.read_exact(&mut head) {
+                return broken(e);
+            }
+            let size = u32_at(&head, 0) as u64;
+            if size < 13 || size > limit - self.at {
+                return broken("it is damaged");
+            }
+            let mut bytes = vec![0; size as usize];
+            if let Err(e) = file.read_exact(&mut bytes) {
+                return broken(e);
+            }
+            if wal::checksum(&bytes) != u64_at(&head, 4) {
+                return broken("it is damaged");
+            }
+            let from = self.at;
+            self.at += (bytes.len() + wal::HEADER) as u64;
+            let (kind, xid, table) = (*at(&bytes, 0), u64_at(&bytes, 1), u32_at(&bytes, 9));
+            match (kind, &mut self.pending) {
+                (wal::CHANGES, Some(p)) if p.xid == xid => p.bytes.extend_from_slice(part(&bytes, 37, bytes.len())),
+                (wal::CHANGES, p) if table == self.database => {
+                    *p = Some(Commit { xid, from, end: 0, at: u64_at(&bytes, 13).cast_signed(), origin: low32(u64_at(&bytes, 21)), place: u64_at(&bytes, 29), bytes: part(&bytes, 37, bytes.len()).to_vec() });
+                }
+                (wal::COMMIT, Some(p)) if p.xid == xid => {
+                    (p.from, p.end) = (from, self.at);
+                    return Ok(self.pending.take());
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Notes the files of the log that a start has found, oldest first.
+pub fn found_logs(logs: Vec<(u64, u64)>) {
+    *LOGS.lock() = logs;
+}
+
+/// The log goes on in another file from here.
+pub fn next_log(start: u64, number: u64) {
+    LOGS.lock().push((start, number));
+}
+
+/// Forgets the files before one, but not those that a slot needs. Gives the number of the first that is left.
+pub fn trim_logs(before: u64) -> u64 {
+    // After a crash, a slot goes on from where its file says.
+    let needed = |s: &Arc<Slot>| if s.temporary != 0 { &s.confirmed } else { &s.saved }.load(Ordering::Acquire);
+    let oldest = SLOTS.read().iter().map(needed).min().unwrap_or(u64::MAX);
+    let mut logs = LOGS.lock();
+    while logs.len() > 1 && at(&logs, 0).1 < before && at(&logs, 1).0 <= oldest {
+        logs.remove(0);
+    }
+    logs.first().map_or(before, |l| l.1.min(before))
+}
+
+// Slots.
+
+/// Where a subscriber or another reader of changes is.
+#[derive(Drop)]
+pub struct Slot {
+    pub name: String,
+    pub plugin: String,
+    pub database: u32,
+    /// The session that it ends with, or 0.
+    pub temporary: u32,
+    failover: AtomicBool,
+    /// All before this has arrived.
+    pub confirmed: AtomicU64,
+    saved: AtomicU64,
+    /// The session that reads it, or 0, and what that has sent and heard.
+    pub pid: AtomicU32,
+    pub sent: AtomicU64,
+    pub written: AtomicU64,
+    pub replayed: AtomicU64,
+    pub heard: AtomicI64,
+    /// When it was last left.
+    pub left: AtomicI64,
+    /// How many transactions were read and how many bytes of changes they had, and since when.
+    pub transactions: AtomicU64,
+    pub bytes: AtomicU64,
+    pub reset: AtomicI64,
+}
+
+/// Lets go of a slot at the end of its use.
+#[derive(Drop)]
+pub struct Held(pub Arc<Slot>);
+
+impl Held {
+    pub fn release(self) {
+        let _ = self.0.save();
+        self.0.left.store(crate::session::now(), Ordering::Relaxed);
+        self.0.pid.store(0, Ordering::Release);
+    }
+}
+
+pub fn slots() -> Vec<Arc<Slot>> {
+    SLOTS.read().clone()
+}
+
+pub fn slot(name: &str) -> Res<Arc<Slot>> {
+    match SLOTS.read().iter().find(|s| s.name == name) {
+        Some(s) => Ok(s.clone()),
+        None => err("42704", format!("replication slot \"{name}\" does not exist")),
+    }
+}
+
+pub fn is_logical() -> bool {
+    IS_LOGICAL.load(Ordering::Relaxed)
+}
+
+/// Fails unless the role may use slots and the log has what they need.
+pub fn check_use() -> Res<()> {
+    check_role()?;
+    if is_logical() { Ok(()) } else { err("55000", "logical decoding requires \"wal_level\" >= \"logical\"".to_string()) }
+}
+
+pub fn check_role() -> Res<()> {
+    let me = roles::current();
+    if !crate::db::the().role(me).is_some_and(|r| r.is_super || r.can_replicate) {
+        let detail = "Only roles with the REPLICATION attribute may use replication slots.";
+        return err_detail("42501", "permission denied to use replication slots".to_string(), detail.to_string());
+    }
+    Ok(())
+}
+
+impl Slot {
+    /// Has only this session read it.
+    pub fn hold(self: &Arc<Slot>) -> Res<Held> {
+        let me = crate::peers::me().pid;
+        if self.database != crate::db::the().id {
+            return err("55000", format!("replication slot \"{}\" was not created in this database", self.name));
+        }
+        if self.reader() != me && self.temporary != 0 {
+            return err("55006", format!("replication slot \"{}\" is active for PID {}", self.name, self.temporary));
+        }
+        match self.pid.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(Held(self.clone())),
+            Err(pid) => err("55006", format!("replication slot \"{}\" is active for PID {pid}", self.name)),
+        }
+    }
+
+    /// All before a place has arrived.
+    pub fn confirm(&self, place: u64) {
+        self.confirmed.fetch_max(place, Ordering::AcqRel);
+    }
+
+    /// The session that reads it, or 0. A temporary one is always its session's.
+    pub fn reader(&self) -> u32 {
+        if self.temporary != 0 { self.temporary } else { self.pid.load(Ordering::Acquire) }
+    }
+
+    pub fn count(&self, commit: &Commit) {
+        self.transactions.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(commit.bytes.len() as u64, Ordering::Relaxed);
+    }
+
+    pub fn is_for_failover(&self) -> bool {
+        self.failover.load(Ordering::Relaxed)
+    }
+
+    pub fn set_failover(&self, is_on: bool) {
+        self.failover.store(is_on, Ordering::Relaxed);
+        self.saved.store(0, Ordering::Release);
+    }
+
+    pub fn place(&self) -> u64 {
+        self.confirmed.load(Ordering::Acquire)
+    }
+
+    fn path(&self) -> String {
+        format!("{}/{}", folder(), self.name)
+    }
+
+    #[unconfined]
+    fn save(&self) -> io::Result<()> {
+        let confirmed = self.confirmed.load(Ordering::Acquire);
+        if self.temporary != 0 || self.saved.load(Ordering::Acquire) == confirmed {
+            return Ok(());
+        }
+        let mut out = Out(Vec::new());
+        out.text(MAGIC);
+        out.text(&self.plugin);
+        out.num(self.database);
+        out.flag(self.is_for_failover());
+        out.long(confirmed.cast_signed());
+        let sum = wal::checksum(&out.0);
+        out.long(sum.cast_signed());
+        fs::create_dir_all(folder())?;
+        let new = format!("{}.new", self.path());
+        let mut file = File::create(&new)?;
+        file.write_all(&out.0)?;
+        file.sync_all()?;
+        fs::rename(&new, self.path())?;
+        File::open(folder())?.sync_all()?;
+        self.saved.store(confirmed, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn folder() -> String {
+    format!("{}/slots", crate::db::cluster().map_or("", |c| c.folder.as_str()))
+}
+
+fn add(name: &str, plugin: &str, database: u32, temporary: u32, failover: bool, confirmed: u64) -> Arc<Slot> {
+    Arc::new(Slot {
+        name: name.to_string(),
+        plugin: plugin.to_string(),
+        database,
+        temporary,
+        failover: AtomicBool::new(failover),
+        confirmed: AtomicU64::new(confirmed),
+        saved: AtomicU64::new(0),
+        pid: AtomicU32::new(0),
+        sent: AtomicU64::new(0),
+        written: AtomicU64::new(0),
+        replayed: AtomicU64::new(0),
+        heard: AtomicI64::new(0),
+        left: AtomicI64::new(crate::session::now()),
+        transactions: AtomicU64::new(0),
+        bytes: AtomicU64::new(0),
+        reset: AtomicI64::new(0),
+    })
+}
+
+/// Reads the slots that a folder has, when the server starts.
+#[unconfined]
+pub fn load(folder: &str) -> io::Result<()> {
+    let Ok(entries) = fs::read_dir(format!("{folder}/slots")) else { return Ok(()) };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.contains('.') {
+            continue;
+        }
+        let bytes = fs::read(entry.path())?;
+        let end = bytes.len().saturating_sub(8);
+        if bytes.len() < 32 || wal::checksum(part(&bytes, 0, end)) != u64_at(&bytes, end) {
+            return Err(io::Error::other(format!("the file of the replication slot \"{name}\" is damaged")));
+        }
+        let mut r = Reader::new(&bytes);
+        if r.text() != MAGIC {
+            return Err(io::Error::other(format!("the replication slot \"{name}\" is of another version")));
+        }
+        let new = add(&name, &r.text(), r.num(), 0, r.flag(), r.long().cast_unsigned());
+        new.saved.store(new.confirmed.load(Ordering::Relaxed), Ordering::Relaxed);
+        if !is_logical() {
+            return Err(io::Error::other(format!("logical replication slot \"{name}\" exists, but \"wal_level\" < \"logical\"; start the server with -c wal_level=logical")));
+        }
+        SLOTS.write().push(new);
+        NEEDED.fetch_add(1, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Writes down how far the slots are. After a crash, a subscriber may get changes again, but knows which it has.
+pub fn save() -> io::Result<()> {
+    slots().iter().try_for_each(|s| s.save())
+}
+
+#[derive(Default, Drop)]
+pub struct How {
+    pub is_temporary: bool,
+    pub failover: bool,
+    /// Whether the transaction goes on with what all before the slot's start left.
+    pub keeps_view: bool,
+}
+
+/// Makes a slot, which gets all changes of transactions that commit from now on.
+pub fn create(s: &mut Session, name: &str, plugin: &str, how: &How) -> Res<Arc<Slot>> {
+    crate::subscribe::check_slot(name)?;
+    check_use()?;
+    if !matches!(plugin, "pgoutput" | "test_decoding") {
+        return err("58P01", format!("could not access file \"{plugin}\": No such file or directory"));
+    }
+    if s.has_written() {
+        return err("25001", "cannot create logical replication slot in transaction that has performed writes".to_string());
+    }
+    if how.is_temporary && how.failover {
+        return err("0A000", "cannot enable failover for a temporary replication slot".to_string());
+    }
+    let new = {
+        let mut all = SLOTS.write();
+        check_name_free(&all, name)?;
+        let me = crate::peers::me().pid;
+        // From here on, the log is kept, and statements note their changes.
+        let new = add(name, plugin, crate::db::the().id, if how.is_temporary { me } else { 0 }, how.failover, crate::db::the().storage.wal.flushed());
+        new.pid.store(me, Ordering::Release);
+        all.push(new.clone());
+        NEEDED.fetch_add(1, Ordering::AcqRel);
+        new
+    };
+    let result = begin(s, how).and_then(|start| {
+        new.confirm(start);
+        new.save().or_else(|e| err("58030", format!("could not write the replication slot: {e}")))
+    });
+    new.pid.store(0, Ordering::Release);
+    if let Err(e) = result {
+        remove(&new);
+        return Err(e);
+    }
+    Ok(new)
+}
+
+/// Waits for all transactions that may not have noted all of their changes, and gives where those that have begin.
+#[unconfined]
+fn begin(s: &mut Session, how: &How) -> Res<u64> {
+    let txns = &crate::db::the().storage.txns;
+    let me = crate::peers::me();
+    for xid in txns.running() {
+        while txns.is_running(xid) {
+            me.check()?;
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    s.view_from_here(how.keeps_view)
+}
+
+/// Makes a slot that is as far as another one.
+pub fn copy(from: &str, name: &str, is_temporary: Option<bool>, plugin: Option<&str>) -> Res<Arc<Slot>> {
+    crate::subscribe::check_slot(name)?;
+    check_use()?;
+    let old = slot(from)?;
+    let plugin = plugin.unwrap_or(&old.plugin);
+    if !matches!(plugin, "pgoutput" | "test_decoding") {
+        return err("58P01", format!("could not access file \"{plugin}\": No such file or directory"));
+    }
+    let new = {
+        let mut all = SLOTS.write();
+        // The log is only cut with this lock, so all from the old one's place on is still there.
+        if !all.iter().any(|s| Arc::ptr_eq(s, &old)) {
+            return err("42704", format!("replication slot \"{from}\" does not exist"));
+        }
+        check_name_free(&all, name)?;
+        let owner = if is_temporary.unwrap_or(old.temporary != 0) { crate::peers::me().pid } else { 0 };
+        let new = add(name, plugin, old.database, owner, false, old.place());
+        all.push(new.clone());
+        NEEDED.fetch_add(1, Ordering::AcqRel);
+        new
+    };
+    if let Err(e) = new.save() {
+        remove(&new);
+        return err("58030", format!("could not write the replication slot: {e}"));
+    }
+    Ok(new)
+}
+
+fn check_name_free(all: &[Arc<Slot>], name: &str) -> Res<()> {
+    if all.iter().any(|s| s.name == name) {
+        return err("42710", format!("replication slot \"{name}\" already exists"));
+    }
+    if all.len() >= crate::config::number("max_replication_slots") {
+        return err_hint("53400", "all replication slots are in use".to_string(), "Free one or increase \"max_replication_slots\".");
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn remove(slot: &Arc<Slot>) {
+    let mut all = SLOTS.write();
+    if let Some(i) = all.iter().position(|s| Arc::ptr_eq(s, slot)) {
+        all.remove(i);
+        NEEDED.fetch_sub(1, Ordering::AcqRel);
+        let _ = fs::remove_file(slot.path());
+    }
+}
+
+/// Drops a slot, or fails if someone uses it. With `waits`, it waits until nobody does.
+#[unconfined]
+pub fn drop_slot(name: &str, waits: bool) -> Res<()> {
+    check_role()?;
+    let found = slot(name)?;
+    let held = loop {
+        match found.hold() {
+            Err(e) if waits && e.code == "55006" => {
+                crate::peers::me().check()?;
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => break result?,
+        }
+    };
+    remove(&held.0);
+    Ok(())
+}
+
+/// Drops what a session leaves, or a database. Fails if someone uses one of a database's.
+pub fn leave(pid: u32) {
+    crate::origin::leave(pid);
+    for s in slots() {
+        if s.temporary == pid && pid != 0 {
+            remove(&s);
+        } else if s.pid.load(Ordering::Acquire) == pid {
+            Held(s).release();
+        }
+    }
+}
+
+pub fn check_database(id: u32, name: &str) -> Res<()> {
+    let count = slots().iter().filter(|s| s.database == id && s.pid.load(Ordering::Acquire) != 0).count();
+    if count == 0 {
+        return Ok(());
+    }
+    let detail = if count == 1 { "There is 1 active slot.".to_string() } else { format!("There are {count} active slots.") };
+    err_detail("55006", format!("database \"{name}\" is used by an active logical replication slot"), detail)
+}
+
+pub fn drop_of_database(id: u32) {
+    slots().iter().filter(|s| s.database == id).for_each(remove);
+}
+
+/// Puts a message into the log: with the transaction, or at once. Gives where the log is.
+pub fn emit_message(s: &mut Session, is_part: bool, prefix: &str, content: &[u8], waits: bool) -> Res<u64> {
+    let db = s.db;
+    if is_needed() && is_part {
+        if let Some(changes) = s.writer().changes {
+            changes.lock().message(prefix, content);
+        }
+    } else if is_needed() {
+        let mut batch = Batch::default();
+        batch.message(prefix, content);
+        let own = Own::one(db.storage.txns.begin(0));
+        let end = {
+            let _gate = db.storage.gate.read();
+            commit(&db.storage, &own, db.id, From::default(), &batch.take(), true)?
+        };
+        if waits {
+            db.storage.wal.sync(end)?;
+        } else {
+            db.storage.wal.owed.fetch_max(end, Ordering::AcqRel);
+        }
+        db.storage.txns.make_visible(end);
+    }
+    Ok(db.storage.wal.end())
+}

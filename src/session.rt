@@ -1,6 +1,7 @@
 //! One client's transactions and statements.
 
 use crate::catalog;
+use crate::changes::{self, Changes};
 use crate::ast::{ExplainOptions, Expr, From, Holding, Item, Kind, Name, Select, Stmt};
 use crate::db::{self, Db, Undo};
 use crate::eval::{Ctx, Env, Later, NO_ROW, Row, eval};
@@ -21,7 +22,7 @@ use crate::types::{placed, List, PgErr, Res, Ty, Val, err, unsupported, err_deta
 use crate::wal;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -117,6 +118,8 @@ pub struct Txn {
     pub held: Arc<Mutex<Vec<(Arc<Heap>, Tid)>>>,
     /// Checks that wait for its end.
     pub later: Vec<Later>,
+    /// What it has changed, for logical replication.
+    pub changes: Option<Changes>,
     saves: Vec<Save>,
     /// What to go back to if it fails.
     settings: Arc<Settings>,
@@ -129,6 +132,7 @@ struct Save {
     others: usize,
     undo: usize,
     later: usize,
+    changes: (usize, usize),
     settings: Arc<Settings>,
 }
 
@@ -343,6 +347,8 @@ pub struct Session {
     seen: u64,
     /// What the statements of a function that isn't volatile see: the same as the statement that calls it.
     pub fixed: Option<Snapshot>,
+    /// For what applies another server's changes: the subscription, and where in that server's log its transaction ends.
+    pub origin: crate::origin::From,
     /// What counts for the `EXPLAIN ANALYZE` that runs next.
     probe: Option<Arc<Probe>>,
 }
@@ -364,6 +370,20 @@ thread_local! {
     /// The session, while it runs a statement that may call functions which need it.
     static LENT: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
+
+/// What a transaction sees, for others that ask for the same.
+#[derive(Drop)]
+struct View {
+    name: String,
+    peer: u32,
+    database: u32,
+    snap: Snapshot,
+    horizon: Arc<AtomicU64>,
+}
+
+static VIEWS: Mutex<Vec<View>> = Mutex::new(Vec::new());
+/// Whether there has ever been one.
+static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
 
 /// Gives a function the session of the statement that calls it.
 pub fn borrow<T: Drop>(f: impl FnOnce(&mut Session) -> Res<T> + Drop) -> Res<T> {
@@ -542,7 +562,7 @@ impl Session {
         let db = db::the();
         let horizon = db.storage.txns.register();
         let (statements, cursors) = (HashMap::new(), HashMap::new());
-        Session { db, peer, busy: Vec::new(), doing: "", spaces: Vec::new(), method: None, txn: None, is_explicit: false, is_many: false, has_failed: false, horizon, stripe, statements, cursors, has_places: false, notices: Vec::new(), began: 0, superuser: (0, String::new(), false), depth: 0, is_atomic: false, seen: 0, fixed: None, probe: None, shapes: Default::default(), open_larges: Vec::new() }
+        Session { db, peer, busy: Vec::new(), doing: "", spaces: Vec::new(), method: None, txn: None, is_explicit: false, is_many: false, has_failed: false, horizon, stripe, statements, cursors, has_places: false, notices: Vec::new(), began: 0, superuser: (0, String::new(), false), depth: 0, is_atomic: false, seen: 0, fixed: None, origin: Default::default(), probe: None, shapes: Default::default(), open_larges: Vec::new() }
     }
 
     /// Runs something with the rights of an object's owner, which it can't get out of: whoever works on the object may be able to do more.
@@ -591,7 +611,7 @@ impl Session {
             is_atomic: true,
             probe: None,
             seen: 0,
-            fixed: None,
+            fixed: None, origin: Default::default(),
             shapes: Default::default(),
             open_larges: Vec::new(),
         };
@@ -675,6 +695,7 @@ impl Session {
                 locks: Vec::new(),
                 held: Arc::default(),
                 later: Vec::new(),
+                changes: None,
                 saves: Vec::new(),
                 settings,
             }
@@ -708,7 +729,37 @@ impl Session {
         self.xid();
         let stripe = self.stripe;
         let txn = self.txn();
-        Writer { own: txn.own.clone(), is_repeatable: txn.level >= Level::Repeatable, stripe, held: txn.held.clone() }
+        let changes = if changes::is_needed() { Some(txn.changes.get_or_insert_default().clone()) } else { None };
+        Writer { own: txn.own.clone(), is_repeatable: txn.level >= Level::Repeatable, stripe, held: txn.held.clone(), changes }
+    }
+
+    /// One for rows that only move, which is no change to others.
+    pub fn mover(&mut self) -> Writer {
+        Writer { changes: None, ..self.writer() }
+    }
+
+    pub fn has_written(&self) -> bool {
+        self.txn.as_ref().is_some_and(|t| t.own.xid != 0 || !t.own.others.is_empty())
+    }
+
+    /// Whether the transaction may still get a view that all of its statements have.
+    pub fn can_keep_view(&self) -> bool {
+        self.is_explicit && self.txn.as_ref().is_some_and(|t| t.level >= Level::Repeatable && t.snap.is_none()) && !self.has_written()
+    }
+
+    /// Gives where the log is, with all commits before that visible, and none after it. If the transaction is to keep that
+    /// view, all of its statements have it.
+    pub fn view_from_here(&mut self, keeps: bool) -> Res<u64> {
+        let storage = &self.db.storage;
+        let _gate = storage.gate.write();
+        let end = storage.wal.end();
+        storage.wal.sync(end)?;
+        storage.txns.make_visible(end);
+        if keeps {
+            let snap = storage.txns.snapshot(Own::default(), &self.horizon);
+            self.txn().snap = Some(snap);
+        }
+        Ok(end)
     }
 
     /// An environment for expressions and scans that are part of a statement without a plan.
@@ -844,7 +895,7 @@ impl Session {
             let xid = std::mem::take(&mut txn.own.xid);
             txn.own.others.push(xid);
         }
-        let save = Save { name: name.to_string(), others: txn.own.others.len(), undo: txn.undo.len(), later: txn.later.len(), settings: settings::current() };
+        let save = Save { name: name.to_string(), others: txn.own.others.len(), undo: txn.undo.len(), later: txn.later.len(), changes: txn.changes.as_ref().map_or((0, 0), |c| c.lock().mark()), settings: settings::current() };
         txn.saves.push(save);
         txn.saves.len() - 1
     }
@@ -876,6 +927,9 @@ impl Session {
             db.storage.txns.abort(xid);
         }
         txn.later.truncate(save.later);
+        if let Some(changes) = &txn.changes {
+            changes.lock().cut(save.changes);
+        }
         settings::go_back(&save.settings);
     }
 
@@ -943,15 +997,17 @@ impl Session {
         }
         if own.xid != 0 {
             if is_commit {
+                let noted = txn.changes.map_or(Vec::new(), |c| c.lock().take());
                 let gate = storage.gate.read();
-                let logged = storage.wal.append(wal::COMMIT, own.xid, 0, &own.others, &[]);
-                if let Ok(end) = &logged {
-                    storage.txns.commit(&own, *end);
-                }
+                let logged = changes::commit(storage, &own, self.db.id, self.origin, &noted, false);
                 drop(gate);
                 drop(turn);
                 let logged = logged.and_then(|end| {
-                    storage.wal.sync(end)?;
+                    if settings::current().is_lazy {
+                        storage.wal.owed.fetch_max(end, Ordering::AcqRel);
+                    } else {
+                        storage.wal.sync(end)?;
+                    }
                     storage.txns.make_visible(end);
                     Ok(())
                 });
@@ -985,6 +1041,15 @@ impl Session {
 
     /// What is left to do for the session at the end of a transaction. `before` are the settings from its start.
     fn wind_up(&mut self, is_commit: bool, before: &Arc<Settings>) {
+        if HAS_VIEWS.load(Ordering::Relaxed) {
+            VIEWS.lock().retain(|v| {
+                let is_kept = v.peer != self.peer.pid;
+                if !is_kept {
+                    self.db.storage.txns.unregister(&v.horizon);
+                }
+                is_kept
+            });
+        }
         self.horizon.store(0, Ordering::Release);
         self.has_places = false;
         self.peer.tables.lock().clear();
@@ -1038,6 +1103,7 @@ impl Session {
         let _ = self.end(false);
         self.drop_temporary();
         self.db.storage.txns.unregister(&self.horizon);
+        changes::leave(self.peer.pid);
         peers::leave(&self.peer);
     }
 
@@ -1053,6 +1119,7 @@ impl Session {
     /// Notes what the session does, and how long it may.
     pub fn begin_statement(&mut self, text: &str) {
         let now = now();
+        settings::catch_up();
         let settings = settings::current();
         self.began = now;
         self.peer.deadline.store(if settings.timeout > 0 { now + settings.timeout } else { 0 }, Ordering::Relaxed);
@@ -1381,6 +1448,44 @@ impl Session {
         (snap, is_inside || is_repeatable)
     }
 
+    /// Lets other transactions have what this one sees, for as long as it lasts. Gives a name for that.
+    pub fn export_view(&mut self) -> Res<String> {
+        if self.txn.as_ref().is_some_and(|t| t.saves.iter().any(|s| !s.name.is_empty())) {
+            return err("25001", "cannot export a snapshot from a subtransaction".to_string());
+        }
+        let mut snap = self.snapshot().0;
+        snap.own = Own::default();
+        let horizon = self.db.storage.txns.register();
+        horizon.store(snap.first(), Ordering::Release);
+        HAS_VIEWS.store(true, Ordering::Relaxed);
+        let mut all = VIEWS.lock();
+        let count = all.iter().filter(|v| v.peer == self.peer.pid).count() + 1;
+        let name = format!("{:08X}-{:08X}-{count}", self.peer.pid, snap.next());
+        all.push(View { name: name.clone(), peer: self.peer.pid, database: self.db.id, snap, horizon });
+        Ok(name)
+    }
+
+    fn import_view(&mut self, name: &str) -> Res<()> {
+        if self.txn().snap.is_some() || self.has_written() {
+            return err("25001", "SET TRANSACTION SNAPSHOT must be called before any query".to_string());
+        }
+        if self.txn().level < Level::Repeatable {
+            return err("0A000", "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ".to_string());
+        }
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return err("22023", format!("invalid snapshot identifier: \"{name}\""));
+        }
+        let all = VIEWS.lock();
+        let Some(view) = all.iter().find(|v| v.name == name) else { return err("42704", format!("snapshot \"{name}\" does not exist")) };
+        if view.database != self.db.id {
+            return err("0A000", "cannot import a snapshot from a different database".to_string());
+        }
+        // The other transaction still protects the rows, until this one does.
+        self.horizon.store(view.snap.first(), Ordering::Release);
+        self.txn().snap = Some(view.snap.clone());
+        Ok(())
+    }
+
     /// Ends what `snapshot` began, if nothing else needs it.
     pub fn unsee(&mut self, is_kept: bool) {
         if !is_kept && !self.has_places {
@@ -1548,8 +1653,7 @@ impl Session {
         if self.depth > 0 {
             return err("25001", format!("{what} cannot be executed from a function"));
         }
-        // PostgreSQL has no such rule for a checkpoint.
-        if self.is_explicit || self.is_many && what != "CHECKPOINT" { err("25001", format!("{what} cannot run inside a transaction block")) } else { Ok(()) }
+        if self.is_explicit || self.is_many { err("25001", format!("{what} cannot run inside a transaction block")) } else { Ok(()) }
     }
 
     pub fn is_in_block(&self) -> bool {
@@ -1702,6 +1806,10 @@ impl Session {
                 let count = self.set_sizes(c)?;
                 return Ok((format!("UPDATE {count}"), answer));
             }
+            Stmt::SetSnapshot(name) => {
+                if self.is_in_block() { self.import_view(name)? } else { self.warning("25P01", "SET TRANSACTION can only be used in transaction blocks") }
+                "SET"
+            }
             Stmt::Begin(level, read_only) => {
                 if self.is_explicit {
                     self.warning("25001", "there is already a transaction in progress");
@@ -1829,6 +1937,14 @@ impl Session {
                     self.set_modes(None, Some(is_on))?;
                 }
                 if value.is_none() && !is_local { "RESET" } else { "SET" }
+            }
+            Stmt::AlterSystem(name, value) => {
+                if !roles::is_superuser(&settings::current().user) {
+                    return err("42501", name.as_ref().map_or("permission denied to perform ALTER SYSTEM RESET ALL".to_string(), |n| format!("permission denied to set parameter \"{n}\"")));
+                }
+                self.outside("ALTER SYSTEM")?;
+                crate::config::alter(name.as_deref(), value.as_deref())?;
+                "ALTER SYSTEM"
             }
             Stmt::ResetAll => {
                 self.txn();
@@ -1960,12 +2076,10 @@ impl Session {
                 "VACUUM"
             }
             Stmt::Checkpoint => {
-                self.outside("CHECKPOINT")?;
                 if !roles::has_rights_of(roles::current(), 4544) {
                     let detail = "Only roles with privileges of the \"pg_checkpoint\" role may execute this command.";
                     return err_detail("42501", "permission denied to execute CHECKPOINT command".to_string(), detail.to_string());
                 }
-                self.end(true)?;
                 if let Err(e) = self.db.checkpoint(true) {
                     return err("58030", format!("could not write a checkpoint: {e}"));
                 }

@@ -8,19 +8,23 @@ use crate::copy::{BINARY_HEAD, Feed, put_binary, put_header, put_line};
 use crate::encoding;
 use crate::db::Role;
 use crate::eval::Row;
+use crate::changes::{Held, Log};
 use crate::hba::{self, Method, Visitor};
 use crate::math::secret_bytes;
 use crate::peers::{self, Peer};
 use crate::safe::{at, len16, len32, low32, part, put_at};
+use crate::publish::Decoder;
+use crate::sender::{self, Reply};
 use crate::session::{Compiled, Kept, Output, Prepared, Session, client_gone, is_planned};
 use crate::shapes::{self, Shape};
 use crate::settings::{self, Settings};
 use crate::sql;
 use crate::tls::{self, Identity, Tls};
 use crate::types::{PgErr, Res, Ty, Val, err, show};
-use std::collections::HashMap;
+use crate::socket::Socket;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Shutdown, TcpStream};
+use std::net::{IpAddr, Shutdown};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -65,7 +69,7 @@ struct Portal {
 /// What a client's messages come through.
 #[derive(Drop)]
 enum Link {
-    Plain(TcpStream),
+    Plain(Socket),
     Secure(Box<Tls>),
 }
 
@@ -84,7 +88,7 @@ impl Read for Link {
 struct Wire {
     input: BufReader<Link>,
     /// For what goes out without TLS, and to set or end the connection.
-    output: TcpStream,
+    output: Socket,
     out: Vec<u8>,
 }
 
@@ -96,6 +100,8 @@ struct Client {
     /// The settings that the client knows, and their reported values.
     told: Arc<Settings>,
     values: Vec<String>,
+    /// Whether it came for replication, and may use its commands.
+    is_sender: bool,
 }
 
 fn protocol<T>(msg: &str) -> Res<T> {
@@ -356,7 +362,11 @@ impl Wire {
     }
 
     fn fatal(&mut self, code: &'static str, msg: String) -> io::Result<()> {
-        put_error(&mut self.out, "FATAL", &PgErr { code, msg, detail: None, hint: None, at: 0, about: None, inner: None }, None);
+        self.refuse(&PgErr::new(code, msg))
+    }
+
+    fn refuse(&mut self, e: &PgErr) -> io::Result<()> {
+        put_error(&mut self.out, "FATAL", e, None);
         self.flush()?;
         if let Link::Secure(tls) = self.input.get_mut() {
             tls.close();
@@ -430,19 +440,20 @@ impl Feed for Wire {
 
 /// Serves one client until it leaves.
 #[unconfined]
-pub fn serve(stream: TcpStream, number: usize) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    let from = stream.peer_addr()?;
-    let address = from.to_string();
+pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
+    let from = stream.begin()?;
+    let address = from.map_or(String::new(), |(ip, port)| std::net::SocketAddr::new(ip, port).to_string());
     let input = BufReader::with_capacity(1 << 16, Link::Plain(stream.try_clone()?));
     let stopper = stream.try_clone()?;
     let mut wire = Wire { input, output: stream, out: Vec::new() };
     if !peers::arrive(number, stopper.try_clone()?) {
         return Ok(());
     }
-    let greeted = greet(&mut wire, from.ip());
+    let greeted = greet(&mut wire, from.map(|f| f.0));
     peers::arrived(number);
-    let Some((role, settings, asked)) = greeted? else { return Ok(()) };
+    let Some((role, settings, mut asked)) = greeted? else { return Ok(()) };
+    let is_sender = asked.iter().any(|a| a.0 == "replication");
+    asked.retain(|a| a.0 != "replication");
     let secret = secret_bytes(4).iter().fold(0, |n, b| n << 8 | *b as u32);
     let pid = low32(number as u64);
     let (content, door, database) = match crate::database::open_door(&settings.database, &role) {
@@ -476,7 +487,10 @@ pub fn serve(stream: TcpStream, number: usize) -> io::Result<()> {
     }
     settings::change(&mut |s| s.begin());
     let told = settings::current();
-    let mut client = Client { wire, session: Session::new(peer, number), portals: HashMap::new(), told, values: Vec::new() };
+    let mut client = Client { wire, session: Session::new(peer, number), portals: HashMap::new(), told, values: Vec::new(), is_sender };
+    if is_sender {
+        *client.session.peer.kind.lock() = "walsender";
+    }
     client.report();
     let mut key = pid.to_be_bytes().to_vec();
     key.extend_from_slice(&secret.to_be_bytes());
@@ -501,8 +515,9 @@ pub fn serve(stream: TcpStream, number: usize) -> io::Result<()> {
 /// Answers the client's first messages. Gives its role, its session's settings, and those that it asks for, or None if it
 /// wants no session or may have none.
 #[unconfined]
-fn greet(wire: &mut Wire, from: IpAddr) -> io::Result<Option<(Arc<Role>, Settings, Vec<(String, String)>)>> {
-    let me = tls::identity();
+fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>, Settings, Vec<(String, String)>)>> {
+    // As in PostgreSQL, there is no TLS through a Unix socket.
+    let me = tls::identity().filter(|_| from.is_some());
     // A client may begin with TLS at once.
     if wire.input.fill_buf()?.first() == Some(&22) {
         let Some(me) = &me else { return Ok(None) };
@@ -553,8 +568,9 @@ fn greet(wire: &mut Wire, from: IpAddr) -> io::Result<Option<(Arc<Role>, Setting
             "user" => user = value,
             "database" => database = value,
             "replication" if matches!(value.as_str(), "off" | "false" | "no" | "0") => {}
+            "replication" if value == "database" => asked.push((name, value)),
             "replication" => {
-                wire.fatal("0A000", "replication is not supported".to_string())?;
+                wire.fatal("0A000", "physical replication is not supported".to_string())?;
                 return Ok(None);
             }
             "options" => asked.extend(read_options(&value)),
@@ -575,6 +591,11 @@ fn greet(wire: &mut Wire, from: IpAddr) -> io::Result<Option<(Arc<Role>, Setting
     let refusal = match admit(wire, &Visitor { user: &user, database: &database, from, has_tls }, role.as_deref())? {
         Err(e) => e,
         Ok(method) => match role {
+            Some(role) if role.can_login && asked.iter().any(|a| a.0 == "replication") && !role.is_super && !role.can_replicate => {
+                let detail = "Only roles with the REPLICATION attribute may start a WAL sender process.";
+                wire.refuse(&PgErr { detail: Some(detail.to_string()), ..PgErr::new("42501", "permission denied to start WAL sender".to_string()) })?;
+                return Ok(None);
+            }
             Some(role) if role.can_login => {
                 let mut own = Settings::new(&user, &database);
                 if !method.is_empty() {
@@ -606,7 +627,8 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
             return Ok(Err(("F0000", "could not load pg_hba.conf".to_string())));
         }
     };
-    let (user, database, from) = (who.user, who.database, who.from.to_canonical());
+    let (user, database) = (who.user, who.database);
+    let from = who.from.map_or("[local]".to_string(), |f| f.to_canonical().to_string());
     let place = format!("host \"{from}\", user \"{user}\", database \"{database}\", {}", if who.has_tls { "SSL encryption" } else { "no encryption" });
     let kept = role.filter(|r| !has_expired(r)).and_then(|r| r.password.as_deref());
     let is_md5 = kept.is_some_and(|k| k.starts_with("md5"));
@@ -871,6 +893,12 @@ impl Client {
 
     fn query(&mut self, text: &str) -> Res<()> {
         self.session.begin_statement(text);
+        if self.is_sender {
+            if let Some(reply) = sender::command(&mut self.session, text)? {
+                self.answer(reply)?;
+                return self.session.end_implicit();
+            }
+        }
         let shape = shapes::shape(text);
         let known = match &shape {
             Some(shape) => shapes::recall(&mut self.session, shape)?,
@@ -882,14 +910,26 @@ impl Client {
                 e
             })?;
         } else {
-            let stmts = self.read(text)?;
-            if stmts.is_empty() {
-                message(&mut self.wire.out, b'I', &[]);
-            }
-            self.session.is_many = stmts.len() > 1;
-            for stmt in stmts {
-                self.session.check(&stmt)?;
-                self.simple(&stmt, shape.as_ref())?;
+            match self.read(text) {
+                Ok(stmts) => {
+                    if stmts.is_empty() {
+                        message(&mut self.wire.out, b'I', &[]);
+                    }
+                    self.session.is_many = stmts.len() > 1;
+                    for stmt in stmts {
+                        self.session.check(&stmt)?;
+                        self.simple(&stmt, shape.as_ref())?;
+                    }
+                }
+                // The missing type or schema may be one that an earlier statement makes.
+                Err(e) if e.code == "42704" || e.code == "3F000" => {
+                    self.session.is_many = true;
+                    sql::each_sent(text, &mut |stmt| {
+                        self.session.check(&stmt)?;
+                        self.simple(&stmt, None)
+                    })?;
+                }
+                Err(e) => return Err(e),
             }
         }
         if let Err(e) = self.session.end_implicit() {
@@ -906,6 +946,145 @@ impl Client {
         }
         self.tell();
         Ok(())
+    }
+
+    fn answer(&mut self, reply: Reply) -> Res<()> {
+        match reply {
+            Reply::Rows(columns, row, tag) => {
+                if !columns.is_empty() {
+                    let (names, tys): (Vec<String>, Vec<Ty>) = columns.into_iter().map(|(n, t)| (n.to_string(), t)).unzip();
+                    put_columns(&mut self.wire.out, &names, &tys, &[]);
+                    put_row(&mut self.wire.out, &Row::Vals(&row), &tys, &[])?;
+                }
+                complete(&mut self.wire.out, tag);
+                Ok(())
+            }
+            Reply::Stream(held, from, mut decoder) => {
+                let result = self.stream(&held, from, &mut decoder);
+                held.release();
+                self.wire.output.set_read_timeout(None).or_else(client_gone)?;
+                result
+            }
+        }
+    }
+
+    /// Sends the changes that a slot has, and those to come, until the reader has enough.
+    /// shortcut: it looks for new ones a hundred times a second.
+    #[unconfined]
+    fn stream(&mut self, held: &Held, from: u64, decoder: &mut Decoder) -> Res<()> {
+        const PAUSE: Duration = Duration::from_millis(10);
+        /// Microseconds without a word from the reader, after which it is asked for one, and after which it is gone.
+        const PATIENCE: i64 = 30_000_000;
+        let (db, slot) = (self.session.db, &held.0);
+        let mut log = Log::new(slot.place(), db.id);
+        // Places that the reader may confirm.
+        let mut places: VecDeque<u64> = VecDeque::new();
+        let (mut shown, mut is_asked) = (slot.place(), false);
+        slot.sent.store(shown, Ordering::Relaxed);
+        slot.heard.store(crate::session::now(), Ordering::Relaxed);
+        message(&mut self.wire.out, b'W', &[0, 0, 0]);
+        self.wire.flush().or_else(client_gone)?;
+        self.wire.output.set_read_timeout(Some(PAUSE)).or_else(client_gone)?;
+        loop {
+            self.session.peer.check()?;
+            let limit = db.storage.wal.flushed();
+            let mut is_behind = false;
+            while let Some(commit) = log.next(limit)? {
+                if commit.from >= from {
+                    let wire = &mut self.wire;
+                    slot.count(&commit);
+                    decoder.show(db, &commit, &mut |place, _, bytes| {
+                        let out = &mut wire.out;
+                        let at = start(out, b'd');
+                        out.push(b'w');
+                        [place, place, crate::session::now().cast_unsigned()].iter().for_each(|n| out.extend_from_slice(&n.to_be_bytes()));
+                        out.extend_from_slice(&bytes);
+                        finish(out, at);
+                        if out.len() > FULL_BUFFER { wire.flush().or_else(client_gone) } else { Ok(()) }
+                    })?;
+                }
+                shown = commit.end;
+                places.push_back(shown);
+                slot.sent.store(shown, Ordering::Relaxed);
+                if !self.wire.out.is_empty() {
+                    is_behind = true;
+                    break;
+                }
+            }
+            let now = crate::session::now();
+            let silence = now - slot.heard.load(Ordering::Relaxed);
+            if silence > 2 * PATIENCE {
+                return client_gone(io::Error::other("terminating walsender process due to replication timeout"));
+            }
+            let asks = silence > PATIENCE && !std::mem::replace(&mut is_asked, silence > PATIENCE);
+            if !is_behind && log.place() > shown || asks {
+                if log.place() > shown {
+                    shown = log.place();
+                    places.push_back(shown);
+                    slot.sent.store(shown, Ordering::Relaxed);
+                }
+                self.keep_alive(shown, asks);
+            }
+            if !self.wire.out.is_empty() {
+                self.wire.flush().or_else(client_gone)?;
+            }
+            // While there is more to send, it only looks whether something has come.
+            loop {
+                if self.wire.input.buffer().is_empty() {
+                    if is_behind {
+                        self.wire.output.set_nonblocking(true).or_else(client_gone)?;
+                    }
+                    let filled = self.wire.input.fill_buf().map(|b| b.len());
+                    if is_behind {
+                        self.wire.output.set_nonblocking(false).or_else(client_gone)?;
+                    }
+                    match filled {
+                        Ok(0) => return client_gone(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                        Ok(_) => {}
+                        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => break,
+                        Err(e) => return client_gone(e),
+                    }
+                }
+                self.wire.output.set_read_timeout(None).or_else(client_gone)?;
+                let read = self.wire.read_message().or_else(client_gone);
+                self.wire.output.set_read_timeout(Some(PAUSE)).or_else(client_gone)?;
+                let (kind, body) = read?;
+                match (kind, body.first()) {
+                    (b'd', Some(b'r')) => {
+                        let mut body = Body(part(&body, 1, body.len()));
+                        let mut long = || body.bytes(8).map(|b| u64::from_be_bytes(b.try_into().unwrap_or([0; 8])));
+                        let (written, flushed, replayed, _) = (long()?, long()?, long()?, long()?);
+                        slot.heard.store(crate::session::now(), Ordering::Relaxed);
+                        slot.written.store(written, Ordering::Relaxed);
+                        slot.replayed.store(replayed, Ordering::Relaxed);
+                        is_asked = false;
+                        while let Some(place) = places.pop_front_if(|p| *p <= flushed) {
+                            slot.confirm(place);
+                        }
+                        if body.bytes(1).is_ok_and(|b| b != [0]) {
+                            self.keep_alive(shown, false);
+                        }
+                    }
+                    (b'd', _) => {}
+                    (b'c', _) => {
+                        message(&mut self.wire.out, b'c', &[]);
+                        complete(&mut self.wire.out, "COPY 0");
+                        complete(&mut self.wire.out, "START_REPLICATION");
+                        return Ok(());
+                    }
+                    (b'X', _) => return client_gone(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                    _ => return protocol("unexpected message during replication"),
+                }
+            }
+        }
+    }
+
+    fn keep_alive(&mut self, place: u64, asks: bool) {
+        let mut body = vec![b'k'];
+        body.extend_from_slice(&place.to_be_bytes());
+        body.extend_from_slice(&crate::session::now().to_be_bytes());
+        body.push(asks as u8);
+        message(&mut self.wire.out, b'd', &body);
     }
 
     fn simple(&mut self, stmt: &Stmt, shape: Option<&Shape>) -> Res<()> {

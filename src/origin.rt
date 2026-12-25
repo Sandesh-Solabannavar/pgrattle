@@ -1,0 +1,209 @@
+//! Replication origins: the servers whose changes are applied here, and how far in each one's log this one is. A
+//! subscription has one that is called after its oid. Others are made by functions, for tools that apply changes themselves.
+
+use crate::builtin::{lsn, lsn_ty};
+use crate::changes;
+use crate::db::{self, Object};
+use crate::eval::F;
+use crate::funcs::{flag, text, truth};
+use crate::heap::Storage;
+use crate::safe::at;
+use crate::session::{self, Session};
+use crate::things::Sort;
+use crate::txn::FROZEN;
+use crate::types::{List, Res, Ty, Val, err, err_detail};
+use crate::wal;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// Where a transaction that is applied here comes from: the origin, its commit's place there, and when that was, or zeros.
+#[derive(Clone, Copy, Default, Drop)]
+pub struct From {
+    pub id: u32,
+    pub place: u64,
+    pub time: i64,
+}
+
+#[derive(Clone, Copy, Default, Drop)]
+pub struct Progress {
+    /// Up to where its changes are here, and where the last such commit is in our log.
+    pub remote: u64,
+    pub local: u64,
+    /// The session that applies its changes, or 0.
+    pid: u32,
+}
+
+/// shortcut: those of dropped origins stay, at some bytes each.
+static ORIGINS: Mutex<BTreeMap<u32, Progress>> = Mutex::new(BTreeMap::new());
+
+pub fn progress(id: u32) -> Progress {
+    ORIGINS.lock().get(&id).copied().unwrap_or_default()
+}
+
+/// Notes a commit from an origin.
+pub fn note(id: u32, remote: u64, local: u64) {
+    let mut all = ORIGINS.lock();
+    let one = all.entry(id).or_default();
+    one.remote = one.remote.max(remote);
+    one.local = one.local.max(local);
+}
+
+/// Sets how far an origin is, which may be further back than it was.
+pub fn set(id: u32, remote: u64) {
+    ORIGINS.lock().entry(id).or_default().remote = remote;
+}
+
+pub fn all() -> Vec<(u32, Progress)> {
+    ORIGINS.lock().iter().map(|(id, p)| (*id, *p)).collect()
+}
+
+pub fn load(all: &[(u32, u64, u64)]) {
+    ORIGINS.lock().extend(all.iter().map(|(id, remote, local)| (*id, Progress { remote: *remote, local: *local, pid: 0 })));
+}
+
+/// Lets go of what a session had.
+pub fn leave(pid: u32) {
+    ORIGINS.lock().values_mut().filter(|p| p.pid == pid).for_each(|p| p.pid = 0);
+}
+
+/// What an origin is called, if there is still one.
+pub fn name(id: u32) -> Option<String> {
+    let t = db::get()?.thing(id)?;
+    match t.sort {
+        Sort::Origin => Some(t.name.clone()),
+        Sort::Subscription => Some(format!("pg_{id}")),
+        _ => None,
+    }
+}
+
+/// All that this database has.
+pub fn names() -> Vec<(u32, String)> {
+    db::the().all().iter().filter_map(|o| if let Object::Thing(t) = o { name(t.id).map(|n| (t.id, n)) } else { None }).collect()
+}
+
+fn find_id(called: &str) -> Option<u32> {
+    names().into_iter().find(|n| n.1 == called).map(|n| n.0)
+}
+
+fn id(called: &str) -> Res<u32> {
+    match find_id(called) {
+        Some(id) => Ok(id),
+        None => err("42704", format!("replication origin \"{called}\" does not exist")),
+    }
+}
+
+fn check_free(id: u32) -> Res<()> {
+    match progress(id).pid {
+        0 => Ok(()),
+        pid => err("55006", format!("replication origin with ID {id} is already active for PID {pid}")),
+    }
+}
+
+/// A place as a value, where none is null. With `is_kept`, it lasts.
+fn shown(p: Progress, is_kept: bool) -> Res<Val<'static>> {
+    if is_kept {
+        db::the().storage.wal.sync(p.local)?;
+    }
+    Ok(if p.remote == 0 { Val::Null } else { lsn(p.remote) })
+}
+
+fn place(v: &[Val], i: usize) -> u64 {
+    if let Val::Num(n) = at(v, i) { u64::try_from(n.v).unwrap_or(0) } else { 0 }
+}
+
+/// Puts into the log how far an origin is.
+fn write(storage: &Storage, id: u32, remote: u64) -> Res<()> {
+    let end = {
+        let _gate = storage.gate.read();
+        let end = storage.wal.append(wal::ORIGIN, FROZEN, id, &[remote], &[])?;
+        set(id, remote);
+        end
+    };
+    storage.wal.sync(end)
+}
+
+impl Session {
+    fn create_origin(&mut self, called: &str) -> Res<u32> {
+        if matches!(called.to_ascii_lowercase().as_str(), "any" | "none") || called.starts_with("pg_") {
+            let detail = "Origin names \"any\", \"none\", and names starting with \"pg_\" are reserved.";
+            return err_detail("42939", format!("replication origin name \"{called}\" is reserved"), detail.to_string());
+        }
+        if called.len() > 512 {
+            return err_detail("22023", "replication origin name is too long".to_string(), "Replication origin names must be no longer than 512 bytes.".to_string());
+        }
+        if find_id(called).is_some() {
+            let msg = "duplicate key value violates unique constraint \"pg_replication_origin_roname_index\"";
+            return err_detail("23505", msg.to_string(), format!("Key (roname)=({called}) already exists."));
+        }
+        self.add_thing(Sort::Origin, 0, called.to_string(), Vec::new(), Vec::new(), Vec::new())
+    }
+
+    fn has_origin(&self) -> Res<u32> {
+        if self.origin.id == 0 { err("55000", "no replication origin is configured".to_string()) } else { Ok(self.origin.id) }
+    }
+}
+
+pub fn find(src: &str) -> Option<F> {
+    let f: F = match src {
+        "pg_replication_origin_create" => |_, _, v| session::borrow(|s| s.create_origin(text(v, 0))).map(|id| Val::Int(id as i64)),
+        "pg_replication_origin_drop" => |_, _, v| {
+            let id = id(text(v, 0))?;
+            match progress(id).pid {
+                0 => {}
+                pid => return err("55006", format!("could not drop replication origin with ID {id}, in use by PID {pid}")),
+            }
+            session::borrow(|s| s.drop_all(&[id], "replication origin", false)).map(|_| Val::Null)
+        },
+        "pg_replication_origin_oid" => |_, _, v| Ok(find_id(text(v, 0)).map_or(Val::Null, |id| Val::Int(id as i64))),
+        "pg_replication_origin_session_setup" => |_, _, v| {
+            let id = id(text(v, 0))?;
+            session::borrow(|s| {
+                if s.origin.id != 0 {
+                    return err("55000", "cannot setup replication origin when one is already setup".to_string());
+                }
+                check_free(id)?;
+                ORIGINS.lock().entry(id).or_default().pid = s.peer.pid;
+                s.origin = From { id, ..From::default() };
+                Ok(Val::Null)
+            })
+        },
+        "pg_replication_origin_session_reset" => |_, _, _| {
+            session::borrow(|s| {
+                s.has_origin()?;
+                leave(s.peer.pid);
+                s.origin = From::default();
+                Ok(Val::Null)
+            })
+        },
+        "pg_replication_origin_session_is_setup" => |_, _, _| session::borrow(|s| truth(s.origin.id != 0)),
+        "pg_replication_origin_session_progress" => |_, _, v| shown(progress(session::borrow(|s| s.has_origin())?), flag(v, 0)),
+        "pg_replication_origin_xact_setup" => |_, _, v| {
+            let time = if let Val::Time(t) = at(v, 1) { *t } else { 0 };
+            session::borrow(|s| {
+                s.origin = From { id: s.has_origin()?, place: place(v, 0), time };
+                Ok(Val::Null)
+            })
+        },
+        "pg_replication_origin_xact_reset" => |_, _, _| {
+            session::borrow(|s| {
+                s.origin = From { id: s.origin.id, ..From::default() };
+                Ok(Val::Null)
+            })
+        },
+        "pg_replication_origin_progress" => |_, _, v| shown(progress(id(text(v, 0))?), flag(v, 1)),
+        "pg_replication_origin_advance" => |_, _, v| {
+            let id = id(text(v, 0))?;
+            check_free(id)?;
+            write(&db::the().storage, id, place(v, 1))?;
+            Ok(Val::Null)
+        },
+        "pg_copy_logical_replication_slot_a" | "pg_copy_logical_replication_slot_b" | "pg_copy_logical_replication_slot_c" => |_, _, v| {
+            let is_temporary = if v.len() > 2 { Some(flag(v, 2)) } else { None };
+            let new = changes::copy(text(v, 0), text(v, 1), is_temporary, if v.len() > 3 { Some(text(v, 3)) } else { None })?;
+            Ok(List::row(vec![Ty::Name, lsn_ty()], vec![Val::text(new.name.clone()), lsn(new.place())]))
+        },
+        _ => return None,
+    };
+    session::needs_session();
+    Some(f)
+}
