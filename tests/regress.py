@@ -58,7 +58,10 @@ def compare(test):
     best = None
     for path in [expected + '.out'] + sorted(glob.glob(expected + '_[0-9].out')):
         want, reached = pieces(read(path), script)
-        if reached < len(script): continue
+        # PostgreSQL itself leaves this one by its first lines unless it runs on Windows.
+        if test == 'collate.windows.win1252' and path.endswith('_1.out'):
+            ends, best = [i for i in ends if i < reached], None
+        elif reached < len(script): continue
         clean = lambda d, i: [x.rstrip() for x in d.get(i, []) if not re.match(r'^(LINE \d+:| *\^)', x)]
         # The output of a statement comes after its last line, or after one of the comments that follow.
         def of(d, k):

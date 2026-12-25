@@ -23,8 +23,11 @@ done
 copy pg_attribute "select a.* from pg_attribute a join pg_class c on c.oid = a.attrelid where c.relkind in ('r','v') and a.attnum > 0 order by attrelid, attnum"
 copy pg_class "select c.* from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('pg_catalog','information_schema') and relkind in ('r','v','i') order by c.oid"
 copy pg_index "select i.* from pg_index i join pg_class c on c.oid = indrelid and c.relkind = 'r' order by 1"
-copy pg_collation "select * from pg_collation where collprovider <> 'i' and collname in ('default','C','POSIX','ucs_basic','C.utf8') order by oid"
+copy pg_collation "select * from pg_collation order by oid"
+# The image has few of the C library's locales, but knows the names of all. We sort by the same rules under both kinds of names.
+docker exec catalog-source grep ' UTF-8$' /usr/share/i18n/SUPPORTED | awk 'BEGIN { OFS = "\t"; oid = 15000 } { sub(/\.UTF-8/, "", $1); split($1, p, "@"); full = p[1] ".utf8" (p[2] ? "@" p[2] : "")
+  if ($1 != "en_US" && $1 != "C") { print oid++, full, 11, 10, "c", "t", 6, full, full, "\\N", "\\N", "2.41"; print oid++, $1, 11, 10, "c", "t", 6, full, full, "\\N", "\\N", "2.41" } }' >> pg_collation.tsv
 copy pg_description "select d.* from pg_description d where classoid in ('pg_type'::regclass, 'pg_proc'::regclass, 'pg_operator'::regclass, 'pg_am'::regclass) order by 2, 1"
-copy settings "select name, setting, unit, category, short_desc, context, vartype, boot_val, enumvals from pg_settings order by name"
+copy settings "select name, setting, unit, category, short_desc, context, vartype, boot_val, enumvals, min_val, max_val from pg_settings order by name"
 copy keywords "select * from pg_get_keywords() order by 1"
 copy defaults "select oid, pg_get_expr(proargdefaults, 0) from pg_proc where pronargdefaults > 0 order by 1"

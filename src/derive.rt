@@ -1,0 +1,515 @@
+//! Which collation an expression has, as PostgreSQL derives it from the expression's parts, and what texts are
+//! compared by then. While a statement is being bound, an expression whose collation isn't the database's has a mark
+//! around it: a call that gives what it is given. No plan has any of them.
+
+use crate::ast::{Expr, Op};
+use crate::collation::{self, DEFAULT};
+use crate::db;
+use crate::eval::{CallInfo, F};
+use crate::expr::{Pick, X, is_same, rewrite, sorted};
+use crate::plan::{Binder, Plan, Query, SortKey};
+use crate::safe::{at, at_mut, len32, part};
+use crate::system;
+use crate::types::{List, Res, Ty, Val, err, err_hint, placed};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+/// How an expression came to its collation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum State {
+    /// It has the database's, or its type has none.
+    #[default]
+    None,
+    Implicit(u32),
+    /// Its parts have two, and neither goes first.
+    Clash(u32, u32),
+    /// `COLLATE` says it.
+    Explicit(u32),
+}
+
+/// Stands for the collation of a query's column whose parts had two.
+pub const UNKNOWN: u32 = u32::MAX;
+const HINT: &str = "Use the COLLATE clause to set the collation explicitly.";
+
+impl State {
+    /// What two parts have together, or the two collations that were given explicitly and differ.
+    fn with(self, other: State) -> Result<State, (u32, u32)> {
+        use State::*;
+        Ok(match (self, other) {
+            (None | Implicit(0 | DEFAULT), s) | (s, None | Implicit(0 | DEFAULT)) => s,
+            (Explicit(a), Explicit(b)) if a != b => return Err((a, b)),
+            (Explicit(a), _) | (_, Explicit(a)) => Explicit(a),
+            (Clash(a, b), _) | (_, Clash(a, b)) => Clash(a, b),
+            (Implicit(a), Implicit(b)) if a == b => Implicit(a),
+            (Implicit(a), Implicit(b)) => Clash(a, b),
+        })
+    }
+
+    /// The collation, or `UNKNOWN`.
+    pub fn oid(self) -> u32 {
+        match self {
+            State::None => 0,
+            State::Implicit(c) | State::Explicit(c) => c,
+            State::Clash(..) => UNKNOWN,
+        }
+    }
+
+    /// The collation that something needs which compares texts or the like.
+    pub fn needed(self, what: &str) -> Res<u32> {
+        if self.oid() == UNKNOWN { err_hint("42P22", format!("could not determine which collation to use for {what}"), HINT) } else { Ok(self.oid()) }
+    }
+}
+
+/// Whether values of a type have a collation.
+pub fn is_collatable(ty: Ty) -> bool {
+    system::collation(ty.base()) != 0
+}
+
+fn is_mark(info: &CallInfo) -> bool {
+    info.coll != 0 && matches!(info.name, "collate" | "collated" | "clash")
+}
+
+/// Puts the mark of a state around an expression.
+pub fn marked(x: X, state: State) -> X {
+    let (name, coll, other) = match state {
+        State::None | State::Implicit(0 | DEFAULT) => return x,
+        State::Implicit(c) => ("collated", c, 0),
+        State::Clash(a, b) => ("clash", a, b),
+        State::Explicit(c) => ("collate", c, 0),
+    };
+    let f: F = |_, _, v| Ok(v.first().map_or(Val::Null, |v| v.owned()));
+    let info = CallInfo { name, proc: 0, f, args: vec![Ty::Other(other)], ret: Ty::Text, is_strict: false, is_volatile: false, is_spread: false, coll };
+    X::Call(Arc::new(info), vec![x])
+}
+
+/// What is inside a mark, with its state.
+pub fn peeled(x: X) -> (X, State) {
+    match x {
+        X::Call(info, mut list) if is_mark(&info) => {
+            let state = match (info.name, info.args.first()) {
+                ("collate", _) => State::Explicit(info.coll),
+                ("clash", Some(Ty::Other(other))) => State::Clash(info.coll, *other),
+                _ => State::Implicit(info.coll),
+            };
+            (list.pop().unwrap_or(X::Const(Val::Null)), state)
+        }
+        x => (x, State::None),
+    }
+}
+
+/// A state with the collation that a type has by itself: names sort by their bytes, whatever the database's is.
+pub fn named(state: State, ty: Ty) -> State {
+    if state == State::None && system::collation(ty) == collation::C { State::Implicit(collation::C) } else { state }
+}
+
+/// Adds what an expression has to a state.
+fn gather(x: &X, so_far: State) -> Result<State, (u32, u32)> {
+    let mut out = so_far;
+    let mut all = |list: &mut dyn Iterator<Item = &X>| -> Result<(), (u32, u32)> {
+        for x in list {
+            out = gather(x, out)?;
+        }
+        Ok(())
+    };
+    match x {
+        X::Call(info, _) if is_mark(info) => {
+            let (_, state) = peeled(x.clone());
+            out = out.with(state)?;
+        }
+        X::Call(info, list) if is_collatable(info.ret) => {
+            all(&mut list.iter())?;
+            out = named(out, info.ret);
+        }
+        X::Cast(a, from, to, _) if is_collatable(*to) => {
+            all(&mut std::iter::once(&**a))?;
+            out = named(out, if is_collatable(*from) { *from } else { *to });
+        }
+        X::Arith(_, ty, a, b) if is_collatable(*ty) => all(&mut [&**a, &**b].into_iter())?,
+        X::Pick(_, list) | X::Array(_, list, _) => all(&mut list.iter())?,
+        X::Case(arms, other) => all(&mut arms.iter().map(|a| &a.1).chain(other.as_deref()))?,
+        X::Index(a, _) => all(&mut std::iter::once(&**a))?,
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// What a text is compared by: the collation's key, and the text itself with its length if that decides between equal ones.
+fn key(text: &str, coll: u32, has_text: bool) -> Res<Vec<u8>> {
+    let (order, is_exact) = collation::opened(coll)?;
+    let mut out = Vec::with_capacity(4 * text.len() + 8);
+    order.key(text, &mut out);
+    if is_exact || has_text {
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&len32(text.len()).to_be_bytes());
+    }
+    Ok(out)
+}
+
+pub fn key_of(v: &Val, coll: u32, has_text: bool) -> Res<Val<'static>> {
+    Ok(match v {
+        Val::Text(t) | Val::Fold(t) => Val::Bytes(key(t, coll, has_text)?.into()),
+        Val::List(l) => {
+            let vals = l.vals.iter().map(|v| key_of(v, coll, has_text)).collect::<Res<Vec<Val<'static>>>>()?;
+            Val::List(Arc::new(List { tys: vec![Ty::Bytea], dims: l.dims.clone(), vals }))
+        }
+        v => v.owned(),
+    })
+}
+
+fn call(name: &'static str, f: F, ret: Ty, coll: u32, x: X) -> X {
+    X::Call(Arc::new(CallInfo { name, proc: 0, f, args: vec![Ty::Text], ret, is_strict: true, is_volatile: false, is_spread: false, coll }), vec![x])
+}
+
+fn with_key(x: X, ty: Ty, coll: u32, has_text: bool) -> Res<X> {
+    let coll = if coll == 0 { DEFAULT } else { coll };
+    // Where only texts of the same bytes are equal, both keys are the same.
+    let has_text = has_text && collation::is_loose(coll);
+    if let X::Const(v) = &x {
+        let key = key_of(v, coll, has_text)?;
+        if let (Val::Bytes(key), Val::Text(text)) = (&key, v) {
+            MADE.with(|m| {
+                let mut m = m.borrow_mut();
+                m.truncate(100);
+                m.insert(0, (key.to_vec(), text.to_string()));
+            });
+        }
+        return Ok(X::Const(key));
+    }
+    let ret = if ty.base().elem().is_some() { Ty::Array(Ty::Bytea.oid()) } else { Ty::Bytea };
+    let (name, f): (&'static str, F) = if has_text {
+        ("collation_text_key", |i, _, v| v.first().map_or(Ok(Val::Null), |v| key_of(v, i.coll, true)))
+    } else {
+        ("collation_key", |i, _, v| v.first().map_or(Ok(Val::Null), |v| key_of(v, i.coll, false)))
+    };
+    Ok(call(name, f, ret, coll, x))
+}
+
+/// What a value without marks is sorted by, given the collation.
+pub fn keyed(x: X, ty: Ty, coll: u32) -> Res<X> {
+    if coll == UNKNOWN {
+        return State::Clash(0, 0).needed("string comparison").map(|_| x);
+    }
+    if !is_collatable(ty) || collation::is_bytes(by_type(coll, ty)) { Ok(sorted(x, ty)) } else { with_key(x, ty, coll, false) }
+}
+
+/// The collation of a value that has its type's if none is said.
+pub fn by_type(coll: u32, ty: Ty) -> u32 {
+    if coll == 0 { system::collation(ty) } else { coll }
+}
+
+/// The column that an index's key is, though it may have a collation that takes texts for equal that differ.
+pub fn column_of(x: &X) -> Option<usize> {
+    match x {
+        X::Col(c) => Some(*c),
+        X::Call(info, list) if info.name == "collation_key" => match list.first() {
+            Some(X::Col(c)) => Some(*c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// The keys that were made of constants last, with their texts, which only `EXPLAIN` asks for.
+    static MADE: RefCell<Vec<(Vec<u8>, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The text that a key was made of.
+/// shortcut: of a statement with over 100 such constants, or one that was prepared long ago, the key itself is shown.
+pub fn text_of_key(key: &[u8]) -> Option<String> {
+    MADE.with(|m| m.borrow().iter().find(|m| m.0 == key).map(|m| m.1.clone()))
+}
+
+/// Whether a call is there for a collation, so that its argument is shown in its place.
+pub fn is_only_shown(info: &CallInfo) -> bool {
+    matches!(info.name, "collation_key" | "collation_text_key" | "collation_text") || is_mark(info)
+}
+
+/// A key's expression without what makes its texts comparable.
+pub fn unkeyed(x: &X) -> &X {
+    match x {
+        X::Call(info, list) if info.name == "collation_key" => list.first().unwrap_or(x),
+        x => x,
+    }
+}
+
+/// Whether an index's key is what a condition is about: the same expression, or the text that its collation's key was
+/// made of, if no other text has that key.
+pub fn is_on(key: &X, x: &X) -> bool {
+    is_same(key, x) || matches!(key, X::Call(info, list) if info.name == "collation_key" && is_same(at(list, 0), x) && !collation::is_loose(info.coll))
+}
+
+/// A value that something is equal to which an index has the key of, as what the index has for it.
+pub fn as_key(key: &X, x: &X, value: &X) -> X {
+    match key {
+        X::Call(info, _) if !is_same(key, x) => X::Call(info.clone(), vec![value.clone()]),
+        _ => value.clone(),
+    }
+}
+
+/// The text in a collation's key, if it is there.
+pub fn text_in(key: &[u8], coll: u32) -> Option<String> {
+    if collation::is_loose(coll) { None } else { Some(text_after(key)) }
+}
+
+fn text_after(key: &[u8]) -> String {
+    let end = key.len().saturating_sub(4);
+    let len = key.iter().skip(end).fold(0usize, |n, b| n << 8 | *b as usize);
+    String::from_utf8_lossy(part(key, end.saturating_sub(len), end)).to_string()
+}
+
+/// A value as what tells whether it is the same as another.
+pub fn value_key(v: Val<'static>, coll: u32) -> Res<Val<'static>> {
+    if collation::is_loose(coll) { key_of(&v, coll, false) } else { Ok(v) }
+}
+
+/// The text that a key was made of, which has to have it.
+fn text_of(x: X) -> X {
+    call("collation_text", |_, _, v| Ok(match v.first() {
+        Some(Val::Bytes(b)) => Val::text(text_after(b)),
+        _ => Val::Null,
+    }), Ty::Text, 0, x)
+}
+
+/// What the parts of an aggregate or the like left to do with its result.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Finish {
+    pub state: State,
+    /// Whether it is a key that has the text.
+    pub is_key: bool,
+}
+
+impl Finish {
+    pub fn of(self, x: X) -> X {
+        marked(if self.is_key { text_of(x) } else { x }, self.state)
+    }
+}
+
+fn implicit_mismatch<T>(a: u32, b: u32, place: usize) -> Res<T> {
+    let msg = format!("collation mismatch between implicit collations \"{}\" and \"{}\"", collation::name_of(a), collation::name_of(b));
+    let hint = "You can choose the collation by applying the COLLATE clause to one or both expressions.";
+    placed(err_hint("42P21", msg, hint), place)
+}
+
+fn explicit_mismatch<T>(a: u32, b: u32, place: usize) -> Res<T> {
+    placed(err("42P21", format!("collation mismatch between explicit collations \"{}\" and \"{}\"", collation::name_of(a), collation::name_of(b))), place)
+}
+
+impl Binder<'_> {
+    fn said_at(&self, coll: u32) -> usize {
+        self.said.iter().rev().find(|s| s.0 == coll).map_or(0, |s| s.1)
+    }
+
+    /// Notes where a column with a collation of its own is.
+    pub fn meet(&mut self, x: &X, place: usize) {
+        if let (true, Ok(State::Implicit(coll))) = (self.has_marks, gather(x, State::None)) {
+            self.met.push((coll, place));
+        }
+    }
+
+    /// What expressions have together.
+    pub fn state(&self, list: &[X]) -> Res<State> {
+        let mut out = State::None;
+        if !self.has_marks {
+            return Ok(out);
+        }
+        for x in list {
+            out = match gather(x, out) {
+                Ok(state) => state,
+                Err((a, b)) => {
+                    return explicit_mismatch(a, b, self.said_at(b));
+                }
+            };
+        }
+        Ok(out)
+    }
+
+    /// An expression without any marks.
+    pub fn bare(&self, x: X) -> X {
+        if !self.has_marks {
+            return x;
+        }
+        fn strip(x: &X) -> Res<X> {
+            rewrite(x, &mut |x| match x {
+                X::Call(info, list) if is_mark(info) => Ok(Some(strip(at(list, 0))?)),
+                _ => Ok(None),
+            })
+        }
+        strip(&x).unwrap_or(x)
+    }
+
+    /// An expression as a query's column: without marks, and with its collation by itself.
+    pub fn settled(&self, x: X) -> Res<(X, u32)> {
+        let state = self.state(std::slice::from_ref(&x))?;
+        if let State::Clash(a, b) = state {
+            self.clash.set((a, b, self.met.iter().rev().find(|m| m.0 == b).map_or(0, |m| m.1)));
+        }
+        Ok((self.bare(x), state.oid()))
+    }
+
+    /// `keyed` for one of a query's own columns, where it is known which collations its parts have.
+    pub fn order_key(&self, x: X, ty: Ty, coll: u32) -> Res<X> {
+        match self.clash.get() {
+            (a, b, place) if coll == UNKNOWN && a != 0 => implicit_mismatch(a, b, place),
+            _ => keyed(x, ty, coll),
+        }
+    }
+
+    /// What an expression is sorted by.
+    pub fn sort_key(&self, x: X, ty: Ty) -> Res<X> {
+        let (x, coll) = self.settled(x)?;
+        self.order_key(x, ty, coll)
+    }
+
+    /// What tells whether an expression's values are the same.
+    pub fn same_key(&self, x: X, ty: Ty) -> Res<X> {
+        let (x, coll) = self.settled(x)?;
+        if coll == UNKNOWN || collation::is_loose(coll) { self.order_key(x, ty, coll) } else { Ok(x) }
+    }
+
+    /// Two operands as what an operator compares.
+    pub fn both(&self, op: Op, a: X, b: X, ty: Ty) -> Res<(Box<X>, Box<X>)> {
+        if !self.has_marks || !is_collatable(ty) {
+            return Ok((Box::new(self.bare(a)), Box::new(self.bare(b))));
+        }
+        let pair = [a, b];
+        let coll = by_type(self.state(&pair)?.needed("string comparison")?, ty);
+        let [a, b] = pair.map(|x| self.bare(x));
+        if collation::is_bytes(coll) || matches!(op, Op::Eq | Op::Ne) && !collation::is_loose(coll) {
+            return Ok((Box::new(a), Box::new(b)));
+        }
+        Ok((Box::new(with_key(a, ty, coll, false)?), Box::new(with_key(b, ty, coll, false)?)))
+    }
+
+    /// The greatest or least of texts, by their collation.
+    pub fn most(&self, pick: Pick, list: Vec<X>, ty: Ty) -> Res<X> {
+        let state = self.state(&list)?;
+        let mut list: Vec<X> = list.into_iter().map(|x| self.bare(x)).collect();
+        let is_key = matches!(pick, Pick::Greatest | Pick::Least) && is_collatable(ty) && !collation::is_bytes(by_type(state.needed("string comparison")?, ty));
+        if is_key {
+            list = list.into_iter().map(|x| with_key(x, ty, state.oid(), true)).collect::<Res<Vec<X>>>()?;
+        }
+        Ok(Finish { state, is_key }.of(X::Pick(pick, list)))
+    }
+
+    /// The argument of `max` or `min` as what those compare, if that isn't the value itself.
+    pub fn text_key(&self, x: X, ty: Ty, coll: u32) -> Res<X> {
+        with_key(x, ty, coll, true)
+    }
+
+    /// Gives a value of a domain the domain's collation, which only an explicit one goes before.
+    pub fn with_domain(&mut self, x: X, to: Ty) -> X {
+        match crate::domain::collation(to) {
+            0 | DEFAULT => x,
+            coll => {
+                self.has_marks = true;
+                marked(self.bare(x), State::Implicit(coll))
+            }
+        }
+    }
+
+    /// Puts a mark back around an expression that was given another type.
+    pub fn remarked(&self, x: X, state: State) -> X {
+        match (peeled(x), state) {
+            ((x, State::None), state) | ((x, _), state @ State::Explicit(_)) => marked(x, state),
+            ((x, own), _) => marked(x, own),
+        }
+    }
+
+    pub fn explicit_mark(&mut self, x: X, name: &crate::ast::Name) -> Res<X> {
+        let coll = collation::named(name)?;
+        self.has_marks = true;
+        self.said.push((coll, name.at));
+        self.note_collations(&[coll]);
+        Ok(marked(self.bare(x), State::Explicit(coll)))
+    }
+
+    /// Notes the collations of a relation's columns, of which the first is at `start`.
+    pub fn note_colls(&mut self, scope: &mut crate::expr::Scope, start: usize, colls: &[u32]) {
+        for (i, coll) in colls.iter().enumerate().filter(|c| !matches!(c.1, 0 | &DEFAULT)) {
+            self.has_marks = true;
+            scope.colls.push((start + i, *coll));
+        }
+    }
+
+    /// The collation of a column that two queries give together.
+    pub fn common(&self, a: State, b: State, may_clash: bool, second: Option<&Expr>) -> Res<u32> {
+        let state = match a.with(b) {
+            Ok(state) => state,
+            Err((a, b)) => return explicit_mismatch(a, b, self.said_at(b)),
+        };
+        let State::Clash(a, b) = state else { return Ok(state.oid()) };
+        if may_clash {
+            return Ok(UNKNOWN);
+        }
+        implicit_mismatch(a, b, second.map_or(0, crate::expr::place_of))
+    }
+
+    /// Notes the collations that a definition uses, so that they can't be dropped without it.
+    pub fn note_collations(&mut self, colls: &[u32]) {
+        self.also.extend(colls.iter().copied().filter(|c| *c >= db::FIRST_OID && *c != UNKNOWN));
+    }
+}
+
+/// The columns' collations without those that aren't decided, for what keeps them.
+pub fn decided(names: &[String], tys: &[Ty], colls: &[u32]) -> Res<()> {
+    match colls.iter().position(|c| *c == UNKNOWN) {
+        Some(i) => {
+            let msg = format!("no collation was derived for column \"{}\" with collatable type {}", at(names, i), at(tys, i).name());
+            err_hint("42P22", msg, HINT)
+        }
+        None => Ok(()),
+    }
+}
+
+/// The columns of a row and what its collations compare it by, and which of those tell whether two rows are the same if not all do.
+pub fn same_by(tys: &[Ty], colls: &[u32]) -> Res<(Vec<X>, Vec<usize>)> {
+    let mut list: Vec<X> = (0..tys.len()).map(X::Col).collect();
+    let mut by: Vec<usize> = (0..tys.len()).collect();
+    for (i, coll) in colls.iter().enumerate().filter(|c| collation::is_loose(*c.1)) {
+        list.push(keyed(X::Col(i), *at(tys, i), *coll)?);
+        *at_mut(&mut by, i) = list.len() - 1;
+    }
+    if list.len() == tys.len() {
+        by.clear();
+    }
+    Ok((list, by))
+}
+
+/// Leaves one row of those that are the same in all columns, where the collations take texts for equal that differ.
+pub fn distinct(plan: Plan, tys: &[Ty], colls: &[u32]) -> Res<Plan> {
+    let width = tys.len();
+    let (list, firsts) = same_by(tys, colls)?;
+    if firsts.is_empty() {
+        return Ok(Plan::Distinct(Box::new(plan), None));
+    }
+    let all = list.len();
+    let keys = firsts.iter().map(|c| SortKey { column: *c, desc: false, nulls_first: false }).collect();
+    let plan = Plan::Sort { input: Box::new(Plan::Project(Box::new(plan), list)), keys, width: all };
+    Ok(Plan::Project(Box::new(Plan::Distinct(Box::new(plan), Some(firsts))), (0..width).map(X::Col).collect()))
+}
+
+impl Query {
+    /// How a column has its collation.
+    pub fn state(&self, column: usize) -> State {
+        match self.coll(column) {
+            UNKNOWN => State::None,
+            coll if self.firm.contains(&column) => State::Explicit(coll),
+            coll => State::Implicit(coll),
+        }
+    }
+
+    /// The collation of a column.
+    pub fn coll(&self, column: usize) -> u32 {
+        self.colls.get(column).copied().unwrap_or(0)
+    }
+
+    /// Gives one of the columns what its collation compares it by.
+    pub fn to_key(&mut self, column: usize, coll: u32) -> Res<()> {
+        let mut list: Vec<X> = (0..self.tys.len()).map(X::Col).collect();
+        *at_mut(&mut list, column) = keyed(X::Col(column), *at(&self.tys, column), coll)?;
+        let plan = std::mem::replace(&mut self.plan, Plan::Once);
+        self.plan = Plan::Project(Box::new(plan), list);
+        Ok(())
+    }
+}

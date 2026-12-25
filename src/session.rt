@@ -15,6 +15,7 @@ use crate::explain::{Explainer, Probe, clock, since};
 use crate::roles::{self, Use};
 use crate::safe::{at, at_mut};
 use crate::settings::{self, Settings};
+use crate::stats::Work;
 use crate::txn::{Level, Own, Snapshot};
 use crate::types::{placed, List, PgErr, Res, Ty, Val, err, unsupported, err_detail, err_hint};
 use crate::wal;
@@ -153,6 +154,8 @@ pub struct Cursor {
     pub rows: Vec<Vec<Val<'static>>>,
     /// The tables and places that each row is from, if the query is as simple as `WHERE CURRENT OF` needs.
     pub places: Vec<Places>,
+    /// What went wrong after those rows.
+    pub failure: Option<Box<PgErr>>,
     /// The row that it is at, from 1. 0 is before the first, and one more than there are is after the last.
     pub at: usize,
     pub how: Holding,
@@ -226,6 +229,14 @@ pub fn current_of(_: &crate::eval::CallInfo, _: &Ctx, args: &[Val]) -> Res<Val<'
     }
 }
 
+/// Names the portal that an error is about.
+pub fn lame(mut e: Box<PgErr>, name: &str) -> Box<PgErr> {
+    if e.msg == "portal cannot be run" {
+        e.msg = format!("portal \"{name}\" cannot be run");
+    }
+    e
+}
+
 impl Cursor {
     /// The places of the row that it is at.
     pub fn place(&self) -> Option<&Places> {
@@ -250,7 +261,15 @@ impl Cursor {
         if is_back && self.how.scrolls == Some(false) {
             return err_hint("55000", "cursor can only scan forward".to_string(), "Declare it with SCROLL option to enable backward scan.");
         }
-        Ok(self.moved(how))
+        let out = self.moved(how);
+        if self.failure.is_some() && (self.at == after || self.how.scrolls.is_none()) {
+            self.how.scrolls = None;
+            return match self.failure.replace(err::<()>("55000", "portal cannot be run".to_string()).unwrap_err()) {
+                Some(e) => Err(e),
+                None => Ok(out),
+            };
+        }
+        Ok(out)
     }
 
     fn moved(&mut self, how: Motion) -> Vec<Vec<Val<'static>>> {
@@ -499,7 +518,10 @@ fn is_same_path(a: &Arc<Vec<String>>, b: &Arc<Vec<String>>) -> bool {
 }
 
 pub fn is_planned(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Change(_) | Stmt::Merge(_) | Stmt::Explain(_, _))
+    match stmt {
+        Stmt::Change(c) => !crate::stats::is_of_sizes(c),
+        stmt => matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Merge(_) | Stmt::Explain(_, _)),
+    }
 }
 
 fn has_plan(plan: &Plan, test: &dyn Fn(&Plan) -> bool) -> bool {
@@ -525,9 +547,19 @@ impl Session {
 
     /// Runs something with the rights of an object's owner, which it can't get out of: whoever works on the object may be able to do more.
     pub fn as_owner<T: Drop>(&mut self, owner: u32, f: impl FnOnce(&mut Session) -> T + Drop) -> T {
-        let (user, bounds) = settings::act_as(owner, "security-restricted operation");
+        let (user, bounds) = settings::act_as(owner, settings::RESTRICTED);
         let out = f(self);
         settings::change(&mut |s| (s.user, s.bounds) = (user.clone(), bounds));
+        out
+    }
+
+    /// The same for work on a table that may call functions: these find only the system's names, and leave no settings behind.
+    pub fn tending<T: Drop>(&mut self, owner: u32, f: impl FnOnce(&mut Session) -> T + Drop) -> T {
+        let old = settings::current();
+        let path = Arc::new(vec!["pg_catalog".to_string(), "pg_temp".to_string()]);
+        settings::change(&mut |s| s.path = path.clone());
+        let out = self.as_owner(owner, f);
+        settings::enter(old);
         out
     }
 
@@ -865,6 +897,13 @@ impl Session {
             Some(txn) if txn.level == Level::Serializable && (txn.own.xid != 0 || !txn.own.others.is_empty()) => crate::serial::check(&self.db.storage.txns, &txn.own),
             _ => Ok(None),
         }
+    }
+
+    /// Whether the innermost savepoint, or else the transaction, has made or changed a table, as `TRUNCATE` does too.
+    pub fn is_new(&mut self, table: u32) -> bool {
+        let txn = self.txn();
+        let from = txn.saves.last().map_or(0, |s| s.undo);
+        txn.undo.iter().skip(from).any(|u| u.0 == table)
     }
 
     /// Whether the transaction has made a cursor that outlives it.
@@ -1517,6 +1556,34 @@ impl Session {
         self.is_explicit || self.depth > 0
     }
 
+    /// `DECLARE`. `value` gives those of a function's variables.
+    pub fn declare(&mut self, name: &str, query: &crate::ast::Select, mut how: Holding, locals: &dyn Fn() -> Option<Locals>, value: &dyn Fn(crate::locals::Place) -> Val<'static>) -> Res<()> {
+        if !self.is_in_block() && !how.is_held {
+            return err("25P01", "DECLARE CURSOR can only be used in transaction blocks".to_string());
+        }
+        if how.is_held && settings::is_restricted() {
+            return err("42501", "cannot create a cursor WITH HOLD within security-restricted operation".to_string());
+        }
+        self.txn();
+        let stmt = Stmt::Select(Box::new(query.clone()));
+        let mut plan = self.compile_cursor(&stmt, locals)?;
+        while !self.lock_plan(&plan)? {
+            plan = self.compile_cursor(&stmt, locals)?;
+        }
+        if let Some(lock) = query.locks.first() {
+            let lock = crate::plan::strength_name(lock.strength);
+            if how.is_held {
+                return err_detail("0A000", format!("DECLARE CURSOR WITH HOLD ... {} is not supported", lock), "Holdable cursors must be READ ONLY.".to_string());
+            }
+            if how.scrolls == Some(true) {
+                return err_detail("0A000", format!("DECLARE SCROLL CURSOR ... {} is not supported", lock), "Scrollable cursors must be READ ONLY.".to_string());
+            }
+        }
+        how.scrolls = Some(how.scrolls.unwrap_or(query.locks.is_empty()));
+        let params = plan.used.iter().map(|p| value(*p)).collect();
+        self.open(name.to_string(), &plan, params, how)
+    }
+
     /// Runs a query and keeps its rows for a cursor.
     pub fn open(&mut self, name: String, plan: &Compiled, params: Vec<Val<'static>>, how: Holding) -> Res<()> {
         if self.cursors.contains_key(&name) {
@@ -1525,10 +1592,14 @@ impl Session {
         // shortcut: all of its rows are read now. PostgreSQL reads them as they are fetched.
         let mut kept = Kept::default();
         self.has_places = true;
-        self.run(plan, params, &mut kept)?;
+        let failure = match self.run(plan, params, &mut kept) {
+            // One that the rows themselves lead to is for whoever fetches them.
+            Err(e) if !how.is_held && matches!(e.code.get(..2), Some("22" | "21" | "23" | "P0")) => Some(e),
+            done => done.map(|_| None)?,
+        };
         let places = take_places(&mut kept.0, plan.names.len());
         let text = self.peer.doing.lock().query.clone();
-        self.keep_cursor(name, Cursor { names: plan.names.clone(), tys: plan.tys.clone(), rows: kept.0, places, at: 0, how, text, made: self.began, level: Some(0) });
+        self.keep_cursor(name, Cursor { names: plan.names.clone(), tys: plan.tys.clone(), rows: kept.0, places, failure, at: 0, how, text, made: self.began, level: Some(0) });
         Ok(())
     }
 
@@ -1613,7 +1684,24 @@ impl Session {
 
     fn utility_in(&mut self, stmt: &Stmt) -> Res<(String, Answer)> {
         let mut answer = Answer::default();
+        let refused = match stmt {
+            Stmt::Close(_) => "execute CLOSE",
+            Stmt::Prepare { .. } => "execute PREPARE",
+            Stmt::Deallocate(_) => "execute DEALLOCATE",
+            Stmt::Listen(_) => "execute LISTEN",
+            Stmt::Unlisten(_) => "execute UNLISTEN",
+            Stmt::Discard => "execute DISCARD",
+            Stmt::CreateTable(c) if c.is_temporary => "create temporary table",
+            _ => "",
+        };
+        if refused != "" && settings::is_restricted() {
+            return err("42501", format!("cannot {refused} within security-restricted operation"));
+        }
         let tag = match stmt {
+            Stmt::Change(c) => {
+                let count = self.set_sizes(c)?;
+                return Ok((format!("UPDATE {count}"), answer));
+            }
             Stmt::Begin(level, read_only) => {
                 if self.is_explicit {
                     self.warning("25001", "there is already a transaction in progress");
@@ -1798,32 +1886,13 @@ impl Session {
                 }
             },
             Stmt::Declare { name, query, how } => {
-                if !self.is_in_block() && !how.is_held {
-                    return err("25P01", "DECLARE CURSOR can only be used in transaction blocks".to_string());
-                }
-                self.txn();
-                let mut plan = Arc::new(self.compile_cursor(&Stmt::Select(query.clone()), &|| None)?);
-                while !self.lock_plan(&plan)? {
-                    plan = Arc::new(self.compile_cursor(&Stmt::Select(query.clone()), &|| None)?);
-                }
-                let mut how = *how;
-                if let Some(lock) = query.locks.first() {
-                    let lock = crate::plan::strength_name(lock.strength);
-                    if how.is_held {
-                        return err_detail("0A000", format!("DECLARE CURSOR WITH HOLD ... {} is not supported", lock), "Holdable cursors must be READ ONLY.".to_string());
-                    }
-                    if how.scrolls == Some(true) {
-                        return err_detail("0A000", format!("DECLARE SCROLL CURSOR ... {} is not supported", lock), "Scrollable cursors must be READ ONLY.".to_string());
-                    }
-                }
-                how.scrolls = Some(how.scrolls.unwrap_or(query.locks.is_empty()));
-                self.open(name.clone(), &plan, Vec::new(), how)?;
+                self.declare(name, query, *how, &|| None, &|_| Val::Null)?;
                 "DECLARE CURSOR"
             }
             Stmt::Fetch { name, how, is_move } => {
                 (answer.names, answer.tys) = self.describe(stmt)?;
                 let c = self.cursor_mut(name)?;
-                let rows = c.go(*how)?;
+                let rows = c.go(*how).map_err(|e| lame(e, name))?;
                 note_place(name, c.place());
                 let tag = format!("{} {}", if *is_move { "MOVE" } else { "FETCH" }, rows.len());
                 if !is_move {
@@ -1878,19 +1947,7 @@ impl Session {
                 "REINDEX"
             }
             Stmt::Analyze(names) => {
-                for (name, columns) in names {
-                    self.check_analyzed(name, columns)?;
-                    if let crate::db::Relation::Table(t) = self.db.relation(name)? {
-                        if roles::check(t.id, b'm', 0).is_err() {
-                            self.warning("01000", &format!("permission denied to analyze \"{}\", skipping it", t.name));
-                        } else {
-                            t.heap.is_counted.store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-                if names.is_empty() {
-                    self.db.tables().iter().for_each(|t| t.heap.is_counted.store(true, Ordering::Relaxed));
-                }
+                self.maintain(names, Work { vacuums: false, is_full: false, analyzes: true })?;
                 "ANALYZE"
             }
             Stmt::Cluster(table, index) => {
@@ -1899,37 +1956,7 @@ impl Session {
             }
             Stmt::Vacuum(names, is_full, analyzes) => {
                 self.outside("VACUUM")?;
-                let mut tables = Vec::new();
-                for (name, columns) in names {
-                    if !columns.is_empty() && !analyzes {
-                        return err("0A000", "ANALYZE option must be specified when a column list is provided".to_string());
-                    }
-                    self.check_analyzed(name, columns)?;
-                    tables.push(match self.db.relation_with_rows(name)? {
-                        crate::db::Relation::Table(t) => t,
-                        _ => self.db.table(name)?,
-                    });
-                }
-                if names.is_empty() {
-                    tables = self.db.tables();
-                }
-                for table in tables {
-                    if roles::check(table.id, b'm', 0).is_err() {
-                        self.warning("01000", &format!("permission denied to vacuum \"{}\", skipping it", table.name));
-                        continue;
-                    }
-                    self.lock(&table, *is_full)?;
-                    if let Some(table) = self.db.table_by_id(table.id) {
-                        table.heap.is_counted.store(true, Ordering::Relaxed);
-                        if *is_full {
-                            self.write_again(&table, None)?;
-                        } else {
-                            table.vacuum(&self.db.storage, &peers::is_asked_to_stop)?;
-                            self.peer.check()?;
-                        }
-                    }
-                    self.end(true)?;
-                }
+                self.maintain(names, Work { vacuums: true, is_full: *is_full, analyzes: *analyzes })?;
                 "VACUUM"
             }
             Stmt::Checkpoint => {

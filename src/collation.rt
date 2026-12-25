@@ -1,0 +1,462 @@
+//! Collations as objects: those of the system, `CREATE COLLATION`, and what each one means for texts.
+
+use crate::ast::{DefArg, Name};
+use crate::bases::TypeOption;
+use crate::catalog::{PG_CATALOG, lines, quote_name, schema_name};
+use crate::collate;
+use crate::db::{self, Object};
+use crate::eval::{CallInfo, F};
+use crate::expr::X;
+use crate::safe::{at, part};
+use crate::session::Session;
+use crate::settings;
+use crate::things::{self, Sort, Thing};
+use crate::types::{PgErr, Res, Ty, Val, err, err_detail, err_hint, placed};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+/// The collation of a database, and the one that sorts by bytes.
+pub const DEFAULT: u32 = 100;
+pub const C: u32 = 950;
+
+/// What a collation is, whoever made it.
+#[derive(Drop)]
+pub struct Known {
+    pub schema: u32,
+    pub name: String,
+    /// `d` for the database's, `b` for PostgreSQL's own, `c` for the operating system's, and `i` for ICU's.
+    pub provider: u8,
+    /// Whether only texts of the same bytes are equal.
+    pub is_exact: bool,
+    pub locale: String,
+    pub ctype: String,
+    pub rules: String,
+}
+
+impl Known {
+    /// Whether it sorts texts by their bytes, which is also the order of their characters' numbers.
+    pub fn is_bytes(&self) -> bool {
+        match self.provider {
+            b'i' => false,
+            b'c' => matches!(plain(&self.locale).as_str(), "c" | "posix" | "c.utf8"),
+            _ => true,
+        }
+    }
+
+    pub fn open(&self) -> Res<Arc<collate::Collation>> {
+        if self.provider == b'c' { collate::open_system(&self.locale) } else { collate::open(&self.locale, &self.rules) }
+    }
+
+    /// The version of what sorts by it now.
+    fn version(&self) -> Option<String> {
+        actual_version(self.provider, &self.locale)
+    }
+}
+
+/// A locale's name without what only its spelling has.
+fn plain(locale: &str) -> String {
+    let (name, codes) = locale.split_once('.').unwrap_or((locale, ""));
+    let codes: String = codes.chars().filter(|c| *c != '-').collect();
+    if codes.is_empty() { name.to_ascii_lowercase() } else { format!("{name}.{codes}").to_ascii_lowercase() }
+}
+
+pub fn actual_version(provider: u8, locale: &str) -> Option<String> {
+    match provider {
+        b'b' => Some("1".to_string()),
+        b'i' => Some(collate::version(locale)),
+        // Those that sort by bytes never change.
+        b'c' if !matches!(plain(locale).as_str(), "c" | "posix" | "c.utf8") => Some("2.41".to_string()),
+        _ => None,
+    }
+}
+
+#[derive(Drop)]
+struct System {
+    by_id: HashMap<u32, Arc<Known>>,
+    by_name: HashMap<&'static str, u32>,
+    /// The locales that the operating system is taken to have.
+    locales: Vec<String>,
+}
+
+fn system() -> &'static System {
+    static SYSTEM: OnceLock<System> = OnceLock::new();
+    SYSTEM.get_or_init(|| {
+        let mut out = System { by_id: HashMap::new(), by_name: HashMap::new(), locales: Vec::new() };
+        for f in lines(include_str!("catalog/pg_collation.tsv")) {
+            let part = |i: usize| f.get(i).filter(|p| **p != "\\N").map_or("", |p| *p);
+            let id = part(0).parse().unwrap_or(0);
+            let provider = part(4).bytes().next().unwrap_or(b'c');
+            if provider == b'c' {
+                out.locales.push(plain(part(7)));
+            }
+            let locale = if provider == b'c' { part(7) } else { part(9) }.to_string();
+            let known = Known { schema: PG_CATALOG, name: part(1).to_string(), provider, is_exact: part(5) == "t", locale, ctype: part(8).to_string(), rules: String::new() };
+            out.by_id.insert(id, Arc::new(known));
+            out.by_name.insert(part(1), id);
+        }
+        out
+    })
+}
+
+pub fn system_named(name: &str) -> Option<u32> {
+    system().by_name.get(name).copied()
+}
+
+pub fn known(id: u32) -> Option<Arc<Known>> {
+    if let Some(k) = system().by_id.get(&id) {
+        return Some(k.clone());
+    }
+    let t = db::get()?.thing(id).filter(|t| t.sort == Sort::Collation)?;
+    let provider = t.part("collprovider").bytes().next().unwrap_or(b'c');
+    let locale = t.part(if provider == b'c' { "collcollate" } else { "colllocale" }).to_string();
+    let (is_exact, ctype, rules) = (t.part("collisdeterministic") != "f", t.part("collctype").to_string(), t.part("collicurules").to_string());
+    Some(Arc::new(Known { schema: t.schema, name: t.name.clone(), provider, is_exact, locale, ctype, rules }))
+}
+
+thread_local! {
+    /// The database that this thread worked in last, and what its default collation is.
+    static OWN: RefCell<Option<(u32, Arc<Known>)>> = const { RefCell::new(None) };
+}
+
+/// The default collation of the database that this thread works in, with the database's oid. No database ever gets another.
+fn own() -> Option<(u32, Arc<Known>)> {
+    let db = db::get()?;
+    if let Some(own) = OWN.with(|o| o.borrow().as_ref().filter(|o| o.0 == db.id).cloned()) {
+        return Some(own);
+    }
+    let d = db.own_entry()?;
+    let locale = if d.provider == b'c' { &d.collate } else { &d.locale }.clone();
+    let known = Known { schema: PG_CATALOG, name: "default".to_string(), provider: d.provider, is_exact: true, locale, ctype: d.ctype.clone(), rules: d.rules.clone() };
+    let own = (db.id, Arc::new(known));
+    OWN.with(|o| drop(o.replace(Some(own.clone()))));
+    Some(own)
+}
+
+/// What a collation is, where the default one is what the database has.
+pub fn meant(id: u32) -> Option<Arc<Known>> {
+    match id {
+        0 | DEFAULT => own().map(|o| o.1),
+        id => known(id),
+    }
+}
+
+/// Whether texts that differ can be equal by a collation.
+pub fn is_loose(id: u32) -> bool {
+    id >= db::FIRST_OID && known(id).is_some_and(|k| !k.is_exact)
+}
+
+/// Whether a collation sorts by bytes. None does.
+pub fn is_bytes(id: u32) -> bool {
+    id == C || meant(id).map_or(matches!(id, 0 | DEFAULT), |k| k.is_bytes())
+}
+
+thread_local! {
+    /// The collation that was used last, as the next text most often has the same one.
+    static LAST: RefCell<Option<(u64, Arc<collate::Collation>, bool)>> = const { RefCell::new(None) };
+}
+
+/// What sorts by a collation that isn't about bytes, and whether only texts of the same bytes are equal by it. An oid
+/// never stands for another collation later.
+pub fn opened(id: u32) -> Res<(Arc<collate::Collation>, bool)> {
+    let number = number(id);
+    if let Some(c) = LAST.with(|l| l.borrow().as_ref().filter(|l| l.0 == number).map(|l| (l.1.clone(), l.2))) {
+        return Ok(c);
+    }
+    let Some(known) = meant(id) else { return err("XX000", format!("cache lookup failed for collation {id}")) };
+    let c = known.open()?;
+    LAST.with(|l| drop(l.replace(Some((number, c.clone(), known.is_exact)))));
+    Ok((c, known.is_exact))
+}
+
+/// A number for a collation that no other one has, in whichever database.
+pub fn number(id: u32) -> u64 {
+    if matches!(id, 0 | DEFAULT) { 1 << 32 | db::get().map_or(0, |db| db.id) as u64 } else { id as u64 }
+}
+
+/// The standard name of one of PostgreSQL's own locales.
+pub fn builtin_locale(name: String) -> Res<String> {
+    match name.as_str() {
+        "C" | "PG_UNICODE_FAST" => Ok(name),
+        "C.UTF-8" | "C.UTF8" => Ok("C.UTF-8".to_string()),
+        other => err("42809", format!("invalid locale name \"{other}\" for builtin provider")),
+    }
+}
+
+/// Whether the operating system has a locale.
+pub fn has_locale(name: &str) -> bool {
+    !matches!(name, "c" | "posix") && system().locales.contains(&plain(name))
+}
+
+/// The oid of a name in a statement.
+pub fn named(name: &Name) -> Res<u32> {
+    placed(things::needed(Sort::Collation, name), name.at)
+}
+
+/// The name as messages have it, which is without its schema.
+pub fn name_of(id: u32) -> String {
+    known(id).map_or_else(|| id.to_string(), |k| k.name.clone())
+}
+
+/// How a collation is written, with its schema if it couldn't be found without, or not later in what is stored.
+pub fn shown(id: u32) -> String {
+    if let Some(k) = known(id).filter(|_| db::is_storing() && id >= db::FIRST_OID) {
+        return format!("{}.{}", quote_name(&schema_name(k.schema).unwrap_or_default()), quote_name(&k.name));
+    }
+    things::shown(Sort::Collation, id).unwrap_or_else(|| id.to_string())
+}
+
+fn is_true(name: &str, value: &Option<DefArg>) -> Res<bool> {
+    match value.as_ref().map(|v| v.text().to_ascii_lowercase()).as_deref() {
+        None | Some("true" | "on" | "1") => Ok(true),
+        Some("false" | "off" | "0") => Ok(false),
+        _ => err("42601", format!("{name} requires a Boolean value")),
+    }
+}
+
+impl Session {
+    pub fn create_collation(&mut self, name: &Name, if_not_exists: bool, options: &[TypeOption]) -> Res<String> {
+        let tag = "CREATE COLLATION".to_string();
+        self.check_writable(&tag)?;
+        let schema = self.schema_to(name.schema.as_deref())?;
+        self.may_create(schema)?;
+        let mut given: HashMap<&str, &Option<DefArg>> = HashMap::new();
+        for (option, value, place, _) in options {
+            if !matches!(option.as_str(), "from" | "locale" | "lc_collate" | "lc_ctype" | "provider" | "deterministic" | "rules" | "version") {
+                return placed(err("42601", format!("collation attribute \"{option}\" not recognized")), *place);
+            }
+            if given.insert(option.as_str(), value).is_some() {
+                return placed(err("42601", "conflicting or redundant options".to_string()), *place);
+            }
+        }
+        let refuse = |detail: &str| err_detail("42601", "conflicting or redundant options".to_string(), detail.to_string());
+        let text = |option: &str| given.get(option).map(|v| v.as_ref().map_or(String::new(), |v| v.text()));
+        if given.contains_key("locale") && (given.contains_key("lc_collate") || given.contains_key("lc_ctype")) {
+            return refuse("LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.");
+        }
+        if given.contains_key("from") && given.len() > 1 {
+            return refuse("FROM cannot be specified together with any other options.");
+        }
+        let encoding;
+        let new = if let Some(Some(source)) = given.get("from") {
+            let source = match source.name().as_slice() {
+                [name] => Name::plain(name),
+                [schema, name] => Name { schema: Some(schema.clone()), ..Name::plain(name) },
+                parts => return err("42601", format!("improper qualified name (too many dotted names): {}", parts.join("."))),
+            };
+            let id = things::needed(Sort::Collation, &source)?;
+            let Some(old) = known(id) else { return err("XX000", format!("cache lookup failed for collation {id}")) };
+            if old.provider == b'd' {
+                return err("42P17", "collation \"default\" cannot be copied".to_string());
+            }
+            // Those that come with every encoding do so again.
+            encoding = if old.provider == b'i' || matches!(id, C | 951) { "-1" } else { "6" };
+            Known { schema, name: name.name.clone(), provider: old.provider, is_exact: old.is_exact, locale: old.locale.clone(), ctype: old.ctype.clone(), rules: old.rules.clone() }
+        } else {
+            let provider = match text("provider").map(|p| p.to_ascii_lowercase()).as_deref() {
+                Some("builtin") => b'b',
+                Some("icu") => b'i',
+                Some("libc") | None => b'c',
+                Some(_) => return err("42P17", format!("unrecognized collation provider: {}", text("provider").unwrap_or_default())),
+            };
+            let missing = |what: &str| err("42P17", format!("parameter \"{what}\" must be specified"));
+            let is_exact = given.get("deterministic").map_or(Ok(true), |v| is_true("deterministic", v))?;
+            let rules = text("rules");
+            let (mut locale, mut ctype) = (text("locale"), String::new());
+            if provider == b'c' {
+                let Some(collate) = text("lc_collate").or(locale.clone()) else { return missing("lc_collate") };
+                let Some(given) = text("lc_ctype").or(locale) else { return missing("lc_ctype") };
+                (locale, ctype) = (Some(collate), given);
+            }
+            let Some(mut locale) = locale else { return missing("locale") };
+            match provider {
+                b'b' => locale = builtin_locale(locale)?,
+                b'i' => locale = self.checked_locale(locale)?,
+                _ => {}
+            }
+            if !is_exact && provider != b'i' {
+                return err("0A000", "nondeterministic collations not supported with this provider".to_string());
+            }
+            if rules.is_some() && provider != b'i' {
+                return err("42P17", "ICU rules cannot be specified unless locale provider is ICU".to_string());
+            }
+            encoding = if provider == b'i' { "-1" } else { "6" };
+            Known { schema, name: name.name.clone(), provider, is_exact, locale, ctype, rules: rules.unwrap_or_default() }
+        };
+        let old = match self.db.thing_named(Sort::Collation, schema, &name.name) {
+            Some(id) => self.db.thing(id).map(|t| t.part("collencoding") == "-1"),
+            None if schema == PG_CATALOG => system_named(&name.name).map(|id| known(id).is_some_and(|k| k.provider == b'i')),
+            None => None,
+        };
+        if let Some(is_any) = old {
+            let of = if encoding == "-1" || is_any { "" } else { " for encoding \"UTF8\"" };
+            let msg = format!("collation \"{}\"{of} already exists", name.name);
+            if !if_not_exists {
+                return err("42710", msg);
+            }
+            self.tell("NOTICE", "42710", format!("{msg}, skipping"));
+            return Ok(tag);
+        }
+        if new.provider == b'c' {
+            for locale in [&new.locale, &new.ctype] {
+                if !system().locales.contains(&plain(locale)) {
+                    let detail = format!("The operating system could not find any locale data for the locale name \"{locale}\".");
+                    return err_detail("22023", format!("could not create locale \"{locale}\": No such file or directory"), detail);
+                }
+            }
+        }
+        if !new.is_bytes() {
+            new.open()?;
+        }
+        let version = text("version").or(new.version());
+        let mut parts = vec![("collprovider", char::from(new.provider).to_string()), ("collisdeterministic", if new.is_exact { "t" } else { "f" }.to_string()), ("collencoding", encoding.to_string())];
+        if new.provider == b'c' {
+            parts.extend([("collcollate", new.locale.clone()), ("collctype", new.ctype.clone())]);
+        } else {
+            parts.push(("colllocale", new.locale.clone()));
+        }
+        if !new.rules.is_empty() {
+            parts.push(("collicurules", new.rules.clone()));
+        }
+        parts.extend(version.clone().map(|v| ("collversion", v)));
+        let id = self.add_thing(Sort::Collation, schema, name.name.clone(), parts, Vec::new(), Vec::new())?;
+        if let (Some(old), Some(now)) = (version, new.version()) {
+            if old != now {
+                let hint = format!("Rebuild all objects affected by this collation and run ALTER COLLATION {} REFRESH VERSION, or build PostgreSQL with the right library version.", qualified(schema, &name.name));
+                let detail = format!("The collation in the database was created using version {old}, but the operating system provides version {now}.");
+                let msg = format!("collation \"{}\" has version mismatch", name_of(id));
+                self.tell_all("WARNING", Err(Box::new(PgErr { code: "01000", msg, detail: Some(detail), hint: Some(hint), at: 0, about: None, inner: None })));
+            }
+        }
+        Ok(tag)
+    }
+
+    /// The standard form of the name of a locale of ICU's, with a word to the client if it was another or looks wrong.
+    pub fn checked_locale(&mut self, locale: String) -> Res<String> {
+        let level = settings::current().get("icu_validation_level").unwrap_or_default().to_ascii_uppercase();
+        let tag = match collate::tag(&locale) {
+            Some(tag) => tag,
+            None => {
+                let msg = format!("could not convert locale name \"{locale}\" to language tag: U_ILLEGAL_ARGUMENT_ERROR");
+                match level.as_str() {
+                    "ERROR" => return err("22023", msg),
+                    "DISABLED" => {}
+                    _ => self.tell(known_level(&level), "22023", msg),
+                }
+                locale.clone()
+            }
+        };
+        if tag != locale {
+            self.notice(format!("using standard form \"{tag}\" for ICU locale \"{locale}\""));
+        }
+        if level != "DISABLED" && !collate::knows(&tag) {
+            let language = tag.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+            let hint = "To disable ICU locale validation, set the parameter \"icu_validation_level\" to \"disabled\".";
+            let what = err_hint("22023", format!("ICU locale \"{tag}\" has unknown language \"{language}\""), hint);
+            if level == "ERROR" {
+                return what.map(|()| tag);
+            }
+            self.tell_all(known_level(&level), what);
+        }
+        Ok(tag)
+    }
+
+    pub fn refresh_collation(&mut self, name: &Name) -> Res<String> {
+        let tag = "ALTER COLLATION".to_string();
+        self.check_writable(&tag)?;
+        if things::needed(Sort::Collation, name)? == DEFAULT {
+            return err_hint("22023", "cannot refresh version of default collation".to_string(), "Use ALTER DATABASE ... REFRESH COLLATION VERSION instead.");
+        }
+        if things::needed(Sort::Collation, name)? < db::FIRST_OID {
+            crate::roles::check_owner(db::FIRST_ROLE, "collation", &name.show())?;
+            self.notice("version has not changed".to_string());
+            return Ok(tag);
+        }
+        let old = self.thing_of(Sort::Collation, name)?;
+        let now = known(old.id).and_then(|k| k.version()).unwrap_or_default();
+        let before = old.part("collversion");
+        if before == now {
+            self.notice("version has not changed".to_string());
+            return Ok(tag);
+        }
+        self.notice(format!("changing version from {before} to {now}"));
+        let mut new = Thing::clone(&old);
+        new.parts.retain(|p| p.0 != "collversion");
+        new.parts.push(("collversion".to_string(), now));
+        self.store(Object::Thing(Arc::new(new)))?;
+        Ok(tag)
+    }
+}
+
+fn known_level(level: &str) -> &'static str {
+    *at(&["DEBUG", "LOG", "NOTICE", "WARNING"], ["DEBUG", "LOG", "NOTICE"].iter().position(|l| level.starts_with(l)).unwrap_or(3))
+}
+
+fn qualified(schema: u32, name: &str) -> String {
+    let quote = crate::catalog::quote_name;
+    format!("{}.{}", quote(&crate::catalog::schema_name(schema).unwrap_or_default()), quote(name))
+}
+
+/// The version that a collation has now, or null if it has none.
+pub fn version_now(id: u32) -> Res<Option<String>> {
+    match known(id) {
+        Some(k) => Ok(k.version()),
+        None => err("42704", format!("collation with OID {id} does not exist")),
+    }
+}
+
+/// `LIKE` where texts that differ can be equal: what is between the pattern's wildcards has to be equal to a part of the text.
+pub fn like(text: X, pattern: X, coll: u32) -> X {
+    let f: F = |i, _, v| match v {
+        [Val::Text(text), Val::Text(pattern)] => {
+            let (text, pattern): (Vec<char>, Vec<char>) = (text.chars().collect(), pattern.chars().collect());
+            Ok(Val::Bool(is_like(&text, &pattern, &opened(i.coll)?.0)?))
+        }
+        _ => Ok(Val::Null),
+    };
+    let info = CallInfo { name: "like", proc: 0, f, args: vec![Ty::Text, Ty::Text], ret: Ty::Bool, is_strict: true, is_volatile: false, is_spread: false, coll };
+    X::Call(Arc::new(info), vec![text, pattern])
+}
+
+fn is_like(text: &[char], pattern: &[char], order: &collate::Collation) -> Res<bool> {
+    match pattern.first() {
+        None => Ok(text.is_empty()),
+        Some('%') => {
+            for from in 0..=text.len() {
+                if is_like(part(text, from, text.len()), part(pattern, 1, pattern.len()), order)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Some('_') => Ok(!text.is_empty() && is_like(part(text, 1, text.len()), part(pattern, 1, pattern.len()), order)?),
+        Some(_) => {
+            let (mut plain, mut end) = (String::new(), 0);
+            while let Some(c) = pattern.get(end).filter(|c| !matches!(c, '%' | '_')) {
+                end += 1;
+                if *c != '\\' {
+                    plain.push(*c);
+                    continue;
+                }
+                match pattern.get(end) {
+                    Some(c) => plain.push(*c),
+                    None => return err("22025", "LIKE pattern must not end with escape character".to_string()),
+                }
+                end += 1;
+            }
+            let key = |text: &str| {
+                let mut out = Vec::new();
+                order.key(text, &mut out);
+                out
+            };
+            let (wanted, rest) = (key(&plain), part(pattern, end, pattern.len()));
+            let first = if rest.is_empty() { text.len() } else { 0 };
+            for to in first..=text.len() {
+                if key(&part(text, 0, to).iter().collect::<String>()) == wanted && is_like(part(text, to, text.len()), rest, order)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}

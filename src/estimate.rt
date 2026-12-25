@@ -1,0 +1,1545 @@
+//! How many rows conditions, groups and joins leave. This guesses it as PostgreSQL does, from what `ANALYZE` found out.
+
+use crate::ast::Op;
+use crate::catalog;
+use crate::derive::{column_of, text_in, unkeyed};
+use crate::db::{self, Db};
+use crate::eval::{Ctx, Row, eval, is_true};
+use crate::expr::{X, is_same, rewrite, split, walk};
+use crate::heap::{Index, Table};
+use crate::safe::{at, at_mut, part};
+use crate::stats::{self, COMMON_ELEMENTS, COUNTS, Common, HISTOGRAM, Joint, Known, MOST_COMMON, Slot, Spread};
+use crate::types::{Ty, Val, is_same_value};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+// What PostgreSQL takes for the share of the rows if it knows nothing.
+const EQUAL: f64 = 0.005;
+const LESS: f64 = 1.0 / 3.0;
+const BETWEEN: f64 = 0.005;
+const MATCH: f64 = 0.005;
+const NULLS: f64 = 0.005;
+const DISTINCT: f64 = 200.0;
+/// For what has no rule at all.
+const EVEN: f64 = 0.5;
+
+fn share(f: f64) -> f64 {
+    f.clamp(0.0, 1.0)
+}
+
+/// A number of rows, which is a whole one and not 0.
+pub fn whole(rows: f64) -> f64 {
+    if rows.is_nan() { 1.0 } else { rows.round_ties_even().clamp(1.0, 1e100) }
+}
+
+/// How an operator's share of the rows is guessed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Equal,
+    Differs,
+    /// Whether it is for greater values, and whether equal ones count.
+    Less(bool, bool),
+    Pattern(Form, bool),
+    /// With the values that are known, or else this.
+    Match(f64),
+    /// Of arrays: `@>`, `<@` or `&&`.
+    Contains,
+    Within,
+    Overlaps,
+    Usual(f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Form {
+    Like,
+    LikeFold,
+    Regex,
+    RegexFold,
+    Prefix,
+}
+
+fn kind_by(rest: &str, name: &str) -> Kind {
+    match rest {
+        "eqsel" => Kind::Equal,
+        "neqsel" => Kind::Differs,
+        "scalarltsel" => Kind::Less(false, false),
+        "scalarlesel" => Kind::Less(false, true),
+        "scalargtsel" => Kind::Less(true, false),
+        "scalargesel" => Kind::Less(true, true),
+        "likesel" => Kind::Pattern(Form::Like, false),
+        "nlikesel" => Kind::Pattern(Form::Like, true),
+        "iclikesel" => Kind::Pattern(Form::LikeFold, false),
+        "icnlikesel" => Kind::Pattern(Form::LikeFold, true),
+        "regexeqsel" => Kind::Pattern(Form::Regex, false),
+        "regexnesel" => Kind::Pattern(Form::Regex, true),
+        "icregexeqsel" => Kind::Pattern(Form::RegexFold, false),
+        "icregexnesel" => Kind::Pattern(Form::RegexFold, true),
+        "prefixsel" => Kind::Pattern(Form::Prefix, false),
+        "matchingsel" => Kind::Match(0.01),
+        "arraycontsel" => match name {
+            "@>" => Kind::Contains,
+            "<@" => Kind::Within,
+            _ => Kind::Overlaps,
+        },
+        "contsel" => Kind::Usual(0.001),
+        "positionsel" => Kind::Usual(0.1),
+        "areasel" | "tsmatchsel" => Kind::Usual(0.005),
+        // shortcut: what is known of the bounds of ranges and of networks isn't used, until a plan needs it.
+        "rangesel" | "multirangesel" | "networksel" => match name {
+            "<" | "<=" | ">" | ">=" => Kind::Usual(LESS),
+            "@>" | "<@" | "<<" | "<<=" | ">>" | ">>=" if rest == "networksel" || name.contains('@') => Kind::Usual(0.005),
+            _ => Kind::Usual(0.01),
+        },
+        _ => Kind::Usual(EVEN),
+    }
+}
+
+/// The operator that an expression is, if it is one of two operands with a rule for its rows.
+fn kind_of(x: &X) -> Option<Kind> {
+    Some(match x {
+        X::Cmp(op, a, _) if !matches!(**a, X::Row(_, _)) => match op {
+            Op::Eq => Kind::Equal,
+            Op::Ne => Kind::Differs,
+            Op::Lt => Kind::Less(false, false),
+            Op::Le => Kind::Less(false, true),
+            Op::Gt => Kind::Less(true, false),
+            Op::Ge => Kind::Less(true, true),
+            _ => return None,
+        },
+        X::Like(_, _, not, fold) => Kind::Pattern(if *fold { Form::LikeFold } else { Form::Like }, *not),
+        X::Call(info, args) if args.len() == 2 => {
+            let oper = catalog::operator_of(info.proc)?;
+            kind_by(catalog::proc(oper.rest).map_or("", |p| p.name), oper.name)
+        }
+        _ => return None,
+    })
+}
+
+fn operands(x: &X) -> Option<(&X, &X)> {
+    match x {
+        X::Cmp(_, a, b) | X::Like(a, b, _, _) => Some((a, b)),
+        X::Call(_, args) => match args.as_slice() {
+            [a, b] => Some((a, b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn with_operands(x: &X, a: X, b: X) -> X {
+    match x {
+        X::Cmp(op, _, _) => X::Cmp(*op, Box::new(a), Box::new(b)),
+        X::Like(_, _, not, fold) => X::Like(Box::new(a), Box::new(b), *not, *fold),
+        X::Call(info, _) => X::Call(info.clone(), vec![a, b]),
+        x => x.clone(),
+    }
+}
+
+/// An expression without the casts that leave a value as it is.
+fn bare(x: &X) -> &X {
+    let mut x = x;
+    while let X::Cast(of, from, to, _) = x {
+        if !is_same_value(*from, *to) {
+            break;
+        }
+        x = of;
+    }
+    x
+}
+
+fn reads(x: &X) -> bool {
+    let mut found = false;
+    walk(x, &mut |x| found |= matches!(x, X::Col(_)));
+    found
+}
+
+/// The value of an expression, if planning can tell.
+fn constant(x: &X) -> Option<Val<'static>> {
+    if let X::Const(v) = x {
+        return Some(v.clone());
+    }
+    let mut is_known = true;
+    walk(x, &mut |x| is_known &= matches!(x, X::Const(_) | X::Cast(_, _, _, _) | X::Array(_, _, _) | X::Neg(_, _) | X::Arith(_, _, _, _)));
+    if !is_known {
+        return None;
+    }
+    eval(x, &Row::Vals(&[]), &Ctx::plain()).ok().map(|v| v.owned())
+}
+
+/// Whether a value passes a test over a row that has only it.
+fn holds(test: &X, v: &Val<'static>) -> bool {
+    is_true(test, &Row::Vals(std::slice::from_ref(v)), &Ctx::plain()).unwrap_or(false)
+}
+
+/// A comparison of something in the rows with something else.
+#[derive(Drop)]
+struct Sides<'x> {
+    of: &'x X,
+    on_left: bool,
+    /// The other side's value, if it is known.
+    value: Option<Val<'static>>,
+    /// The comparison with that, for a row that has only the value of `of`.
+    test: X,
+    kind: Kind,
+}
+
+fn sides(x: &X) -> Option<Sides<'_>> {
+    let kind = kind_of(x)?;
+    let (a, b) = operands(x)?;
+    let on_left = match (reads(a), reads(b)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => return None,
+    };
+    let (of, other) = if on_left { (bare(a), b) } else { (bare(b), a) };
+    let mut value = constant(other);
+    let (mut own, known) = (X::Col(0), X::Const(value.clone().unwrap_or(Val::Null)));
+    let mut of = of;
+    if let X::Call(info, list) = of {
+        // What is known is about the texts, not what their collation compares them by.
+        if let ("collation_key", [inner]) = (info.name, list.as_slice()) {
+            (of, own) = (bare(inner), X::Call(info.clone(), vec![own]));
+            if let Some(text) = value.as_ref().and_then(|v| if let Val::Bytes(b) = v { text_in(b, info.coll) } else { None }) {
+                value = Some(Val::text(text));
+            }
+        }
+    }
+    let test = if on_left { with_operands(x, own, known) } else { with_operands(x, known, own) };
+    Some(Sides { of, on_left, value, test, kind })
+}
+
+fn usual(kind: Kind) -> f64 {
+    match kind {
+        Kind::Equal => EQUAL,
+        Kind::Differs => 1.0 - EQUAL,
+        Kind::Less(_, _) => LESS,
+        Kind::Pattern(_, not) => if not { 1.0 - MATCH } else { MATCH },
+        Kind::Match(f) | Kind::Usual(f) => f,
+        Kind::Contains | Kind::Within => 0.005,
+        Kind::Overlaps => 0.01,
+    }
+}
+
+/// What a condition compares: a column, or something that is computed from the row.
+#[derive(Drop)]
+struct Subject<'r> {
+    spread: Option<&'r Spread>,
+    /// From 0 on, with the system's after the table's own.
+    column: Option<usize>,
+    is_unique: bool,
+    ty: Ty,
+}
+
+impl<'r> Subject<'r> {
+    fn nulls(&self) -> f64 {
+        self.spread.map_or(0.0, |s| s.nulls as f64)
+    }
+
+    fn slot(&self, kind: u32) -> Option<&'r Slot> {
+        self.spread.and_then(|s| s.slot(kind))
+    }
+
+    /// The most common values with their shares.
+    fn common(&self) -> (&'r [Val<'static>], &'r [f32]) {
+        self.slot(MOST_COMMON).map_or((&[], &[]), both)
+    }
+
+    fn histogram(&self) -> &'r [Val<'static>] {
+        self.slot(HISTOGRAM).and_then(|s| s.values.as_deref()).unwrap_or(&[])
+    }
+}
+
+fn both(s: &Slot) -> (&[Val<'static>], &[f32]) {
+    (s.values.as_deref().unwrap_or(&[]), s.numbers.as_deref().unwrap_or(&[]))
+}
+
+fn sum(list: &[f32]) -> f64 {
+    let mut all = 0.0;
+    for f in list {
+        all += *f as f64;
+    }
+    all
+}
+
+/// What `CREATE STATISTICS` is about, as columns from 1 on and expressions.
+#[derive(Drop)]
+struct Stat {
+    /// Where it is among what is known.
+    at: usize,
+    keys: Vec<i64>,
+    exprs: Vec<X>,
+}
+
+impl Stat {
+    /// Where a value is in its rows.
+    fn place(&self, x: &X) -> Option<usize> {
+        match x {
+            X::Col(c) => self.keys.iter().position(|k| *k == *c as i64 + 1),
+            x => self.exprs.iter().position(|e| is_same(e, x)).map(|i| i + self.keys.len()),
+        }
+    }
+}
+
+/// The columns and expressions that a condition is about.
+#[derive(Clone, Default, Drop)]
+struct Parts {
+    columns: BTreeSet<i64>,
+    exprs: Vec<X>,
+}
+
+impl Parts {
+    fn is_empty(&self) -> bool {
+        self.columns.is_empty() && self.exprs.is_empty()
+    }
+
+    fn is_in(&self, s: &Stat) -> bool {
+        self.columns.iter().all(|c| s.keys.contains(c)) && self.exprs.iter().all(|x| s.place(x).is_some())
+    }
+
+    fn add(&mut self, x: &X, columns: usize) -> bool {
+        match x {
+            X::Col(c) if *c >= columns => return false,
+            X::Col(c) => _ = self.columns.insert(*c as i64 + 1),
+            x => self.exprs.push(x.clone()),
+        }
+        true
+    }
+}
+
+/// A relation whose rows are counted. All its conditions are over its own columns.
+#[derive(Drop)]
+pub struct Rel<'a> {
+    table: Option<&'a Table>,
+    known: Option<Arc<Known>>,
+    /// Whether the rows of the table's children count too.
+    inherited: bool,
+    stats: Vec<Stat>,
+    /// How many rows it has, and how many are left by its conditions.
+    pub tuples: f64,
+    pub rows: f64,
+}
+
+impl<'a> Rel<'a> {
+    pub fn new(table: &'a Table, inherited: bool) -> Rel<'a> {
+        let db = db::get();
+        let known = db.and_then(|db| db.known(table.id));
+        let mut tuples = db.map_or(0.0, |db| db.row_estimate(table));
+        if let (true, Some(db)) = (inherited, db) {
+            tuples = if table.kin.split.is_some() { 0.0 } else { tuples };
+            tuples += crate::family::below(db, table).iter().filter(|t| t.kin.split.is_none()).map(|t| db.row_estimate(t)).sum::<f64>();
+        }
+        let mut stats = Vec::new();
+        if let (Some(db), Some(known)) = (db, known.as_ref().filter(|k| !k.joint.is_empty())) {
+            stats = Rel::stats_of(db, table, known, inherited);
+        }
+        Rel { table: Some(table), known, inherited, stats, tuples, rows: tuples }
+    }
+
+    /// Something that nothing is known of but the number of its rows.
+    pub fn other(rows: f64) -> Rel<'a> {
+        Rel { table: None, known: None, inherited: false, stats: Vec::new(), tuples: rows, rows }
+    }
+
+    fn stats_of(db: &Db, table: &Table, known: &Known, inherited: bool) -> Vec<Stat> {
+        let mut out = Vec::new();
+        for s in stats::joint_of(db, table.id) {
+            let Some(place) = known.joint.iter().position(|j| j.id == s.id && j.inherited == inherited) else { continue };
+            let mut keys: Vec<i64> = stats::columns_in(&s).into_iter().map(|c| c as i64 + 1).collect();
+            keys.sort_unstable();
+            let Ok(exprs) = stats::expressions_in(db, table, &s) else { continue };
+            out.push(Stat { at: place, keys, exprs: exprs.into_iter().map(|e| bare(&e.0).clone()).collect() });
+        }
+        out
+    }
+
+    fn joint(&self, s: &Stat) -> Option<&Joint> {
+        self.known.as_ref().and_then(|k| k.joint.get(s.at))
+    }
+
+    fn width(&self) -> usize {
+        self.table.map_or(0, |t| t.columns.len())
+    }
+
+    fn subject(&self, x: &X) -> Subject<'_> {
+        let x = bare(x);
+        let mut out = Subject { spread: None, column: None, is_unique: false, ty: Ty::Unknown };
+        let Some(table) = self.table else { return out };
+        // PostgreSQL doesn't look at the indexes of a table with children.
+        let indexes: &[Arc<Index>] = if self.inherited && table.kin.split.is_none() { &[] } else { &table.indexes };
+        let is_one = |i: &Index| i.is_unique && !i.is_deferrable && i.filter.is_none() && i.keys.len() == 1;
+        if let X::Col(c) = x {
+            out.column = Some(*c);
+            if let Some(column) = table.columns.get(*c) {
+                out.ty = column.ty.base();
+                out.spread = self.known.as_ref().and_then(|k| k.column(table.id, *c as u32 + 1, self.inherited));
+                out.is_unique = indexes.iter().any(|i| is_one(i) && i.keys.first().and_then(column_of) == Some(*c));
+            }
+            return out;
+        }
+        let Some(known) = &self.known else { return out };
+        for i in indexes {
+            for (k, key) in i.keys.iter().enumerate().filter(|k| column_of(k.1).is_none()) {
+                if is_same(bare(unkeyed(key)), x) {
+                    out.is_unique |= is_one(i);
+                    if out.spread.is_none() {
+                        out.spread = known.column(i.id, k as u32 + 1, false);
+                        out.ty = i.shown.get(k).map_or(Ty::Unknown, |s| s.ty.base());
+                    }
+                }
+            }
+        }
+        if out.spread.is_some() {
+            return out;
+        }
+        for s in &self.stats {
+            let Some(place) = s.exprs.iter().position(|e| is_same(e, x)) else { continue };
+            let Some(joint) = self.joint(s) else { continue };
+            if let Some(Some(spread)) = joint.exprs.as_ref().and_then(|e| e.get(place)) {
+                out.spread = Some(spread);
+                break;
+            }
+        }
+        out
+    }
+
+    /// How many different values something has, and whether that is only what one takes for any.
+    fn distinct(&self, s: &Subject) -> (f64, bool) {
+        let mut known = match (s.spread, s.column.map(|c| c.checked_sub(self.width()))) {
+            (Some(spread), _) => spread.distinct as f64,
+            (None, _) if s.ty == Ty::Bool => 2.0,
+            // `tableoid` and `ctid`.
+            (None, Some(Some(0))) if self.table.is_some() => 1.0,
+            (None, Some(Some(1))) if self.table.is_some() => -1.0,
+            _ => 0.0,
+        };
+        if s.is_unique {
+            known = -(1.0 - s.nulls());
+        }
+        if known > 0.0 {
+            return (whole(known), false);
+        }
+        if self.tuples <= 0.0 {
+            return (DISTINCT, true);
+        }
+        if known < 0.0 {
+            return (whole(-known * self.tuples), false);
+        }
+        if self.tuples < DISTINCT { (whole(self.tuples), false) } else { (DISTINCT, true) }
+    }
+
+    /// The share of the rows that have a value. The test is for it or, with `flips`, for all others.
+    fn equal(&self, s: &Subject, test: &X, flips: bool) -> f64 {
+        if s.is_unique && self.tuples >= 1.0 {
+            return 1.0 / self.tuples;
+        }
+        if s.spread.is_none() {
+            return 1.0 / self.distinct(s).0;
+        }
+        let (values, shares) = s.common();
+        if let Some(i) = values.iter().position(|v| holds(test, v) != flips) {
+            return shares.get(i).map_or(0.0, |f| *f as f64);
+        }
+        let mut left = share(1.0 - sum(shares) - s.nulls());
+        let others = self.distinct(s).0 - shares.len() as f64;
+        if others > 1.0 {
+            left /= others;
+        }
+        shares.last().map_or(left, |f| left.min(*f as f64))
+    }
+
+    /// The same for a value that isn't known.
+    fn equal_any(&self, s: &Subject) -> f64 {
+        if s.is_unique && self.tuples >= 1.0 {
+            return 1.0 / self.tuples;
+        }
+        let distinct = self.distinct(s).0;
+        if s.spread.is_none() {
+            return 1.0 / distinct;
+        }
+        let each = (1.0 - s.nulls()) / distinct.max(1.0);
+        s.common().1.first().map_or(each, |f| each.min(*f as f64))
+    }
+
+    /// The share of the histogram's rows with less than a value, or with more.
+    fn in_order(&self, s: &Subject, test: &X, value: &Val, is_more: bool, with_equal: bool) -> Option<f64> {
+        let all = s.histogram();
+        let last = all.len().checked_sub(1).filter(|l| *l > 0)?;
+        // shortcut: with an index PostgreSQL looks up the ends of the column as they are now, until tables that grow at one end need it.
+        let is_first = |i: &&Arc<Index>| i.is_btree && i.filter.is_none() && s.column.is_some() && i.keys.first().and_then(column_of) == s.column;
+        let is_indexed = !self.inherited && self.table.is_some_and(|t| t.indexes.iter().any(|i| is_first(&i)));
+        let (mut low, mut high, mut has_end) = (0, all.len(), last == 1 && is_indexed);
+        while low < high {
+            let probe = (low + high) / 2;
+            has_end |= is_indexed && (probe == 0 || probe == last);
+            if holds(test, at(all, probe)) != is_more {
+                low = probe + 1;
+            } else {
+                high = probe;
+            }
+        }
+        let below = if low == 0 {
+            0.0
+        } else if low > last {
+            1.0
+        } else {
+            let mut each = 0.0;
+            if low == 1 || is_more == with_equal {
+                let others = self.distinct(s).0 - s.common().1.len() as f64;
+                if others > 1.0 {
+                    each = 1.0 / others;
+                }
+            }
+            let within = between(value, at(all, low - 1), at(all, low));
+            let mut below = ((low - 1) as f64 + within) / last as f64;
+            if low == 1 {
+                below += each * (1.0 - within);
+            }
+            if is_more == with_equal {
+                below -= each;
+            }
+            below
+        };
+        let found = if is_more { 1.0 - below } else { below };
+        let least = 0.01 / last as f64;
+        Some(if has_end { share(found) } else { found.clamp(least, 1.0 - least) })
+    }
+
+    /// The share of the most common values that pass a test, and of all of those.
+    fn common(&self, s: &Subject, test: &X) -> (f64, f64) {
+        let (values, shares) = s.common();
+        let mut found = 0.0;
+        for (v, f) in values.iter().zip(shares) {
+            if holds(test, v) {
+                found += *f as f64;
+            }
+        }
+        (found, sum(shares))
+    }
+
+    /// The share of the histogram's values that pass a test, and how many it has, if those are enough to say so.
+    fn sampled(&self, s: &Subject, test: &X) -> (Option<f64>, usize) {
+        let all = s.histogram();
+        if all.len() < 10 {
+            return (None, all.len());
+        }
+        let inner = part(all, 1, all.len() - 1);
+        (Some(inner.iter().filter(|v| holds(test, v)).count() as f64 / inner.len() as f64), all.len())
+    }
+
+    fn less(&self, s: &Subject, side: &Sides, value: &Val, is_more: bool, with_equal: bool) -> f64 {
+        if s.spread.is_none() {
+            return LESS;
+        }
+        let (common, all) = self.common(s, &side.test);
+        // Seen from the column's side.
+        let is_more = is_more == side.on_left;
+        let left = 1.0 - s.nulls() - all;
+        share(left * self.in_order(s, &side.test, value, is_more, with_equal).unwrap_or(0.5) + common)
+    }
+
+    fn matching(&self, s: &Subject, test: &X, usual: f64) -> f64 {
+        let (common, all) = self.common(s, test);
+        let found = match self.sampled(s, test) {
+            (None, _) => usual,
+            (Some(f), count) if count < 100 => {
+                let weight = count as f64 / 100.0;
+                f * weight + usual * (1.0 - weight)
+            }
+            (Some(f), _) => f,
+        };
+        share(found.clamp(0.0001, 0.9999) * (1.0 - s.nulls() - all) + common)
+    }
+
+    fn pattern(&self, s: &Subject, side: &Sides, form: Form, not: bool) -> f64 {
+        let Some(Val::Text(text)) = &side.value else { return usual(side.kind) };
+        if !side.on_left || !matches!(s.ty, Ty::Text | Ty::Name | Ty::Char(_) | Ty::Varchar(_) | Ty::Unknown) {
+            return usual(side.kind);
+        }
+        let (prefix, is_exact, rest) = start_of(text, form);
+        let compare = |op: Op, text: String| X::Cmp(op, Box::new(X::Col(0)), Box::new(X::Const(Val::text(text))));
+        let found = if is_exact {
+            self.equal(s, &compare(Op::Eq, prefix), false)
+        } else {
+            let passes = |v: &Val<'static>| holds(&side.test, v) != not;
+            let (mut common, mut all) = (0.0, 0.0);
+            for (v, f) in s.common().0.iter().zip(s.common().1) {
+                common += if passes(v) { *f as f64 } else { 0.0 };
+                all += *f as f64;
+            }
+            let values = s.histogram();
+            let mut found = None;
+            if values.len() >= 10 {
+                let inner = part(values, 1, values.len() - 1);
+                found = Some(inner.iter().filter(|v| passes(v)).count() as f64 / inner.len() as f64);
+            }
+            if values.len() < 100 {
+                let mut begins = 1.0;
+                if !prefix.is_empty() {
+                    let value = Val::text(prefix.clone());
+                    begins = match self.in_order(s, &compare(Op::Ge, prefix.clone()), &value, true, true) {
+                        None => MATCH,
+                        Some(mut f) => {
+                            if let Some(next) = after(&prefix) {
+                                let value = Val::text(next.clone());
+                                f += self.in_order(s, &compare(Op::Lt, next), &value, false, false).unwrap_or(1.0) - 1.0;
+                            }
+                            f.max(self.equal(s, &compare(Op::Eq, prefix), false))
+                        }
+                    };
+                }
+                let guess = begins * rest;
+                let weight = values.len() as f64 / 100.0;
+                found = Some(found.map_or(guess, |f| f * weight + guess * (1.0 - weight)));
+            }
+            found.unwrap_or(MATCH).clamp(0.0001, 0.9999) * (1.0 - s.nulls() - all) + common
+        };
+        share(if not { 1.0 - found - s.nulls() } else { found })
+    }
+
+    /// Arrays that have all items, or any of them. For `<@` there is only the usual share.
+    fn containing(&self, s: &Subject, items: &[Val<'static>], needs_all: bool) -> f64 {
+        let (values, shares) = s.slot(COMMON_ELEMENTS).map_or((&[][..], &[][..]), both);
+        let has_shares = shares.len() == values.len() + 3;
+        let least = if has_shares { *at(shares, values.len()) as f64 } else { 0.01 };
+        let mut items: Vec<&Val> = items.iter().collect();
+        items.sort_by(|a, b| a.order(b));
+        items.dedup_by(|a, b| a.order(b) == Ordering::Equal);
+        let mut found: f64 = if needs_all { 1.0 } else { 0.0 };
+        for item in items {
+            let one = match values.iter().position(|v| v.order(item) == Ordering::Equal) {
+                Some(i) if has_shares => *at(shares, i) as f64,
+                _ => (least / 2.0).min(0.005),
+            };
+            found = share(if needs_all { found * one } else { found + one - found * one });
+        }
+        found * (1.0 - s.nulls())
+    }
+
+    /// An operator with a column or an expression on one side.
+    fn operator(&self, x: &X) -> f64 {
+        let Some(kind) = kind_of(x) else { return LESS };
+        let Some(side) = sides(x) else { return usual(kind) };
+        let s = self.subject(side.of);
+        let Some(value) = &side.value else {
+            return match kind {
+                Kind::Equal => share(self.equal_any(&s)),
+                Kind::Differs => share(1.0 - self.equal_any(&s) - s.nulls()),
+                kind => usual(kind),
+            };
+        };
+        if value.is_null() {
+            return if matches!(kind, Kind::Usual(_)) { usual(kind) } else { 0.0 };
+        }
+        match kind {
+            Kind::Equal => share(self.equal(&s, &side.test, false)),
+            Kind::Differs => share(1.0 - self.equal(&s, &side.test, true) - s.nulls()),
+            Kind::Less(is_more, with_equal) => self.less(&s, &side, value, is_more, with_equal),
+            Kind::Pattern(form, not) => self.pattern(&s, &side, form, not),
+            Kind::Match(usual) => self.matching(&s, &side.test, usual),
+            Kind::Contains | Kind::Within | Kind::Overlaps => match (value, if side.on_left { kind } else { turned(kind) }) {
+                // shortcut: `<@` has its usual share whatever is known, until a plan needs better.
+                (Val::List(l), kind @ (Kind::Contains | Kind::Overlaps)) => {
+                    if kind == Kind::Contains && l.vals.iter().any(|v| v.is_null()) {
+                        return 0.0;
+                    }
+                    let items: Vec<Val<'static>> = l.vals.iter().filter(|v| !v.is_null()).cloned().collect();
+                    share(self.containing(&s, &items, kind == Kind::Contains))
+                }
+                (_, kind) => usual(kind),
+            },
+            Kind::Usual(f) => f,
+        }
+    }
+
+    /// `op ANY` or `op ALL` of an array.
+    fn any_of(&self, a: &X, list: &X, test: &X, is_all: bool) -> f64 {
+        let Some(kind) = kind_of(test) else { return EVEN };
+        // A value in a column that has arrays.
+        if let (Kind::Equal | Kind::Differs, false, true) = (kind, reads(a), reads(list)) {
+            if let Some(v) = constant(a) {
+                if v.is_null() {
+                    return 0.0;
+                }
+                let s = self.subject(list);
+                let needs_any = (kind == Kind::Differs) == is_all;
+                let found = if needs_any { self.containing(&s, &[v], true) } else { 0.005 };
+                return share(if kind == Kind::Equal { found } else { 1.0 - found });
+            }
+        }
+        let one = |item: X| {
+            let x = rewrite(test, &mut |x| {
+                Ok(match x {
+                    X::Col(0) => Some(a.clone()),
+                    X::Col(_) => Some(item.clone()),
+                    _ => None,
+                })
+            });
+            x.map_or(EVEN, |x| self.operator(&x))
+        };
+        let items: Vec<X> = match (constant(list), bare(list)) {
+            (Some(Val::Null), _) => return 0.0,
+            (Some(Val::List(l)), _) => l.vals.iter().map(|v| X::Const(v.clone())).collect(),
+            (_, X::Array(_, items, false)) => items.clone(),
+            _ => {
+                let each = one(X::Param(usize::MAX));
+                let mut all = if is_all { 1.0 } else { 0.0 };
+                for _ in 0..10 {
+                    all = if is_all { all * each } else { all + each - all * each };
+                }
+                return share(all);
+            }
+        };
+        self.each_of(items.into_iter().map(one).collect(), kind, is_all)
+    }
+
+    fn each_of(&self, shares: Vec<f64>, kind: Kind, is_all: bool) -> f64 {
+        let (mut all, mut apart) = if is_all { (1.0, 1.0) } else { (0.0, 0.0) };
+        for f in shares {
+            all = if is_all { all * f } else { all + f - all * f };
+            apart += if is_all { f - 1.0 } else { f };
+        }
+        let is_apart = kind == if is_all { Kind::Differs } else { Kind::Equal };
+        if is_apart && (0.0..=1.0).contains(&apart) { apart } else { share(all) }
+    }
+
+    fn is_null(&self, x: &X) -> f64 {
+        let s = self.subject(x);
+        match (s.spread, s.column) {
+            (Some(spread), _) => share(spread.nulls as f64),
+            (None, Some(c)) if self.table.is_some() && c >= self.width() => 0.0,
+            _ => NULLS,
+        }
+    }
+
+    fn truth(&self, x: &X) -> f64 {
+        let s = self.subject(x);
+        if s.spread.is_none() {
+            return EVEN;
+        }
+        share(self.equal(&s, &X::Cmp(Op::Eq, Box::new(X::Col(0)), Box::new(X::Const(Val::Bool(true)))), false))
+    }
+
+    /// `IS TRUE`, `IS FALSE` or `IS UNKNOWN`.
+    fn is_bool(&self, x: &X, value: Option<bool>) -> f64 {
+        let s = self.subject(x);
+        if s.spread.is_none() {
+            return match value {
+                None => NULLS,
+                Some(true) => self.one(x),
+                Some(false) => 1.0 - self.one(x),
+            };
+        }
+        let Some(value) = value else { return s.nulls() };
+        match s.common() {
+            ([first, ..], [f, ..]) => {
+                let yes = if matches!(first, Val::Bool(true)) { *f as f64 } else { 1.0 - *f as f64 - s.nulls() };
+                if value { yes } else { 1.0 - yes - s.nulls() }
+            }
+            _ => (1.0 - s.nulls()) / 2.0,
+        }
+    }
+
+    /// The share of the rows that fulfil a condition.
+    pub fn one(&self, x: &X) -> f64 {
+        self.one_by(x, true)
+    }
+
+    /// The share of the rows that fulfil all of some conditions.
+    pub fn all(&self, list: &[X]) -> f64 {
+        self.all_by(list, true)
+    }
+
+    fn one_by(&self, x: &X, is_joint: bool) -> f64 {
+        match x {
+            X::Const(Val::Bool(true)) => 1.0,
+            X::Const(_) => 0.0,
+            X::Not(x) => 1.0 - self.one_by(x, is_joint),
+            X::And(list) => self.all_by(list, is_joint),
+            X::Or(list) => self.any_by(list, is_joint),
+            X::Cmp(op, a, b) => match (&**a, &**b) {
+                (X::Row(_, a), X::Row(_, b)) => {
+                    let pairs: Vec<X> = a.iter().zip(b).map(|(a, b)| X::Cmp(*op, Box::new(a.clone()), Box::new(b.clone()))).collect();
+                    match op {
+                        Op::Eq => self.all_by(&pairs, is_joint),
+                        Op::Ne => self.any_by(&pairs, is_joint),
+                        // Only the first pair, as most rows are told apart by it.
+                        _ => pairs.first().map_or(EVEN, |x| self.operator(x)),
+                    }
+                }
+                _ => self.operator(x),
+            },
+            X::Like(_, _, _, _) | X::Call(_, _) => self.operator(x),
+            X::IsDistinct(a, b, not) => {
+                let same = self.operator(&X::Cmp(Op::Eq, a.clone(), b.clone()));
+                if *not { same } else { 1.0 - same }
+            }
+            X::IsNull(a, not) => {
+                let nulls = self.is_null(a);
+                if *not { 1.0 - nulls } else { nulls }
+            }
+            X::IsBool(a, value, not) => {
+                let found = self.is_bool(a, *value);
+                share(if *not { 1.0 - found } else { found })
+            }
+            X::In(a, list, not) => {
+                let kind = if *not { Kind::Differs } else { Kind::Equal };
+                let op = if *not { Op::Ne } else { Op::Eq };
+                self.each_of(list.iter().map(|v| self.operator(&X::Cmp(op, a.clone(), Box::new(v.clone())))).collect(), kind, *not)
+            }
+            X::AnyOf(a, list, test, is_all) => self.any_of(a, list, test, *is_all),
+            x => self.truth(x),
+        }
+    }
+
+    fn all_by(&self, list: &[X], is_joint: bool) -> f64 {
+        let mut flat = Vec::new();
+        for x in list {
+            split(x.clone(), &mut flat);
+        }
+        if let [x] = flat.as_slice() {
+            return self.one_by(x, is_joint);
+        }
+        let mut done = vec![false; flat.len()];
+        let mut found = 1.0;
+        if is_joint && !self.stats.is_empty() {
+            found *= self.by_values(&flat, &mut done, false);
+            found *= self.by_degrees(&flat, &mut done);
+        }
+        // Two bounds of one thing go together.
+        let mut ranges: Vec<(X, Option<f64>, Option<f64>)> = Vec::new();
+        for (x, _) in flat.iter().zip(&done).filter(|d| !*d.1) {
+            let one = self.one_by(x, is_joint);
+            let (Some(Kind::Less(is_more, _)), Some(side)) = (kind_of(x), sides(x)) else {
+                found *= one;
+                continue;
+            };
+            let is_low = is_more == side.on_left;
+            let place = match ranges.iter().position(|r| is_same(&r.0, side.of)) {
+                Some(i) => i,
+                None => {
+                    ranges.push((side.of.clone(), None, None));
+                    ranges.len() - 1
+                }
+            };
+            let range = at_mut(&mut ranges, place);
+            let bound = if is_low { &mut range.1 } else { &mut range.2 };
+            *bound = Some(bound.map_or(one, |b| b.min(one)));
+        }
+        for (x, low, high) in ranges.iter().rev() {
+            found *= match (low, high) {
+                (Some(low), Some(high)) if *low == LESS || *high == LESS => BETWEEN,
+                (Some(low), Some(high)) => match low + high - 1.0 + self.is_null(x) {
+                    f if f < -0.01 => BETWEEN,
+                    f if f <= 0.0 => 1e-10,
+                    f => f,
+                },
+                (Some(f), None) | (None, Some(f)) => *f,
+                (None, None) => 1.0,
+            };
+        }
+        found
+    }
+
+    fn any_by(&self, list: &[X], is_joint: bool) -> f64 {
+        let mut done = vec![false; list.len()];
+        let mut found = 0.0;
+        if is_joint && !self.stats.is_empty() {
+            found = self.by_values(list, &mut done, true);
+        }
+        for (x, _) in list.iter().zip(&done).filter(|d| !*d.1) {
+            let one = self.one_by(x, is_joint);
+            found = found + one - found * one;
+        }
+        found
+    }
+
+    // What `CREATE STATISTICS` tells.
+
+    /// What a condition is about, if values that are common together can tell whether it holds.
+    fn parts(&self, x: &X, out: &mut Parts) -> bool {
+        let width = self.width();
+        let is_told = |x: &X| matches!(kind_of(x), Some(Kind::Equal | Kind::Differs | Kind::Less(_, _)));
+        match bare(x) {
+            x @ X::Col(_) => out.add(x, width),
+            X::And(list) | X::Or(list) => list.iter().all(|x| self.parts(x, out)),
+            X::Not(x) => self.parts(x, out),
+            X::IsNull(x, _) => out.add(bare(x), width),
+            X::In(a, list, _) => list.iter().all(|v| constant(v).is_some()) && out.add(bare(a), width),
+            X::AnyOf(a, list, test, _) => is_told(test) && reads(a) && constant(list).is_some() && out.add(bare(a), width),
+            x if kind_of(x).is_some() => is_told(x) && sides(x).is_some_and(|s| s.value.is_some() && out.add(s.of, width)),
+            x => out.add(x, width),
+        }
+    }
+
+    /// The statistics that say the most about some conditions.
+    fn best(&self, about: &[Parts], has: impl Fn(&Joint) -> bool + Drop) -> Option<&Stat> {
+        let mut best: Option<(&Stat, usize, usize)> = None;
+        for s in self.stats.iter().filter(|s| self.joint(s).is_some_and(&has)) {
+            let mut seen: BTreeSet<usize> = BTreeSet::new();
+            for p in about.iter().filter(|p| !p.is_empty() && p.is_in(s)) {
+                seen.extend(p.columns.iter().filter_map(|c| s.keys.iter().position(|k| k == c)));
+                seen.extend(p.exprs.iter().filter_map(|x| s.place(x)));
+            }
+            let size = s.keys.len() + s.exprs.len();
+            let (most, least) = best.map_or((2, 9), |b| (b.1, b.2));
+            if seen.len() > most || seen.len() == most && size < least {
+                best = Some((s, seen.len(), size));
+            }
+        }
+        best.map(|b| b.0)
+    }
+
+    /// The share by the values that several columns often have together.
+    fn by_values(&self, list: &[X], done: &mut [bool], is_or: bool) -> f64 {
+        let mut found = if is_or { 0.0 } else { 1.0 };
+        if !self.stats.iter().any(|s| self.joint(s).is_some_and(|j| j.common.is_some())) {
+            return found;
+        }
+        let mut about: Vec<Parts> = Vec::new();
+        for (x, is_done) in list.iter().zip(&*done) {
+            let mut parts = Parts::default();
+            let is_told = !is_done && reads(x) && self.parts(x, &mut parts);
+            about.push(if is_told { parts } else { Parts::default() });
+        }
+        while let Some(s) = self.best(&about, |j| j.common.is_some()) {
+            let Some(common) = self.joint(s).and_then(|j| j.common.as_deref()) else { break };
+            let mut own: Vec<(X, bool)> = Vec::new();
+            for (i, x) in list.iter().enumerate() {
+                let parts = at_mut(&mut about, i);
+                if parts.is_empty() || !parts.is_in(s) {
+                    continue;
+                }
+                own.push((x.clone(), parts.columns.len() + parts.exprs.len() == 1));
+                *at_mut(done, i) = true;
+                *parts = Parts::default();
+            }
+            let mut total = 0.0;
+            common.iter().for_each(|c| total += c.share);
+            let mix = |simple: f64, share_: f64, base: f64| share(share_ + share(simple - base).min(1.0 - total));
+            if is_or {
+                let (mut seen, mut simple_all, mut all) = (vec![false; common.len()], 0.0, 0.0);
+                for (x, is_simple) in &own {
+                    let simple = self.one_by(x, false);
+                    let simple_both = simple_all * simple;
+                    simple_all = share(simple_all + simple - simple_both);
+                    let new = self.matches(std::slice::from_ref(x), s, common, false);
+                    let (mut one, mut base, mut both, mut both_base) = (0.0, 0.0, 0.0, 0.0);
+                    for ((c, is_new), seen) in common.iter().zip(&new).zip(seen.iter_mut()) {
+                        if *is_new {
+                            one += c.share;
+                            base += c.base;
+                            if *seen {
+                                both += c.share;
+                                both_base += c.base;
+                            }
+                            *seen = true;
+                        }
+                    }
+                    let one = if *is_simple { simple } else { mix(simple, one, base) };
+                    all = share(all + one - mix(simple_both, both, both_base));
+                }
+                found = found + all - found * all;
+            } else {
+                let own: Vec<X> = own.into_iter().map(|o| o.0).collect();
+                let (mut one, mut base) = (0.0, 0.0);
+                for (c, is_it) in common.iter().zip(self.matches(&own, s, common, false)) {
+                    if is_it {
+                        one += c.share;
+                        base += c.base;
+                    }
+                }
+                found *= mix(self.all_by(&own, false), one, base);
+            }
+        }
+        found
+    }
+
+    /// Which of the values fulfil all conditions, or any.
+    fn matches(&self, list: &[X], s: &Stat, common: &[Common], is_or: bool) -> Vec<bool> {
+        let mut out = vec![!is_or; common.len()];
+        for x in list {
+            let x = bare(x);
+            let new: Vec<bool> = match x {
+                X::And(list) => self.matches(list, s, common, false),
+                X::Or(list) => self.matches(list, s, common, true),
+                X::Not(x) => self.matches(std::slice::from_ref(&**x), s, common, false).into_iter().map(|b| !b).collect(),
+                x => {
+                    // The condition over a row with only the value that it is about.
+                    let (of, test) = match x {
+                        X::IsNull(a, not) => (bare(a), X::IsNull(Box::new(X::Col(0)), *not)),
+                        X::In(a, list, not) => (bare(a), X::In(Box::new(X::Col(0)), list.clone(), *not)),
+                        X::AnyOf(a, list, test, is_all) => (bare(a), X::AnyOf(Box::new(X::Col(0)), list.clone(), test.clone(), *is_all)),
+                        x => match sides(x) {
+                            Some(side) => (side.of, side.test.clone()),
+                            None => (x, X::Col(0)),
+                        },
+                    };
+                    let place = s.place(of);
+                    common.iter().map(|c| place.and_then(|p| c.vals.get(p)).is_some_and(|v| holds(&test, v))).collect()
+                }
+            };
+            for (old, new) in out.iter_mut().zip(new) {
+                *old = if is_or { *old || new } else { *old && new };
+            }
+        }
+        out
+    }
+
+    /// What a condition compares with one value or a few, for which other columns may follow from it.
+    fn follows<'x>(&self, x: &'x X) -> Option<&'x X> {
+        let is_plain = |x: &X| !reads(x);
+        let of = match x {
+            X::Or(list) => {
+                let mut all = list.iter().map(|x| self.follows(x));
+                let first = all.next()??;
+                return if all.all(|x| x.is_some_and(|x| is_same(x, first))) { Some(first) } else { None };
+            }
+            X::Not(x) => bare(x),
+            X::In(a, list, false) if list.iter().all(is_plain) => bare(a),
+            X::In(_, _, _) => return None,
+            X::AnyOf(a, list, test, false) if is_plain(list) && kind_of(test) == Some(Kind::Equal) => bare(a),
+            X::AnyOf(_, _, _, _) => return None,
+            x => match kind_of(x) {
+                Some(Kind::Equal) => sides(x)?.of,
+                Some(_) => return None,
+                None => bare(x),
+            },
+        };
+        match of {
+            X::Col(c) if *c >= self.width() => None,
+            X::Col(_) => Some(of),
+            of => self.stats.iter().any(|s| self.joint(s).is_some_and(|j| j.degrees.is_some()) && s.exprs.iter().any(|e| is_same(e, of))).then_some(of),
+        }
+    }
+
+    /// The share by how far the values of some columns follow from those of others.
+    fn by_degrees(&self, list: &[X], done: &mut [bool]) -> f64 {
+        if !self.stats.iter().any(|s| self.joint(s).is_some_and(|j| j.degrees.is_some())) {
+            return 1.0;
+        }
+        // Each thing that conditions are about, and which are about it.
+        let mut things: Vec<(&X, Vec<usize>)> = Vec::new();
+        for (i, x) in list.iter().enumerate().filter(|x| !*at(done, x.0)) {
+            let Some(of) = self.follows(x) else { continue };
+            match things.iter_mut().find(|t| is_same(t.0, of)) {
+                Some(t) => t.1.push(i),
+                None => things.push((of, vec![i])),
+            }
+        }
+        if things.len() < 2 {
+            return 1.0;
+        }
+        let mut all: Vec<(Vec<usize>, f64)> = Vec::new();
+        for s in &self.stats {
+            let Some(degrees) = self.joint(s).and_then(|j| j.degrees.as_ref()) else { continue };
+            for (numbers, degree) in degrees {
+                let own = numbers.iter().map(|n| match usize::try_from(*n) {
+                    Ok(n) => n.checked_sub(1).and_then(|c| things.iter().position(|t| matches!(t.0, X::Col(k) if *k == c))),
+                    Err(_) => {
+                        let e = usize::try_from(-*n - 1).ok().and_then(|n| s.exprs.get(n))?;
+                        things.iter().position(|t| is_same(t.0, e))
+                    }
+                });
+                if let Some(own) = own.collect::<Option<Vec<usize>>>() {
+                    all.push((own, *degree));
+                }
+            }
+        }
+        let mut open: BTreeSet<usize> = (0..things.len()).collect();
+        let mut used: Vec<(Vec<usize>, f64)> = Vec::new();
+        loop {
+            let mut best: Option<&(Vec<usize>, f64)> = None;
+            for d in all.iter().filter(|d| d.0.iter().all(|i| open.contains(i))) {
+                if best.is_none_or(|b| d.0.len() > b.0.len() || d.0.len() == b.0.len() && d.1 >= b.1) {
+                    best = Some(d);
+                }
+            }
+            let Some(best) = best else { break };
+            if let Some(last) = best.0.last() {
+                open.remove(last);
+            }
+            used.push(best.clone());
+        }
+        let mut shares = vec![1.0; things.len()];
+        for (i, (_, own)) in things.iter().enumerate().filter(|t| used.iter().any(|u| u.0.contains(&t.0))) {
+            let own: Vec<X> = own.iter().map(|x| {
+                *at_mut(done, *x) = true;
+                at(list, *x).clone()
+            }).collect();
+            *at_mut(&mut shares, i) = self.all_by(&own, false);
+        }
+        for (own, degree) in used.iter().rev() {
+            let Some((last, first)) = own.split_last() else { continue };
+            let mut before = 1.0;
+            first.iter().for_each(|i| before *= *at(&shares, *i));
+            let after = *at(&shares, *last);
+            *at_mut(&mut shares, *last) = if before <= after { degree + (1.0 - degree) * after } else { degree * after / before + (1.0 - degree) * after };
+        }
+        let mut found = 1.0;
+        shares.iter().for_each(|f| found *= f);
+        share(found)
+    }
+
+    /// How many groups some columns and expressions make together. Takes those out that it knows of.
+    fn together(&self, list: &mut Vec<(X, f64)>) -> Option<f64> {
+        let mut best: Option<(&Stat, usize, usize)> = None;
+        for s in self.stats.iter().filter(|s| self.joint(s).is_some_and(|j| j.distinct.is_some())) {
+            let columns = list.iter().filter(|x| matches!(x.0, X::Col(_)) && s.place(&x.0).is_some()).count();
+            let exprs = list.iter().filter(|x| !matches!(x.0, X::Col(_)) && s.place(&x.0).is_some()).count();
+            if columns + exprs >= 2 && best.is_none_or(|b| exprs > b.1 || exprs == b.1 && columns > b.2) {
+                best = Some((s, exprs, columns));
+            }
+        }
+        let s = best?.0;
+        let number = |x: &X| match (x, s.place(x)) {
+            (X::Col(c), Some(_)) => Some(*c as i64 + 1),
+            (_, Some(place)) => Some(s.keys.len() as i64 - place as i64 - 1),
+            _ => None,
+        };
+        let wanted: BTreeSet<i64> = list.iter().filter_map(|x| number(&x.0)).collect();
+        let groups = self.joint(s)?.distinct.as_ref()?;
+        let found = groups.iter().find(|g| g.0.iter().copied().collect::<BTreeSet<i64>>() == wanted)?.1;
+        list.retain(|x| number(&x.0).is_none());
+        Some(found)
+    }
+}
+
+fn turned(kind: Kind) -> Kind {
+    match kind {
+        Kind::Contains => Kind::Within,
+        Kind::Within => Kind::Contains,
+        kind => kind,
+    }
+}
+
+/// How far a value is on the way from one to another.
+fn between(value: &Val, low: &Val, high: &Val) -> f64 {
+    let (value, low, high) = match (value, low, high) {
+        (Val::Text(v), Val::Text(l), Val::Text(h)) => texts(v.as_bytes(), l.as_bytes(), h.as_bytes()),
+        (Val::Bytes(v), Val::Bytes(l), Val::Bytes(h)) => {
+            let same = same_start(v, l, h);
+            let number = |b: &[u8]| digits(part(b, same.min(b.len()), b.len()), 0, 255, 10);
+            (number(v), number(l), number(h))
+        }
+        _ => match (number(value), number(low), number(high)) {
+            (Some(v), Some(l), Some(h)) => (v, l, h),
+            _ => return 0.5,
+        },
+    };
+    if high <= low {
+        return 0.5;
+    }
+    if value <= low {
+        return 0.0;
+    }
+    if value >= high {
+        return 1.0;
+    }
+    let found = (value - low) / (high - low);
+    if (0.0..=1.0).contains(&found) { found } else { 0.5 }
+}
+
+fn number(v: &Val) -> Option<f64> {
+    const DAY: f64 = 86_400e6;
+    Some(match v {
+        Val::Bool(b) => *b as u8 as f64,
+        Val::Int(_) | Val::Float(_) | Val::Num(_) | Val::Big(_) => crate::funcs::float(std::slice::from_ref(v), 0),
+        Val::Date(d) => *d as f64 * DAY,
+        Val::Time(t) => *t as f64,
+        Val::Interval(i) => i.us as f64 + i.days as f64 * DAY + i.months as f64 * (365.25 / 12.0 * DAY),
+        _ => return None,
+    })
+}
+
+fn same_start(a: &[u8], b: &[u8], c: &[u8]) -> usize {
+    a.iter().zip(b).zip(c).take_while(|((a, b), c)| a == b && b == c).count()
+}
+
+/// Bytes as the digits of a number below 1.
+fn digits(text: &[u8], low: i32, high: i32, most: usize) -> f64 {
+    let base = (high - low + 1) as f64;
+    let (mut out, mut scale) = (0.0, base);
+    for b in text.iter().take(most) {
+        let digit = (*b as i32).clamp(low - 1, high + 1) - low;
+        out += digit as f64 / scale;
+        scale *= base;
+    }
+    out
+}
+
+fn texts(value: &[u8], low: &[u8], high: &[u8]) -> (f64, f64, f64) {
+    let first = high.first().copied().unwrap_or(0) as i32;
+    let (mut from, mut to) = (first, first);
+    for b in low.iter().chain(high) {
+        (from, to) = (from.min(*b as i32), to.max(*b as i32));
+    }
+    for (a, z) in [(b'A', b'Z'), (b'a', b'z'), (b'0', b'9')] {
+        let (a, z) = (a as i32, z as i32);
+        if from <= z && to >= a {
+            (from, to) = (from.min(a), to.max(z));
+        }
+    }
+    if to - from < 9 {
+        (from, to) = (32, 127);
+    }
+    let same = same_start(value, low, high);
+    let number = |b: &[u8]| digits(part(b, same.min(b.len()), b.len()), from, to, 12);
+    (number(value), number(low), number(high))
+}
+
+/// The next text after all that begin with another.
+fn after(text: &str) -> Option<String> {
+    let mut chars: Vec<char> = text.chars().collect();
+    while let Some(c) = chars.pop() {
+        if let Some(next) = (c as u32).checked_add(1).and_then(char::from_u32) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+// What PostgreSQL takes for the parts of a pattern.
+const FIXED: f64 = 0.2;
+const RANGE: f64 = 0.25;
+const ANY: f64 = 0.9;
+const MANY: f64 = 5.0;
+const SOME: f64 = 2.0;
+
+/// What a pattern's texts begin with, whether that is all of them, and the share that its rest leaves.
+fn start_of(text: &str, form: Form) -> (String, bool, f64) {
+    let is_fold = matches!(form, Form::LikeFold | Form::RegexFold);
+    let folds = |c: char| is_fold && (c.is_ascii_alphabetic() || !c.is_ascii());
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = String::new();
+    match form {
+        Form::Prefix => (text.to_string(), false, 1.0),
+        Form::Like | Form::LikeFold => {
+            let mut i = 0;
+            while let Some(c) = chars.get(i).copied().filter(|c| !matches!(c, '%' | '_') && !folds(*c)) {
+                let mut c = c;
+                if c == '\\' {
+                    i += 1;
+                    match chars.get(i) {
+                        Some(next) => c = *next,
+                        None => break,
+                    }
+                }
+                start.push(c);
+                i += 1;
+            }
+            if i >= chars.len() {
+                return (start, true, 1.0);
+            }
+            let mut rest = 1.0;
+            let mut left = part(&chars, i, chars.len()).iter().copied().skip_while(|c| matches!(c, '%' | '_'));
+            while let Some(c) = left.next() {
+                rest *= match c {
+                    '%' => MANY,
+                    '_' => ANY,
+                    '\\' if left.next().is_none() => 1.0,
+                    _ => FIXED,
+                };
+            }
+            (start, false, f64::min(rest, 1.0))
+        }
+        Form::Regex | Form::RegexFold => {
+            // shortcut: PostgreSQL finds the start in the compiled pattern, also within groups, until such a plan matters.
+            let mut is_exact = false;
+            if chars.first() == Some(&'^') && !chars.contains(&'|') {
+                let mut i = 1;
+                while let Some(c) = chars.get(i).copied() {
+                    if c == '$' && i + 1 == chars.len() {
+                        is_exact = true;
+                        break;
+                    }
+                    if "\\.[]()*+?{}^$".contains(c) || folds(c) {
+                        break;
+                    }
+                    if matches!(chars.get(i + 1), Some('*' | '?' | '{' | '+')) {
+                        break;
+                    }
+                    start.push(c);
+                    i += 1;
+                }
+            }
+            if is_exact {
+                return (start, true, 1.0);
+            }
+            let ends = chars.last() == Some(&'$') && chars.iter().rev().nth(1) != Some(&'\\');
+            let mut rest = if ends { regex(part(&chars, 0, chars.len() - 1), 0) } else { regex(&chars, 0) * MANY };
+            if !start.is_empty() {
+                rest /= FIXED.powf(start.chars().count() as f64);
+            }
+            (start, false, share(rest))
+        }
+    }
+}
+
+fn regex(chars: &[char], depth: usize) -> f64 {
+    let (mut found, mut open, mut from, mut i) = (1.0, 0, 0, 0);
+    if depth > 100 {
+        return found;
+    }
+    while let Some(c) = chars.get(i).copied() {
+        let mut factor = 1.0;
+        match c {
+            '(' => {
+                if open == 0 {
+                    from = i + 1;
+                }
+                open += 1;
+            }
+            ')' if open > 0 => {
+                open -= 1;
+                if open == 0 {
+                    found *= regex(part(chars, from, i), depth + 1);
+                }
+            }
+            '|' if open == 0 => {
+                found += regex(part(chars, i + 1, chars.len()), depth + 1);
+                break;
+            }
+            '[' => {
+                i += 1;
+                let not = chars.get(i) == Some(&'^');
+                i += not as usize;
+                i += (chars.get(i) == Some(&']')) as usize;
+                while chars.get(i).is_some_and(|c| *c != ']') {
+                    i += 1;
+                }
+                factor = if not { 1.0 - RANGE } else { RANGE };
+            }
+            '.' => factor = ANY,
+            '*' | '?' | '+' => factor = SOME,
+            '{' => {
+                while chars.get(i).is_some_and(|c| *c != '}') {
+                    i += 1;
+                }
+                factor = SOME;
+            }
+            '\\' => {
+                i += 1;
+                if i >= chars.len() {
+                    break;
+                }
+                factor = FIXED;
+            }
+            _ => factor = FIXED,
+        }
+        if open == 0 {
+            found *= factor;
+        }
+        i += 1;
+    }
+    f64::min(found, 1.0)
+}
+
+/// Several relations, and which column of which each column of an expression is.
+#[derive(Drop)]
+pub struct Rels<'a> {
+    pub rels: Vec<Rel<'a>>,
+    pub columns: &'a [Option<(usize, usize)>],
+}
+
+impl Rels<'_> {
+    /// An expression over one relation's own columns, if it reads only one.
+    fn own(&self, x: &X) -> Option<(&Rel<'_>, usize, X)> {
+        let mut found = None;
+        let mut is_one = true;
+        walk(x, &mut |x| {
+            if let X::Col(c) = x {
+                match self.columns.get(*c) {
+                    Some(Some((r, _))) if found.is_none_or(|f| f == *r) => found = Some(*r),
+                    _ => is_one = false,
+                }
+            }
+        });
+        let number = found.filter(|_| is_one)?;
+        let x = rewrite(x, &mut |x| {
+            Ok(match x {
+                X::Col(c) => self.columns.get(*c).copied().flatten().map(|c| X::Col(c.1)),
+                _ => None,
+            })
+        });
+        Some((self.rels.get(number)?, number, x.ok()?))
+    }
+
+    /// The share of all pairs of rows that fulfil all of some conditions.
+    pub fn all(&self, list: &[X]) -> f64 {
+        let mut found = 1.0;
+        list.iter().for_each(|x| found *= self.one(x));
+        found
+    }
+
+    fn one(&self, x: &X) -> f64 {
+        if !reads(x) {
+            return Rel::other(0.0).one(x);
+        }
+        if let Some((rel, _, x)) = self.own(x) {
+            return rel.one(&x);
+        }
+        match x {
+            X::And(list) => self.all(list),
+            X::Or(list) => {
+                let mut found = 0.0;
+                for x in list {
+                    let one = self.one(x);
+                    found = found + one - found * one;
+                }
+                found
+            }
+            X::Not(x) => 1.0 - self.one(x),
+            X::IsDistinct(a, b, not) => {
+                let same = self.one(&X::Cmp(Op::Eq, a.clone(), b.clone()));
+                if *not { same } else { 1.0 - same }
+            }
+            x => match (kind_of(x), operands(x)) {
+                (Some(kind @ (Kind::Equal | Kind::Differs)), Some((a, b))) => {
+                    let same = self.same(a, b, x, kind == Kind::Differs);
+                    if kind == Kind::Equal { same } else { 1.0 - same }
+                }
+                (Some(kind), _) => usual(kind),
+                (None, _) => LESS,
+            },
+        }
+    }
+
+    /// The share of the pairs of rows with equal values.
+    fn same(&self, a: &X, b: &X, x: &X, flips: bool) -> f64 {
+        let nothing = Rel::other(0.0);
+        let (a, b) = (self.own(a), self.own(b));
+        let none = X::Const(Val::Null);
+        let (rel_a, x_a) = a.as_ref().map_or((&nothing, &none), |a| (a.0, &a.2));
+        let (rel_b, x_b) = b.as_ref().map_or((&nothing, &none), |b| (b.0, &b.2));
+        let (s, t) = (rel_a.subject(x_a), rel_b.subject(x_b));
+        let ((few, _), (many, _)) = (rel_a.distinct(&s), rel_b.distinct(&t));
+        let ((left, left_shares), (right, right_shares)) = (s.common(), t.common());
+        if left.is_empty() || right.is_empty() {
+            return share((1.0 - s.nulls()) * (1.0 - t.nulls()) / few.max(many));
+        }
+        let test = with_operands(x, X::Col(0), X::Col(1));
+        let mut taken = vec![false; right.len()];
+        let (mut both, mut count, mut matched, mut unmatched) = (0.0, 0.0, 0.0, 0.0);
+        for (v, f) in left.iter().zip(left_shares) {
+            let mut is_found = false;
+            for ((w, g), taken) in right.iter().zip(right_shares).zip(taken.iter_mut()).filter(|t| !*t.1) {
+                if is_true(&test, &Row::Vals(&[v.clone(), w.clone()]), &Ctx::plain()).unwrap_or(false) != flips {
+                    both += *f as f64 * *g as f64;
+                    count += 1.0;
+                    (*taken, is_found) = (true, true);
+                    break;
+                }
+            }
+            *(if is_found { &mut matched } else { &mut unmatched }) += *f as f64;
+        }
+        let (mut matched_right, mut unmatched_right) = (0.0, 0.0);
+        for (g, taken) in right_shares.iter().zip(&taken) {
+            *(if *taken { &mut matched_right } else { &mut unmatched_right }) += *g as f64;
+        }
+        let both = share(both);
+        let (matched, unmatched, matched_right, unmatched_right) = (share(matched), share(unmatched), share(matched_right), share(unmatched_right));
+        let other = share(1.0 - s.nulls() - matched - unmatched);
+        let other_right = share(1.0 - t.nulls() - matched_right - unmatched_right);
+        let total = |rare: f64, rare_right: f64, other: f64, other_right: f64, distinct: f64, values: usize| {
+            let mut all = both;
+            if distinct > values as f64 {
+                all += rare * other_right / (distinct - values as f64);
+            }
+            if distinct > count {
+                all += other * (other_right + rare_right) / (distinct - count);
+            }
+            all
+        };
+        let by_right = total(unmatched, unmatched_right, other, other_right, many, right.len());
+        let by_left = total(unmatched_right, unmatched, other_right, other, few, left.len());
+        share(by_right.min(by_left))
+    }
+
+    /// How many groups some expressions make of so many rows.
+    pub fn groups(&self, list: &[X], input: f64) -> f64 {
+        let input = whole(input);
+        if list.is_empty() {
+            return 1.0;
+        }
+        let mut found = 1.0;
+        // Each thing with values of its own, the number of those, and which relation has it.
+        let mut things: Vec<(usize, X, f64)> = Vec::new();
+        let mut unknown: Vec<X> = Vec::new();
+        for x in list {
+            let own = self.own(x);
+            if self.is_bool(x) {
+                found *= 2.0;
+                continue;
+            }
+            if let Some((rel, r, own)) = &own {
+                let s = rel.subject(own);
+                if s.spread.is_some() || s.is_unique {
+                    add_thing(&mut things, *r, bare(own), rel.distinct(&s).0);
+                    continue;
+                }
+            }
+            let mut columns = Vec::new();
+            walk(x, &mut |x| if let X::Col(_) = x { columns.push(x.clone()) });
+            if columns.is_empty() && crate::expr::is_volatile(x) {
+                return input;
+            }
+            for x in columns {
+                match self.own(&x) {
+                    Some((rel, r, own)) => add_thing(&mut things, r, &own, rel.distinct(&rel.subject(&own)).0),
+                    // What a query inside made.
+                    None if unknown.iter().any(|u| is_same(u, &x)) => {}
+                    None => unknown.push(x),
+                }
+            }
+        }
+        for _ in &unknown {
+            found *= DISTINCT;
+        }
+        for (r, rel) in self.rels.iter().enumerate() {
+            let mut own: Vec<(X, f64)> = things.iter().filter(|t| t.0 == r).map(|t| (t.1.clone(), t.2)).collect();
+            if own.is_empty() || rel.tuples <= 0.0 {
+                continue;
+            }
+            let (mut all, mut most, mut count) = (1.0, 1.0, 0);
+            while !own.is_empty() {
+                let some = match rel.together(&mut own) {
+                    Some(n) => vec![n],
+                    None => std::mem::take(&mut own).into_iter().map(|o| o.1).collect(),
+                };
+                for n in some {
+                    all *= n;
+                    most = f64::max(most, n);
+                    count += 1;
+                }
+            }
+            let mut limit = rel.tuples;
+            if count > 1 {
+                limit = (limit * 0.1).max(most).min(rel.tuples);
+            }
+            all = f64::min(all, limit);
+            if all > 0.0 && rel.rows < rel.tuples {
+                all *= 1.0 - ((rel.tuples - rel.rows) / rel.tuples).powf(rel.tuples / all);
+            }
+            found *= whole(all);
+        }
+        found.ceil().min(input).max(1.0)
+    }
+
+    fn is_bool(&self, x: &X) -> bool {
+        match x {
+            X::Cmp(_, _, _) | X::And(_) | X::Or(_) | X::Not(_) | X::IsNull(_, _) | X::IsBool(_, _, _) | X::Like(_, _, _, _) | X::In(_, _, _) | X::AnyOf(_, _, _, _) | X::IsDistinct(_, _, _) => true,
+            X::Call(info, _) => info.ret == Ty::Bool,
+            X::Cast(_, _, to, _) => to.base() == Ty::Bool,
+            X::Col(_) => self.own(x).is_some_and(|(rel, _, x)| rel.subject(&x).ty == Ty::Bool),
+            _ => false,
+        }
+    }
+}
+
+fn add_thing(things: &mut Vec<(usize, X, f64)>, r: usize, x: &X, distinct: f64) {
+    if !things.iter().any(|t| t.0 == r && is_same(&t.1, x)) {
+        things.push((r, x.clone(), distinct));
+    }
+}

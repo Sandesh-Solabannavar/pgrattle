@@ -4,8 +4,10 @@
 //! columns are kept as expressions over all columns of all tables, so that they can be shown the same way.
 
 use crate::ast::{ExplainOptions, FrameMode, Op, SetOp};
+use crate::derive::unkeyed;
 use crate::catalog::{quote_name, schema_name};
 use crate::deparse::{show_as, type_of};
+use crate::estimate::{Rel, Rels, whole};
 use crate::expr::{Agg, AggFunc, Edge, Over, SetCall, SubKind, WinFunc, X, is_same, rewrite, split};
 use crate::heap::{Column, Index, Table};
 use crate::modify::Modify;
@@ -96,9 +98,21 @@ struct Node {
     place: usize,
     inside: usize,
     outs: Vec<X>,
+    /// Which of the relations it reads, if it is a scan.
+    rel: Option<usize>,
     rows: f64,
     start: f64,
     cost: f64,
+}
+
+/// A relation in the plan, for guessing numbers of rows.
+#[derive(Drop)]
+struct Source {
+    /// The table, and whether the rows of its children count too. All others only have a number of rows.
+    table: Option<(Arc<Table>, bool)>,
+    tuples: f64,
+    /// How many are left by its conditions.
+    rows: f64,
 }
 
 #[derive(Drop)]
@@ -118,6 +132,10 @@ pub struct Explainer {
     has_many: bool,
     /// 0 for a table's column, 1 for a value that the current node makes, and 2 for one from below.
     kinds: Vec<u8>,
+    /// Which relation's column each is, and which of those it is. And else what it was computed from.
+    origins: Vec<Option<(usize, usize)>>,
+    meant: Vec<Option<X>>,
+    sources: Vec<Source>,
     names: HashMap<String, usize>,
     vars: Vec<X>,
     /// The keys of the last grouping sets.
@@ -138,6 +156,9 @@ fn bounds_of(path: &Path) -> Vec<X> {
     match path {
         Path::Index { index, equal, low, high } => {
             for (key, value) in index.keys.iter().zip(equal) {
+                // A condition is about the text even if the index has another key for it.
+                let is_wrapped = matches!((key, value), (X::Call(a, _), X::Call(b, _)) if Arc::ptr_eq(a, b));
+                let (key, value) = if is_wrapped { (unkeyed(key), unkeyed(value)) } else { (key, value) };
                 used.push(X::Cmp(Op::Eq, Box::new(key.clone()), Box::new(value.clone())));
             }
             let bounds = [(low, Op::Gt, Op::Ge), (high, Op::Lt, Op::Le)];
@@ -183,6 +204,7 @@ fn node(title: &str) -> Node {
         place: 0,
         inside: 0,
         outs: Vec::new(),
+        rel: None,
         rows: 1.0,
         start: 0.0,
         cost: 0.01,
@@ -208,6 +230,35 @@ impl Node {
     fn line(&mut self, key: &'static str, value: String) {
         self.lines.push((key, Data::Text(value)));
     }
+}
+
+/// How many rows PostgreSQL takes a set-returning function for.
+fn set_rows(s: &SetCall) -> f64 {
+    let int = |i: usize| if let Some(X::Const(Val::Int(n))) = s.args.get(i) { Some(*n) } else { None };
+    match (s.info.name, s.args.first()) {
+        ("generate_series", _) => match (int(0), int(1), s.args.get(2).map_or(Some(1), |_| int(2))) {
+            (Some(from), Some(to), Some(step)) if step != 0 => ((to as f64 - from as f64 + step as f64) / step as f64).floor().max(0.0),
+            _ => 1000.0,
+        },
+        ("unnest", Some(X::Const(Val::List(l)))) => l.vals.len() as f64,
+        ("unnest", Some(X::Array(_, items, false))) => items.len() as f64,
+        ("unnest", _) => 10.0,
+        _ => 1000.0,
+    }
+}
+
+/// The table that others are children of, or that is one of them itself.
+fn root_of(list: Vec<Arc<Table>>) -> Option<Arc<Table>> {
+    let db = crate::db::get()?;
+    let mut root = list.first()?.clone();
+    for _ in 0..100 {
+        let below = crate::family::below(db, &root);
+        if list.len() > 1 && list.iter().all(|t| t.id == root.id || below.iter().any(|b| b.id == t.id)) {
+            return Some(root);
+        }
+        root = db.table_by_id(*root.kin.parents.first()?)?;
+    }
+    None
 }
 
 /// The bytes that PostgreSQL takes a value of a type for.
@@ -251,6 +302,9 @@ impl Explainer {
             bare: Vec::new(),
             has_many: ranges > 1,
             kinds: Vec::new(),
+            origins: Vec::new(),
+            meant: Vec::new(),
+            sources: Vec::new(),
             names: HashMap::new(),
             vars: Vec::new(),
             groups: Vec::new(),
@@ -267,7 +321,63 @@ impl Explainer {
             list.push(Column { name: format!("\u{1}{text}"), ty: ty.unwrap_or(Ty::Unknown), ..Column::new(String::new(), Ty::Unknown) });
         }
         self.kinds.push(kind);
+        self.origins.push(None);
+        self.meant.push(None);
         X::Col(self.kinds.len() - 1)
+    }
+
+    /// Says that a node's columns are those of a relation.
+    fn source(&mut self, n: &mut Node, table: Option<(Arc<Table>, bool)>, tuples: f64) {
+        n.rel = Some(self.sources.len());
+        self.sources.push(Source { table, tuples, rows: tuples });
+        for (i, x) in n.outs.iter().enumerate() {
+            if let (X::Col(c), Some(r)) = (x, n.rel) {
+                *at_mut(&mut self.origins, *c) = Some((r, i));
+            }
+        }
+        self.count_rows(n, tuples);
+    }
+
+    fn count_rows(&mut self, n: &mut Node, rows: f64) {
+        n.rows = whole(rows);
+        if let Some(s) = n.rel.and_then(|r| self.sources.get_mut(r)) {
+            s.rows = n.rows;
+        }
+    }
+
+    /// Expressions over the columns of relations only, as far as those are known.
+    fn meaning(&self, list: &[X]) -> Vec<X> {
+        fn told(x: &X, meant: &[Option<X>], depth: usize) -> X {
+            let new = rewrite(x, &mut |x| {
+                Ok(match x {
+                    X::Col(c) if depth < 50 => meant.get(*c).and_then(|m| m.as_ref()).map(|m| told(m, meant, depth + 1)),
+                    _ => None,
+                })
+            });
+            new.unwrap_or_else(|_| x.clone())
+        }
+        list.iter().map(|x| told(x, &self.meant, 0)).collect()
+    }
+
+    fn rels(&self) -> Rels<'_> {
+        let rels = self.sources.iter().map(|s| {
+            let mut rel = match &s.table {
+                Some((t, inherited)) => Rel::new(t, *inherited),
+                None => Rel::other(s.tuples),
+            };
+            rel.rows = s.rows;
+            rel
+        });
+        Rels { rels: rels.collect(), columns: &self.origins }
+    }
+
+    /// How many rows some conditions leave.
+    fn left(&self, rows: f64, conditions: &[X]) -> f64 {
+        whole(rows * self.rels().all(&self.meaning(conditions)))
+    }
+
+    fn groups_of(&self, keys: &[X], rows: f64) -> f64 {
+        self.rels().groups(&self.meaning(keys), rows)
     }
 
     /// A column of a table.
@@ -353,8 +463,10 @@ impl Explainer {
             let ty = type_of(&x, &self.full);
             out.push(match &x {
                 X::Const(_) | X::Param(_) => x,
-                X::Col(_) => self.made(show_as(&x, None, &self.full), ty, 2),
-                x => self.made(format!("({})", show_as(x, None, &self.full)), ty, 2),
+                _ => {
+                    let text = show_as(&x, None, &self.full);
+                    self.made(if matches!(x, X::Col(_)) { text } else { format!("({text})") }, ty, 2)
+                }
             });
         }
         out
@@ -456,10 +568,22 @@ impl Explainer {
         match &x {
             X::Const(_) => x,
             X::Col(c) if self.kinds.get(*c) != Some(&1) => x,
+            // What the collation makes of it isn't said.
+            X::Call(info, list) if info.name == "collation_key" && list.len() == 1 => {
+                let inner = self.lifted(at(list, 0).clone());
+                X::Call(info.clone(), vec![inner])
+            }
             _ => {
                 let ty = type_of(&x, &self.upper);
                 let texts = [&self.plain, &self.upper, &self.full, &self.bare].map(|c| format!("({})", show_as(&x, None, c)));
-                self.add(texts, ty, 2)
+                let new = self.add(texts, ty, 2);
+                if let X::Col(c) = new {
+                    // An aggregate's value isn't told by what it was computed from.
+                    let mut is_plain = true;
+                    crate::expr::walk(&x, &mut |x| is_plain &= !matches!(x, X::Col(c) if self.kinds.get(*c) == Some(&1)));
+                    *at_mut(&mut self.meant, c) = Some(x).filter(|_| is_plain);
+                }
+                new
             }
         }
     }
@@ -492,7 +616,7 @@ impl Explainer {
         alias
     }
 
-    fn table(&mut self, table: &Table, alias: &str, is_whole: bool, title: &str) -> Node {
+    fn table(&mut self, table: &Arc<Table>, alias: &str, is_whole: bool, title: &str) -> Node {
         let mut n = node(title);
         n.is_scan = true;
         let alias = self.relation(&mut n, table.schema, &table.name, alias);
@@ -506,6 +630,7 @@ impl Explainer {
                 n.outs.push(x);
             }
         }
+        self.source(&mut n, Some((table.clone(), false)), 0.0);
         n
     }
 
@@ -518,25 +643,48 @@ impl Explainer {
         inner.fact("Index Name", &j.index.name);
         let own = inner.outs.clone();
         let mut texts = Vec::new();
-        for (key, value) in j.index.keys.iter().zip(keys) {
-            let key = self.fix(key, &own);
+        let mut on = Vec::new();
+        for ((key, value), from) in j.index.keys.iter().zip(keys).zip(&j.keys) {
+            let key = self.fix(unkeyed(key), &own);
+            on.push(X::Cmp(Op::Eq, Box::new(key.clone()), Box::new(self.fix(unkeyed(from), &outer.outs))));
             texts.push(show_as(&X::Cmp(Op::Eq, Box::new(key), Box::new(value)), None, &self.plain));
         }
         inner.line("Index Cond", all_of(&texts));
+        let mut conditions = Vec::new();
         if let Some(x) = &j.filter {
-            let mut conditions = Vec::new();
             split(x.clone(), &mut conditions);
             inner.filters = self.fix_all(&conditions, &own);
         }
+        let (each, all) = {
+            let rel = Rel::new(&j.table, false);
+            let all = rel.tuples * rel.all(&conditions);
+            conditions.extend(j.index.keys.iter().map(|k| X::Cmp(Op::Eq, Box::new(unkeyed(k).clone()), Box::new(X::Param(usize::MAX)))));
+            (whole(rel.tuples * rel.all(&conditions)), whole(all))
+        };
+        self.count_rows(&mut inner, all);
+        inner.rows = each;
         (inner.start, inner.cost) = (0.28, 8.29);
         (inner.place, inner.inside) = (place(&j.index), place(&j.index));
         self.close(&mut inner);
         let mut outs: Vec<X> = j.outer_columns.iter().filter_map(|c| outer.outs.get(*c).cloned()).collect();
         outs.extend(j.inner_columns.iter().filter_map(|c| inner.outs.get(*c).cloned()));
-        self.loop_over(outer, inner, j.is_left, outs, &j.on)
+        let rows = self.joined(outer.rows, all, &on, &j.on, &outs, (j.is_left, false));
+        let mut n = self.loop_over(outer, inner, j.is_left, outs, &j.on);
+        n.rows = rows;
+        n
     }
 
-    fn scan(&mut self, table: &Table, alias: &str, path: &Path, filter: &Option<X>, is_whole: bool) -> Node {
+    /// How many rows a join gives, by the equal keys and the other conditions.
+    fn joined(&mut self, outer: f64, inner: f64, keys: &[X], on: &Option<X>, outs: &[X], (is_left, is_full): (bool, bool)) -> f64 {
+        let mut conditions = keys.to_vec();
+        if let Some(x) = on {
+            split(self.fix(x, outs), &mut conditions);
+        }
+        let rows = outer * inner * self.rels().all(&self.meaning(&conditions));
+        whole(rows.max(if is_left || is_full { outer } else { 0.0 }).max(if is_full { inner } else { 0.0 }))
+    }
+
+    fn scan(&mut self, table: &Arc<Table>, alias: &str, path: &Path, filter: &Option<X>, is_whole: bool) -> Node {
         let walk = self.walk.take();
         let path = walk.as_ref().map_or(path, |w| &w.path);
         let is_back = walk.as_ref().is_some_and(|w| w.is_back);
@@ -594,8 +742,8 @@ impl Explainer {
         if let Path::Each { index, .. } = path {
             if let Some(key) = index.keys.first() {
                 let is_it = |x: &X| match x {
-                    X::In(a, _, false) | X::AnyOf(a, _, _, false) => is_same(a, key),
-                    X::Or(list) => list.iter().all(|x| matches!(x, X::Cmp(Op::Eq, a, b) if is_same(a, key) || is_same(b, key))),
+                    X::In(a, _, false) | X::AnyOf(a, _, _, false) => crate::derive::is_on(key, a),
+                    X::Or(list) => list.iter().all(|x| matches!(x, X::Cmp(Op::Eq, a, b) if crate::derive::is_on(key, a) || crate::derive::is_on(key, b))),
                     _ => false,
                 };
                 if let Some(i) = conditions.iter().position(is_it) {
@@ -612,7 +760,7 @@ impl Explainer {
         n.filters = self.fix_all(&conditions, &outs);
         let all = table.heap.row_count() as f64;
         let pages = table.heap.page_count() as f64;
-        n.rows = rows.round();
+        self.count_rows(&mut n, rows);
         let tests = conditions.len() as f64 * OPERATOR;
         if index.is_some() {
             n.start = 0.28;
@@ -627,7 +775,7 @@ impl Explainer {
     }
 
     /// A scan that finds rows by several conditions or indexes.
-    fn found(&mut self, table: &Table, alias: &str, search: &Search, used: &[X], filter: &Option<X>, is_whole: bool) -> Node {
+    fn found(&mut self, table: &Arc<Table>, alias: &str, search: &Search, used: &[X], filter: &Option<X>, is_whole: bool) -> Node {
         let mut conditions = Vec::new();
         if let Some(x) = filter {
             split(x.clone(), &mut conditions);
@@ -647,7 +795,8 @@ impl Explainer {
                     n.line("Index Cond", all_of(&texts));
                 }
                 n.filters = self.fix_all(&conditions, &outs);
-                (n.start, n.rows) = (0.28, rows.round());
+                n.start = 0.28;
+                self.count_rows(&mut n, rows);
                 n.cost = n.start + 4.0 + rows * TUPLE + 4.0 * rows.min((table.heap.page_count() as f64).max(1.0));
                 n.inside = filter.as_ref().map_or(0, place);
                 return n;
@@ -660,7 +809,7 @@ impl Explainer {
         conditions.retain(|x| !used.iter().any(|u| is_same(u, x)));
         n.filters = self.fix_all(&conditions, &outs);
         let below = self.bitmap(search, &outs, rows);
-        n.rows = rows.round();
+        self.count_rows(&mut n, rows);
         n.start = below.cost;
         n.cost = n.start + rows * TUPLE + 4.0 * rows.min((table.heap.page_count() as f64).max(1.0));
         n.kids.push(("Outer", None, below));
@@ -704,6 +853,7 @@ impl Explainer {
         if alias != label.name || !matches!(title, "CTE Scan" | "WorkTable Scan" | "Function Scan") {
             n.title.push_str(&format!(" {}", quote_name(&alias)));
         }
+        self.source(&mut n, None, 0.0);
         n
     }
 
@@ -714,6 +864,10 @@ impl Explainer {
     }
 
     fn agg(&mut self, agg: &Agg, outs: &[X]) -> X {
+        // One of a group's texts that are equal by their collation is the group's.
+        if let (Some(X::Col(_)), true) = (&agg.arg, agg.info.as_ref().is_some_and(|i| i.name.is_empty())) {
+            return agg.arg.as_ref().map_or(X::Const(Val::Null), |x| self.fix(x, outs));
+        }
         let name = match (&agg.info, agg.func) {
             (Some(info), _) => quote_name(info.name),
             (_, AggFunc::Count) => "count".to_string(),
@@ -918,7 +1072,8 @@ impl Explainer {
         if self.options.verbose {
             n.line(if is_table { "Table Function Call" } else { "Function Call" }, shown.join(", "));
         }
-        n.rows = if calls.iter().any(|c| matches!(c, FromCall::Set(_))) { 1000.0 } else { 1.0 };
+        let rows = calls.iter().map(|c| if let FromCall::Set(s) = c { set_rows(s) } else { 1.0 }).fold(1.0, f64::max);
+        self.source(&mut n, None, rows);
         n.cost = n.rows * TUPLE;
         n
     }
@@ -966,7 +1121,7 @@ impl Explainer {
                     let label = Label { name: "*VALUES*".to_string(), ..Label::default() };
                     let mut n = self.labelled("Values Scan on", &label, &tys);
                     *at_mut(&mut n.facts, 0) = ("Node Type", "Values Scan".to_string());
-                    n.rows = rows.len() as f64;
+                    self.source(&mut n, None, rows.len() as f64);
                     n.cost = n.rows * 0.0125;
                     n
                 }
@@ -1047,7 +1202,8 @@ impl Explainer {
                 split(x.clone(), &mut conditions);
                 let mut fixed = self.fix_all(&conditions, &outs);
                 n.cost += n.rows * OPERATOR * fixed.len() as f64;
-                n.rows = (n.rows * 0.33).max(1.0).round();
+                let rows = self.left(n.rows, &fixed);
+                self.count_rows(&mut n, rows);
                 n.filters.append(&mut fixed);
                 n
             }
@@ -1074,10 +1230,9 @@ impl Explainer {
                 let mut outs: Vec<X> = j.outer_columns.iter().filter_map(|c| outer.outs.get(*c).cloned()).collect();
                 outs.extend(j.inner_columns.iter().filter_map(|c| inner.outs.get(*c).cloned()));
                 let (left, right) = (self.fix_all(&j.outer_keys, &outer.outs), self.fix_all(&j.inner_keys, &inner.outs));
-                let mut keys = Vec::new();
-                for (a, b) in left.into_iter().zip(right) {
-                    keys.push(self.show(&X::Cmp(Op::Eq, Box::new(a), Box::new(b))));
-                }
+                let on: Vec<X> = left.into_iter().zip(right).map(|(a, b)| X::Cmp(Op::Eq, Box::new(a), Box::new(b))).collect();
+                let keys = self.show_all(&on);
+                let given = self.joined(outer.rows, inner.rows, &on, &j.on, &outs, (j.is_left, j.is_full));
                 let (few, many) = (inner.rows, outer.rows);
                 let (at_inner, rows) = (inner.place, inner.rows);
                 let below = if is_hash || rows > 1.0 {
@@ -1092,7 +1247,7 @@ impl Explainer {
                 let mut n = Node::over(title, vec![outer, below]);
                 *at_mut(&mut n.facts, 0) = ("Node Type", if is_hash { "Hash Join" } else { "Nested Loop" }.to_string());
                 n.fact("Join Type", if j.is_full { "Full" } else if j.is_left { "Left" } else { "Inner" });
-                n.rows = if is_hash { many.max(1.0) } else { (many * few).max(1.0) };
+                n.rows = given;
                 n.start = if is_hash { n.kids.last().map_or(0.0, |k| k.2.cost) } else { 0.0 };
                 n.cost += (if is_hash { many + few } else { many * few }) * OPERATOR + n.rows * TUPLE;
                 if is_hash {
@@ -1139,7 +1294,11 @@ impl Explainer {
                 n.fact("Partial Mode", "Simple");
                 n.cost += n.rows * OPERATOR * (aggs.len() + groups.len()) as f64;
                 n.start = n.cost;
-                n.rows = if is_plain { 1.0 } else { (n.rows * 0.2).clamp(1.0, 200.0).round() };
+                n.rows = if sets.is_empty() {
+                    self.groups_of(&keys, n.rows)
+                } else {
+                    sets.iter().map(|s| self.groups_of(&s.iter().filter_map(|i| keys.get(*i).cloned()).collect::<Vec<X>>(), n.rows)).sum()
+                };
                 n.cost += n.rows * TUPLE;
                 for set in sets.iter().filter(|s| !s.is_empty()) {
                     n.lines.push(("Hash Key", Data::List(set.iter().filter_map(|i| texts.get(*i).cloned()).collect())));
@@ -1173,7 +1332,7 @@ impl Explainer {
                 let own = below.outs.clone();
                 let mut n = Node::over("ProjectSet", vec![below]);
                 n.can_filter = false;
-                n.rows *= 1000.0;
+                n.rows *= sets.iter().map(set_rows).fold(1.0, f64::max);
                 n.cost += n.rows * 0.005;
                 n.outs = own.clone();
                 for set in sets {
@@ -1194,6 +1353,19 @@ impl Explainer {
                 let mut texts = Vec::new();
                 for k in keys {
                     let x = below.outs.get(k.column).cloned().unwrap_or(X::Const(Val::Null));
+                    // A collation that isn't the usual one of the type is a part of the order.
+                    let x = match x {
+                        X::Call(info, mut list) if info.name == "collation_key" && list.len() == 1 => {
+                            let inner = list.pop().unwrap_or(X::Const(Val::Null));
+                            let ty = type_of(&inner, &self.full);
+                            let text = self.show(&inner);
+                            let is_usual = ty.is_some_and(|ty| crate::system::collation(ty) == info.coll);
+                            let coll = if is_usual { String::new() } else { format!(" COLLATE {}", crate::collation::shown(info.coll)) };
+                            texts.push(format!("{}{coll}{}", if matches!(inner, X::Col(_)) { text } else { format!("({text})") }, order_word(k.desc, k.nulls_first)));
+                            continue;
+                        }
+                        x => x,
+                    };
                     texts.push(format!("{}{}", self.show(&x), order_word(k.desc, k.nulls_first)));
                 }
                 let mut outs = below.outs.clone();
@@ -1234,6 +1406,14 @@ impl Explainer {
                 let outs = below.outs.clone();
                 let mut n = Node::over(if columns.is_some() { "Unique" } else { "HashAggregate" }, vec![below]);
                 n.can_filter = false;
+                let keys: Vec<X> = match columns {
+                    Some(list) => list.iter().filter_map(|c| outs.get(*c).cloned()).collect(),
+                    None => outs.clone(),
+                };
+                // Of a `UNION`, PostgreSQL takes all rows to be different.
+                if !matches!(**input, Plan::Append(_)) {
+                    n.rows = self.groups_of(&keys, n.rows);
+                }
                 if columns.is_none() {
                     n.lines.push(("Group Key", Data::List(self.show_all(&outs))));
                     *at_mut(&mut n.facts, 0) = ("Node Type", "Aggregate".to_string());
@@ -1246,7 +1426,7 @@ impl Explainer {
                 n
             }
             Plan::Append(list) => self.append(list),
-            Plan::SetOp(op, is_all, a, b) => {
+            Plan::SetOp(op, is_all, _, a, b) => {
                 let (a, b) = (self.closed(a), self.closed(b));
                 let outs = a.outs.clone();
                 let word = format!("{}{}", if *op == SetOp::Except { "Except" } else { "Intersect" }, if *is_all { " All" } else { "" });
@@ -1308,23 +1488,25 @@ impl Explainer {
 
     fn append(&mut self, list: &[Plan]) -> Node {
         // The rows of a table's children count as the table's own.
-        let first = |p: &Plan| -> Option<Arc<str>> {
+        let first = |p: &Plan| -> Option<(Arc<str>, Arc<Table>)> {
             let mut p = p;
             loop {
                 match p {
                     Plan::Project(input, _) | Plan::Gate(input, _) => p = input,
-                    Plan::Scan { name, .. } => return Some(name.clone()),
+                    Plan::Scan { name, table, .. } => return Some((name.clone(), table.clone())),
                     _ => return None,
                 }
             }
         };
-        let family = list.first().and_then(first).and_then(|n| n.strip_suffix('\u{1}').map(|n| n.to_string()));
+        let root = root_of(list.iter().filter_map(|p| first(p).map(|f| f.1)).collect());
+        let family = list.first().and_then(first).and_then(|n| n.0.strip_suffix('\u{1}').map(|n| n.to_string()));
         let alias = family.map(|name| if self.names.contains_key(&name) { let taken = self.name(&name); (taken, name) } else { (name.clone(), name) });
         let mut below = Vec::new();
         for p in list {
             below.push(self.closed(p));
         }
         let mut outs = below.first().map_or(Vec::new(), |b| b.outs.clone());
+        let mut rel = None;
         if let Some((alias, _)) = alias {
             let known: Vec<(String, Ty)> = outs
                 .iter()
@@ -1340,9 +1522,21 @@ impl Explainer {
                     self.column(&alias, &name, ty)
                 })
                 .collect();
+            if let Some(root) = root {
+                rel = Some(self.sources.len());
+                for x in &outs {
+                    let X::Col(c) = x else { continue };
+                    let name = at(&self.plain, *c).name.trim_start_matches('\u{1}').trim_matches('"').to_string();
+                    let column = root.columns.iter().position(|c| c.name == name);
+                    *at_mut(&mut self.origins, *c) = rel.zip(column);
+                }
+                self.sources.push(Source { table: Some((root, true)), tuples: 0.0, rows: 0.0 });
+            }
         }
         let mut n = Node::over("Append", below);
-        n.rows = n.kids.iter().map(|k| k.2.rows).sum();
+        n.rel = rel;
+        let rows = n.kids.iter().map(|k| k.2.rows).sum();
+        self.count_rows(&mut n, rows);
         n.kids.iter_mut().for_each(|k| k.0 = "Member");
         n.can_filter = false;
         n.outs = outs;
