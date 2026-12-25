@@ -66,7 +66,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 ## What it lacks
 
 - **Features:** replication, backups with `pg_basebackup`, parallel plans as PostgreSQL shows them, PL/Python and others, extensions written in C, and so `pgvector`, PostGIS and `pg_stat_statements`.
-- **Languages:** text sorts by bytes. There are only the collations `C`, `POSIX` and `C.UTF-8`, no ICU, and no encoding but UTF-8.
+- **Languages:** the default order of texts is by bytes. Other collations are ICU's and the C library's by name, worked out from Unicode's CLDR 46 for both. An index in one of them finds equal texts, but isn't used for ranges or sorting. Range types compare texts by bytes. There is no encoding but UTF-8.
 - **Definitions only:** foreign tables and subscriptions can be made and dumped, but give no rows. Tablespaces keep nothing apart.
 - **Accepted but without effect:** compression, most storage parameters, `UNLOGGED`. Virtual generated columns are stored.
 - **Indexes:** GiST, SP-GiST, BRIN and hash indexes are accepted. Conditions that only GiST or SP-GiST can answer read the whole table.
