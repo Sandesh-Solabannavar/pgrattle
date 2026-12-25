@@ -1,0 +1,551 @@
+//! The functions of SQL/XML: `XMLELEMENT`, `XMLTABLE` and the others with their own syntax, and those that find things in XML.
+
+use crate::ast::{Expr, XmlCall, XmlKind};
+use crate::catalog::{Context, can_cast, quote_name};
+use crate::eval::{CallInfo, Ctx, F, NO_ROW, Row, eval};
+use crate::expr::{Scope, SetCall, X, place_of};
+use crate::funcs::{Emit, R, SetF, grouping, has, list, say, text, truth};
+use crate::plan::{Binder, default_name};
+use crate::safe::at;
+use crate::types::{List, Res, Ty, Val, cast, err, err_detail, parse, placed, show_string, unsupported};
+use crate::xml::{self, Mode, XML, escape, name_of};
+use crate::xpath::{self, Search, Value};
+use std::sync::Arc;
+
+/// All about a function of SQL/XML but its arguments, of which those with names come first.
+#[derive(Clone, Debug, Drop)]
+pub struct XmlRun {
+    pub ret: Ty,
+    kind: XmlKind,
+    name: String,
+    names: Vec<String>,
+    tys: Vec<Ty>,
+    is_document: bool,
+    /// Whether blanks are kept, or lines are indented.
+    flag: bool,
+    alone: Option<&'static str>,
+    /// The type after `AS`.
+    to: Ty,
+}
+
+/// What `XMLTABLE` reads. Its arguments are the path of rows, the document, the namespaces, and the columns' paths.
+#[derive(Clone, Debug, Drop)]
+pub struct XmlTable {
+    /// The namespaces' names, or none for the default one.
+    spaces: Vec<Option<String>>,
+    columns: Vec<XmlTableColumn>,
+}
+
+#[derive(Clone, Debug, Drop)]
+struct XmlTableColumn {
+    name: String,
+    ty: Ty,
+    is_count: bool,
+    has_path: bool,
+    default: Option<X>,
+    not_null: bool,
+}
+
+const TY: Ty = Ty::Other(XML);
+
+fn mode_of(is_document: bool) -> Mode {
+    if is_document { Mode::Document } else { Mode::Content }
+}
+
+impl Binder<'_> {
+    /// Binds an argument that has to be of one type.
+    fn xml_arg(&mut self, e: &Expr, to: Ty, what: &str, scope: &mut Scope) -> Res<X> {
+        let (x, ty) = self.bind(e, scope)?;
+        if ty != Ty::Unknown && !can_cast(ty.oid(), to.oid(), Context::Assignment) {
+            return placed(err("42804", format!("argument of {what} must be type {}, not type {}", to.name(), ty.name())), place_of(e));
+        }
+        self.coerce_at((x, ty), to, e)
+    }
+
+    pub fn bind_xml(&mut self, call: &XmlCall, scope: &mut Scope) -> Res<(X, Ty)> {
+        let what = match call.kind {
+            XmlKind::Table => return placed(err("42601", "syntax error at or near \"xmltable\"".to_string()), call.at),
+            XmlKind::Concat => "XMLCONCAT",
+            XmlKind::Element => "XMLELEMENT",
+            XmlKind::Forest => "XMLFOREST",
+            XmlKind::Parse => "XMLPARSE",
+            XmlKind::Pi => "XMLPI",
+            XmlKind::Root => "XMLROOT",
+            XmlKind::Serialize => "XMLSERIALIZE",
+            XmlKind::IsDocument => "IS DOCUMENT",
+        };
+        let ret = match call.kind {
+            XmlKind::Serialize => Ty::Text,
+            XmlKind::IsDocument => Ty::Bool,
+            _ => TY,
+        };
+        let mut run = XmlRun {
+            ret,
+            kind: call.kind,
+            name: name_of(&call.name, false, false),
+            names: Vec::new(),
+            tys: Vec::new(),
+            is_document: call.is_document,
+            flag: call.flag,
+            alone: call.alone,
+            to: call.ty.unwrap_or(Ty::Text),
+        };
+        let mut args = Vec::new();
+        for (e, name, place) in &call.named {
+            let bound = self.bind(e, scope)?;
+            let (x, ty) = self.known(bound)?;
+            let name = match (name, e) {
+                (Some(name), _) => name_of(name, false, false),
+                (None, Expr::Col(..)) => name_of(&default_name(e), true, false),
+                _ => {
+                    let part = if call.kind == XmlKind::Element { "attribute" } else { "element" };
+                    return placed(err("42601", format!("unnamed XML {part} value must be a column reference")), *place);
+                }
+            };
+            if call.kind == XmlKind::Element && run.names.contains(&name) {
+                return placed(err("42601", format!("XML attribute name \"{name}\" appears more than once")), *place);
+            }
+            run.names.push(name);
+            run.tys.push(ty);
+            args.push(x);
+        }
+        for (i, e) in call.args.iter().enumerate() {
+            let to = match (call.kind, i) {
+                (XmlKind::Element, _) => {
+                    let bound = self.bind(e, scope)?;
+                    let (x, ty) = self.known(bound)?;
+                    run.tys.push(ty);
+                    args.push(x);
+                    continue;
+                }
+                (XmlKind::Parse | XmlKind::Pi, _) | (XmlKind::Root, 1) => Ty::Text,
+                _ => TY,
+            };
+            args.push(self.xml_arg(e, to, what, scope)?);
+            run.tys.push(to);
+        }
+        let x = X::Xml(Arc::new(run), args);
+        let Some(to) = call.ty else { return Ok((x, ret)) };
+        if !can_cast(Ty::Text.oid(), to.oid(), Context::Implicit) {
+            return placed(err("42846", format!("cannot cast XMLSERIALIZE result to {}", to.name())), call.at);
+        }
+        Ok((self.coerce(x, Ty::Text, to)?, to))
+    }
+
+    pub fn bind_xml_table(&mut self, call: &XmlCall, scope: &mut Scope) -> Res<SetCall> {
+        const WHAT: &str = "XMLTABLE";
+        let [row, document] = call.args.as_slice() else { return unsupported("this XMLTABLE") };
+        let mut args = vec![self.xml_arg(row, Ty::Text, WHAT, scope)?, self.xml_arg(document, TY, WHAT, scope)?];
+        let mut paths = Vec::new();
+        let mut plan = XmlTable { spaces: Vec::new(), columns: Vec::new() };
+        for c in &call.columns {
+            if c.ty.is_none() && plan.columns.iter().any(|c| c.is_count) {
+                return placed(err("42601", "only one FOR ORDINALITY column is allowed".to_string()), c.at);
+            }
+            let ty = c.ty.unwrap_or(Ty::Int4);
+            paths.push(match &c.path {
+                Some(e) => self.xml_arg(e, Ty::Text, WHAT, scope)?,
+                None => X::Const(Val::text(c.name.clone())),
+            });
+            let default = match &c.default {
+                Some(e) => Some(self.xml_arg(e, ty, WHAT, scope)?),
+                None => None,
+            };
+            if plan.columns.iter().any(|o| o.name == c.name) {
+                return placed(err("42601", format!("column name \"{}\" is not unique", c.name)), c.at);
+            }
+            plan.columns.push(XmlTableColumn { name: c.name.clone(), ty, is_count: c.ty.is_none(), has_path: c.path.is_some(), default, not_null: c.not_null });
+        }
+        for (e, name, place) in &call.named {
+            args.push(self.xml_arg(e, Ty::Text, WHAT, scope)?);
+            if plan.spaces.contains(name) {
+                let wrong = name.as_ref().map_or("only one default namespace is allowed".to_string(), |n| format!("namespace name \"{n}\" is not unique"));
+                return placed(err("42601", wrong), *place);
+            }
+            plan.spaces.push(name.clone());
+        }
+        args.extend(paths);
+        let tys = (0..args.len()).map(|i| if i == 1 { TY } else { Ty::Text }).collect();
+        let info = crate::eval::CallInfo { name: "xmltable", proc: 0, f: grouping, args: tys, ret: Ty::Record(2249), is_strict: false, is_volatile: false, is_spread: false };
+        let columns = plan.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+        Ok(SetCall { f: SetF(table), info: Arc::new(info), args, columns, json: None, xml: Some(Arc::new(plan)) })
+    }
+}
+
+/// A value as XML has it. With `is_text`, what would be a tag in it is escaped.
+pub fn value(v: &Val, ty: Ty, is_text: bool) -> Res<String> {
+    let ty = ty.base();
+    if let (Val::List(l), Some(elem)) = (v, ty.elem()) {
+        let mut out = String::new();
+        for v in l.vals.iter().filter(|v| !v.is_null()) {
+            out.push_str(&format!("<element>{}</element>", value(v, elem, true)?));
+        }
+        return Ok(out);
+    }
+    Ok(match (v, ty) {
+        (Val::Bool(b), _) => b.to_string(),
+        (_, Ty::Date | Ty::Timestamp(_) | Ty::Timestamptz(_)) => {
+            let shown = crate::json::from_value(v, ty);
+            let shown = shown.trim_matches('"');
+            if shown.ends_with("infinity") {
+                let what = if ty == Ty::Date { "date" } else { "timestamp" };
+                return err_detail("22008", format!("{what} out of range"), format!("XML does not support infinite {what} values."));
+            }
+            shown.to_string()
+        }
+        (Val::Bytes(b), Ty::Bytea) => {
+            if xml::is_hex() {
+                return Ok(b.iter().map(|b| format!("{b:02X}")).collect());
+            }
+            let encoded = crate::crypto::to_base64(b);
+            let lines: Vec<&str> = encoded.as_bytes().chunks(72).map(|l| std::str::from_utf8(l).unwrap_or_default()).collect();
+            lines.join("\r\n")
+        }
+        (_, TY) => show_string(v, ty),
+        _ => {
+            let shown = show_string(v, ty);
+            if is_text { escape(&shown) } else { shown }
+        }
+    })
+}
+
+/// Joins values, with one declaration for all if they agree on it.
+fn concat<'v>(parts: impl Iterator<Item = &'v str> + Drop) -> String {
+    let mut out = String::new();
+    let (mut version, mut has_none): (Option<String>, bool) = (None, false);
+    let mut alone = Some(true);
+    for text in parts {
+        let d = xml::declaration(text).unwrap_or_default();
+        alone = match (alone, d.standalone) {
+            (_, None) | (None, _) => None,
+            (Some(a), Some(b)) => Some(a && b),
+        };
+        match d.version {
+            None => has_none = true,
+            Some(v) => {
+                has_none |= version.as_ref().is_some_and(|known| *known != v);
+                version.get_or_insert(v);
+            }
+        }
+        out.push_str(text.get(d.len..).unwrap_or_default());
+    }
+    xml::show_declaration(version.as_deref().filter(|_| !has_none), alone) + &out
+}
+
+/// Evaluates a function on a row.
+pub fn run<'a>(r: &XmlRun, args: &'a [X], row: &Row<'a>, c: &Ctx<'a>) -> R {
+    let mut vals = Vec::with_capacity(args.len());
+    for x in args {
+        vals.push(eval(x, row, c)?);
+    }
+    let first = || text(&vals, 0);
+    match r.kind {
+        XmlKind::Concat => {
+            let mut parts = vals.iter().filter(|v| !v.is_null()).peekable();
+            if parts.peek().is_none() {
+                return Ok(Val::Null);
+            }
+            say(concat(parts.map(|v| if let Val::Text(t) = v { &**t } else { "" })))
+        }
+        XmlKind::Element => {
+            let mut out = format!("<{}", r.name);
+            for (i, name) in r.names.iter().enumerate().filter(|(i, _)| has(&vals, *i)) {
+                out.push_str(&format!(" {name}=\""));
+                xml::put_attribute(&value(at(&vals, i), *at(&r.tys, i), false)?, true, &mut out);
+                out.push('"');
+            }
+            let from = r.names.len();
+            let mut any = false;
+            let mut inner = String::new();
+            for (v, ty) in vals.iter().zip(&r.tys).skip(from).filter(|v| !v.0.is_null()) {
+                any = true;
+                inner.push_str(&value(v, *ty, true)?);
+            }
+            out.push_str(&if any { format!(">{inner}</{}>", r.name) } else { "/>".to_string() });
+            say(out)
+        }
+        XmlKind::Forest => {
+            let mut out = String::new();
+            for (i, name) in r.names.iter().enumerate().filter(|(i, _)| has(&vals, *i)) {
+                out.push_str(&format!("<{name}>{}</{name}>", value(at(&vals, i), *at(&r.tys, i), true)?));
+            }
+            if vals.iter().all(Val::is_null) { Ok(Val::Null) } else { say(out) }
+        }
+        XmlKind::Pi => {
+            let wrong = |why: String| err_detail("2200T", "invalid XML processing instruction".to_string(), why);
+            if r.name.eq_ignore_ascii_case("xml") {
+                return wrong(format!("XML processing instruction target name cannot be \"{}\".", r.name));
+            }
+            if vals.is_empty() {
+                return say(format!("<?{}?>", r.name));
+            }
+            if !has(&vals, 0) {
+                return Ok(Val::Null);
+            }
+            if first().contains("?>") {
+                return wrong("XML processing instruction cannot contain \"?>\".".to_string());
+            }
+            say(format!("<?{} {}?>", r.name, first().trim_start_matches(' ')))
+        }
+        _ if !has(&vals, 0) => Ok(Val::Null),
+        XmlKind::Parse => say(xml::parse(first(), mode_of(r.is_document))?),
+        XmlKind::Serialize => say(xml::serialize(first(), mode_of(r.is_document), r.flag)?),
+        XmlKind::IsDocument => truth(xml::is_document(first())),
+        XmlKind::Root => {
+            let d = xml::declaration(first()).unwrap_or_default();
+            let alone = match r.alone {
+                None => d.standalone,
+                Some("YES") => Some(true),
+                Some("NO") => Some(false),
+                Some(_) => None,
+            };
+            let version = if has(&vals, 1) { Some(text(&vals, 1)) } else { None };
+            say(xml::show_declaration(version, alone) + first().get(d.len..).unwrap_or_default())
+        }
+        XmlKind::Table => unsupported("XMLTABLE here"),
+    }
+}
+
+type Show<'s> = &'s dyn Fn(&X, Option<Ty>) -> String;
+
+/// The SQL name that a name of XML was made of.
+fn original(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(i) = rest.find("_x") {
+        out.push_str(rest.get(..i).unwrap_or_default());
+        let code = rest.get(i + 2..i + 6).filter(|c| c.bytes().all(|b| b.is_ascii_hexdigit()) && rest.get(i + 6..).is_some_and(|r| r.starts_with('_')));
+        match code.and_then(|c| u32::from_str_radix(c, 16).ok()).and_then(char::from_u32) {
+            Some(c) => {
+                out.push(c);
+                rest = rest.get(i + 7..).unwrap_or_default();
+            }
+            None => {
+                out.push_str("_x");
+                rest = rest.get(i + 2..).unwrap_or_default();
+            }
+        }
+    }
+    out + rest
+}
+
+/// Shows a function as PostgreSQL does.
+pub fn show(r: &XmlRun, args: &[X], show: Show) -> String {
+    let arg = |i: usize| show(at(args, i), r.tys.get(i).copied());
+    let form = if r.is_document { "DOCUMENT" } else { "CONTENT" };
+    let named: Vec<String> = r.names.iter().enumerate().map(|(i, name)| format!("{} AS {}", arg(i), quote_name(&original(name)))).collect();
+    let mut parts = Vec::new();
+    let name = match r.kind {
+        XmlKind::Element | XmlKind::Pi => {
+            parts.push(format!("NAME {}", quote_name(&original(&r.name))));
+            if !named.is_empty() {
+                parts.push(format!("XMLATTRIBUTES({})", named.join(", ")));
+            }
+            if r.kind == XmlKind::Pi { "XMLPI" } else { "XMLELEMENT" }
+        }
+        XmlKind::Forest => {
+            parts.push(named.join(", "));
+            "XMLFOREST"
+        }
+        XmlKind::Parse => return format!("XMLPARSE({form} {} {} WHITESPACE)", arg(0), if r.flag { "PRESERVE" } else { "STRIP" }),
+        XmlKind::Serialize => return format!("XMLSERIALIZE({form} {} AS {} {})", arg(0), r.to.full_name(), if r.flag { "INDENT" } else { "NO INDENT" }),
+        XmlKind::IsDocument => return format!("({} IS DOCUMENT)", arg(0)),
+        XmlKind::Root => {
+            let version = if matches!(args.get(1), Some(X::Const(Val::Null))) { "NO VALUE".to_string() } else { arg(1) };
+            return format!("XMLROOT({}, VERSION {version}{})", arg(0), r.alone.map_or(String::new(), |a| format!(", STANDALONE {a}")));
+        }
+        _ => "XMLCONCAT",
+    };
+    parts.extend((r.names.len()..args.len()).map(arg));
+    format!("{name}({})", parts.join(", "))
+}
+
+/// Shows a call of `XMLTABLE`.
+pub fn show_table(set: &SetCall, plan: &XmlTable, show: Show) -> String {
+    let arg = |i: usize| show(at(&set.args, i), set.info.args.get(i).copied());
+    let spaces: Vec<String> = plan.spaces.iter().enumerate().map(|(i, name)| match name {
+        Some(name) => format!("{} AS {}", arg(i + 2), quote_name(name)),
+        None => format!("DEFAULT {}", arg(i + 2)),
+    }).collect();
+    let spaces = if spaces.is_empty() { String::new() } else { format!("XMLNAMESPACES ({}), ", spaces.join(", ")) };
+    let columns: Vec<String> = plan.columns.iter().enumerate().map(|(i, c)| {
+        let name = quote_name(&c.name);
+        if c.is_count {
+            return format!("{name} FOR ORDINALITY");
+        }
+        let default = c.default.as_ref().map_or(String::new(), |x| format!(" DEFAULT ({})", show(x, Some(c.ty))));
+        let path = if c.has_path { format!(" PATH ({})", arg(i + 2 + plan.spaces.len())) } else { String::new() };
+        format!("{name} {}{default}{path}{}", c.ty.full_name(), if c.not_null { " NOT NULL" } else { "" })
+    }).collect();
+    format!("XMLTABLE({spaces}({}) PASSING ({}) COLUMNS {})", arg(0), arg(1), columns.join(", "))
+}
+
+/// The rows of `XMLTABLE`.
+fn table<'a>(set: &SetCall, c: &Ctx<'a>, v: &[Val<'a>], emit: Emit) -> Res<bool> {
+    let Some(plan) = &set.xml else { return Ok(true) };
+    let Some(Val::Text(document)) = v.get(1) else { return Ok(true) };
+    let tree = xml::read_for_paths(&xml::shown(document))?;
+    let mut spaces = Vec::new();
+    for (i, name) in plan.spaces.iter().enumerate() {
+        if !has(v, i + 2) {
+            return err("22004", "namespace URI must not be null".to_string());
+        }
+        let Some(name) = name else { return err("0A000", "DEFAULT namespace is not supported".to_string()) };
+        spaces.push((name.clone(), text(v, i + 2).to_string()));
+    }
+    if !has(v, 0) {
+        return err("22004", "row filter expression must not be null".to_string());
+    }
+    if text(v, 0).is_empty() {
+        return err("10608", "row path filter must not be empty string".to_string());
+    }
+    let row = xpath::read(text(v, 0))?;
+    let mut paths = Vec::new();
+    for (i, c) in plan.columns.iter().enumerate() {
+        let i = i + 2 + plan.spaces.len();
+        if c.is_count {
+            paths.push(None);
+            continue;
+        }
+        if !has(v, i) {
+            return err_detail("22004", "column filter expression must not be null".to_string(), format!("Filter for column \"{}\" is null.", c.name));
+        }
+        if text(v, i).is_empty() {
+            return err("10608", "column path filter must not be empty string".to_string());
+        }
+        paths.push(Some(xpath::read(text(v, i))?));
+    }
+    let search = Search { tree: &tree, spaces: &spaces };
+    let Value::Items(rows) = search.find(&row, 0)? else { return Ok(true) };
+    for (n, item) in rows.into_iter().enumerate() {
+        crate::peers::me().check()?;
+        let mut out = Vec::new();
+        for (column, path) in plan.columns.iter().zip(&paths) {
+            let Some(path) = path else {
+                out.push(Val::Int(n as i64 + 1));
+                continue;
+            };
+            let mut v = match column_text(&search, search.find(path, item.node)?, column.ty.base())? {
+                Some(text) => cast(parse(&text, column.ty.plain())?, column.ty.plain(), column.ty, false)?.owned(),
+                None => Val::Null,
+            };
+            if let (Val::Null, Some(x)) = (&v, &column.default) {
+                v = eval(x, &NO_ROW, &Ctx { env: c.env, vars: c.vars })?.owned();
+            }
+            if v.is_null() && column.not_null {
+                return err("22004", format!("null is not allowed in column \"{}\"", column.name));
+            }
+            out.push(v);
+        }
+        if !emit(out)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What a column's path found, as text to read.
+fn column_text(search: &Search, found: Value, ty: Ty) -> Res<Option<String>> {
+    Ok(Some(match found {
+        Value::Items(items) if items.is_empty() => return Ok(None),
+        Value::Items(items) if ty == TY => items.iter().map(|i| shown_item(search, *i)).collect(),
+        Value::Items(items) => {
+            if items.len() > 1 {
+                return err("21000", "more than one value returned by column XPath expression".to_string());
+            }
+            items.first().map_or(String::new(), |i| search.text_of(*i))
+        }
+        Value::Text(t) => if ty == TY { escape(&t) } else { t },
+        Value::Bool(b) if crate::catalog::category(ty.oid()).0 == b'N' => (b as u8).to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => xpath::show_number(n),
+    }))
+}
+
+/// A part that was found, as a value of its own.
+fn shown_item(search: &Search, item: xpath::Item) -> String {
+    let kind = search.tree.node(item.node).kind;
+    if item.space > 0 || matches!(kind, xml::Kind::Attribute | xml::Kind::Text) { escape(&search.text_of(item)) } else { search.tree.cut(item.node) }
+}
+
+/// Evaluates a path for `xpath` and the like.
+fn follow(v: &[Val]) -> Res<Vec<Val<'static>>> {
+    let given = if v.len() > 2 { list(v, 2).filter(|l| !l.vals.is_empty()) } else { None };
+    if given.is_some_and(|l| l.dims.len() != 2 || l.dims.get(1).is_none_or(|d| d.0 != 2)) {
+        return err_detail("22000", "invalid array for XML namespace mapping".to_string(), "The array must be two-dimensional with length of the second axis equal to 2.".to_string());
+    }
+    if text(v, 0).is_empty() {
+        return err("10608", "empty XPath expression".to_string());
+    }
+    let tree = xml::read_for_paths(text(v, 1))?;
+    let mut spaces = Vec::new();
+    for pair in given.iter().flat_map(|l| l.vals.chunks(2)) {
+        let (Some(Val::Text(name)), Some(Val::Text(uri))) = (pair.first(), pair.get(1)) else {
+            return err("22004", "neither namespace name nor URI may be null".to_string());
+        };
+        spaces.push((name.to_string(), uri.to_string()));
+    }
+    let read = xpath::read(text(v, 0))?;
+    let search = Search { tree: &tree, spaces: &spaces };
+    Ok(match search.find(&read, 0)? {
+        Value::Items(items) => items.iter().map(|i| Val::text(shown_item(&search, *i))).collect(),
+        Value::Bool(b) => vec![Val::text(b.to_string())],
+        Value::Number(n) => vec![Val::text(show_string(&Val::Float(n), Ty::Float8))],
+        Value::Text(t) => vec![Val::text(escape(&t))],
+    })
+}
+
+/// The function to call instead of one that failed on constants. PostgreSQL runs `xpath` with two arguments as the
+/// SQL function that it is then, and says so.
+pub fn failing(info: Arc<CallInfo>) -> Arc<CallInfo> {
+    if !matches!(info.name, "xpath" | "xpath_exists") || info.args.len() != 2 {
+        return info;
+    }
+    let f: F = |i, _, v| match follow(v) {
+        Err(mut e) => {
+            e.inner().context.push(format!("SQL function \"{}\" statement 1", i.name));
+            Err(e)
+        }
+        Ok(found) => Ok(List::array(TY, found)),
+    };
+    Arc::new(CallInfo { name: info.name, proc: info.proc, f, args: info.args.clone(), ret: info.ret, is_strict: info.is_strict, is_volatile: false, is_spread: false })
+}
+
+fn is_well_formed(text: &str, mode: Mode) -> R {
+    truth(xml::read(text, mode, true).is_ok_and(|r| r.errors.is_empty()))
+}
+
+pub fn find(src: &str) -> Option<F> {
+    let f: F = match src {
+        "xpath" => |_, _, v| Ok(List::array(TY, follow(v)?)),
+        "xpath_exists" => |_, _, v| truth(!follow(v)?.is_empty()),
+        "xmlexists" => |_, _, v| truth(!follow(v)?.is_empty()),
+        "texttoxml" => |_, _, v| say(xml::parse(text(v, 0), xml::mode_now())?),
+        "xmltotext" => |_, _, v| say(text(v, 0)),
+        "xmlcomment" => |_, _, v| {
+            let t = text(v, 0);
+            if t.contains("--") || t.ends_with('-') {
+                return err("2200S", "invalid XML comment".to_string());
+            }
+            say(format!("<!--{t}-->"))
+        },
+        "xmltext" => |_, _, v| say(escape(text(v, 0)).replace("&#x0d;", "&#13;").replace('"', "&quot;")),
+        "xmlconcat2" => |_, _, v| match (v.first(), v.get(1)) {
+            (Some(Val::Null), Some(b)) => Ok(b.owned()),
+            (Some(a), Some(Val::Null)) => Ok(a.owned()),
+            _ => say(concat([text(v, 0), text(v, 1)].into_iter())),
+        },
+        "xmlvalidate" => |_, _, _| err("0A000", "xmlvalidate is not implemented".to_string()),
+        "xml_is_well_formed" => |_, _, v| is_well_formed(text(v, 0), xml::mode_now()),
+        "xml_is_well_formed_document" => |_, _, v| is_well_formed(text(v, 0), Mode::Document),
+        "xml_is_well_formed_content" => |_, _, v| is_well_formed(text(v, 0), Mode::Content),
+        _ => return crate::xmlmap::find(src),
+    };
+    Some(f)
+}
+
+/// Joins the values of rows, for `xmlagg`.
+// shortcut: the values are joined at once, which gives what PostgreSQL gives by joining two at a time unless their declarations differ.
+pub fn gather(rows: &[&[Val<'static>]]) -> R {
+    say(concat(rows.iter().map(|r| text(r, 0))))
+}
