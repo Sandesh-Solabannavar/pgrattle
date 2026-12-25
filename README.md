@@ -87,23 +87,23 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 
 | | PostgreSQL 18.7 | pgrust 0.4 | pgrattle |
 |---|---|---|---|
-| Read one row, 1 client | 22,731/s | 29,005/s | 42,914/s |
-| Read one row, 8 clients | 71,609/s | 85,234/s | 122,320/s |
-| Bank transfer, 1 client | 3,405/s | 3,640/s | 5,893/s |
-| Bank transfer, 8 clients | 10,869/s | 11,697/s | 17,165/s |
-| Bank transfer on disk, 1 client | 122/s | 123/s | 174/s |
-| Bank transfer on disk, 8 clients | 311/s | 319/s | 670/s |
-| Load 2 million rows | 2.20 s | 1.88 s | 1.50 s |
-| Count 2 million rows | 65.8 ms | 18.6 ms | 1.8 ms |
-| Filter and sum | 80.5 ms | 26.3 ms | 9.0 ms |
-| Group into 20 | 145.7 ms | 23.5 ms | 12.3 ms |
-| Group into 100,000 | 497.9 ms | 48.5 ms | 26.8 ms |
-| Join and group | 195.8 ms | 24.4 ms | 11.8 ms |
-| Sort, keep top 10 | 142.7 ms | 26.6 ms | 8.5 ms |
-| Search in text | 163.2 ms | 154.0 ms | 8.0 ms |
-| Index range, 50,000 rows | 15.3 ms | 5.0 ms | 3.0 ms |
+| Read one row, 1 client | 21,337/s | 29,824/s | 40,677/s |
+| Read one row, 8 clients | 70,841/s | 90,098/s | 118,472/s |
+| Bank transfer, 1 client | 3,042/s | 3,743/s | 5,640/s |
+| Bank transfer, 8 clients | 10,652/s | 11,868/s | 16,569/s |
+| Bank transfer on disk, 1 client | 125/s | 116/s | 171/s |
+| Bank transfer on disk, 8 clients | 318/s | 317/s | 587/s |
+| Load 2 million rows | 2.21 s | 2.02 s | 1.63 s |
+| Count 2 million rows | 64.2 ms | 18.7 ms | 1.8 ms |
+| Filter and sum | 79.1 ms | 26.6 ms | 9.2 ms |
+| Group into 20 | 143.9 ms | 23.3 ms | 11.5 ms |
+| Group into 100,000 | 448.5 ms | 47.1 ms | 26.8 ms |
+| Join and group | 194.1 ms | 24.5 ms | 11.7 ms |
+| Sort, keep top 10 | 142.5 ms | 26.9 ms | 8.7 ms |
+| Search in text | 161.9 ms | 154.3 ms | 8.1 ms |
+| Index range, 50,000 rows | 15.2 ms | 6.8 ms | 3.0 ms |
 
-Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: pgrattle's slowest run with one client gave 89/s and PostgreSQL's fastest 155/s. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. Both other servers have 2 GB of `shared_buffers`.
+Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: pgrattle's slowest run with one client gave 93/s and PostgreSQL's fastest 161/s. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. Both other servers have 2 GB of `shared_buffers`.
 
 What to keep in mind: we chose the benchmark, and tuned pgrattle for it but not the others. It does less than PostgreSQL, such as no replication, which helps it. pgrust has columnar tables, which are made for such queries and which we didn't measure. It is one machine, with few cores.
 
