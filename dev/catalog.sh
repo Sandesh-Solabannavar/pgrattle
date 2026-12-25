@@ -28,6 +28,6 @@ copy pg_collation "select * from pg_collation order by oid"
 docker exec catalog-source grep ' UTF-8$' /usr/share/i18n/SUPPORTED | awk 'BEGIN { OFS = "\t"; oid = 15000 } { sub(/\.UTF-8/, "", $1); split($1, p, "@"); full = p[1] ".utf8" (p[2] ? "@" p[2] : "")
   if ($1 != "en_US" && $1 != "C") { print oid++, full, 11, 10, "c", "t", 6, full, full, "\\N", "\\N", "2.41"; print oid++, $1, 11, 10, "c", "t", 6, full, full, "\\N", "\\N", "2.41" } }' >> pg_collation.tsv
 copy pg_description "select d.* from pg_description d where classoid in ('pg_type'::regclass, 'pg_proc'::regclass, 'pg_operator'::regclass, 'pg_am'::regclass) order by 2, 1"
-copy settings "select name, setting, unit, category, short_desc, context, vartype, boot_val, enumvals from pg_settings order by name"
+copy settings "select name, setting, unit, category, short_desc, context, vartype, boot_val, enumvals, min_val, max_val from pg_settings order by name"
 copy keywords "select * from pg_get_keywords() order by 1"
 copy defaults "select oid, pg_get_expr(proargdefaults, 0) from pg_proc where pronargdefaults > 0 order by 1"
