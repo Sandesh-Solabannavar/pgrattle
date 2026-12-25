@@ -1,0 +1,2417 @@
+//! Bound expressions, and how syntax trees turn into them: names to columns, and types to casts and functions.
+
+use crate::ast::{Bound, Call, Exclude, Expr, Frame, FrameMode, Op, OrderBy, Select, Subscript, Window};
+use crate::catalog::{self, Chosen, Context, Proc, can_cast, common_type, find_oper, find_proc};
+use crate::db;
+use crate::eval::{CallInfo, F};
+use crate::funcs::{self, AggF, SetF};
+use crate::locals::Prefer;
+use crate::plan::{Binder, Level, Query};
+use crate::safe::{at, at_mut};
+use crate::types::{FULL, NUMERIC, REGCLASS, Res, Ty, Val, cast, err, err_detail, err_hint, is_same_value, placed, unsupported};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pick {
+    Coalesce,
+    NullIf,
+    Greatest,
+    Least,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub enum Part {
+    One(X),
+    Slice(Option<X>, Option<X>),
+}
+
+/// An expression whose columns are positions in its input row.
+#[derive(Clone, Debug, Drop)]
+pub enum X {
+    Const(Val<'static>),
+    Param(usize),
+    /// A value that the query around this one gives for each of its rows.
+    Var(usize),
+    Col(usize),
+    /// An aggregate's result, until the plan has a place for it.
+    Agg(usize),
+    /// A window function's result, likewise.
+    Over(usize),
+    /// A set-returning function's value for the current row, likewise.
+    Set(usize),
+    Cmp(Op, Box<X>, Box<X>),
+    Arith(Op, Ty, Box<X>, Box<X>),
+    Neg(Ty, Box<X>),
+    And(Vec<X>),
+    Or(Vec<X>),
+    Not(Box<X>),
+    IsNull(Box<X>, bool),
+    IsBool(Box<X>, Option<bool>, bool),
+    IsDistinct(Box<X>, Box<X>, bool),
+    In(Box<X>, Vec<X>, bool),
+    /// Whether a test holds for any or all of an array's items. The test sees the left side and the item.
+    AnyOf(Box<X>, Box<X>, Box<X>, bool),
+    Like(Box<X>, Box<X>, bool, bool),
+    Case(Vec<(X, X)>, Option<Box<X>>),
+    Cast(Box<X>, Ty, Ty, bool),
+    Pick(Pick, Vec<X>),
+    Call(Arc<CallInfo>, Vec<X>),
+    Json(Arc<crate::sqljson::JsonRun>, Vec<X>),
+    /// An array of values, or of arrays.
+    Array(Ty, Vec<X>, bool),
+    Row(Vec<Ty>, Vec<X>),
+    Index(Box<X>, Vec<Part>),
+    Field(Box<X>, usize),
+    /// A subquery, the values that it needs from this row, and the left side of a comparison with its rows.
+    Sub(Arc<SubPlan>, Vec<X>, Option<Box<X>>),
+}
+
+#[derive(Clone, Debug, Drop)]
+pub enum SubKind {
+    Scalar,
+    Exists,
+    /// `IN`, which the flag negates.
+    Set(bool),
+    /// A test on the left side and each row, for any or for all rows.
+    Any(X, bool),
+    Array(Ty),
+    /// The first row as one value.
+    Row(Vec<Ty>),
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct SubPlan {
+    pub id: usize,
+    pub query: Query,
+    pub kind: SubKind,
+    /// Whether the same arguments always give the same rows within a statement.
+    pub is_steady: bool,
+    pub lookup: Option<Lookup>,
+}
+
+/// Another way to an `EXISTS` with conditions that say what some values of a table's rows equal: all those values, and
+/// what they have to equal.
+#[derive(Clone, Debug, Drop)]
+pub struct Lookup {
+    pub plan: crate::plan::Plan,
+    pub table: Arc<crate::heap::Table>,
+    pub keys: Vec<X>,
+}
+
+/// How many items an array has at least for a table of them to be worth it.
+pub const LONG: usize = 24;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AggFunc {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    /// Computed from all its rows at once.
+    Other(AggF),
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Agg {
+    pub func: AggFunc,
+    /// None for `count(*)`.
+    pub arg: Option<X>,
+    pub arg_ty: Ty,
+    pub distinct: bool,
+    pub filter: Option<X>,
+    /// What `Other` needs: more arguments, an order, and what it is called with.
+    pub more: Vec<X>,
+    pub order: Vec<(X, bool, bool)>,
+    pub info: Option<Arc<CallInfo>>,
+    pub keeps_nulls: bool,
+    /// What a user's own aggregate does.
+    pub own: Option<Arc<crate::aggregate::OwnAgg>>,
+}
+
+impl Agg {
+    pub fn is_simple(&self) -> bool {
+        self.filter.is_none() && !matches!(self.func, AggFunc::Other(_))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+    Agg,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub enum Edge {
+    First,
+    Before(X),
+    Current,
+    After(X),
+    Last,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Over {
+    pub func: WinFunc,
+    pub args: Vec<X>,
+    pub agg: Option<Agg>,
+    pub partition: Vec<X>,
+    pub order: Vec<(X, bool, bool)>,
+    pub order_ty: Ty,
+    pub mode: FrameMode,
+    pub start: Edge,
+    pub end: Edge,
+    pub exclude: Exclude,
+}
+
+/// A set-returning function and its arguments.
+#[derive(Clone, Debug, Drop)]
+pub struct SetCall {
+    pub f: SetF,
+    pub info: Arc<CallInfo>,
+    pub args: Vec<X>,
+    /// The columns of its rows.
+    pub columns: Vec<(String, Ty)>,
+    /// What `JSON_TABLE` reads.
+    pub json: Option<Arc<crate::sqljson::TablePlan>>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Column {
+    pub table: Arc<str>,
+    pub name: String,
+    pub ty: Ty,
+    /// Only its table's name leads to it, since a join merged it with another.
+    pub is_merged: bool,
+    /// A system column such as `ctid`.
+    pub is_system: bool,
+}
+
+/// The names that a query's expressions can use.
+#[derive(Default, Drop)]
+pub struct Scope {
+    pub columns: Vec<Column>,
+    /// Columns that joins made of two, and from which column on their join starts.
+    pub merged: Vec<(String, X, Ty, usize)>,
+    /// The names that joins give to those columns of theirs, with where each join starts.
+    pub using: Vec<(String, usize, Vec<(String, X, Ty)>)>,
+    /// What is being bound that can't hold a function with several rows.
+    pub no_sets: &'static str,
+    /// What `*` stands for.
+    pub star: Vec<(String, X, Ty)>,
+    /// Each table's name, first column, number of columns and row type.
+    pub tables: Vec<(String, usize, usize, u32)>,
+    /// Those that a join's own name hides, whose columns still are read.
+    pub covered: Vec<(String, usize, usize, u32)>,
+    /// The first column that a join's condition may use.
+    pub low: usize,
+    /// None where an aggregate isn't allowed.
+    pub aggs: Option<Vec<(Agg, Ty)>>,
+    pub overs: Option<Vec<(Over, Ty)>>,
+    pub sets: Option<Vec<SetCall>>,
+    pub windows: Vec<(String, Window)>,
+    /// The expressions of the grouping sets, for `GROUPING`.
+    pub grouping: Vec<X>,
+    /// What the clause is called that is being bound.
+    pub clause: &'static str,
+    /// Whether it reads a recursive query's last rows.
+    pub is_step: bool,
+    /// Expressions that some columns stand for, by the columns' positions.
+    pub shown: Vec<(usize, X)>,
+    /// The columns before this one have no names.
+    pub hidden: usize,
+    /// Whether there are rows of tables that may have none, by the tables' first columns.
+    pub gates: Vec<(usize, X)>,
+    /// What `merge_action()` gives.
+    pub action: Option<X>,
+}
+
+impl Scope {
+    /// What a column stands for.
+    pub fn value(&self, column: usize) -> X {
+        match self.shown.iter().find(|s| s.0 == column) {
+            Some((_, x)) => x.clone(),
+            None => X::Col(column),
+        }
+    }
+}
+
+pub fn walk(x: &X, visit: &mut dyn FnMut(&X)) {
+    visit(x);
+    let mut all = |list: &[X]| {
+        for x in list {
+            walk(x, visit);
+        }
+    };
+    match x {
+        X::Const(_) | X::Param(_) | X::Var(_) | X::Col(_) | X::Agg(_) | X::Over(_) | X::Set(_) => {}
+        X::Cmp(_, a, b) | X::Arith(_, _, a, b) | X::Like(a, b, _, _) | X::IsDistinct(a, b, _) | X::AnyOf(a, b, _, _) => {
+            walk(a, visit);
+            walk(b, visit);
+        }
+        X::Neg(_, a) | X::Not(a) | X::IsNull(a, _) | X::IsBool(a, _, _) | X::Cast(a, _, _, _) | X::Field(a, _) => walk(a, visit),
+        X::And(list) | X::Or(list) | X::Json(_, list) | X::Call(_, list) | X::Pick(_, list) | X::Array(_, list, _) | X::Row(_, list) => all(list),
+        X::In(a, list, _) => {
+            all(list);
+            walk(a, visit);
+        }
+        X::Case(arms, other) => {
+            for (test, value) in arms {
+                walk(test, visit);
+                walk(value, visit);
+            }
+            if let Some(x) = other {
+                walk(x, visit);
+            }
+        }
+        X::Index(a, parts) => {
+            walk(a, visit);
+            for part in parts {
+                match part {
+                    Part::One(x) => walk(x, visit),
+                    Part::Slice(low, high) => {
+                        for x in [low, high].into_iter().flatten() {
+                            walk(x, visit);
+                        }
+                    }
+                }
+            }
+        }
+        X::Sub(_, args, left) => {
+            all(args);
+            if let Some(x) = left {
+                walk(x, visit);
+            }
+        }
+    }
+}
+
+type Replace<'r> = &'r mut dyn FnMut(&X) -> Res<Option<X>>;
+
+/// Rebuilds an expression. `f` may replace any node, and then what is below it isn't visited.
+pub fn rewrite(x: &X, f: Replace) -> Res<X> {
+    if let Some(new) = f(x)? {
+        return Ok(new);
+    }
+    let one = |x: &X, f: Replace| -> Res<Box<X>> { Ok(Box::new(rewrite(x, f)?)) };
+    Ok(match x {
+        X::Const(_) | X::Param(_) | X::Var(_) | X::Col(_) | X::Agg(_) | X::Over(_) | X::Set(_) => x.clone(),
+        X::Cmp(op, a, b) => X::Cmp(*op, one(a, f)?, one(b, f)?),
+        X::Arith(op, ty, a, b) => X::Arith(*op, *ty, one(a, f)?, one(b, f)?),
+        X::Like(a, b, not, fold) => X::Like(one(a, f)?, one(b, f)?, *not, *fold),
+        X::IsDistinct(a, b, not) => X::IsDistinct(one(a, f)?, one(b, f)?, *not),
+        X::AnyOf(a, b, test, all) => X::AnyOf(one(a, f)?, one(b, f)?, test.clone(), *all),
+        X::Neg(ty, a) => X::Neg(*ty, one(a, f)?),
+        X::Not(a) => X::Not(one(a, f)?),
+        X::IsNull(a, not) => X::IsNull(one(a, f)?, *not),
+        X::IsBool(a, value, not) => X::IsBool(one(a, f)?, *value, *not),
+        X::Cast(a, from, to, explicit) => X::Cast(one(a, f)?, *from, *to, *explicit),
+        X::Field(a, n) => X::Field(one(a, f)?, *n),
+        X::And(list) => X::And(rewrite_all(list, f)?),
+        X::Or(list) => X::Or(rewrite_all(list, f)?),
+        X::In(a, list, not) => X::In(one(a, f)?, rewrite_all(list, f)?, *not),
+        X::Call(info, list) => X::Call(info.clone(), rewrite_all(list, f)?),
+        X::Json(run, list) => X::Json(run.clone(), rewrite_all(list, f)?),
+        X::Pick(pick, list) => X::Pick(*pick, rewrite_all(list, f)?),
+        X::Array(ty, list, nested) => X::Array(*ty, rewrite_all(list, f)?, *nested),
+        X::Row(tys, list) => X::Row(tys.clone(), rewrite_all(list, f)?),
+        X::Case(arms, other) => {
+            let mut new = Vec::new();
+            for (test, value) in arms {
+                new.push((rewrite(test, f)?, rewrite(value, f)?));
+            }
+            let other = match other {
+                Some(x) => Some(one(x, f)?),
+                None => None,
+            };
+            X::Case(new, other)
+        }
+        X::Index(a, parts) => {
+            let mut new = Vec::new();
+            for part in parts {
+                new.push(match part {
+                    Part::One(x) => Part::One(rewrite(x, f)?),
+                    Part::Slice(low, high) => {
+                        let mut ends = Vec::new();
+                        for x in [low, high] {
+                            ends.push(match x {
+                                Some(x) => Some(rewrite(x, f)?),
+                                None => None,
+                            });
+                        }
+                        let high = ends.pop().flatten();
+                        Part::Slice(ends.pop().flatten(), high)
+                    }
+                });
+            }
+            X::Index(one(a, f)?, new)
+        }
+        X::Sub(plan, args, left) => {
+            let left = match left {
+                Some(x) => Some(one(x, f)?),
+                None => None,
+            };
+            X::Sub(plan.clone(), rewrite_all(args, f)?, left)
+        }
+    })
+}
+
+pub fn rewrite_all(list: &[X], f: Replace) -> Res<Vec<X>> {
+    let mut out = Vec::with_capacity(list.len());
+    for x in list {
+        out.push(rewrite(x, f)?);
+    }
+    Ok(out)
+}
+
+/// Turns the scope's columns into positions in a row that has just `ids`.
+pub fn place(x: &X, ids: &[usize]) -> Res<X> {
+    rewrite(x, &mut |x| match x {
+        X::Col(c) => match ids.iter().position(|id| id == c) {
+            Some(at) => Ok(Some(X::Col(at))),
+            None => err("XX000", "a plan lost a column".to_string()),
+        },
+        _ => Ok(None),
+    })
+}
+
+pub fn place_all(list: &[X], ids: &[usize]) -> Res<Vec<X>> {
+    let mut out = Vec::with_capacity(list.len());
+    for x in list {
+        out.push(place(x, ids)?);
+    }
+    Ok(out)
+}
+
+pub fn columns_of(x: &X, out: &mut Vec<usize>) {
+    walk(x, &mut |x| {
+        if let X::Col(c) = x {
+            if !out.contains(c) {
+                out.push(*c);
+            }
+        }
+    });
+}
+
+pub fn is_volatile(x: &X) -> bool {
+    let mut found = false;
+    walk(x, &mut |x| match x {
+        X::Call(info, _) => found |= info.is_volatile,
+        X::Sub(plan, _, _) => found |= !plan.is_steady,
+        _ => {}
+    });
+    found
+}
+
+/// Whether an expression may give something else later for the same row.
+pub fn is_changing(x: &X) -> bool {
+    let mut found = is_volatile(x);
+    walk(x, &mut |x| match x {
+        X::Call(info, _) => found |= catalog::proc(info.proc).is_some_and(|p| p.volatile != b'i'),
+        X::Json(run, args) => found |= crate::sqljson::is_mutable(run, args),
+        _ => {}
+    });
+    found
+}
+
+/// Whether an expression has one value for all rows of a scan.
+pub fn is_constant(x: &X) -> bool {
+    let mut constant = true;
+    walk(x, &mut |x| constant &= !matches!(x, X::Col(_) | X::Agg(_) | X::Over(_) | X::Set(_)));
+    constant && !is_volatile(x)
+}
+
+/// The opposite of a condition, if that can be said without `NOT`.
+pub fn negated(x: &X) -> Option<X> {
+    let not = |x: &X| negated(x).unwrap_or_else(|| X::Not(Box::new(x.clone())));
+    Some(match x {
+        X::Cmp(op, a, b) => {
+            let op = match op {
+                Op::Eq => Op::Ne,
+                Op::Ne => Op::Eq,
+                Op::Lt => Op::Ge,
+                Op::Ge => Op::Lt,
+                Op::Gt => Op::Le,
+                Op::Le => Op::Gt,
+                _ => return None,
+            };
+            X::Cmp(op, a.clone(), b.clone())
+        }
+        X::And(list) => X::Or(list.iter().map(not).collect()),
+        X::Or(list) => X::And(list.iter().map(not).collect()),
+        X::Not(x) => X::clone(x),
+        _ => return None,
+    })
+}
+
+pub fn split(x: X, out: &mut Vec<X>) {
+    match x {
+        X::And(list) => {
+            for x in list {
+                split(x, out);
+            }
+        }
+        x => out.push(x),
+    }
+}
+
+pub fn all_of(mut list: Vec<X>) -> Option<X> {
+    if list.len() < 2 { list.pop() } else { Some(X::And(list)) }
+}
+
+pub fn is_same(a: &X, b: &X) -> bool {
+    match (a, b) {
+        (X::Col(a), X::Col(b)) => a == b,
+        (X::Col(_), _) | (_, X::Col(_)) => false,
+        _ => format!("{a:?}") == format!("{b:?}"),
+    }
+}
+
+/// The value of an expression that has it for every row. One that fails stays, since it may never run.
+fn folded(x: X) -> X {
+    let is_const = |x: &X| matches!(x, X::Const(_));
+    let is_steady = match &x {
+        X::Call(info, args) => (1..db::FIRST_OID).contains(&info.proc) && args.iter().all(is_const) && !args.is_empty() && catalog::proc(info.proc).is_some_and(|p| p.volatile == b'i' && !p.gives_set),
+        X::Arith(_, _, a, b) | X::Cmp(_, a, b) => is_const(a) && is_const(b),
+        X::Array(ty, items, _) => *ty != Ty::Unknown && !items.is_empty() && items.iter().all(is_const),
+        _ => false,
+    };
+    if !is_steady {
+        return x;
+    }
+    let env = crate::eval::Env::new(Vec::new(), Default::default(), 0, 0, None);
+    let value = crate::eval::eval(&x, &crate::eval::NO_ROW, &crate::eval::Ctx { env: &env, vars: &[] }).map(|v| v.owned());
+    match value {
+        Ok(v) => X::Const(v),
+        Err(_) => x,
+    }
+}
+
+/// Where an expression is in its statement.
+pub fn place_of(e: &Expr) -> usize {
+    match e {
+        Expr::Lit(_, _, at)
+        | Expr::Param(_, at)
+        | Expr::Col(_, at)
+        | Expr::AllOf(_, at)
+        | Expr::Unary(_, _, at)
+        | Expr::Array(_, at)
+        | Expr::Cast(_, _, at) => *at,
+        // An operation is where its left side is, as a whole.
+        Expr::Bin(_, a, _, _) | Expr::Collate(a, _) | Expr::Index(a, _) | Expr::Field(a, _, _) | Expr::IsNull(a, _) => place_of(a),
+        Expr::Call(call) => call.at,
+        Expr::Json(call) => call.at,
+        _ => 0,
+    }
+}
+
+/// A function's name as the call has it.
+fn shown_call(call: &Call) -> String {
+    match &call.schema {
+        Some(schema) if schema != "pg_catalog" => format!("{schema}.{}", call.name),
+        _ => call.name.clone(),
+    }
+}
+
+/// Whether an expression calls a function that a user wrote, for which the session has to be at hand.
+pub fn calls_routine(x: &X) -> bool {
+    let mut found = false;
+    walk(x, &mut |x| found |= matches!(x, X::Call(info, _) if info.proc >= db::FIRST_OID));
+    found
+}
+
+const NO_OPERATOR: &str = "No operator matches the given name and argument types. You might need to add explicit type casts.";
+const NO_FUNCTION: &str = "No function matches the given name and argument types. You might need to add explicit type casts.";
+
+fn no_operator<T>(op: &str, a: Option<Ty>, b: Ty, is_ambiguous: bool, at: usize) -> Res<T> {
+    let shown = match a {
+        Some(a) => format!("{} {op} {}", a.name(), b.name()),
+        None => format!("{op} {}", b.name()),
+    };
+    if is_ambiguous {
+        let hint = "Could not choose a best candidate operator. You might need to add explicit type casts.";
+        return placed(err_hint("42725", format!("operator is not unique: {shown}"), hint), at);
+    }
+    placed(err_hint("42883", format!("operator does not exist: {shown}"), NO_OPERATOR), at)
+}
+
+fn fast_op(op: &str) -> Option<Op> {
+    Some(match op {
+        "=" => Op::Eq,
+        "<>" => Op::Ne,
+        "<" => Op::Lt,
+        "<=" => Op::Le,
+        ">" => Op::Gt,
+        ">=" => Op::Ge,
+        "+" => Op::Add,
+        "-" => Op::Sub,
+        "*" => Op::Mul,
+        "/" => Op::Div,
+        "%" => Op::Rem,
+        "||" => Op::Concat,
+        _ => return None,
+    })
+}
+
+fn is_comparison(op: Op) -> bool {
+    matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge)
+}
+
+/// Whether a function only needs its arguments, and gives the same result for the same ones.
+pub fn call_info(proc: u32, args: Vec<Ty>, ret: Ty, f: F) -> Arc<CallInfo> {
+    match catalog::proc(proc) {
+        Some(p) => Arc::new(CallInfo { name: p.name, proc, f, args, ret, is_strict: p.is_strict, is_volatile: p.volatile == b'v', is_spread: false }),
+        None => Arc::new(CallInfo { name: "", proc, f, args, ret, is_strict: true, is_volatile: false, is_spread: false }),
+    }
+}
+
+impl Binder<'_> {
+    /// Makes an expression give another type, without a cast at run time if it can.
+    pub fn coerce(&mut self, x: X, from: Ty, to: Ty) -> Res<X> {
+        if let Some(x) = self.enter_domain(&x, from, to, false)? {
+            return Ok(x);
+        }
+        if let X::Param(n) = x {
+            if *at(&self.params, n) == Ty::Unknown {
+                *at_mut(&mut self.params, n) = to.plain();
+                return Ok(if to.plain() == to { x } else { X::Cast(Box::new(x), to.plain(), to, false) });
+            }
+        }
+        if is_same_value(from, to) {
+            return Ok(x);
+        }
+        if let Some(x) = self.users_cast(&x, from, to, false)? {
+            return Ok(x);
+        }
+        match x {
+            X::Const(v) => Ok(X::Const(cast(v, from, to, false)?.owned())),
+            // Each item gets the type by itself, so that untyped ones are read as it.
+            X::Array(elem, items, false) if elem == Ty::Unknown => {
+                let Ty::Array(wanted) = to else { return Ok(X::Cast(Box::new(X::Array(elem, items, false)), from, to, false)) };
+                let wanted = Ty::from_oid(wanted);
+                let mut out = Vec::new();
+                for item in items {
+                    out.push(self.coerce(item, Ty::Unknown, wanted)?);
+                }
+                Ok(X::Array(wanted, out, false))
+            }
+            x => Ok(X::Cast(Box::new(x), if from == Ty::Unknown { Ty::Text } else { from }, to, false)),
+        }
+    }
+
+    /// Casts in the way that a user has said for these types. None if nobody has.
+    fn users_cast(&mut self, x: &X, from: Ty, to: Ty, is_explicit: bool) -> Res<Option<X>> {
+        let base = from.base();
+        let Some(how) = crate::rare::users_cast(base.oid(), to.oid()) else { return Ok(None) };
+        let x = x.clone();
+        Ok(Some(match how.method {
+            b'f' => {
+                let Some(p) = catalog::proc(how.function) else { return err("XX000", "a cast's function is missing".to_string()) };
+                let given = [(x, base), (X::Const(Val::Int(to.typmod() as i64)), Ty::Int4), (X::Const(Val::Bool(is_explicit)), Ty::Bool)];
+                let args = p.args.iter().map(|a| Ty::from_oid(*a)).collect();
+                let chosen = Chosen { oper: 0, proc: how.function, args, ret: Ty::from_oid(p.ret), gathered: None, is_spread: false };
+                self.call(chosen, given.into_iter().take(p.args.len()).collect(), 0)?.0
+            }
+            b'i' => {
+                let text = self.explicit(x, base, Ty::Text)?.0;
+                X::Cast(Box::new(text), Ty::Text, to, true)
+            }
+            // Values that PostgreSQL keeps alike may differ here.
+            _ if base.form() != to.base().form() => X::Cast(Box::new(x), base, to, is_explicit),
+            _ => x,
+        }))
+    }
+
+    /// Casts to a domain, by way of the type below. None if the target is none.
+    fn enter_domain(&mut self, x: &X, from: Ty, to: Ty, is_explicit: bool) -> Res<Option<X>> {
+        if !matches!(to, Ty::Domain(_)) || matches!(x, X::Param(n) if *at(&self.params, *n) == Ty::Unknown) {
+            return Ok(None);
+        }
+        if from == to {
+            return Ok(Some(x.clone()));
+        }
+        let base = to.base();
+        let x = if is_explicit { self.explicit(x.clone(), from, base)?.0 } else { self.coerce(x.clone(), from, base)? };
+        // A null stays as it is until it is used, since a default may be left unused.
+        Ok(Some(match x {
+            X::Const(v) if !v.is_null() => match cast(v.clone(), base, to, is_explicit) {
+                Ok(v) => X::Const(v.owned()),
+                // It fails once it is used, and a condition that calls a function has to wait as well.
+                Err(_) => X::Cast(Box::new(X::Const(v)), base, to, is_explicit),
+            },
+            x => X::Cast(Box::new(x), base, to, is_explicit),
+        }))
+    }
+
+    /// Coerces what an expression gave, and says where that failed.
+    pub fn coerce_at(&mut self, bound: (X, Ty), to: Ty, e: &Expr) -> Res<X> {
+        placed(self.coerce(bound.0, bound.1, to), place_of(e))
+    }
+
+    /// Casts a value for a column that it is stored in.
+    pub fn assign(&mut self, x: X, from: Ty, to: Ty, column: &str, place: usize) -> Res<X> {
+        if !can_cast(from.oid(), to.oid(), Context::Assignment) {
+            let (from, to) = (from.name(), to.name());
+            let hint = "You will need to rewrite or cast the expression.";
+            return placed(err_hint("42804", format!("column \"{column}\" is of type {to} but expression is of type {from}"), hint), place);
+        }
+        if let X::Param(n) = x {
+            if *at(&self.params, n) == Ty::Unknown {
+                // The client sends the type's own form, and the cast then applies any length limit.
+                *at_mut(&mut self.params, n) = to.plain();
+                return Ok(if to == to.plain() { x } else { X::Cast(Box::new(x), to, to, false) });
+            }
+        }
+        if let Some(x) = placed(self.enter_domain(&x, from, to, false), place)? {
+            return Ok(x);
+        }
+        if from == to || (is_same_value(from, to) && to.plain() == to) {
+            return Ok(x);
+        }
+        if let Some(x) = placed(self.users_cast(&x, from, to, false), place)? {
+            return Ok(x);
+        }
+        match x {
+            X::Const(v) => placed(cast(v, if from == Ty::Unknown { Ty::Text } else { from }, to, false).map(|v| X::Const(v.owned())), place),
+            X::Array(Ty::Unknown, _, _) => self.coerce(x, from, to),
+            x => Ok(X::Cast(Box::new(x), if from == Ty::Unknown { Ty::Text } else { from }, to, false)),
+        }
+    }
+
+    /// Finds a column in one scope.
+    fn find(&self, parts: &[String], scope: &Scope, place: usize) -> Res<Option<(X, Ty)>> {
+        let (table, name) = match parts {
+            [name] => (None, name),
+            [table, name] | [_, table, name] | [_, _, table, name] => (Some(table), name),
+            _ => return placed(err("42601", format!("improper qualified name (too many dotted names): {}", parts.join("."))), place),
+        };
+        let mut found: Option<(X, Ty)> = None;
+        let mut take = |x: X, ty: Ty| {
+            if found.is_some() {
+                return placed(err("42702", format!("column reference \"{name}\" is ambiguous")), place);
+            }
+            found = Some((x, ty));
+            Ok(())
+        };
+        if table.is_none() {
+            for (merged, x, ty, start) in &scope.merged {
+                if merged == name && *start >= scope.low {
+                    take(x.clone(), *ty)?;
+                }
+            }
+        }
+        for (_, _, columns) in scope.using.iter().filter(|u| Some(&u.0) == table && u.1 >= scope.low) {
+            for (_, x, ty) in columns.iter().filter(|c| c.0 == *name) {
+                take(x.clone(), *ty)?;
+            }
+        }
+        for (i, c) in scope.columns.iter().enumerate().skip(scope.low.max(scope.hidden)) {
+            let fits = match table {
+                Some(t) => t.as_str() == &*c.table,
+                None => !c.is_merged && !c.is_system,
+            };
+            if fits && c.name == *name {
+                take(scope.value(i), c.ty)?;
+            }
+        }
+        if found.is_none() && table.is_none() {
+            let mut all = scope.columns.iter().enumerate().skip(scope.low.max(scope.hidden)).filter(|c| c.1.is_system && c.1.name == *name);
+            found = all.next().map(|(i, c)| (X::Col(i), c.ty));
+            if all.next().is_some() {
+                return placed(err("42702", format!("column reference \"{name}\" is ambiguous")), place);
+            }
+        }
+        if found.is_none() && name == "tableoid" {
+            // The system's own tables have no such column with their rows, so it is written in here.
+            let mut all = scope.tables.iter().filter(|t| t.1 >= scope.low && table.is_none_or(|name| t.0 == *name));
+            found = all.find_map(|t| Some((X::Const(Val::Int(catalog::system_row(t.3)? as i64)), Ty::Oid)));
+        }
+        if let (None, Some((_, ty))) = (&found, crate::plan::SYSTEM_COLUMNS.iter().find(|c| c.0 == *name && !c.0.is_empty())) {
+            let mut all = scope.tables.iter().filter(|t| t.1 >= scope.low && table.is_none_or(|name| t.0 == *name));
+            let is_stored = |row: u32| catalog::system_row(row).and_then(catalog::system_rel).is_some_and(|r| r.kind == b'r');
+            if all.any(|t| is_stored(t.3)) {
+                let x = match name.as_str() {
+                    // They have no versions, so each is as new as can be: tools that look for changes then miss none.
+                    "xmin" => X::Call(call_info(0, Vec::new(), *ty, |_, c, _| Ok(Val::text(crate::safe::low32(c.env.snap.next().saturating_sub(1).max(1)).to_string()))), Vec::new()),
+                    "ctid" => X::Const(Val::Int(1)),
+                    _ => X::Const(Val::text("0".to_string())),
+                };
+                found = Some((x, *ty));
+            }
+        }
+        if found.is_none() && table.is_none() {
+            // A table's name alone stands for its whole row.
+            found = self.whole_row(name, scope);
+        }
+        Ok(found)
+    }
+
+    fn whole_row(&self, table: &str, scope: &Scope) -> Option<(X, Ty)> {
+        if let Some((_, _, columns)) = scope.using.iter().find(|u| u.0 == table && u.1 >= scope.low) {
+            let ty = catalog::shape(columns.iter().map(|c| (c.0.clone(), c.2)).collect());
+            return Some((X::Row(columns.iter().map(|c| c.2).collect(), columns.iter().map(|c| c.1.clone()).collect()), ty));
+        }
+        let (_, start, width, row) = scope.tables.iter().find(|t| t.0 == table && t.1 >= scope.low)?;
+        let columns = scope.columns.get(*start..start + width)?;
+        // A function's lone column is the function's value itself.
+        if let (true, [one]) = (*row == 0, columns) {
+            return Some((scope.value(*start), one.ty));
+        }
+        let own: Vec<usize> = (0..columns.len()).filter(|i| !at(columns, *i).is_system).collect();
+        let tys = own.iter().map(|i| at(columns, *i).ty).collect();
+        let ty = match *row {
+            0 | 2249 => catalog::shape(own.iter().map(|i| (at(columns, *i).name.clone(), at(columns, *i).ty)).collect()),
+            row => Ty::Record(row),
+        };
+        let whole = X::Row(tys, own.iter().map(|i| scope.value(start + i)).collect());
+        let whole = match scope.gates.iter().find(|g| g.0 == *start) {
+            Some((_, gate)) => X::Case(vec![(gate.clone(), whole)], None),
+            None => whole,
+        };
+        Some((whole, ty))
+    }
+
+    /// A table's row, from the queries around this one too.
+    fn outer_row(&mut self, table: &str, scope: &Scope) -> Option<(X, Ty)> {
+        if let Some(found) = self.whole_row(table, scope) {
+            return Some(found);
+        }
+        for i in (0..self.levels.len()).rev() {
+            let Some((x, ty)) = self.whole_row(table, &at(&self.levels, i).scope) else { continue };
+            // Each value comes by itself, so that `r.*` still can be taken apart.
+            return Some(match x {
+                X::Row(tys, list) => (X::Row(tys, list.into_iter().map(|x| self.capture(i, x)).collect()), ty),
+                x => (self.capture(i, x), ty),
+            });
+        }
+        None
+    }
+
+    /// Passes a value from a query down to the current one, through each query between them.
+    pub fn capture(&mut self, level: usize, x: X) -> X {
+        let mut x = x;
+        for level in self.levels.iter_mut().skip(level) {
+            let known = level.args.iter().position(|a| is_same(a, &x));
+            let n = known.unwrap_or(level.args.len());
+            if known.is_none() {
+                level.args.push(x);
+            }
+            x = X::Var(n);
+        }
+        x
+    }
+
+    fn column(&mut self, parts: &[String], scope: &Scope, place: usize) -> Res<(X, Ty)> {
+        let local = match &self.locals {
+            Some(l) => placed(l.find(parts), place)?,
+            None => None,
+        };
+        let Some(local) = local else { return self.table_column(parts, scope, place) };
+        let preferred = self.locals.as_ref().map_or(Prefer::Column, |l| l.prefers);
+        if preferred == Prefer::Variable {
+            return self.local(local, place);
+        }
+        match self.table_column(parts, scope, place) {
+            Ok(_) if preferred == Prefer::Neither => {
+                let shown = parts.join(".");
+                placed(err_detail("42702", format!("column reference \"{shown}\" is ambiguous"), "It could refer to either a PL/pgSQL variable or a table column.".to_string()), place)
+            }
+            Err(e) if matches!(e.code, "42703" | "42P01") => self.local(local, place),
+            found => found,
+        }
+    }
+
+    /// The parameter that a variable's value comes in.
+    pub fn local(&mut self, of: (usize, Option<usize>), place: usize) -> Res<(X, Ty)> {
+        let Some(locals) = &mut self.locals else { return err("XX000", "there are no variables".to_string()) };
+        let ty = placed(locals.type_of(of), place)?;
+        let n = match locals.used.iter().position(|u| *u == of) {
+            Some(n) => n,
+            None => {
+                locals.used.push(of);
+                self.params.push(ty);
+                locals.used.len() - 1
+            }
+        };
+        Ok((X::Param(n), ty))
+    }
+
+    /// The fields of a row that a variable has.
+    pub fn local_fields(&mut self, parts: &[String], place: usize) -> Res<Option<Vec<(String, X, Ty)>>> {
+        let Some(locals) = &self.locals else { return Ok(None) };
+        let Some((slot, None)) = locals.find(parts)? else { return Ok(None) };
+        let Some(names) = placed(locals.fields_of(slot), place)? else { return Ok(None) };
+        let mut out = Vec::new();
+        for (i, name) in names.into_iter().enumerate() {
+            let (x, ty) = self.local((slot, Some(i)), place)?;
+            out.push((name, x, ty));
+        }
+        Ok(Some(out))
+    }
+
+    fn table_column(&mut self, parts: &[String], scope: &Scope, place: usize) -> Res<(X, Ty)> {
+        if let Some(found) = self.find(parts, scope, place)? {
+            return Ok(found);
+        }
+        for i in (0..self.levels.len()).rev() {
+            let level = at(&self.levels, i);
+            if let Some((x, ty)) = self.find(parts, &level.scope, place)? {
+                return Ok((self.capture(i, x), ty));
+            }
+        }
+        for level in &self.levels {
+            let s = &level.scope;
+            let is_out = |i: usize| i >= s.hidden && i < s.low;
+            let table = match parts {
+                [name] => s.columns.iter().enumerate().find(|(i, c)| is_out(*i) && c.name == *name && !c.is_system).map(|c| c.1.table.to_string()),
+                [.., table, _] => s.tables.iter().find(|t| is_out(t.1) && t.0 == *table).map(|t| t.0.clone()),
+                [] => None,
+            };
+            if let Some(table) = table {
+                let hint = format!("There is an entry for table \"{table}\", but it cannot be referenced from this part of the query.");
+                return placed(crate::types::err_hint("42P01", format!("invalid reference to FROM-clause entry for table \"{table}\""), &hint), place);
+            }
+        }
+        // What a part of the statement may not use yet.
+        let is_out = |i: usize| i >= scope.hidden && i < scope.low;
+        const NOT_HERE: &str = "but it cannot be referenced from this part of the query.";
+        let result = match parts {
+            [name] => {
+                let msg = format!("column \"{name}\" does not exist");
+                match scope.columns.iter().enumerate().find(|(i, c)| is_out(*i) && c.name == *name && !c.is_system) {
+                    Some((_, c)) => err_detail("42703", msg, format!("There is a column named \"{name}\" in table \"{}\", {NOT_HERE}", c.table)),
+                    None => err("42703", msg),
+                }
+            }
+            [.., table, _] if scope.tables.iter().any(|t| is_out(t.1) && t.0 == *table) => {
+                err_detail("42P01", format!("invalid reference to FROM-clause entry for table \"{table}\""), format!("There is an entry for table \"{table}\", {NOT_HERE}"))
+            }
+            [.., table, name] => {
+                if scope.columns.iter().any(|c| &*c.table == table.as_str()) {
+                    err("42703", format!("column {table}.{name} does not exist"))
+                } else {
+                    err("42P01", format!("missing FROM-clause entry for table \"{table}\""))
+                }
+            }
+            [] => err("42601", "a column has no name".to_string()),
+        };
+        placed(result, place)
+    }
+
+    /// Plans a subquery whose expressions can use this scope. Gives the values that it needs from here.
+    pub fn nested<T: Drop>(&mut self, scope: &mut Scope, plan: &mut dyn FnMut(&mut Self) -> Res<T>) -> Res<(T, Vec<X>)> {
+        self.levels.push(Level { scope: std::mem::take(scope), args: Vec::new() });
+        let result = plan(self);
+        let Some(level) = self.levels.pop() else { return err("XX000", "a query lost its place".to_string()) };
+        *scope = level.scope;
+        Ok((result?, level.args))
+    }
+
+    /// What a function gives for a row, called as if it were one of its columns, or else the error for a missing one.
+    fn computed(&mut self, row: &Expr, name: &str, scope: &mut Scope, place: usize, e: Box<crate::types::PgErr>) -> Res<(X, Ty)> {
+        let is_one = |p: &&catalog::Proc| matches!(p.args.as_slice(), [arg] if *arg == 2249 || catalog::row_columns(*arg).is_some());
+        if !catalog::procs_in(None, name).iter().any(is_one) {
+            return Err(e);
+        }
+        let mut call = crate::sql::parse_expr("x(1)")?;
+        if let Expr::Call(call) = &mut call {
+            let of = catalog::procs_in(None, name).into_iter().find(is_one);
+            call.schema = of.and_then(|p| catalog::schema_name(p.schema));
+            (call.name, call.args, call.at) = (name.to_string(), vec![row.clone()], place);
+        }
+        self.bind(&call, scope).map_err(|_| e)
+    }
+
+    /// Binds a query in an expression, which some places can't have.
+    fn within(&mut self, q: &Select, scope: &mut Scope) -> Res<(Query, Vec<X>)> {
+        const NONE: [&str; 10] = [
+            "check constraints", "DEFAULT expressions", "index expressions", "index predicates", "transform expressions", "EXECUTE parameters",
+            "trigger WHEN conditions", "partition bound", "partition key expressions", "column generation expressions",
+        ];
+        if NONE.contains(&scope.clause) || scope.clause == "COPY FROM WHERE conditions" {
+            return err("0A000", format!("cannot use subquery in {}", scope.clause.trim_end_matches('s')));
+        }
+        self.nested(scope, &mut |b| b.select(q))
+    }
+
+    fn subquery(&mut self, q: &Select, scope: &mut Scope, left: Option<X>, kind: SubKind) -> Res<X> {
+        let (query, args) = self.within(q, scope)?;
+        Ok(self.sub(query, args, left, kind))
+    }
+
+    fn sub(&mut self, query: Query, args: Vec<X>, left: Option<X>, kind: SubKind) -> X {
+        let is_steady = query.plan.is_steady();
+        let id = self.cell();
+        let lookup = if is_steady && !args.is_empty() && matches!(kind, SubKind::Exists) { crate::plan::lookup(&query.plan) } else { None };
+        X::Sub(Arc::new(SubPlan { id, query, kind, is_steady, lookup }), args, left.map(Box::new))
+    }
+
+    fn one_column(&self, query: &Query, msg: &str) -> Res<Ty> {
+        match query.tys.as_slice() {
+            [one] => Ok(*one),
+            _ => err("42601", msg.to_string()),
+        }
+    }
+
+    /// Binds a row's values, of which `r.*` gives as many as `r` has columns.
+    pub fn bind_list(&mut self, items: &[Expr], scope: &mut Scope) -> Res<Vec<(X, Ty)>> {
+        let mut out = Vec::new();
+        for e in items {
+            let whole = match e {
+                Expr::AllOf(parts, place) => {
+                    let row = self.bind(e, scope)?;
+                    if let (Ty::Record(oid), 0) = (row.1, self.views) {
+                        let table = parts.iter().map(|p| crate::catalog::quote_name(p)).collect::<Vec<_>>().join(".");
+                        let names: Vec<String> = catalog::row_columns(oid).unwrap_or_default().iter().map(|c| format!("{table}.{}", crate::catalog::quote_name(&c.0))).collect();
+                        self.stars.push((*place, names.join(", ")));
+                    }
+                    row
+                }
+                Expr::Field(inner, name, _) if name == "*" => self.bind(inner, scope)?,
+                _ => {
+                    out.push(self.bind(e, scope)?);
+                    continue;
+                }
+            };
+            match whole {
+                (X::Row(tys, list), _) => out.extend(list.into_iter().zip(tys)),
+                (x, Ty::Record(oid)) => {
+                    for (i, (_, ty)) in catalog::row_columns(oid).unwrap_or_default().into_iter().enumerate() {
+                        out.push((X::Field(Box::new(x.clone()), i), ty));
+                    }
+                }
+                bound => out.push(bound),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Binds an expression. What is of a domain has the type below, since the operators are that one's.
+    pub fn bind(&mut self, e: &Expr, scope: &mut Scope) -> Res<(X, Ty)> {
+        let (x, ty) = self.bind_kept(e, scope)?;
+        Ok((x, ty.base()))
+    }
+
+    /// Binds an expression whose type may stay a domain.
+    pub fn bind_kept(&mut self, e: &Expr, scope: &mut Scope) -> Res<(X, Ty)> {
+        let (x, ty) = self.bind_written(e, scope)?;
+        Ok((if self.folds { folded(x) } else { x }, ty))
+    }
+
+    fn bind_written(&mut self, e: &Expr, scope: &mut Scope) -> Res<(X, Ty)> {
+        match e {
+            Expr::Lit(v, ty, _) => Ok((X::Const(v.clone()), *ty)),
+            Expr::Param(n, place) if self.locals.is_some() => {
+                match self.locals.as_ref().and_then(|l| l.args.get(*n).copied()) {
+                    Some(slot) => self.local((slot, None), *place),
+                    None => placed(err("42P02", format!("there is no parameter ${}", n + 1)), *place),
+                }
+            }
+            Expr::Param(n, _) if self.given.get(*n).is_some() => {
+                let (e, ty) = at(&self.given, *n).clone();
+                self.bind(&Expr::Cast(Box::new(e), ty, 0), scope)
+            }
+            Expr::Param(n, _) => {
+                while self.params.len() <= *n {
+                    self.params.push(Ty::Unknown);
+                }
+                Ok((X::Param(*n), *at(&self.params, *n)))
+            }
+            Expr::Col(parts, place) => match self.column(parts, scope, *place) {
+                Err(e) if e.code == "42703" && parts.len() > 1 => {
+                    let (table, name) = parts.split_at(parts.len() - 1);
+                    self.computed(&Expr::Col(table.to_vec(), *place), at(name, 0), scope, *place, e)
+                }
+                found => found,
+            },
+            Expr::AllOf(parts, place) => match self.outer_row(parts.last().map_or("", |p| p.as_str()), scope) {
+                Some(row) => Ok(row),
+                None if self.locals.is_some() => match self.local_fields(parts, *place)? {
+                    Some(fields) => Ok((X::Row(fields.iter().map(|f| f.2).collect(), fields.into_iter().map(|f| f.1).collect()), Ty::Record(2249))),
+                    None => placed(err("42P01", format!("missing FROM-clause entry for table \"{}\"", parts.join("."))), *place),
+                },
+                None => placed(err("42P01", format!("missing FROM-clause entry for table \"{}\"", parts.join("."))), *place),
+            },
+            Expr::Bin(op, a, b, place) => {
+                if let (Expr::Row(a), Expr::Row(b)) = (&**a, &**b) {
+                    return self.compare_rows(op, a, b, scope, *place);
+                }
+                if let (Expr::Row(_), Expr::Scalar(q)) = (&**a, &**b) {
+                    return self.compare_one(op, a, q, scope, *place);
+                }
+                let left = self.bind(a, scope)?;
+                let right = self.bind(b, scope)?;
+                self.operate(op, left, right, (a, b), *place)
+            }
+            Expr::Unary(op, a, place) => {
+                let (x, ty) = self.bind(a, scope)?;
+                if *op == "-" && ty.is_number() {
+                    return Ok((X::Neg(ty, Box::new(x)), ty.plain()));
+                }
+                if *op == "+" && ty.is_number() {
+                    return Ok((x, ty));
+                }
+                match find_oper(op, None, ty) {
+                    Ok(chosen) => self.call_operator(chosen, vec![(x, ty)], place_of(a)),
+                    Err(is_ambiguous) => no_operator(op, None, ty, is_ambiguous, *place),
+                }
+            }
+            Expr::And(list) | Expr::Or(list) => {
+                let is_and = matches!(e, Expr::And(_));
+                let mut out = Vec::with_capacity(list.len());
+                for e in list {
+                    out.push(self.condition(e, scope, if is_and { "AND" } else { "OR" })?);
+                }
+                Ok((if is_and { X::And(out) } else { X::Or(out) }, Ty::Bool))
+            }
+            Expr::Not(a) => Ok((X::Not(Box::new(self.condition(a, scope, "NOT")?)), Ty::Bool)),
+            Expr::IsNull(a, not) => {
+                let bound = self.bind(a, scope)?;
+                let bound = self.known(bound)?;
+                Ok((X::IsNull(Box::new(bound.0), *not), Ty::Bool))
+            }
+            Expr::IsBool(a, value, not) => {
+                let what = match value {
+                    Some(true) => "IS TRUE",
+                    Some(false) => "IS FALSE",
+                    None => "IS UNKNOWN",
+                };
+                Ok((X::IsBool(Box::new(self.condition(a, scope, what)?), *value, *not), Ty::Bool))
+            }
+            Expr::IsDistinct(a, b, not, place) => {
+                let (left, right) = (self.bind(a, scope)?, self.bind(b, scope)?);
+                let nulls = [&left.0, &right.0].map(|x| X::IsNull(Box::new(x.clone()), false));
+                match self.operate("=", left, right, (a, b), *place)?.0 {
+                    X::Cmp(_, a, b) => Ok((X::IsDistinct(a, b, *not), Ty::Bool)),
+                    // For types with a function of their own for this, nulls are looked for first.
+                    same => {
+                        let [a, b] = nulls;
+                        let same = X::Case(vec![(a, b.clone()), (b, X::Const(Val::Bool(false)))], Some(Box::new(same)));
+                        Ok((if *not { same } else { X::Not(Box::new(same)) }, Ty::Bool))
+                    }
+                }
+            }
+            Expr::In(a, list, not, place) => {
+                if matches!(**a, Expr::Row(_)) {
+                    let mut out = Vec::new();
+                    for item in list {
+                        out.push(self.bind(&Expr::Bin("=", a.clone(), Box::new(item.clone()), *place), scope)?.0);
+                    }
+                    let any = X::Or(out);
+                    return Ok((if *not { X::Not(Box::new(any)) } else { any }, Ty::Bool));
+                }
+                let left = self.bind(a, scope)?;
+                let mut items = Vec::new();
+                for e in list {
+                    items.push(self.bind(e, scope)?);
+                }
+                let mut tys = vec![left.1];
+                tys.extend(items.iter().map(|i| i.1));
+                let Some(ty) = common_type(&tys) else {
+                    // Without a common type, each item is compared by itself.
+                    let mut out = Vec::new();
+                    for (item, e) in items.into_iter().zip(list) {
+                        out.push(self.operate("=", left.clone(), item, (a, e), *place)?.0);
+                    }
+                    let any = X::Or(out);
+                    return Ok((if *not { X::Not(Box::new(any)) } else { any }, Ty::Bool));
+                };
+                let ty = compared_as(ty);
+                if !catalog::can_sort(ty) {
+                    return no_operator("=", Some(left.1), ty, false, *place);
+                }
+                let x = self.coerce_at(left, ty, a)?;
+                let mut out = Vec::new();
+                for (item, e) in items.into_iter().zip(list) {
+                    out.push(self.coerce_at(item, ty, e)?);
+                }
+                if out.len() >= LONG && out.iter().all(|x| matches!(x, X::Const(_))) {
+                    // As an array, a long list can be looked up in.
+                    let items = out.into_iter().filter_map(|x| if let X::Const(v) = x { Some(v) } else { None }).collect();
+                    let test = X::Cmp(if *not { Op::Ne } else { Op::Eq }, Box::new(X::Col(0)), Box::new(X::Col(1)));
+                    return Ok((X::AnyOf(Box::new(x), Box::new(X::Const(crate::types::List::array(ty, items))), Box::new(test), *not), Ty::Bool));
+                }
+                Ok((X::In(Box::new(x), out, *not), Ty::Bool))
+            }
+            Expr::InQuery(a, q, not, place) => {
+                if matches!(**a, Expr::Row(_)) {
+                    let (x, ty) = self.compare_any("=", a, q, false, scope, *place)?;
+                    return Ok((if *not { X::Not(Box::new(x)) } else { x }, ty));
+                }
+                let left = self.bind(a, scope)?;
+                let (mut query, args) = self.within(q, scope)?;
+                let theirs = placed(self.one_column(&query, "subquery has too many columns"), *place)?;
+                let left = self.known(left)?;
+                let Ok(chosen) = find_oper("=", Some(left.1), theirs) else {
+                    return no_operator("=", Some(left.1), theirs, false, *place);
+                };
+                let ty = compared_as(match common_type(&chosen.args) {
+                    Some(ty) => ty,
+                    None => *at(&chosen.args, 0),
+                });
+                let x = self.coerce_at(left, ty, a)?;
+                query.convert(0, theirs, ty);
+                Ok((self.sub(query, args, Some(x), SubKind::Set(*not)), Ty::Bool))
+            }
+            Expr::AnyOf(a, op, list, is_all, place) => {
+                let left = self.bind(a, scope)?;
+                let array = self.bind(list, scope)?;
+                let elem = match array.1 {
+                    Ty::Unknown if left.1 == Ty::Unknown => Ty::Text,
+                    // An operator that takes two of the left type is the first choice.
+                    Ty::Unknown => match left.1.plain() {
+                        Ty::Other(crate::tsearch::VECTOR) if *op == "@@" => Ty::Other(crate::tsearch::QUERY),
+                        ty => ty,
+                    },
+                    ty => match ty.elem() {
+                        Some(elem) => elem,
+                        None => return placed(err("42809", "op ANY/ALL (array) requires array on right side".to_string()), *place),
+                    },
+                };
+                let array = if array.1 == Ty::Unknown { self.coerce_at(array, Ty::Array(elem.oid()), list)? } else { array.0 };
+                // The test's row is the left side and one item.
+                let left = if left.1 == Ty::Unknown { (self.coerce_at(left, elem, a)?, elem) } else { left };
+                let (test, ty) = self.operate(op, (X::Col(0), left.1), (X::Col(1), elem), (a, list), *place)?;
+                if ty != Ty::Bool {
+                    return placed(err("42809", "op ANY/ALL (array) requires operator to yield boolean".to_string()), *place);
+                }
+                Ok((X::AnyOf(Box::new(left.0), Box::new(array), Box::new(test), *is_all), Ty::Bool))
+            }
+            Expr::AnyQuery(a, op, q, is_all, place) => self.compare_any(op, a, q, *is_all, scope, *place),
+            Expr::Exists(q) => Ok((self.subquery(q, scope, None, SubKind::Exists)?, Ty::Bool)),
+            Expr::Scalar(q) => {
+                let (mut query, args) = self.within(q, scope)?;
+                let ty = self.one_column(&query, "subquery must return only one column")?;
+                let known = if ty == Ty::Unknown { Ty::Text } else { ty };
+                query.convert(0, ty, known);
+                Ok((self.sub(query, args, None, SubKind::Scalar), known))
+            }
+            Expr::ArrayQuery(q) => {
+                let (query, args) = self.within(q, scope)?;
+                let ty = self.one_column(&query, "subquery must return only one column")?;
+                let ty = if ty == Ty::Unknown { Ty::Text } else { ty };
+                let gives = if matches!(ty, Ty::Array(_)) { ty } else { Ty::Array(ty.oid()) };
+                Ok((self.sub(query, args, None, SubKind::Array(ty)), gives))
+            }
+            Expr::Array(items, place) => {
+                let mut out = Vec::new();
+                for e in items {
+                    out.push(self.bind_kept(e, scope)?);
+                }
+                if out.is_empty() {
+                    let hint = "Explicitly cast to the desired type, for example ARRAY[]::integer[].";
+                    return placed(err_hint("42P18", "cannot determine type of empty array".to_string(), hint), *place);
+                }
+                let tys: Vec<Ty> = out.iter().map(|x| x.1).collect();
+                let is_nested = items.iter().any(|e| matches!(e, Expr::Array(_, _))) || tys.iter().any(|t| matches!(t, Ty::Array(_)));
+                let Some(ty) = common_type(&tys) else {
+                    let (a, b) = (at(&tys, 0).name(), tys.iter().find(|t| *t != at(&tys, 0)).map_or(String::new(), |t| t.name()));
+                    return placed(err("42804", format!("ARRAY types {a} and {b} cannot be matched")), *place);
+                };
+                let mut values = Vec::new();
+                for (x, e) in out.into_iter().zip(items) {
+                    values.push(self.coerce_at(x, ty, e)?);
+                }
+                let gives = if is_nested { ty } else { Ty::Array(ty.oid()) };
+                Ok((X::Array(ty, values, is_nested), gives))
+            }
+            Expr::Row(items) => {
+                let (mut tys, mut out) = (Vec::new(), Vec::new());
+                for bound in self.bind_list(items, scope)? {
+                    let (x, ty) = self.known(bound)?;
+                    tys.push(ty);
+                    out.push(x);
+                }
+                Ok((X::Row(tys, out), Ty::Record(2249)))
+            }
+            Expr::Index(a, parts) => self.index(a, parts, scope),
+            Expr::Field(a, name, place) => {
+                let (x, ty) = self.bind(a, scope)?;
+                if let (X::Row(tys, items), Ty::Record(2249)) = (&x, ty) {
+                    let n = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+                    if n >= 1 && n <= items.len() {
+                        return Ok((at(items, n - 1).clone(), *at(tys, n - 1)));
+                    }
+                }
+                let columns = match ty {
+                    Ty::Record(oid) => catalog::row_columns(oid),
+                    _ => return placed(err("42809", format!("column notation .{name} applied to type {}, which is not a composite type", ty.name())), *place),
+                };
+                match columns.and_then(|c| c.iter().position(|c| c.0 == *name).map(|i| (i, at(&c, i).1))) {
+                    Some((i, field)) => Ok((X::Field(Box::new(x), i), field)),
+                    None => {
+                        let missing = err("42703", format!("column \"{name}\" not found in data type {}", ty.name()));
+                        placed(missing.or_else(|e| self.computed(a, name, scope, *place, e)), *place)
+                    }
+                }
+            }
+            Expr::Like(a, b, escape, not, fold, place) => {
+                let left = self.bind(a, scope)?;
+                let mut right = self.bind(b, scope)?;
+                if let Some(escape) = escape {
+                    let args = vec![right, self.bind(escape, scope)?];
+                    right = self.call_named("like_escape", args, *place)?;
+                }
+                let is_text = |ty: Ty| ty.is_text() || matches!(ty, Ty::Unknown | Ty::Name);
+                if !is_text(left.1) || !is_text(right.1) {
+                    let op = match (not, fold) {
+                        (false, false) => "~~",
+                        (true, false) => "!~~",
+                        (false, true) => "~~*",
+                        (true, true) => "!~~*",
+                    };
+                    return self.operate(op, left, right, (a, b), *place);
+                }
+                let (x, pattern) = (self.coerce_at(left, Ty::Text, a)?, self.coerce_at(right, Ty::Text, b)?);
+                Ok((X::Like(Box::new(x), Box::new(pattern), *not, *fold), Ty::Bool))
+            }
+            Expr::Case(subject, arms, other) => {
+                let mut tests = Vec::new();
+                let mut values = Vec::new();
+                let around = std::mem::replace(&mut scope.no_sets, "CASE");
+                for (test, value) in arms {
+                    tests.push(match subject {
+                        Some(s) => self.bind(&Expr::Bin("=", s.clone(), Box::new(test.clone()), place_of(test)), scope)?.0,
+                        None => self.condition(test, scope, "CASE/WHEN")?,
+                    });
+                    values.push(self.bind_kept(value, scope)?);
+                }
+                if let Some(e) = other {
+                    values.push(self.bind_kept(e, scope)?);
+                }
+                scope.no_sets = around;
+                let (mut values, ty) = self.same_type(values, "CASE")?;
+                let other = if other.is_some() { values.pop().map(Box::new) } else { None };
+                Ok((X::Case(tests.into_iter().zip(values).collect(), other), ty))
+            }
+            Expr::Cast(a, to, place) => {
+                let (x, from) = match &**a {
+                    // `ARRAY[..]::type` gives each item the type.
+                    Expr::Array(items, _) if items.is_empty() => (X::Array(Ty::Unknown, Vec::new(), false), Ty::Unknown),
+                    a => self.bind(a, scope)?,
+                };
+                placed(self.explicit(x, from, *to), if from == Ty::Unknown { place_of(a) } else { *place })
+            }
+            Expr::Call(call) if call.name == "merge_action" && call.args.is_empty() && call.schema.is_none() => {
+                if let Some(x) = &scope.action {
+                    return Ok((x.clone(), Ty::Text));
+                }
+                for i in (0..self.levels.len()).rev() {
+                    if let Some(x) = at(&self.levels, i).scope.action.clone() {
+                        return Ok((self.capture(i, x), Ty::Text));
+                    }
+                }
+                placed(err("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command".to_string()), call.at)
+            }
+            Expr::Call(call) => self.bind_call(call, scope),
+            Expr::Json(call) => self.bind_json(call, scope),
+            Expr::Collate(a, _) => {
+                let (x, ty) = self.bind(a, scope)?;
+                if !ty.is_text() && !matches!(ty, Ty::Unknown | Ty::Name) {
+                    return err("42804", format!("collations are not supported by type {}", ty.name()));
+                }
+                Ok((x, ty))
+            }
+            Expr::Grouping(items) => {
+                let mut bits = Vec::new();
+                for e in items {
+                    let aggs = scope.aggs.take();
+                    let bound = self.bind(e, scope);
+                    scope.aggs = aggs;
+                    let x = bound?.0;
+                    match scope.grouping.iter().position(|g| is_same(g, &x)) {
+                        Some(i) => bits.push(X::Const(Val::Int(i as i64))),
+                        None => return err("42803", "arguments to GROUPING must be grouping expressions of the associated query level".to_string()),
+                    }
+                }
+                Ok((X::Call(call_info(0, Vec::new(), Ty::Int4, funcs::grouping), bits), Ty::Int4))
+            }
+            Expr::CurrentOf(name, place) => {
+                let place_of = |column: &str| scope.columns.iter().position(|c| c.is_system && c.name == column);
+                let (Some(table), Some(row)) = (place_of("tableoid"), place_of("")) else {
+                    return placed(err("0A000", "WHERE CURRENT OF on a view is not implemented".to_string()), *place);
+                };
+                // A function's variable of that name has the cursor's.
+                let variable = match &self.locals {
+                    Some(locals) => locals.find(std::slice::from_ref(name))?,
+                    None => None,
+                };
+                let cursor = match variable {
+                    Some(slot) => self.local(slot, 0)?.0,
+                    None => X::Const(Val::text(name.clone())),
+                };
+                let info = call_info(0, vec![Ty::Text, Ty::Oid, Ty::Int8], Ty::Bool, crate::session::current_of);
+                Ok((X::Call(info, vec![cursor, scope.value(table), scope.value(row)]), Ty::Bool))
+            }
+            Expr::Default => err("42601", "DEFAULT is not allowed in this context".to_string()),
+        }
+    }
+
+    pub fn explicit(&mut self, x: X, from: Ty, to: Ty) -> Res<(X, Ty)> {
+        if let X::Param(n) = x {
+            if *at(&self.params, n) == Ty::Unknown {
+                *at_mut(&mut self.params, n) = to.plain();
+                return Ok((if to == to.plain() { x } else { X::Cast(Box::new(x), to.plain(), to, true) }, to));
+            }
+        }
+        let is_row_list = from == Ty::Array(2287) || from.elem() == Some(Ty::Record(2249));
+        if !can_cast(from.oid(), to.oid(), Context::Explicit) && !(is_row_list && matches!(to.elem(), Some(Ty::Record(_)))) {
+            return err("42846", format!("cannot cast type {} to {}", from.name(), to.name()));
+        }
+        if let Some(x) = self.enter_domain(&x, from, to, true)? {
+            return Ok((x, to));
+        }
+        // A number has no length limit of its own, but a cast to one with it always applies it.
+        if from == to || (is_same_value(from, to) && to.plain() == to) {
+            return Ok((x, to));
+        }
+        if let Some(x) = self.users_cast(&x, from, to, true)? {
+            return Ok((x, to));
+        }
+        let known = if from == Ty::Unknown { Ty::Text } else { from };
+        match x {
+            X::Const(v) => Ok((X::Const(cast(v, known, to, true)?.owned()), to)),
+            X::Array(Ty::Unknown, _, false) if matches!(to, Ty::Array(_)) => Ok((self.coerce(x, from, to)?, to)),
+            X::Array(elem, items, false) if matches!(to, Ty::Array(_)) => {
+                let Ty::Array(wanted) = to else { return unsupported("this cast") };
+                let mut out = Vec::new();
+                for item in items {
+                    out.push(self.explicit(item, elem, Ty::from_oid(wanted))?.0);
+                }
+                Ok((X::Array(Ty::from_oid(wanted), out, false), to))
+            }
+            x => Ok((X::Cast(Box::new(x), known, to, true), to)),
+        }
+    }
+
+    /// Gives an untyped literal the type `text`.
+    pub fn known(&mut self, (x, ty): (X, Ty)) -> Res<(X, Ty)> {
+        if ty == Ty::Unknown { Ok((self.coerce(x, ty, Ty::Text)?, Ty::Text)) } else { Ok((x, ty)) }
+    }
+
+    fn index(&mut self, a: &Expr, parts: &[Subscript], scope: &mut Scope) -> Res<(X, Ty)> {
+        let (x, ty) = self.bind(a, scope)?;
+        if ty == Ty::Jsonb {
+            let mut out = (x, ty);
+            for part in parts {
+                let Subscript::One(e) = part else { return err("0A000", "jsonb subscript does not support slices".to_string()) };
+                let key = self.bind(e, scope)?;
+                out = self.operate("->", out, key, (a, e), 0)?;
+            }
+            return Ok(out);
+        }
+        if let Ty::Hstore(_) = ty.base() {
+            let [Subscript::One(e)] = parts else { return err("0A000", "hstore allows only one subscript".to_string()) };
+            let key = self.bind(e, scope)?;
+            let key = self.coerce_at(key, Ty::Text, e)?;
+            return self.operate("->", (x, ty.base()), (key, Ty::Text), (a, e), 0);
+        }
+        if let (Ty::Name, [Subscript::One(e)]) = (ty, parts) {
+            // A name is an array of letters that begins with 0. `pg_dump` uses that.
+            let (i, from) = self.bind(e, scope)?;
+            let i = self.coerce_at((i, from), Ty::Int4, e)?;
+            let i = self.call_named("int4pl", vec![(i, Ty::Int4), (X::Const(Val::Int(1)), Ty::Int4)], 0)?;
+            let x = self.explicit(x, ty, Ty::Text)?;
+            let (x, _) = self.call_named("substr", vec![x, i, (X::Const(Val::Int(1)), Ty::Int4)], 0)?;
+            return self.explicit(x, Ty::Text, Ty::Byte);
+        }
+        let Some(elem) = ty.elem().or_else(|| crate::geo::part_type(ty)) else {
+            return placed(err("42804", format!("cannot subscript type {} because it does not support subscripting", ty.name())), place_of(a));
+        };
+        if parts.len() > 6 {
+            return err("54000", format!("number of array dimensions ({}) exceeds the maximum allowed (6)", parts.len()));
+        }
+        let mut out = Vec::new();
+        let is_slice = parts.iter().any(|p| matches!(p, Subscript::Slice(_, _)));
+        for part in parts {
+            let mut bind = |e: &Expr| -> Res<X> {
+                let bound = self.bind(e, scope)?;
+                self.coerce_at(bound, Ty::Int4, e)
+            };
+            out.push(match part {
+                Subscript::One(e) if is_slice => Part::Slice(Some(X::Const(Val::Int(1))), Some(bind(e)?)),
+                Subscript::One(e) => Part::One(bind(e)?),
+                Subscript::Slice(low, high) => {
+                    let low = match low {
+                        Some(e) => Some(bind(e)?),
+                        None => None,
+                    };
+                    let high = match high {
+                        Some(e) => Some(bind(e)?),
+                        None => None,
+                    };
+                    Part::Slice(low, high)
+                }
+            });
+        }
+        Ok((X::Index(Box::new(x), out), if is_slice { ty } else { elem }))
+    }
+
+    /// Compares two rows of expressions, field by field.
+    fn compare_rows(&mut self, op: &'static str, a: &[Expr], b: &[Expr], scope: &mut Scope, place: usize) -> Res<(X, Ty)> {
+        // Those that stand for several are the same as if each had been named.
+        let stands_for_more = |e: &Expr| matches!(e, Expr::AllOf(..)) || matches!(e, Expr::Field(_, name, _) if name == "*");
+        let spread = if a.iter().chain(b).any(stands_for_more) { Some((self.bind_list(a, scope)?, self.bind_list(b, scope)?)) } else { None };
+        let (count, others) = spread.as_ref().map_or((a.len(), b.len()), |s| (s.0.len(), s.1.len()));
+        if count != others {
+            return placed(err("42601", "unequal number of entries in row expressions".to_string()), place);
+        }
+        let mut pair = |op: &'static str, i: usize| -> Res<X> {
+            if let Some((a, b)) = &spread {
+                let none = Expr::Row(Vec::new());
+                return Ok(self.operate(op, at(a, i).clone(), at(b, i).clone(), (&none, &none), place)?.0);
+            }
+            Ok(self.bind(&Expr::Bin(op, Box::new(at(a, i).clone()), Box::new(at(b, i).clone()), place), scope)?.0)
+        };
+        let mut out = Vec::new();
+        match op {
+            "=" | "<>" => {
+                for i in 0..count {
+                    out.push(pair(op, i)?);
+                }
+                Ok((if op == "=" { X::And(out) } else { X::Or(out) }, Ty::Bool))
+            }
+            "<" | "<=" | ">" | ">=" => {
+                // The first fields that differ decide.
+                let strict = if op.starts_with('<') { "<" } else { ">" };
+                for i in 0..count {
+                    let mut all = Vec::new();
+                    for j in 0..i {
+                        all.push(pair("=", j)?);
+                    }
+                    all.push(pair(if i + 1 == count { op } else { strict }, i)?);
+                    out.push(X::And(all));
+                }
+                Ok((X::Or(out), Ty::Bool))
+            }
+            _ => no_operator(op, Some(Ty::Record(2249)), Ty::Record(2249), false, place),
+        }
+    }
+
+    /// Compares a value or a row with each row of a query.
+    fn compare_any(&mut self, op: &'static str, a: &Expr, q: &Select, is_all: bool, scope: &mut Scope, place: usize) -> Res<(X, Ty)> {
+        let (query, args) = self.within(q, scope)?;
+        let lefts: Vec<Expr> = if let Expr::Row(items) = a { items.clone() } else { vec![a.clone()] };
+        if lefts.len() != query.tys.len() {
+            let what = if lefts.len() < query.tys.len() { "many" } else { "few" };
+            return placed(err("42601", format!("subquery has too {what} columns")), place);
+        }
+        // The test's row is the left side's fields and then those of a row of the query.
+        let (mut tys, mut fields) = (Vec::new(), Vec::new());
+        let mut test_scope = Scope::default();
+        for (i, (e, theirs)) in lefts.iter().zip(&query.tys).enumerate() {
+            let bound = self.bind(e, scope)?;
+            let ty = if bound.1 == Ty::Unknown { *theirs } else { bound.1 };
+            fields.push(self.coerce_at(bound, ty, e)?);
+            tys.push(ty);
+            test_scope.columns.push(Column { table: "l".into(), name: format!("{i}"), ty, is_merged: false, is_system: false });
+        }
+        for (i, ty) in query.tys.iter().enumerate() {
+            test_scope.columns.push(Column { table: "r".into(), name: format!("{i}"), ty: *ty, is_merged: false, is_system: false });
+        }
+        let side = |table: &str| -> Vec<Expr> {
+            (0..lefts.len()).map(|i| Expr::Col(vec![table.to_string(), i.to_string()], place)).collect()
+        };
+        let test = self.compare_rows(op, &side("l"), &side("r"), &mut test_scope, place)?.0;
+        let left = X::Row(tys, fields);
+        Ok((self.sub(query, args, Some(left), SubKind::Any(test, is_all)), Ty::Bool))
+    }
+
+    /// Compares a row with the only one of a query.
+    fn compare_one(&mut self, op: &'static str, a: &Expr, q: &Select, scope: &mut Scope, place: usize) -> Res<(X, Ty)> {
+        let (query, args) = self.within(q, scope)?;
+        let lefts = if let Expr::Row(items) = a { self.bind_list(items, scope)? } else { Vec::new() };
+        if lefts.len() != query.tys.len() {
+            let what = if lefts.len() < query.tys.len() { "many" } else { "few" };
+            return placed(err("42601", format!("subquery has too {what} columns")), place);
+        }
+        let tys = query.tys.clone();
+        let row = self.sub(query, args, None, SubKind::Row(tys.clone()));
+        let rights: Vec<(X, Ty)> = tys.iter().enumerate().map(|(i, ty)| (X::Field(Box::new(row.clone()), i), *ty)).collect();
+        // Both sides are bound already, so that names stand for them.
+        let mut names = Scope::default();
+        for (i, (x, ty)) in lefts.into_iter().chain(rights).enumerate() {
+            names.columns.push(Column { table: "".into(), name: format!("{i}"), ty, is_merged: false, is_system: false });
+            names.shown.push((i, x));
+        }
+        let side = |from: usize| -> Vec<Expr> { (from..from + tys.len()).map(|i| Expr::Col(vec![i.to_string()], place)).collect() };
+        self.compare_rows(op, &side(0), &side(tys.len()), &mut names, place)
+    }
+
+    pub fn same_type(&mut self, values: Vec<(X, Ty)>, what: &str) -> Res<(Vec<X>, Ty)> {
+        let tys: Vec<Ty> = values.iter().map(|v| v.1).collect();
+        let Some(ty) = common_type(&tys) else {
+            let known: Vec<Ty> = tys.into_iter().filter(|t| *t != Ty::Unknown).collect();
+            let first = *at(&known, 0);
+            let other = known.iter().find(|t| common_type(&[first, **t]).is_none()).copied().unwrap_or(first);
+            return err("42804", format!("{what} types {} and {} cannot be matched", first.name(), other.name()));
+        };
+        let mut out = Vec::new();
+        for (x, from) in values {
+            out.push(self.coerce(x, from, ty)?);
+        }
+        Ok((out, ty))
+    }
+
+    pub fn condition(&mut self, e: &Expr, scope: &mut Scope, what: &str) -> Res<X> {
+        let (x, ty) = self.bind(e, scope)?;
+        if ty != Ty::Bool && ty != Ty::Unknown {
+            return placed(err("42804", format!("argument of {what} must be type boolean, not type {}", ty.name())), place_of(e));
+        }
+        self.coerce_at((x, ty), Ty::Bool, e)
+    }
+
+    /// Applies an operator to two bound operands.
+    pub fn operate(&mut self, op: &str, a: (X, Ty), b: (X, Ty), sides: (&Expr, &Expr), place: usize) -> Res<(X, Ty)> {
+        let (a, b) = ((a.0, a.1.base()), (b.0, b.1.base()));
+        let (ta, tb) = (a.1, b.1);
+        let fast = fast_op(op);
+        // The commonest case needs no search.
+        if let Some(op) = fast {
+            if ta.is_int() && tb.is_int() && op != Op::Concat {
+                let ty = if ta == Ty::Int8 || tb == Ty::Int8 { Ty::Int8 } else if ta == Ty::Int4 || tb == Ty::Int4 { Ty::Int4 } else { Ty::Int2 };
+                let (a, b) = (Box::new(a.0), Box::new(b.0));
+                return Ok(if is_comparison(op) { (X::Cmp(op, a, b), Ty::Bool) } else { (X::Arith(op, ty, a, b), ty) });
+            }
+        }
+        let chosen = match find_oper(op, Some(ta), tb) {
+            Ok(chosen) => chosen,
+            Err(is_ambiguous) => {
+                // Values of a type that a user made can still be compared and tested for equality.
+                let is_own = |t: Ty| matches!(t, Ty::Enum(_) | Ty::Record(_));
+                let other = if ta == Ty::Unknown { tb } else { ta };
+                if let (Some(op), true) = (fast.filter(|op| is_comparison(*op)), is_own(other) && (ta == tb || ta == Ty::Unknown || tb == Ty::Unknown || matches!((ta, tb), (Ty::Record(_), Ty::Record(_))))) {
+                    let left = self.coerce_at(a, other, sides.0)?;
+                    let right = self.coerce_at(b, if matches!(tb, Ty::Record(_)) { tb } else { other }, sides.1)?;
+                    return Ok((X::Cmp(op, Box::new(left), Box::new(right)), Ty::Bool));
+                }
+                return no_operator(op, Some(ta), tb, is_ambiguous, place);
+            }
+        };
+        let (wa, wb) = (*at(&chosen.args, 0), *at(&chosen.args, 1));
+        if let (Some(op), Ty::Citext(_) | Ty::Hstore(_)) = (fast.filter(|op| is_comparison(*op)), wa) {
+            if wa == wb && (matches!(wa, Ty::Citext(_)) || matches!(op, Op::Eq | Op::Ne)) {
+                let left = self.coerce_at(a, wa, sides.0)?;
+                let right = self.coerce_at(b, wb, sides.1)?;
+                return Ok((X::Cmp(op, Box::new(left), Box::new(right)), Ty::Bool));
+            }
+        }
+        if let Some(op) = fast.filter(|_| chosen.oper < db::FIRST_OID) {
+            if is_comparison(op) && wa != Ty::Jsonb && !crate::geo::is_shape(wa) {
+                // Types that are kept alike compare as they are. Dates and times meet as the longer one.
+                let ty = match (wa, wb) {
+                    (a, b) if a == b => Some(compared_as(a)),
+                    (Ty::Array(_), Ty::Array(_)) | (Ty::Record(_), Ty::Record(_)) => None,
+                    (a, b) if a.form() == b.form() && !matches!(a, Ty::Timestamp(_) | Ty::Timestamptz(_)) => None,
+                    (Ty::Timestamptz(_), _) | (_, Ty::Timestamptz(_)) => Some(Ty::Timestamptz(FULL)),
+                    _ => Some(Ty::Timestamp(FULL)),
+                };
+                let left = self.coerce_at(a, ty.unwrap_or(wa), sides.0)?;
+                let right = self.coerce_at(b, ty.unwrap_or(wb), sides.1)?;
+                return Ok((X::Cmp(op, Box::new(left), Box::new(right)), Ty::Bool));
+            }
+            let is_plain = match op {
+                Op::Concat => chosen.ret == Ty::Text && !wa.elem().is_some() && !wb.elem().is_some(),
+                _ => wa == wb && wa.is_number() && wa != Ty::Float4,
+            };
+            if is_plain {
+                let ty = if op == Op::Concat { Ty::Text } else { wa.plain() };
+                let left = self.coerce_at(a, ty, sides.0)?;
+                let right = self.coerce_at(b, ty, sides.1)?;
+                return Ok((X::Arith(op, ty, Box::new(left), Box::new(right)), ty));
+            }
+        }
+        self.call_operator(chosen, vec![a, b], place)
+    }
+
+    fn call_operator(&mut self, chosen: Chosen, args: Vec<(X, Ty)>, place: usize) -> Res<(X, Ty)> {
+        for id in [chosen.oper, chosen.proc] {
+            if id >= db::FIRST_OID {
+                self.uses(id, b'X');
+            }
+        }
+        self.call(chosen, args, place)
+    }
+
+    /// Calls a function that was found, on arguments of the types that it was found by.
+    pub fn call(&mut self, chosen: Chosen, args: Vec<(X, Ty)>, place: usize) -> Res<(X, Ty)> {
+        let Some(p) = catalog::proc(chosen.proc) else { return err("XX000", "a function is missing".to_string()) };
+        let Some(f) = funcs::find(p) else {
+            return placed(unsupported(&format!("the function {}", catalog::reg_name(2202, p.oid))), place);
+        };
+        let mut out = Vec::new();
+        for ((x, from), to) in args.into_iter().zip(&chosen.args) {
+            out.push(placed(self.coerce(x, from, *to), place)?);
+        }
+        let mut tys = chosen.args.clone();
+        if let Some(count) = chosen.gathered {
+            // The last arguments go into one array.
+            let items = out.split_off(out.len() - count);
+            let elem = tys.last().copied().unwrap_or(Ty::Text);
+            let elem = if count == 0 { p.args.last().map_or(Ty::Text, |a| Ty::from_oid(*a).elem().unwrap_or(Ty::Text)) } else { elem };
+            tys.truncate(out.len());
+            tys.push(Ty::Array(elem.oid()));
+            out.push(X::Array(elem, items, false));
+        }
+        self.fill_defaults(p, &mut out, &mut tys)?;
+        // Several results are a row of a form that is known.
+        let ret = match db::the().function(p.oid) {
+            Some(made) if p.oid >= db::FIRST_OID && chosen.ret == Ty::Record(2249) && p.outs.len() > 1 => catalog::shape(crate::routine::want(&made, &tys, chosen.ret).columns),
+            _ => chosen.ret,
+        };
+        let mut info = call_info(p.oid, tys, ret, f);
+        if chosen.is_spread {
+            if !matches!(chosen.args.last(), Some(Ty::Array(_))) {
+                return placed(err("42804", "VARIADIC argument must be an array".to_string()), place);
+            }
+            if let Some(info) = Arc::get_mut(&mut info) {
+                info.is_spread = true;
+            }
+        }
+        Ok((X::Call(info, out), ret))
+    }
+
+    /// Notes the use of a function that a user wrote, for the check of privileges and for views.
+    pub fn note_routine(&mut self, p: &Proc, call: &Call) {
+        if p.oid < db::FIRST_OID {
+            return;
+        }
+        self.uses(p.oid, b'X');
+        if let (None, Some(schema)) = (&call.schema, catalog::schema_name(p.schema)) {
+            self.stars.push((call.at, format!("{}.", catalog::quote_name(&schema))));
+        }
+    }
+
+    /// Adds the defaults of the last arguments, if they weren't given.
+    fn fill_defaults(&mut self, p: &'static catalog::Proc, out: &mut Vec<X>, tys: &mut Vec<Ty>) -> Res<()> {
+        if out.len() >= p.args.len() {
+            return Ok(());
+        }
+        let Some(text) = catalog::defaults_of(p) else { return Ok(()) };
+        let Expr::Row(defaults) = catalog::trusting(|| crate::sql::parse_expr(&format!("row({text})")))? else { return Ok(()) };
+        let first = p.args.len() - defaults.len();
+        while out.len() < p.args.len() {
+            let i = out.len();
+            let e = at(&defaults, i.saturating_sub(first));
+            let to = Ty::from_oid(*at(&p.args, i));
+            let (x, from) = catalog::trusting(|| self.bind(e, &mut Scope::default()))?;
+            out.push(self.coerce(x, from, to)?);
+            tys.push(to);
+        }
+        Ok(())
+    }
+
+    /// Calls one of the system's functions by its name.
+    pub fn call_named(&mut self, name: &str, args: Vec<(X, Ty)>, place: usize) -> Res<(X, Ty)> {
+        let tys: Vec<Ty> = args.iter().map(|a| a.1).collect();
+        match find_proc(Some("pg_catalog"), name, &tys, false) {
+            Ok(chosen) => self.call(chosen, args, place),
+            Err(is_ambiguous) => no_function(name, &tys, is_ambiguous, place),
+        }
+    }
+
+    fn bind_call(&mut self, call: &Call, scope: &mut Scope) -> Res<(X, Ty)> {
+        if call.name == "current_role" && call.schema.is_none() && call.args.is_empty() {
+            return self.call_named("current_user", Vec::new(), call.at);
+        }
+        let name = call.name.as_str();
+        if let Some(schema) = call.schema.as_deref() {
+            placed(catalog::check_schema(Some(schema)), call.at)?;
+            if catalog::schema_oid(schema).is_none() {
+                return placed(err("3F000", format!("schema \"{schema}\" does not exist")), call.at);
+            }
+        }
+        let pick = match name {
+            "coalesce" => Some(Pick::Coalesce),
+            "greatest" => Some(Pick::Greatest),
+            "least" => Some(Pick::Least),
+            "nullif" => Some(Pick::NullIf),
+            _ => None,
+        };
+        if let (Some(pick), true) = (pick, call.schema.is_none()) {
+            let mut args = Vec::new();
+            let around = scope.no_sets;
+            if pick == Pick::Coalesce {
+                scope.no_sets = "COALESCE";
+            }
+            for e in &call.args {
+                args.push(self.bind_kept(e, scope)?);
+            }
+            scope.no_sets = around;
+            if args.is_empty() || (pick == Pick::NullIf && args.len() != 2) {
+                return no_function(name, &args.iter().map(|a| a.1).collect::<Vec<_>>(), false, call.at);
+            }
+            if pick == Pick::NullIf {
+                // The two are compared as `=` does, but the result keeps the first one's type.
+                let first = self.known(at(&args, 0).clone())?;
+                let test = self.operate("=", first.clone(), at(&args, 1).clone(), (at(&call.args, 0), at(&call.args, 1)), call.at)?.0;
+                return Ok((X::Case(vec![(test, X::Const(Val::Null))], Some(Box::new(first.0))), first.1));
+            }
+            let (args, ty) = placed(self.same_type(args, &name.to_ascii_uppercase()), call.at)?;
+            return Ok((X::Pick(pick, args), ty));
+        }
+        let procs = catalog::procs_in(call.schema.as_deref(), name);
+        // `rank` and a few others are both, and an aggregate only with `WITHIN GROUP`.
+        let is_window = !call.within && procs.iter().any(|p| p.kind == b'w');
+        let is_agg = !is_window && procs.iter().any(|p| p.kind == b'a');
+        if let Some(window) = &call.over {
+            return self.bind_over(call, window, is_agg, scope);
+        }
+        if is_window {
+            return placed(err("42P20", format!("window function {name} requires an OVER clause")), call.at);
+        }
+        if is_agg {
+            return self.bind_agg(call, scope);
+        }
+        if call.distinct || call.star || call.filter.is_some() || call.within || !call.order.is_empty() {
+            if procs.is_empty() {
+                return no_function(name, &[], false, call.at);
+            }
+            let what = if call.distinct { "DISTINCT" } else if call.filter.is_some() { "FILTER" } else if call.within { "WITHIN GROUP" } else if call.star { "(*)" } else { "ORDER BY" };
+            let shown = if call.star { format!("{name}(*) specified, but {name}") } else { format!("{what} specified, but {name}") };
+            return placed(err("42809", format!("{shown} is not an aggregate function")), call.at);
+        }
+        if procs.iter().any(|p| p.gives_set) {
+            let set = self.bind_set(call, scope)?;
+            let ty = match set.columns.as_slice() {
+                [one] => one.1,
+                many => catalog::shape(many.to_vec()),
+            };
+            let clause = scope.clause;
+            if scope.sets.is_some() && !scope.no_sets.is_empty() {
+                let hint = "You might be able to move the set-returning function into a LATERAL FROM item.";
+                let msg = match scope.no_sets {
+                    "aggregate" => "aggregate function calls cannot contain set-returning function calls".to_string(),
+                    what => format!("set-returning functions are not allowed in {what}"),
+                };
+                return placed(crate::types::err_hint("0A000", msg, hint), call.at);
+            }
+            let Some(sets) = &mut scope.sets else {
+                let place = if clause.is_empty() { "here" } else { clause };
+                return placed(err("0A000", format!("set-returning functions are not allowed in {place}")), call.at);
+            };
+            sets.push(set);
+            return Ok((X::Set(sets.len() - 1), ty));
+        }
+        if let ([Expr::Lit(_, Ty::Unknown, _)], [None]) = (call.args.as_slice(), call.names.as_slice()) {
+            // A literal after a type's name is read as that type.
+            if let Some(ty) = catalog::type_named(call.schema.as_deref(), name) {
+                let (x, from) = self.bind(at(&call.args, 0), scope)?;
+                return placed(self.explicit(x, from, ty), place_of(at(&call.args, 0)));
+            }
+        }
+        let (args, chosen) = match self.resolve(call, scope)? {
+            Ok(found) => found,
+            Err(tys) => {
+                // A type's name works like a function that casts to it.
+                if let ([one], Some(ty)) = (tys.as_slice(), catalog::type_named(call.schema.as_deref(), name)) {
+                    if can_cast(one.oid(), ty.oid(), Context::Explicit) && call.args.len() == 1 {
+                        let (x, from) = self.bind(at(&call.args, 0), scope)?;
+                        return placed(self.explicit(x, from, ty), call.at);
+                    }
+                }
+                return no_function(&shown_call(call), &tys, false, call.at);
+            }
+        };
+        if name == "nextval" || name == "currval" || name == "setval" {
+            // A literal name is looked up once.
+            let mut args = args;
+            if at(&args, 0).1 == Ty::Unknown {
+                let (x, from) = args.remove(0);
+                args.insert(0, (placed(self.coerce(x, from, REGCLASS), place_of(at(&call.args, 0)))?, REGCLASS));
+            }
+            return self.call(chosen, args, call.at);
+        }
+        if let Some(p) = catalog::proc(chosen.proc) {
+            if p.kind == b'p' {
+                let shown = catalog::reg_name(2202, p.oid);
+                return placed(err_hint("42809", format!("{shown} is a procedure"), "To call a procedure, use CALL."), call.at);
+            }
+            self.note_routine(p, call);
+        }
+        let first = call.args.first().map_or(call.at, place_of);
+        self.call(chosen, args, first)
+    }
+
+    /// Binds a call's arguments and finds its function. The inner error has the arguments' types.
+    #[allow(clippy::type_complexity)]
+    pub fn resolve(&mut self, call: &Call, scope: &mut Scope) -> Res<Result<(Vec<(X, Ty)>, Chosen), Vec<Ty>>> {
+        let mut args = Vec::new();
+        for e in &call.args {
+            args.push(self.bind_kept(e, scope)?);
+        }
+        if call.names.iter().any(|n| n.is_some()) {
+            args = match self.by_name(call, args)? {
+                Ok(args) => args,
+                Err(tys) => return Ok(Err(tys)),
+            };
+        }
+        let tys: Vec<Ty> = args.iter().map(|a| a.1).collect();
+        match find_proc(call.schema.as_deref(), &call.name, &tys, call.variadic) {
+            Ok(chosen) => Ok(Ok((args, chosen))),
+            Err(true) => match no_function::<()>(&shown_call(call), &tys, true, call.at) {
+                Err(e) => Err(e),
+                Ok(()) => Ok(Err(tys)),
+            },
+            Err(false) => Ok(Err(tys)),
+        }
+    }
+
+    /// Puts named arguments in their order, and defaults where none is given.
+    fn by_name(&mut self, call: &Call, args: Vec<(X, Ty)>) -> Res<Result<Vec<(X, Ty)>, Vec<Ty>>> {
+        let tys: Vec<Ty> = args.iter().map(|a| a.1).collect();
+        for p in catalog::procs_in(call.schema.as_deref(), &call.name) {
+            let mut slots: Vec<Option<(X, Ty)>> = p.args.iter().map(|_| None).collect();
+            let mut fits = true;
+            for (i, (arg, name)) in args.iter().zip(&call.names).enumerate() {
+                let slot = match name {
+                    None => Some(i),
+                    Some(name) => p.arg_names.iter().position(|n| n == name),
+                };
+                match slot.and_then(|s| slots.get_mut(s)) {
+                    Some(slot) if slot.is_none() => *slot = Some(arg.clone()),
+                    _ => fits = false,
+                }
+            }
+            let first_default = p.args.len() - p.defaults.min(p.args.len());
+            if !fits || slots.iter().take(first_default).any(|s| s.is_none()) {
+                continue;
+            }
+            let defaults = match catalog::defaults_of(p) {
+                Some(text) => match crate::sql::parse_expr(&format!("row({text})"))? {
+                    Expr::Row(items) => items,
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            let mut out = Vec::new();
+            for (i, slot) in slots.into_iter().enumerate() {
+                out.push(match slot {
+                    Some(arg) => arg,
+                    None => self.bind(at(&defaults, i - first_default), &mut Scope::default())?,
+                });
+            }
+            return Ok(Ok(out));
+        }
+        Ok(Err(tys))
+    }
+
+    /// Binds a set-returning function.
+    pub fn bind_set(&mut self, call: &Call, scope: &mut Scope) -> Res<SetCall> {
+        let (args, chosen) = match self.resolve(call, scope)? {
+            Ok(found) => found,
+            Err(tys) => return no_function(&shown_call(call), &tys, false, call.at),
+        };
+        let Some(p) = catalog::proc(chosen.proc) else { return err("XX000", "a function is missing".to_string()) };
+        self.note_routine(p, call);
+        let Some(f) = funcs::find_set(p) else {
+            return placed(unsupported(&format!("the function {}", catalog::reg_name(2202, p.oid))), call.at);
+        };
+        if p.oid >= db::FIRST_OID {
+            // Its arguments are as in any other call.
+            let ret = chosen.ret;
+            let (X::Call(info, args), _) = self.call(chosen, args, call.at)? else { return err("XX000", "a call is not a call".to_string()) };
+            let Some(made) = db::the().function(p.oid) else { return err("XX000", "a function is missing".to_string()) };
+            let mut columns = crate::routine::want(&made, &info.args, ret).columns;
+            if columns.is_empty() || matches!((ret, p.outs.is_empty()), (Ty::Record(_), true)) {
+                columns = vec![(call.name.clone(), ret)];
+            } else if let [one] = columns.as_mut_slice() {
+                if p.outs.iter().all(|o| o.0.is_empty()) {
+                    one.0 = call.name.clone();
+                }
+            }
+            return Ok(SetCall { f, info, args, columns, json: None });
+        }
+        let mut out = Vec::new();
+        let is_named = call.names.iter().any(|n| n.is_some());
+        for (i, ((x, from), to)) in args.into_iter().zip(&chosen.args).enumerate() {
+            out.push(match call.args.get(i) {
+                Some(e) if !is_named => self.coerce_at((x, from), *to, e)?,
+                _ => placed(self.coerce(x, from, *to), call.at)?,
+            });
+        }
+        let mut tys = chosen.args.clone();
+        self.fill_defaults(p, &mut out, &mut tys)?;
+        let mut columns: Vec<(String, Ty)> = p.outs.iter().map(|(name, oid)| {
+            // The type of an element comes from the arguments.
+            let given = p.args.iter().zip(&chosen.args).find_map(|(declared, ty)| match *declared {
+                2283 | 5077 => Some(*ty),
+                2277 | 5078 => ty.elem(),
+                _ => None,
+            });
+            let ty = match *oid {
+                2283 | 5077 => given.unwrap_or(chosen.ret),
+                other => Ty::from_oid(other),
+            };
+            (if name.is_empty() { call.name.clone() } else { name.clone() }, ty)
+        }).collect();
+        if columns.is_empty() {
+            columns.push((call.name.clone(), chosen.ret));
+        }
+        let info = call_info(p.oid, tys, chosen.ret, funcs::grouping);
+        Ok(SetCall { f, info, args: out, columns, json: None })
+    }
+
+    /// The query around this one that an aggregate belongs to, as its arguments are only of that one.
+    fn level_of(&self, agg: &Agg) -> Option<usize> {
+        let mut found = None;
+        let mut is_own = false;
+        for x in agg.arg.iter().chain(&agg.more).chain(&agg.filter).chain(agg.order.iter().map(|o| &o.0)) {
+            walk(x, &mut |x| match x {
+                X::Col(_) => is_own = true,
+                X::Var(n) => {
+                    let (mut n, mut level) = (*n, self.levels.len() - 1);
+                    while let (Some(X::Var(up)), true) = (at(&self.levels, level).args.get(n), level > 0) {
+                        (n, level) = (*up, level - 1);
+                    }
+                    found = found.max(Some(level));
+                }
+                _ => {}
+            });
+        }
+        if is_own { None } else { found }
+    }
+
+    /// Binds an aggregate of a query around this one, if it is one.
+    fn outer_agg(&mut self, call: &Call, scope: &mut Scope) -> Res<Option<(X, Ty)>> {
+        let counts: Vec<usize> = self.levels.iter().map(|l| l.args.len()).collect();
+        let (clause, aggs, overs) = (scope.clause, scope.aggs.take(), scope.overs.take());
+        scope.clause = "aggregate";
+        let bound = self.agg_parts(call, scope);
+        (scope.clause, scope.aggs, scope.overs) = (clause, aggs, overs);
+        let level = bound.ok().and_then(|(agg, _)| self.level_of(&agg));
+        for (level, count) in self.levels.iter_mut().zip(counts) {
+            level.args.truncate(count);
+        }
+        let Some(level) = level else { return Ok(None) };
+        let mut inner = self.levels.split_off(level);
+        let mut scope = inner.first_mut().map(|l| std::mem::take(&mut l.scope)).unwrap_or_default();
+        let bound = self.bind_agg(call, &mut scope);
+        if let Some(l) = inner.first_mut() {
+            l.scope = scope;
+        }
+        self.levels.append(&mut inner);
+        let (x, ty) = bound?;
+        Ok(Some((self.capture(level, x), ty)))
+    }
+
+    fn bind_agg(&mut self, call: &Call, scope: &mut Scope) -> Res<(X, Ty)> {
+        if !self.levels.is_empty() && !call.args.is_empty() {
+            if let Some(found) = self.outer_agg(call, scope)? {
+                return Ok(found);
+            }
+        }
+        // An aggregate's argument can't hold another.
+        let Some(aggs) = scope.aggs.take() else {
+            let clause = if scope.clause.is_empty() { "here" } else { scope.clause };
+            let msg = if scope.clause == "aggregate" { "aggregate function calls cannot be nested".to_string() } else { format!("aggregate functions are not allowed in {clause}") };
+            let msg = if clause == "here" { "aggregate functions are not allowed here".to_string() } else { msg };
+            return placed(err("42803", msg), call.at);
+        };
+        if scope.is_step {
+            return placed(err("42P19", "aggregate functions are not allowed in a recursive query's recursive term".to_string()), call.at);
+        }
+        let (clause, overs) = (scope.clause, scope.overs.take());
+        scope.clause = "aggregate";
+        let around = std::mem::replace(&mut scope.no_sets, "aggregate");
+        let bound = self.agg_parts(call, scope);
+        scope.no_sets = around;
+        scope.clause = clause;
+        scope.overs = overs;
+        let mut aggs = aggs;
+        let (agg, ty) = bound?;
+        let known = aggs.iter().position(|(a, _)| format!("{a:?}") == format!("{agg:?}"));
+        let n = known.unwrap_or(aggs.len());
+        if known.is_none() {
+            aggs.push((agg, ty));
+        }
+        scope.aggs = Some(aggs);
+        Ok((X::Agg(n), ty))
+    }
+
+    fn agg_parts(&mut self, call: &Call, scope: &mut Scope) -> Res<(Agg, Ty)> {
+        let filter = match &call.filter {
+            Some(e) => Some(self.condition(e, scope, "FILTER")?),
+            None => None,
+        };
+        let plain = |func: AggFunc, arg: Option<X>, arg_ty: Ty| Agg {
+            func,
+            arg,
+            arg_ty,
+            distinct: call.distinct,
+            filter: filter.clone(),
+            more: Vec::new(),
+            order: Vec::new(),
+            info: None,
+            keeps_nulls: false,
+            own: None,
+        };
+        let is_bare = call.star || (call.args.is_empty() && !call.within);
+        let bare_own = || catalog::procs_in(call.schema.as_deref(), &call.name).into_iter().find(|p| p.kind == b'a' && p.oid >= db::FIRST_OID && p.args.is_empty());
+        if let Some(p) = is_bare.then(bare_own).flatten() {
+            if !call.star {
+                return placed(err("42809", format!("{}(*) must be used to call a parameterless aggregate function", call.name)), call.at);
+            }
+            let agg = plain(AggFunc::Other(funcs::AggF::Own), Some(X::Const(Val::Null)), Ty::Unknown);
+            return self.make_own(p, call, agg, Vec::new(), Ty::from_oid(p.ret));
+        }
+        if is_bare {
+            if call.star && call.name == "count" {
+                return Ok((plain(AggFunc::Count, None, Ty::Unknown), Ty::Int8));
+            }
+            if call.name == "count" {
+                return placed(err("42809", "count(*) must be used to call a parameterless aggregate function".to_string()), call.at);
+            }
+            return no_function(&call.name, &[], false, call.at);
+        }
+        let mut call = std::borrow::Cow::Borrowed(call);
+        let mut order = Vec::new();
+        if call.within {
+            // The ordered values come first here, and what is given in parentheses after them.
+            let mut with_order = call.clone().into_owned();
+            let direct = std::mem::take(&mut with_order.args);
+            with_order.args = direct;
+            with_order.args.extend(with_order.order.iter().map(|o| o.expr.clone()));
+            with_order.names = with_order.args.iter().map(|_| None).collect();
+            call = std::borrow::Cow::Owned(with_order);
+        }
+        let (args, chosen) = match self.resolve(&call, scope)? {
+            Ok(found) => found,
+            Err(tys) => return no_function(&call.name, &tys, false, call.at),
+        };
+        for o in &call.order {
+            let bound = self.bind(&o.expr, scope)?;
+            let (x, ty) = self.known(bound)?;
+            check_order(ty)?;
+            order.push((sorted(x, ty), o.desc, o.nulls_first));
+        }
+        let Some(p) = catalog::proc(chosen.proc) else { return err("XX000", "a function is missing".to_string()) };
+        self.note_routine(p, &call);
+        if call.distinct {
+            for (o, (x, _, _)) in call.order.iter().zip(&order) {
+                if !args.iter().any(|(a, ty)| is_same(&sorted(a.clone(), *ty), x)) {
+                    let msg = "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list";
+                    return placed(err("42P10", msg.to_string()), place_of(&o.expr));
+                }
+            }
+        }
+        if p.oid < db::FIRST_OID {
+            let kind = match p.name {
+                "percentile_cont" | "percentile_disc" | "mode" => b'o',
+                "rank" | "dense_rank" | "percent_rank" | "cume_dist" => b'h',
+                _ => b'n',
+            };
+            crate::aggregate::check_use(&call.name, kind, call.within, false, call.at)?;
+        }
+        let made = if p.oid >= db::FIRST_OID { db::the().function(p.oid).and_then(|f| f.agg.clone()) } else { None };
+        if let Some(agg) = &made {
+            crate::aggregate::check_use(&call.name, agg.kind, call.within, scope.clause == "window", call.at)?;
+        }
+        // Another name for one of the system's own runs as that.
+        let p = made.as_ref().and_then(|a| crate::aggregate::twin(a)).unwrap_or(p);
+        let name = if p.oid < db::FIRST_OID { p.name } else { "" };
+        let fast = match name {
+            "count" => Some(AggFunc::Count),
+            "sum" => Some(AggFunc::Sum),
+            "avg" => Some(AggFunc::Avg),
+            "min" => Some(AggFunc::Min),
+            "max" => Some(AggFunc::Max),
+            _ => None,
+        };
+        let first = *at(&chosen.args, 0);
+        let is_fast = first.is_number() || matches!(fast, Some(AggFunc::Count | AggFunc::Min | AggFunc::Max));
+        let direct_tys: Vec<Ty> = args.iter().map(|a| a.1).collect();
+        let mut out = Vec::new();
+        for (((x, from), to), e) in args.into_iter().zip(&chosen.args).zip(&call.args) {
+            // Counting needs no particular type.
+            out.push(if fast == Some(AggFunc::Count) { x } else { self.coerce_at((x, from), *to, e)? });
+        }
+        if call.distinct {
+            check_order(first)?;
+        }
+        if call.within && matches!(name, "rank" | "dense_rank" | "percent_rank" | "cume_dist") {
+            // What is given has to be of the ordered columns' types.
+            let count = order.len();
+            if out.len() != 2 * count {
+                let hint = format!("To use the hypothetical-set aggregate {}, the number of hypothetical direct arguments (here {}) must match the number of ordering columns (here {count}).", call.name, out.len() - count);
+                return placed(crate::types::err_hint("42883", format!("function {}({}) does not exist", call.name, chosen.args.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")), &hint), call.at);
+            }
+            let given = out.split_off(count);
+            let direct = std::mem::take(&mut out);
+            let mut ordered = Vec::new();
+            for (i, (a, b)) in direct.into_iter().zip(given).enumerate() {
+                let (ta, tb) = (*at(&direct_tys, i), *at(&direct_tys, count + i));
+                let (pair, _) = placed(self.same_type(vec![(a, ta), (b, tb)], "WITHIN GROUP"), call.at)?;
+                let mut pair = pair.into_iter();
+                out.extend(pair.next());
+                let b = pair.next().unwrap_or(X::Const(Val::Null));
+                at_mut(&mut order, i).0 = b.clone();
+                ordered.push(b);
+            }
+            out.extend(ordered);
+        }
+        if let (Some(func), true) = (fast, is_fast && out.len() == 1) {
+            return Ok((plain(func, out.pop(), first), chosen.ret));
+        }
+        if p.oid >= db::FIRST_OID {
+            let mut tys = chosen.args.clone();
+            if let Some(count) = chosen.gathered {
+                let items = out.split_off(out.len() - count);
+                let elem = tys.last().copied().unwrap_or(Ty::Text);
+                tys.truncate(out.len());
+                tys.push(Ty::Array(elem.oid()));
+                out.push(X::Array(elem, items, false));
+            }
+            let mut agg = plain(AggFunc::Other(funcs::AggF::Own), Some(out.remove(0)), first);
+            agg.more = out;
+            agg.order = if made.is_some_and(|a| a.kind == b'n') || !order.is_empty() { order } else { Vec::new() };
+            return self.make_own(p, &call, agg, tys, chosen.ret);
+        }
+        let Some((f, keeps_nulls)) = funcs::find_agg(name) else {
+            return placed(unsupported(&format!("the aggregate {}", catalog::reg_name(2202, p.oid))), call.at);
+        };
+        let mut tys = chosen.args.clone();
+        if let Some(count) = chosen.gathered {
+            tys.truncate(out.len() - count + count);
+        }
+        let mut agg = plain(AggFunc::Other(f), Some(out.remove(0)), first);
+        agg.more = out;
+        agg.order = order;
+        agg.keeps_nulls = keeps_nulls;
+        agg.info = Some(call_info(p.oid, tys, chosen.ret, funcs::grouping));
+        Ok((agg, chosen.ret))
+    }
+
+    /// Completes the call of an aggregate that a user made, whose arguments have some types.
+    fn make_own(&mut self, p: &'static Proc, call: &Call, mut agg: Agg, tys: Vec<Ty>, ret: Ty) -> Res<(Agg, Ty)> {
+        if tys.is_empty() {
+            self.note_routine(p, call);
+        }
+        let Some(f) = db::the().function(p.oid) else { return err("XX000", "an aggregate is missing".to_string()) };
+        let Some(of) = &f.agg else { return err("XX000", "an aggregate is none".to_string()) };
+        agg.own = Some(Arc::new(self.own_agg(&f, of, &tys, call.at)?));
+        agg.keeps_nulls = true;
+        agg.info = Some(call_info(p.oid, tys, ret, funcs::grouping));
+        Ok((agg, ret))
+    }
+
+    fn bind_over(&mut self, call: &Call, window: &Window, is_agg: bool, scope: &mut Scope) -> Res<(X, Ty)> {
+        let Some(overs) = scope.overs.take() else {
+            let msg = match scope.clause {
+                "window" => "window function calls cannot be nested".to_string(),
+                "aggregate" => "aggregate function calls cannot contain window function calls".to_string(),
+                "" => "window functions are not allowed here".to_string(),
+                clause => format!("window functions are not allowed in {clause}"),
+            };
+            return placed(err("42P20", msg), call.at);
+        };
+        let clause = scope.clause;
+        scope.clause = "window";
+        let bound = self.over_parts(call, window, is_agg, scope);
+        scope.clause = clause;
+        let mut overs = overs;
+        let (over, ty) = bound?;
+        overs.push((over, ty));
+        scope.overs = Some(overs);
+        Ok((X::Over(scope.overs.as_ref().map_or(0, |o| o.len()) - 1), ty))
+    }
+
+    /// Follows a window's name to its definition, and adds to that what this one says itself.
+    fn whole_window(&self, window: &Window, scope: &Scope) -> Res<Window> {
+        let Some(base) = &window.base else { return Ok(window.clone()) };
+        let Some((_, named)) = scope.windows.iter().find(|w| w.0 == *base) else {
+            return err("42704", format!("window \"{base}\" does not exist"));
+        };
+        let mut out = self.whole_window(named, scope)?;
+        if window.is_name {
+            return Ok(out);
+        }
+        if !window.partition.is_empty() {
+            return err("42P20", format!("cannot override PARTITION BY clause of window \"{base}\""));
+        }
+        if !window.order.is_empty() {
+            if !out.order.is_empty() {
+                return err("42P20", format!("cannot override ORDER BY clause of window \"{base}\""));
+            }
+            out.order = window.order.clone();
+        }
+        if out.frame.is_some() {
+            return err("42P20", format!("cannot copy window \"{base}\" because it has a frame clause"));
+        }
+        out.frame = window.frame.clone();
+        Ok(out)
+    }
+
+    fn over_parts(&mut self, call: &Call, window: &Window, is_agg: bool, scope: &mut Scope) -> Res<(Over, Ty)> {
+        let window = self.whole_window(window, scope)?;
+        let mut partition = Vec::new();
+        for e in &window.partition {
+            let bound = self.bind(e, scope)?;
+            let (x, ty) = self.known(bound)?;
+            check_order(ty)?;
+            partition.push(sorted(x, ty));
+        }
+        let (mut order, mut order_ty) = (Vec::new(), Ty::Unknown);
+        for OrderBy { expr, desc, nulls_first } in &window.order {
+            let bound = self.bind(expr, scope)?;
+            let (x, ty) = self.known(bound)?;
+            check_order(ty)?;
+            order.push((sorted(x, ty), *desc, *nulls_first));
+            order_ty = ty;
+        }
+        let whole = Frame { mode: FrameMode::Range, start: Bound::First, end: Bound::Current, exclude: Exclude::Nothing };
+        let frame = window.frame.as_ref().unwrap_or(&whole);
+        if frame.mode == FrameMode::Groups && order.is_empty() {
+            return err("42P20", "GROUPS mode requires an ORDER BY clause".to_string());
+        }
+        let mut edges = Vec::new();
+        for bound in [&frame.start, &frame.end] {
+            let mut offset = |e: &Expr| -> Res<X> {
+                let bound = self.bind(e, scope)?;
+                let mut to = Ty::Int8;
+                if frame.mode == FrameMode::Range {
+                    if order.len() != 1 {
+                        return err("42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string());
+                    }
+                    to = match order_ty {
+                        Ty::Date | Ty::Timestamp(_) | Ty::Timestamptz(_) | Ty::Time(_) => crate::types::INTERVAL,
+                        ty if ty.is_int() => Ty::Int8,
+                        ty if ty.is_number() => ty.plain(),
+                        Ty::Interval(_) => crate::types::INTERVAL,
+                        ty => return err("0A000", format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}", ty.name())),
+                    };
+                }
+                let x = self.coerce_at(bound, to, e)?;
+                let mut used = Vec::new();
+                columns_of(&x, &mut used);
+                if !used.is_empty() {
+                    let word = match frame.mode {
+                        FrameMode::Rows => "ROWS",
+                        FrameMode::Range => "RANGE",
+                        FrameMode::Groups => "GROUPS",
+                    };
+                    return placed(err("42P10", format!("argument of {word} must not contain variables")), place_of(e));
+                }
+                Ok(x)
+            };
+            edges.push(match bound {
+                Bound::First => Edge::First,
+                Bound::Before(e) => Edge::Before(offset(e)?),
+                Bound::Current => Edge::Current,
+                Bound::After(e) => Edge::After(offset(e)?),
+                Bound::Last => Edge::Last,
+            });
+        }
+        let (Some(end), Some(start)) = (edges.pop(), edges.pop()) else { return err("XX000", "a frame has no ends".to_string()) };
+        let mut over = Over {
+            func: WinFunc::Agg,
+            args: Vec::new(),
+            agg: None,
+            partition,
+            order,
+            order_ty,
+            mode: frame.mode,
+            start,
+            end,
+            exclude: frame.exclude,
+        };
+        if is_agg {
+            if call.distinct {
+                return placed(err("0A000", "DISTINCT is not implemented for window functions".to_string()), call.at);
+            }
+            if !call.order.is_empty() {
+                return placed(err("0A000", "aggregate ORDER BY is not implemented for window functions".to_string()), call.at);
+            }
+            let (agg, ty) = self.agg_parts(call, scope)?;
+            over.agg = Some(agg);
+            return Ok((over, ty));
+        }
+        over.func = match call.name.as_str() {
+            "row_number" => WinFunc::RowNumber,
+            "rank" => WinFunc::Rank,
+            "dense_rank" => WinFunc::DenseRank,
+            "percent_rank" => WinFunc::PercentRank,
+            "cume_dist" => WinFunc::CumeDist,
+            "ntile" => WinFunc::Ntile,
+            "lag" => WinFunc::Lag,
+            "lead" => WinFunc::Lead,
+            "first_value" => WinFunc::FirstValue,
+            "last_value" => WinFunc::LastValue,
+            "nth_value" => WinFunc::NthValue,
+            name if catalog::is_proc_named(name) => {
+                return placed(err("42809", format!("OVER specified, but {name} is not a window function nor an aggregate function")), call.at);
+            }
+            name => return no_function(name, &[], false, call.at),
+        };
+        let (args, chosen) = match self.resolve(call, scope)? {
+            Ok(found) => found,
+            Err(tys) => return no_function(&call.name, &tys, false, call.at),
+        };
+        for (((x, from), to), e) in args.into_iter().zip(&chosen.args).zip(&call.args) {
+            over.args.push(self.coerce_at((x, from), *to, e)?);
+        }
+        Ok((over, chosen.ret))
+    }
+
+    /// Binds an expression that has no columns.
+    pub fn bind_alone(&mut self, e: &Expr) -> Res<(X, Ty)> {
+        self.bind(e, &mut Scope::default())
+    }
+
+    /// The same for one in a certain place, such as "DEFAULT expressions".
+    pub fn bind_in(&mut self, e: &Expr, clause: &'static str) -> Res<(X, Ty)> {
+        self.bind(e, &mut Scope { clause, ..Scope::default() })
+    }
+}
+
+/// The type that values are compared as, without a length.
+fn compared_as(ty: Ty) -> Ty {
+    match ty {
+        Ty::Varchar(_) | Ty::Name => Ty::Text,
+        ty => ty.plain(),
+    }
+}
+
+/// What a value is sorted by, which is another one for types that are kept as their text.
+pub fn sorted(x: X, ty: Ty) -> X {
+    if ty.base() != Ty::Jsonb {
+        return x;
+    }
+    let f: F = |_, _, v| match v.first() {
+        Some(Val::Text(t)) => crate::json::sort_key(t),
+        _ => Ok(Val::Null),
+    };
+    let info = CallInfo { name: "jsonb_order", proc: 0, f, args: vec![Ty::Jsonb], ret: Ty::Record(2249), is_strict: true, is_volatile: false, is_spread: false };
+    X::Call(Arc::new(info), vec![x])
+}
+
+pub fn check_order(ty: Ty) -> Res<()> {
+    if catalog::can_sort(ty) {
+        return Ok(());
+    }
+    let hint = "Use an explicit ordering operator or modify the query.";
+    err_hint("42883", format!("could not identify an ordering operator for type {}", ty.name()), hint)
+}
+
+pub fn no_function<T>(name: &str, tys: &[Ty], is_ambiguous: bool, place: usize) -> Res<T> {
+    let names: Vec<String> = tys.iter().map(|t| t.name()).collect();
+    let shown = format!("{name}({})", names.join(", "));
+    if is_ambiguous {
+        let hint = "Could not choose a best candidate function. You might need to add explicit type casts.";
+        return placed(err_hint("42725", format!("function {shown} is not unique"), hint), place);
+    }
+    placed(err_hint("42883", format!("function {shown} does not exist"), NO_FUNCTION), place)
+}
+
+/// The numeric type that `extract` gives.
+pub const EXTRACTED: Ty = NUMERIC;

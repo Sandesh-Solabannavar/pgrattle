@@ -1,0 +1,545 @@
+//! What an inverted index has: each key once with a list of its rows, whose numbers are kept as how much each is above
+//! the one before. New entries wait in memory until there are enough of them to be worth a leaf's work.
+
+use crate::heap::{Tid, page_of, slot_of, tid};
+use crate::safe::{at, at_mut, bug, len16, len32, part, put_at};
+use crate::wal::u32_at;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// About how many bytes a leaf has.
+pub const ROOM: usize = 8000;
+/// What comes before each key: its length, how many rows it has, and how many bytes their list takes.
+const HEAD: usize = 10;
+/// A page has fewer slots than this.
+const SLOTS: u64 = 512;
+
+fn number(t: Tid) -> u64 {
+    let slot = slot_of(t) as u64;
+    if slot >= SLOTS {
+        bug("a page has too many slots for an index");
+    }
+    page_of(t) as u64 * SLOTS + slot
+}
+
+fn tid_of(n: u64) -> Tid {
+    tid((n / SLOTS) as usize, (n % SLOTS) as usize)
+}
+
+fn write(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 128 {
+        out.push((n & 127) as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// Gives the numbers of a list.
+fn each_number(list: &[u8], f: &mut dyn FnMut(u64)) {
+    let (mut last, mut now, mut shift) = (0u64, 0u64, 0u32);
+    for b in list {
+        now |= ((b & 127) as u64) << (shift & 63);
+        if b & 128 == 0 {
+            last += now;
+            f(last);
+            (now, shift) = (0, 0);
+        } else {
+            shift += 7;
+        }
+    }
+}
+
+/// Numbers that only grow, as they are kept.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct List {
+    bytes: Vec<u8>,
+    last: u64,
+    pub count: u32,
+}
+
+impl List {
+    /// Adds a row, unless it is the last one.
+    pub fn push(&mut self, t: Tid) {
+        self.add(number(t));
+    }
+
+    fn add(&mut self, n: u64) {
+        if self.count > 0 && n == self.last {
+            return;
+        }
+        write(n - self.last, &mut self.bytes);
+        self.last = n;
+        self.count += 1;
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A leaf's keys and lists, one after the other.
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct Lists {
+    data: Vec<u8>,
+}
+
+impl Lists {
+    pub fn read(data: &[u8]) -> Lists {
+        Lists { data: data.to_vec() }
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Gives each key with how many rows it has and their list, until `f` says to stop.
+    fn each<'a>(&'a self, f: &mut dyn FnMut(&'a [u8], u32, &'a [u8]) -> bool) {
+        let mut i = 0;
+        while i < self.data.len() {
+            let len = at(&self.data, i) as &u8;
+            let len = *len as usize | (*at(&self.data, i + 1) as usize) << 8;
+            let (count, size) = (u32_at(&self.data, i + 2), u32_at(&self.data, i + 6) as usize);
+            let (key, list) = (i + HEAD, i + HEAD + len);
+            if !f(part(&self.data, key, list), count, part(&self.data, list, list + size)) {
+                return;
+            }
+            i = list + size;
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        let mut all = 0;
+        self.each(&mut |_, count, _| {
+            all += count as usize;
+            true
+        });
+        all
+    }
+
+    /// Adds the rows of the keys from `from` on and before `to`, or of `from` alone.
+    pub fn gather(&self, from: &[u8], to: Option<&[u8]>, out: &mut Vec<Tid>) {
+        self.each(&mut |key, count, list| {
+            if key < from {
+                return true;
+            }
+            if to.map_or(key > from, |to| key >= to) {
+                return false;
+            }
+            out.reserve(count as usize);
+            each_number(list, &mut |n| out.push(tid_of(n)));
+            true
+        });
+    }
+
+    /// The same without some rows, if it has any of those.
+    pub fn without(&self, dead: &Dead) -> Option<Lists> {
+        let mut out = Writer::default();
+        let mut found = false;
+        self.each(&mut |key, count, list| {
+            let mut has_any = false;
+            each_number(list, &mut |n| has_any |= dead.has(n));
+            if has_any {
+                each_number(list, &mut |n| {
+                    if !dead.has(n) {
+                        out.push(key, n);
+                    }
+                });
+            } else {
+                out.whole(key, count, list);
+            }
+            found |= has_any;
+            true
+        });
+        if found { Some(out.done()) } else { None }
+    }
+}
+
+/// Rows that are to go.
+#[derive(Default, Drop)]
+pub struct Dead {
+    /// Where each page's slots are, or 0.
+    pages: Vec<u32>,
+    slots: Vec<[u64; SLOTS as usize / 64]>,
+}
+
+impl Dead {
+    pub fn new(all: &HashSet<Tid>) -> Dead {
+        let mut out = Dead { pages: Vec::new(), slots: vec![[0; SLOTS as usize / 64]] };
+        for t in all {
+            let n = number(*t);
+            let page = (n / SLOTS) as usize;
+            if page >= out.pages.len() {
+                out.pages.resize(page + 1, 0);
+            }
+            if *at(&out.pages, page) == 0 {
+                *at_mut(&mut out.pages, page) = len32(out.slots.len());
+                out.slots.push([0; SLOTS as usize / 64]);
+            }
+            let place = *at(&out.pages, page) as usize;
+            *at_mut(at_mut(&mut out.slots, place), (n % SLOTS / 64) as usize) |= 1 << (n % 64);
+        }
+        out
+    }
+
+    #[inline]
+    fn has(&self, n: u64) -> bool {
+        match self.pages.get((n / SLOTS) as usize) {
+            Some(0) | None => false,
+            Some(place) => at(at(&self.slots, *place as usize), (n % SLOTS / 64) as usize) >> (n % 64) & 1 == 1,
+        }
+    }
+
+    pub fn has_row(&self, t: Tid) -> bool {
+        self.has(number(t))
+    }
+}
+
+/// Puts keys and rows, which come in order, into a leaf.
+#[derive(Default, Drop)]
+struct Writer {
+    data: Vec<u8>,
+    /// Where the current key's part begins, and how long the key is.
+    start: usize,
+    len: usize,
+    list: List,
+}
+
+impl Writer {
+    fn size(&self) -> usize {
+        self.data.len() + self.list.bytes.len()
+    }
+
+    fn key(&self) -> &[u8] {
+        part(&self.data, self.start + HEAD, self.start + HEAD + self.len)
+    }
+
+    fn end(&mut self) {
+        if self.list.count == 0 {
+            return;
+        }
+        put_at(&mut self.data, self.start + 2, &self.list.count.to_le_bytes());
+        put_at(&mut self.data, self.start + 6, &len32(self.list.bytes.len()).to_le_bytes());
+        self.data.extend_from_slice(&self.list.bytes);
+        self.list.bytes.clear();
+        (self.list.last, self.list.count) = (0, 0);
+    }
+
+    fn begin(&mut self, key: &[u8]) {
+        self.end();
+        self.start = self.data.len();
+        self.len = key.len();
+        self.data.extend_from_slice(&len16(key.len()).to_le_bytes());
+        self.data.extend_from_slice(&[0; HEAD - 2]);
+        self.data.extend_from_slice(key);
+    }
+
+    fn push(&mut self, key: &[u8], n: u64) {
+        if self.list.count == 0 || self.key() != key {
+            self.begin(key);
+        }
+        self.list.add(n);
+    }
+
+    /// Adds a key that it doesn't have yet, with all its rows. There can't be more of them.
+    fn whole(&mut self, key: &[u8], count: u32, list: &[u8]) {
+        self.begin(key);
+        self.list.count = count;
+        self.list.bytes.extend_from_slice(list);
+        self.end();
+    }
+
+    fn done(mut self) -> Lists {
+        self.end();
+        Lists { data: std::mem::take(&mut self.data) }
+    }
+}
+
+/// A leaf and its first entry.
+pub type First = (Vec<u8>, Tid, Lists);
+
+/// Puts keys and rows, which come in order, into as many leaves as they need.
+#[derive(Drop)]
+pub struct Filler {
+    limit: usize,
+    from: (Vec<u8>, Tid),
+    now: Writer,
+    pub count: usize,
+}
+
+impl Filler {
+    /// `from` is where the first leaf begins, and `limit` how many bytes one gets.
+    pub fn new(from: (Vec<u8>, Tid), limit: usize) -> Filler {
+        Filler { limit, from, now: Writer::default(), count: 0 }
+    }
+
+    /// Adds a row. Gives the leaf before it if that is full.
+    #[inline]
+    fn push(&mut self, key: &[u8], n: u64) -> Option<First> {
+        if self.now.list.count > 0 && self.now.list.last == n && self.now.key() == key {
+            return None;
+        }
+        self.count += 1;
+        let mut full = None;
+        if self.now.size() + key.len() >= self.limit && self.now.size() > 0 {
+            let (key_from, tid_from) = std::mem::replace(&mut self.from, (key.to_vec(), tid_of(n)));
+            full = Some((key_from, tid_from, std::mem::take(&mut self.now).done()));
+        }
+        self.now.push(key, n);
+        full
+    }
+
+    /// Adds a new key with its list if it has room for that. If more rows follow, they must come after `last`.
+    fn has_added(&mut self, key: &[u8], count: u32, list: &[u8], last: Option<u64>) -> bool {
+        if self.now.size() + HEAD + key.len() + list.len() >= self.limit {
+            return false;
+        }
+        self.count += count as usize;
+        self.now.whole(key, count, list);
+        if let Some(last) = last {
+            // Takes the list out again to go on with it.
+            self.now.data.truncate(self.now.start + HEAD + key.len());
+            self.now.list.bytes.extend_from_slice(list);
+            (self.now.list.last, self.now.list.count) = (last, count);
+        }
+        true
+    }
+
+    /// Adds a key's list.
+    pub fn list(&mut self, key: &[u8], list: &[u8], give: &mut dyn FnMut(First)) {
+        each_number(list, &mut |n| {
+            if let Some(full) = self.push(key, n) {
+                give(full);
+            }
+        });
+    }
+
+    pub fn done(self) -> First {
+        let Filler { from, now, .. } = self;
+        (from.0, from.1, now.done())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Wait {
+    /// The first bytes of the key.
+    first: u64,
+    at: u32,
+    len: u32,
+    n: u64,
+}
+
+/// Entries that no leaf has yet.
+#[derive(Default, Drop)]
+pub struct Pending {
+    data: Vec<u8>,
+    all: Vec<Wait>,
+    /// How many of them are in order.
+    sorted: usize,
+}
+
+/// How many entries out of order a search may have to look through.
+const MOST_UNSORTED: usize = 1 << 12;
+
+fn first_of(key: &[u8]) -> u64 {
+    let mut first = [0; 8];
+    for (to, from) in first.iter_mut().zip(key) {
+        *to = *from;
+    }
+    u64::from_be_bytes(first)
+}
+
+impl Pending {
+    pub fn len(&self) -> usize {
+        self.all.len()
+    }
+
+    pub fn push(&mut self, key: &[u8], t: Tid) {
+        self.all.push(Wait { first: first_of(key), at: len32(self.data.len()), len: len32(key.len()), n: number(t) });
+        self.data.extend_from_slice(key);
+    }
+
+    fn key(&self, w: &Wait) -> &[u8] {
+        part(&self.data, w.at as usize, w.at as usize + w.len as usize)
+    }
+
+    /// As for `Lists`, but in any order.
+    pub fn gather(&mut self, from: &[u8], to: Option<&[u8]>, out: &mut Vec<Tid>) {
+        if self.all.len() - self.sorted > MOST_UNSORTED {
+            self.sort();
+        }
+        let (first, last) = (first_of(from), to.map_or(first_of(from), first_of));
+        let sorted = part(&self.all, 0, self.sorted);
+        let sorted = part(sorted, sorted.partition_point(|w| w.first < first), sorted.partition_point(|w| w.first <= last));
+        for w in sorted.iter().chain(part(&self.all, self.sorted, self.all.len())) {
+            if w.first >= first && w.first <= last {
+                let key = self.key(w);
+                if to.map_or(key == from, |to| key >= from && key < to) {
+                    out.push(tid_of(w.n));
+                }
+            }
+        }
+    }
+
+    pub fn sort(&mut self) {
+        let mut all = std::mem::take(&mut self.all);
+        // This kind of sort is quick to put sorted parts together.
+        all.sort_by(|a, b| {
+            a.first.cmp(&b.first).then_with(|| if a.len <= 8 && b.len <= 8 { a.len.cmp(&b.len) } else { self.key(a).cmp(self.key(b)) }).then(a.n.cmp(&b.n))
+        });
+        self.sorted = all.len();
+        self.all = all;
+    }
+
+    /// The key and row of an entry, by its place in the order.
+    pub fn entry(&self, i: usize) -> Option<(&[u8], Tid)> {
+        self.all.get(i).map(|w| (self.key(w), tid_of(w.n)))
+    }
+
+    /// Puts a leaf's entries and those from `start` up to `end`, which are in order, into new leaves. The first one
+    /// begins where the old one does.
+    pub fn merge(&self, leaf: &Lists, start: usize, end: usize) -> Vec<First> {
+        let new = part(&self.all, start, end);
+        let most = leaf.data.len() + new.iter().map(|w| w.len as usize / 2 + 4).sum::<usize>();
+        // Those that a leaf has no room for get leaves with some room left.
+        let limit = if most <= ROOM { usize::MAX } else { (most / most.div_ceil(ROOM * 3 / 4)).max(1) };
+        let mut out = Vec::new();
+        let mut filler = Filler::new((Vec::new(), 0), limit);
+        let mut i = 0;
+        leaf.each(&mut |key, count, list| {
+            while let Some(w) = new.get(i).filter(|w| self.key(w) < key) {
+                out.extend(filler.push(self.key(w), w.n));
+                i += 1;
+            }
+            // Most keys have no new rows, or only some that come after theirs.
+            let next = new.get(i).filter(|w| self.key(w) == key).map(|w| w.n);
+            let mut last = None;
+            if next.is_some() {
+                each_number(list, &mut |n| last = Some(n));
+            }
+            if next.is_none_or(|n| Some(n) > last) && filler.has_added(key, count, list, last) {
+                return true;
+            }
+            each_number(list, &mut |n| {
+                while let Some(w) = new.get(i) {
+                    let own = self.key(w);
+                    if (own, w.n) >= (key, n) {
+                        break;
+                    }
+                    out.extend(filler.push(own, w.n));
+                    i += 1;
+                }
+                out.extend(filler.push(key, n));
+            });
+            true
+        });
+        while let Some(w) = new.get(i) {
+            out.extend(filler.push(self.key(w), w.n));
+            i += 1;
+        }
+        out.push(filler.done());
+        out
+    }
+}
+
+/// A quick hash for short keys.
+#[derive(Default, Drop)]
+pub struct Mix(u64);
+
+impl Hasher for Mix {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            self.0 = (self.0.rotate_left(5) ^ first_of(c)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+/// The lists of some of a table's rows, which come in order.
+#[derive(Default, Drop)]
+pub struct Gathered {
+    lists: HashMap<Vec<u8>, List, BuildHasherDefault<Mix>>,
+}
+
+impl Gathered {
+    #[inline]
+    pub fn push(&mut self, key: &[u8], t: Tid) {
+        match self.lists.get_mut(key) {
+            Some(l) => l.push(t),
+            None => {
+                let mut l = List::default();
+                l.push(t);
+                self.lists.insert(key.to_vec(), l);
+            }
+        }
+    }
+
+    pub fn size(&self) -> usize {
+        self.lists.iter().map(|(k, l)| 100 + k.len() + l.bytes.capacity()).sum()
+    }
+
+    pub fn sorted(self) -> Vec<(Vec<u8>, List)> {
+        let mut all: Vec<(Vec<u8>, List)> = self.lists.into_iter().collect();
+        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged() {
+        let key = |i: u64| format!("key{}", i % 700).into_bytes();
+        let mut all = std::collections::BTreeSet::new();
+        let mut leaves = vec![(Vec::new(), 0, Lists::default())];
+        let mut seed = 7u64;
+        for _ in 0..20 {
+            let mut p = Pending::default();
+            for _ in 0..3000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let (k, t) = (key(seed >> 40), tid((seed >> 20 & 0xfff) as usize, (seed >> 50 & 255) as usize));
+                p.push(&k, t);
+                all.insert((k, t));
+            }
+            p.sort();
+            // One after the other takes what is before the next one.
+            let mut next = Vec::new();
+            let mut start = 0;
+            for (i, (from, t, leaf)) in leaves.iter().enumerate() {
+                let limit = leaves.get(i + 1).map(|l| (l.0.clone(), l.1));
+                let mut end = start;
+                while p.entry(end).is_some_and(|e| limit.as_ref().is_none_or(|l| (e.0, e.1) < (l.0.as_slice(), l.1))) {
+                    end += 1;
+                }
+                let mut new = p.merge(leaf, start, end);
+                if let Some(first) = new.first_mut() {
+                    (first.0, first.1) = (from.clone(), *t);
+                }
+                next.extend(new);
+                start = end;
+            }
+            leaves = next;
+        }
+        assert!(leaves.len() > 5 && leaves.iter().all(|l| l.2.data().len() < ROOM + 100));
+        assert_eq!(leaves.iter().map(|l| l.2.count()).sum::<usize>(), all.len());
+        for i in 0..700 {
+            let k = key(i);
+            let mut found = Vec::new();
+            leaves.iter().for_each(|l| l.2.gather(&k, None, &mut found));
+            let want: Vec<Tid> = all.iter().filter(|e| e.0 == k).map(|e| e.1).collect();
+            assert_eq!(found, want);
+        }
+        let dead: HashSet<Tid> = all.iter().map(|e| e.1).filter(|t| t % 3 == 0).collect();
+        let gone = Dead::new(&dead);
+        let left: usize = leaves.iter().map(|l| l.2.without(&gone).unwrap_or(l.2.clone()).count()).sum();
+        assert_eq!(left, all.iter().filter(|e| !dead.contains(&e.1)).count());
+    }
+}

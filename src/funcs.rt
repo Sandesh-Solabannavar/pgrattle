@@ -1,0 +1,2363 @@
+//! The built-in functions, by the names that PostgreSQL's catalog has for their code.
+//!
+//! Functions about the database itself are in `info`, and those on JSON in `jsonfuncs`.
+
+use crate::numeric::{self, Number};
+use crate::ast::Op;
+use crate::catalog;
+use crate::crypto;
+use crate::moment::Short;
+use crate::datetime::{self, DAY, FOREVER, Interval, NEVER, day_of, month_days, shift};
+use crate::eval::{CallInfo, Ctx, F, arith, holds, like};
+use crate::expr::{Agg, SetCall};
+use crate::format;
+use crate::math;
+use crate::regex;
+use crate::safe::{add_floats, at, cut32, divide_floats, multiply_floats, part, text_part};
+use crate::settings;
+use crate::types::{err_detail, Dec, List, NUMERIC, Res, Ty, Val, cast, check_int, err, err_hint, out_of_range, parse, show_string, unsupported};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+pub type R = Res<Val<'static>>;
+
+/// Gives rows to `emit` until that returns false.
+pub type SetFn = for<'s, 'c, 'v, 'e, 'a> fn(&'s SetCall, &'c Ctx<'a>, &'v [Val<'a>], &'e mut dyn FnMut(Vec<Val<'static>>) -> Res<bool>) -> Res<bool>;
+
+#[derive(Clone, Copy)]
+pub struct SetF(pub SetFn);
+
+impl std::fmt::Debug for SetF {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SetF")
+    }
+}
+
+pub type Emit<'e> = &'e mut dyn FnMut(Vec<Val<'static>>) -> Res<bool>;
+
+// The arguments of a function, whose types the binder has seen to.
+
+pub fn has<'v>(v: &'v [Val], i: usize) -> bool {
+    v.get(i).is_some_and(|v| !v.is_null())
+}
+
+pub fn int(v: &[Val], i: usize) -> i64 {
+    match v.get(i) {
+        Some(Val::Int(n) | Val::Date(n) | Val::Time(n)) => *n,
+        Some(Val::Bool(b)) => *b as i64,
+        _ => 0,
+    }
+}
+
+/// How far to shift a number, of which C takes the low bits.
+fn places(v: &[Val], most: i64) -> u32 {
+    (int(v, 1) & most) as u32
+}
+
+pub fn text<'v>(v: &'v [Val], i: usize) -> &'v str {
+    match v.get(i) {
+        Some(Val::Text(t) | Val::Fold(t)) => t,
+        _ => "",
+    }
+}
+
+pub fn float(v: &[Val], i: usize) -> f64 {
+    match v.get(i) {
+        Some(Val::Float(f)) => *f,
+        Some(Val::Int(n)) => *n as f64,
+        Some(Val::Num(d)) => d.to_f64(),
+        Some(v @ Val::Big(_)) => Number::of(v).to_f64(),
+        _ => 0.0,
+    }
+}
+
+pub fn dec(v: &[Val], i: usize) -> Number {
+    v.get(i).map_or(Number::from(0), Number::of)
+}
+
+fn exact(n: Res<Number>) -> R {
+    n.map(Number::val)
+}
+
+pub fn flag(v: &[Val], i: usize) -> bool {
+    matches!(v.get(i), Some(Val::Bool(true)))
+}
+
+pub fn bytes<'v>(v: &'v [Val], i: usize) -> &'v [u8] {
+    match v.get(i) {
+        Some(Val::Bytes(b)) => b,
+        Some(Val::Text(t)) => t.as_bytes(),
+        _ => &[],
+    }
+}
+
+fn span(v: &[Val], i: usize) -> Interval {
+    match v.get(i) {
+        Some(Val::Interval(v)) => *v,
+        _ => Interval { months: 0, days: 0, us: 0 },
+    }
+}
+
+pub fn list<'v>(v: &'v [Val], i: usize) -> Option<&'v Arc<List>> {
+    match v.get(i) {
+        Some(Val::List(l)) => Some(l),
+        _ => None,
+    }
+}
+
+pub fn ty(info: &CallInfo, i: usize) -> Ty {
+    info.args.get(i).copied().unwrap_or(Ty::Text)
+}
+
+pub fn words(v: &[Val], i: usize) -> Vec<Option<String>> {
+    match list(v, i) {
+        Some(l) => l.vals.iter().map(|v| if v.is_null() { None } else { Some(show_string(v, l.elem())) }).collect(),
+        None => Vec::new(),
+    }
+}
+
+// What a function gives.
+
+pub fn say(s: impl ToString + Drop) -> R {
+    Ok(Val::text(s.to_string()))
+}
+
+pub fn num(n: i64) -> R {
+    Ok(Val::Int(n))
+}
+
+pub fn truth(b: bool) -> R {
+    Ok(Val::Bool(b))
+}
+
+pub fn raw(b: Vec<u8>) -> R {
+    Ok(Val::Bytes(Cow::Owned(b)))
+}
+
+/// A float that was computed from finite ones has to be finite too.
+fn finite(f: f64, v: &[Val]) -> R {
+    let given = v.iter().all(|v| !matches!(v, Val::Float(f) if !f.is_finite()));
+    if given && f.is_infinite() {
+        return err("22003", "value out of range: overflow".to_string());
+    }
+    Ok(Val::Float(f))
+}
+
+fn domain<T>() -> Res<T> {
+    err("22003", "input is out of range".to_string())
+}
+
+pub fn text_list(items: Vec<Val<'static>>) -> Val<'static> {
+    List::array(Ty::Text, items)
+}
+
+fn moment(t: Option<i64>) -> R {
+    match t {
+        Some(t) if datetime::is_known(t) || matches!(t, FOREVER | NEVER) => Ok(Val::Time(t)),
+        _ => err("22008", "timestamp out of range".to_string()),
+    }
+}
+
+/// Compares by a name's ending, for the many functions that do nothing else.
+fn comparison(src: &str) -> Option<F> {
+    const TYPES: [&str; 77] = [
+        "text_", "timetz_", "timetz", "bytea_",
+        "tsvector_", "tsquery_",
+        "cash", "cash_", "macaddr_", "macaddr8_", "network_", "bit", "pg_lsn_", "xid8", "xid8_",
+        "int2", "int4", "int8", "int24", "int42", "int28", "int82", "int48", "int84", "float4", "float8", "float48", "float84", "text", "bpchar", "name",
+        "bool", "oid", "bytea", "numeric", "date", "time", "timestamp", "interval", "uuid", "char", "record", "array", "jsonb", "enum", "text_pattern",
+        "bpchar_pattern", "nametext", "textname", "date_timestamp", "timestamp_date", "float4_", "tid", "oidvector", "record_image", "xid", "cid", "xideqint4",
+        "numeric_", "date_", "time_", "timestamp_", "interval_", "uuid_", "record_", "array_", "jsonb_", "enum_", "text_pattern_", "bpchar_pattern_",
+        "date_timestamp", "timestamp_date", "record_image_", "bttextname", "btnametext", "timestamptz_", "bpchar_",
+    ];
+    // The dates and times of two types are one another's in microseconds.
+    let (base, end) = if let Some((a, b)) = src.split_once("_cmp_").filter(|_| src.starts_with("date_") || src.starts_with("timestamp")) {
+        return if matches!((a, b), (_, "timestamp" | "timestamptz" | "date")) { Some(compare_moments) } else { None };
+    } else {
+        let len = ["larger", "smaller", "cmp", "eq", "ne", "lt", "le", "gt", "ge"].iter().find(|e| src.ends_with(**e)).map(|e| e.len())?;
+        (text_part(src, 0, src.len() - len), text_part(src, src.len() - len, src.len()))
+    };
+    if !TYPES.contains(&base) {
+        return None;
+    }
+    if base.starts_with("record_image") {
+        return Some(compare_images);
+    }
+    Some(match end {
+        "eq" => |_, _, v| truth(at(v, 0).order(at(v, 1)).is_eq()),
+        "ne" => |_, _, v| truth(at(v, 0).order(at(v, 1)).is_ne()),
+        "lt" => |_, _, v| truth(at(v, 0).order(at(v, 1)).is_lt()),
+        "le" => |_, _, v| truth(at(v, 0).order(at(v, 1)).is_le()),
+        "gt" => |_, _, v| truth(at(v, 0).order(at(v, 1)).is_gt()),
+        "ge" => |_, _, v| truth(at(v, 0).order(at(v, 1)).is_ge()),
+        "cmp" => |_, _, v| num(at(v, 0).order(at(v, 1)) as i64),
+        "larger" => |_, _, v| Ok(if at(v, 0).order(at(v, 1)).is_ge() { at(v, 0).owned() } else { at(v, 1).owned() }),
+        _ => |_, _, v| Ok(if at(v, 0).order(at(v, 1)).is_le() { at(v, 0).owned() } else { at(v, 1).owned() }),
+    })
+}
+
+/// Compares rows without regard to what their types call equal. Their columns still have to be of the same types.
+fn compare_images<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    if let (Val::List(a), Val::List(b)) = (at(v, 0), at(v, 1)) {
+        crate::eval::check_rows(a, b, None)?;
+    }
+    let order = at(v, 0).order(at(v, 1));
+    match i.name.rsplit('_').next().unwrap_or("") {
+        "eq" => truth(order.is_eq()),
+        "ne" => truth(order.is_ne()),
+        "lt" => truth(order.is_lt()),
+        "le" => truth(order.is_le()),
+        "gt" => truth(order.is_gt()),
+        "ge" => truth(order.is_ge()),
+        _ => num(order as i64),
+    }
+}
+
+fn compare_moments<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let to = if matches!(ty(i, 0), Ty::Timestamptz(_)) || matches!(ty(i, 1), Ty::Timestamptz(_)) { Ty::Timestamptz(crate::types::FULL) } else { Ty::Timestamp(crate::types::FULL) };
+    let (a, b) = (cast(at(v, 0).owned(), ty(i, 0), to, false)?, cast(at(v, 1).owned(), ty(i, 1), to, false)?);
+    num(a.order(&b) as i64)
+}
+
+/// Arithmetic by a name's ending, such as `int4pl`.
+fn arithmetic(src: &str) -> Option<F> {
+    let base = ["int2", "int4", "int8", "int24", "int42", "int28", "int82", "int48", "int84", "float4", "float8", "float48", "float84", "numeric_"].iter().find(|b| {
+        src.strip_prefix(**b).is_some_and(|e| matches!(e, "pl" | "mi" | "mul" | "div" | "mod" | "add" | "sub"))
+    })?;
+    fn run(op: Op, i: &CallInfo, v: &[Val]) -> R {
+        // Floats of four bytes are computed as such.
+        if i.ret == Ty::Float4 {
+            let out = arith(op, Ty::Float8, Val::Float(float(v, 0)), Val::Float(float(v, 1)))?;
+            return Ok(cast(out, Ty::Float8, Ty::Float4, true)?.owned());
+        }
+        let wrap = |k: usize| match i.ret {
+            Ty::Float8 => Val::Float(float(v, k)),
+            _ => at(v, k).owned(),
+        };
+        Ok(arith(op, i.ret, wrap(0), wrap(1))?.owned())
+    }
+    Some(match text_part(src, base.len(), src.len()) {
+        "pl" | "add" => |i, _, v| run(Op::Add, i, v),
+        "mi" | "sub" => |i, _, v| run(Op::Sub, i, v),
+        "mul" => |i, _, v| run(Op::Mul, i, v),
+        "div" => |i, _, v| run(Op::Div, i, v),
+        _ => |i, _, v| run(Op::Rem, i, v),
+    })
+}
+
+/// The function's name after its library's.
+fn symbol_of(link: &str) -> &str {
+    link.split_once('/').map_or(link, |l| l.1)
+}
+
+/// Letters change one by one, as with the C library's rules that PostgreSQL follows unless told otherwise.
+pub fn lower_letter(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+fn upper_letter(c: char) -> char {
+    let mut all = c.to_uppercase();
+    match (all.next(), all.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+pub fn lower(text: &str) -> String {
+    if text.is_ascii() { text.to_ascii_lowercase() } else { text.chars().map(lower_letter).collect() }
+}
+
+/// What a function is called in the source of PostgreSQL or of an extension.
+pub fn symbol(proc: u32) -> Option<&'static str> {
+    let p = catalog::proc(proc)?;
+    Some(p.src.strip_prefix(crate::routine::OUTSIDE).map_or(if p.src.is_empty() { p.name } else { p.src }, symbol_of))
+}
+
+pub fn find(p: &catalog::Proc) -> Option<F> {
+    if p.oid >= crate::db::FIRST_OID && p.src.is_empty() {
+        return Some(crate::routine::call);
+    }
+    if let Some(symbol) = p.src.strip_prefix(crate::routine::OUTSIDE) {
+        return Some(crate::ext::find(symbol_of(symbol)));
+    }
+    let src = if p.src.is_empty() || p.src.contains(' ') { p.name } else { p.src };
+    find_plain(src).or_else(|| crate::ranges::find(src)).or_else(|| crate::kinds::find(src)).or_else(|| crate::geo::find(src)).or_else(|| crate::tsearch::find(src)).or_else(|| crate::info::find(src)).or_else(|| crate::jsonfuncs::find(src)).or_else(|| comparison(src)).or_else(|| arithmetic(src)).or_else(|| crate::aggregate::find(src)).or_else(|| crate::unicode::find(src)).or_else(|| crate::large::find(src)).or_else(|| by_type(p))
+}
+
+/// The functions that read and write a type's text form.
+fn by_type(p: &catalog::Proc) -> Option<F> {
+    const CSTRING: u32 = 2275;
+    if p.ret == CSTRING && p.args.len() == 1 && (p.name.ends_with("out") || p.name.ends_with("send")) {
+        return Some(|i, _, v| Ok(Val::text(show_string(at(v, 0), *at(&i.args, 0)))));
+    }
+    if p.args == [CSTRING] && p.name.ends_with("in") {
+        return Some(|i, _, v| crate::types::parse(text(v, 0), i.ret));
+    }
+    None
+}
+
+fn find_plain(src: &str) -> Option<F> {
+    let f: F = match src {
+        // Whole numbers.
+        "int2abs" | "int4abs" | "int8abs" => |i, _, v| match int(v, 0).checked_abs() {
+            Some(n) => check_int(n, i.ret),
+            None => out_of_range(i.ret),
+        },
+        "int2um" | "int4um" | "int8um" => |i, _, v| match int(v, 0).checked_neg() {
+            Some(n) => check_int(n, i.ret),
+            None => out_of_range(i.ret),
+        },
+        "int2up" | "int4up" | "int8up" | "float4up" | "float8up" | "numeric_uplus" => |_, _, v| Ok(at(v, 0).owned()),
+        "int2and" | "int4and" | "int8and" => |_, _, v| num(int(v, 0) & int(v, 1)),
+        "int2or" | "int4or" | "int8or" => |_, _, v| num(int(v, 0) | int(v, 1)),
+        "int2xor" | "int4xor" | "int8xor" => |_, _, v| num(int(v, 0) ^ int(v, 1)),
+        "int2not" | "int4not" | "int8not" => |_, _, v| num(!int(v, 0)),
+        "int2shl" => |_, _, v| num(cut32(int(v, 0).wrapping_shl(places(v, 31)) << 16) as i64 >> 16),
+        "int4shl" => |_, _, v| num(cut32(int(v, 0).wrapping_shl(places(v, 31))) as i64),
+        "int8shl" => |_, _, v| num(int(v, 0).wrapping_shl(places(v, 63))),
+        "int2shr" | "int4shr" => |_, _, v| num(int(v, 0) >> places(v, 31)),
+        "int8shr" => |_, _, v| num(int(v, 0) >> places(v, 63)),
+        "int4gcd" | "int8gcd" | "int4lcm" | "int8lcm" => divisors,
+        "int8inc" => |_, _, v| num(int(v, 0) + 1),
+        "int8dec" => |_, _, v| num(int(v, 0) - 1),
+        "int4_bool" => |_, _, v| truth(int(v, 0) != 0),
+        "bool_int4" => |_, _, v| num(flag(v, 0) as i64),
+        "to_hex32" => |_, _, v| say(format!("{:x}", cut32(int(v, 0)))),
+        "to_hex64" => |_, _, v| say(format!("{:x}", int(v, 0))),
+        "to_oct32" => |_, _, v| say(format!("{:o}", cut32(int(v, 0)))),
+        "to_oct64" => |_, _, v| say(format!("{:o}", int(v, 0))),
+        "to_bin32" => |_, _, v| say(format!("{:b}", cut32(int(v, 0)))),
+        "to_bin64" => |_, _, v| say(format!("{:b}", int(v, 0))),
+        "int4random" | "int8random" => |_, _, v| {
+            if int(v, 0) > int(v, 1) {
+                return err("22023", "lower bound must be less than or equal to upper bound".to_string());
+            }
+            num(math::random_between(int(v, 0), int(v, 1)))
+        },
+        "numeric_random" => |_, _, v| exact(numeric::random_between(&dec(v, 0), &dec(v, 1))),
+        // Decimals.
+        "numeric_abs" => |_, _, v| exact(Ok(dec(v, 0).abs())),
+        "numeric_uminus" => |_, _, v| exact(Ok(dec(v, 0).neg())),
+        "numeric_round" | "round" => |_, _, v| exact(dec(v, 0).round(int(v, 1))),
+        "numeric_trunc" | "trunc" => |_, _, v| exact(dec(v, 0).trunc(int(v, 1))),
+        "numeric_inc" => |_, _, v| exact(dec(v, 0).add(&Number::from(1))),
+        "numeric_floor" => |_, _, v| exact(dec(v, 0).floor()),
+        "numeric_ceil" => |_, _, v| exact(dec(v, 0).ceil()),
+        "numeric_sign" => |_, _, v| exact(Ok(if dec(v, 0).is_nan() { dec(v, 0) } else { Number::from(dec(v, 0).sign()) })),
+        "numeric_sqrt" => |_, _, v| exact(dec(v, 0).sqrt()),
+        "numeric_exp" => |_, _, v| exact(dec(v, 0).exp()),
+        "numeric_ln" => |_, _, v| exact(dec(v, 0).ln()),
+        "numeric_log" => |_, _, v| exact(dec(v, 1).log(&dec(v, 0))),
+        "log" | "log10" => |_, _, v| exact(dec(v, 0).log(&Number::from(10))),
+        "numeric_power" => |_, _, v| exact(dec(v, 0).power(&dec(v, 1))),
+        "numeric_div_trunc" => |_, _, v| exact(dec(v, 0).div_whole(&dec(v, 1))),
+        "numeric_scale" => |_, _, v| Ok(dec(v, 0).scale().map_or(Val::Null, Val::Int)),
+        "numeric_min_scale" => |_, _, v| Ok(dec(v, 0).least_scale().map_or(Val::Null, Val::Int)),
+        "numeric_trim_scale" => |_, _, v| exact(dec(v, 0).trimmed()),
+        "numeric_gcd" => |_, _, v| exact(dec(v, 0).gcd(&dec(v, 1))),
+        "numeric_lcm" => |_, _, v| exact(dec(v, 0).lcm(&dec(v, 1))),
+        "numeric_fac" => |_, _, v| exact(numeric::factorial(int(v, 0))),
+        "width_bucket_numeric" | "width_bucket_float8" => bucket,
+        "width_bucket_array" => |_, _, v| {
+            let Some(l) = list(v, 1) else { return Ok(Val::Null) };
+            if l.dims.len() > 1 {
+                return err("2202E", "thresholds must be one-dimensional array".to_string());
+            }
+            if l.vals.iter().any(|v| v.is_null()) {
+                return err("22004", "thresholds array must not contain NULLs".to_string());
+            }
+            num(l.vals.partition_point(|b| b.order(at(v, 0)) != Ordering::Greater) as i64)
+        },
+        // Floats.
+        "float4abs" | "float8abs" => |_, _, v| Ok(Val::Float(float(v, 0).abs())),
+        "float4um" | "float8um" => |_, _, v| Ok(Val::Float(-float(v, 0))),
+        "dround" => |_, _, v| Ok(Val::Float(float(v, 0).round_ties_even())),
+        "dtrunc" => |_, _, v| Ok(Val::Float(float(v, 0).trunc())),
+        "dfloor" => |_, _, v| Ok(Val::Float(float(v, 0).floor())),
+        "dceil" => |_, _, v| Ok(Val::Float(float(v, 0).ceil())),
+        "dsign" => |_, _, v| Ok(Val::Float(if float(v, 0) == 0.0 || float(v, 0).is_nan() { float(v, 0) } else { float(v, 0).signum() })),
+        "dsqrt" => |_, _, v| {
+            if float(v, 0) < 0.0 {
+                return err("2201F", "cannot take square root of a negative number".to_string());
+            }
+            Ok(Val::Float(float(v, 0).sqrt()))
+        },
+        "dcbrt" => |_, _, v| Ok(Val::Float(float(v, 0).cbrt())),
+        "dpow" => |_, _, v| {
+            let (a, b) = (float(v, 0), float(v, 1));
+            if a == 0.0 && b < 0.0 {
+                return err("2201F", "zero raised to a negative power is undefined".to_string());
+            }
+            if a < 0.0 && b.is_finite() && b.fract() != 0.0 {
+                return err("2201F", "a negative number raised to a non-integer power yields a complex result".to_string());
+            }
+            let f = a.powf(b);
+            if f == 0.0 && a != 0.0 && a.is_finite() && b.is_finite() {
+                return err("22003", "value out of range: underflow".to_string());
+            }
+            finite(f, v)
+        },
+        "dexp" => |_, _, v| {
+            let f = float(v, 0).exp();
+            if f == 0.0 && float(v, 0).is_finite() {
+                return err("22003", "value out of range: underflow".to_string());
+            }
+            finite(f, v)
+        },
+        "dlog1" | "dlog10" => |i, _, v| {
+            let f = float(v, 0);
+            if f == 0.0 {
+                return err("2201E", "cannot take logarithm of zero".to_string());
+            }
+            if f < 0.0 {
+                return err("2201E", "cannot take logarithm of a negative number".to_string());
+            }
+            Ok(Val::Float(if i.name == "ln" { f.ln() } else { f.log10() }))
+        },
+        "dsin" => |_, _, v| angle(float(v, 0), f64::sin),
+        "dcos" => |_, _, v| angle(float(v, 0), f64::cos),
+        "dtan" => |_, _, v| angle(float(v, 0), f64::tan),
+        "dcot" => |_, _, v| angle(float(v, 0), |x| divide_floats(1.0, x.tan())),
+        "dsind" => |_, _, v| angle(float(v, 0), math::sind),
+        "dcosd" => |_, _, v| angle(float(v, 0), math::cosd),
+        "dtand" => |_, _, v| angle(float(v, 0), math::tand),
+        // Adding 0 makes a negative one positive.
+        "dcotd" => |_, _, v| angle(float(v, 0), |x| add_floats(divide_floats(math::cosd(x), math::sind(x)), 0.0)),
+        "dasin" | "dacos" | "dasind" | "dacosd" => |i, _, v| {
+            let f = float(v, 0);
+            if f.abs() > 1.0 {
+                return domain();
+            }
+            Ok(Val::Float(match i.name {
+                "asin" => f.asin(),
+                "acos" => f.acos(),
+                "asind" => math::degrees(f.asin()),
+                _ => math::degrees(f.acos()),
+            }))
+        },
+        "datan" => |_, _, v| Ok(Val::Float(float(v, 0).atan())),
+        "datand" => |_, _, v| Ok(Val::Float(math::degrees(float(v, 0).atan()))),
+        "datan2" => |_, _, v| Ok(Val::Float(float(v, 0).atan2(float(v, 1)))),
+        "datan2d" => |_, _, v| Ok(Val::Float(math::degrees(float(v, 0).atan2(float(v, 1))))),
+        "dsinh" => |_, _, v| Ok(Val::Float(float(v, 0).sinh())),
+        "dcosh" => |_, _, v| Ok(Val::Float(float(v, 0).cosh())),
+        "dtanh" => |_, _, v| Ok(Val::Float(float(v, 0).tanh())),
+        "dasinh" => |_, _, v| Ok(Val::Float(float(v, 0).asinh())),
+        "dacosh" => |_, _, v| if float(v, 0) < 1.0 { domain() } else { Ok(Val::Float(float(v, 0).acosh())) },
+        "datanh" => |_, _, v| if float(v, 0).abs() > 1.0 { domain() } else { Ok(Val::Float(float(v, 0).atanh())) },
+        "derf" => |_, _, v| Ok(Val::Float(math::erf(float(v, 0)))),
+        "derfc" => |_, _, v| Ok(Val::Float(math::erfc(float(v, 0)))),
+        "dgamma" => |_, _, v| {
+            let x = float(v, 0);
+            let f = math::gamma(x);
+            if x == f64::NEG_INFINITY || f.is_infinite() && x.is_finite() || x < 0.0 && x.trunc() == x {
+                return err("22003", "value out of range: overflow".to_string());
+            }
+            if f == 0.0 {
+                return err("22003", "value out of range: underflow".to_string());
+            }
+            Ok(Val::Float(f))
+        },
+        "dlgamma" => |_, _, v| finite(math::log_gamma(float(v, 0)), v),
+        "degrees" => |_, _, v| finite(divide_floats(float(v, 0), std::f64::consts::PI / 180.0), v),
+        "radians" => |_, _, v| Ok(Val::Float(math::radians(float(v, 0)))),
+        "dpi" => |_, _, _| Ok(Val::Float(std::f64::consts::PI)),
+        "drandom" => |_, _, _| Ok(Val::Float(math::random())),
+        "drandom_normal" => |_, _, v| Ok(Val::Float(add_floats(multiply_floats(math::random_normal(), float(v, 1)), float(v, 0)))),
+        "setseed" => |_, _, v| {
+            let f = float(v, 0);
+            if !(-1.0..=1.0).contains(&f) {
+                return err("22023", format!("setseed parameter {} is out of allowed range [-1,1]", crate::types::show_float(f)));
+            }
+            math::seed((multiply_floats(4503599627370495.0, f) as i64).cast_unsigned());
+            say("")
+        },
+        // Text.
+        "textlen" | "bpcharlen" => |_, _, v| num(text(v, 0).chars().count() as i64),
+        "textoctetlen" | "bpcharoctetlen" | "byteaoctetlen" => |_, _, v| num(bytes(v, 0).len() as i64),
+        "bit_length" => |_, _, v| num(bytes(v, 0).len() as i64 * 8),
+        "lower" | "casefold" => |_, _, v| say(lower(text(v, 0))),
+        "upper" => |_, _, v| say(text(v, 0).chars().map(upper_letter).collect::<String>()),
+        "initcap" => |_, _, v| {
+            let mut out = String::new();
+            let mut is_in_word = false;
+            for c in text(v, 0).chars() {
+                if is_in_word {
+                    out.push(lower_letter(c));
+                } else {
+                    out.push(upper_letter(c));
+                }
+                is_in_word = c.is_alphanumeric();
+            }
+            say(out)
+        },
+        "text_concat" => |i, _, v| gathered(i, v, 0).map_or(Ok(Val::Null), |all| say(all.concat())),
+        "text_concat_ws" => |i, _, v| match gathered(i, v, 1) {
+            Some(all) if has(v, 0) => say(all.join(text(v, 0))),
+            _ => Ok(Val::Null),
+        },
+        "text_format" | "text_format_nv" => format_text,
+        "text_left" => |_, _, v| {
+            let (s, n) = (text(v, 0), int(v, 1));
+            let len = s.chars().count() as i64;
+            say(s.chars().take((if n < 0 { len + n } else { n }).max(0) as usize).collect::<String>())
+        },
+        "text_right" => |_, _, v| {
+            let (s, n) = (text(v, 0), int(v, 1));
+            let len = s.chars().count() as i64;
+            say(s.chars().skip((if n < 0 { -n } else { len - n }).max(0) as usize).collect::<String>())
+        },
+        "text_substr" | "text_substr_no_len" => |_, _, v| {
+            let start = int(v, 1);
+            let end = if v.len() > 2 {
+                if int(v, 2) < 0 {
+                    return err("22011", "negative substring length not allowed".to_string());
+                }
+                start.saturating_add(int(v, 2))
+            } else {
+                i64::MAX
+            };
+            let from = start.max(1);
+            say(text(v, 0).chars().skip((from - 1) as usize).take((end - from).max(0) as usize).collect::<String>())
+        },
+        "bytea_substr" | "bytea_substr_no_len" => |_, _, v| {
+            let b = bytes(v, 0);
+            if v.len() > 2 && int(v, 2) < 0 {
+                return err("22011", "negative substring length not allowed".to_string());
+            }
+            let end = if v.len() > 2 { int(v, 1).saturating_add(int(v, 2)) } else { i64::MAX };
+            let (from, end) = (int(v, 1).clamp(1, b.len() as i64 + 1), end.clamp(1, b.len() as i64 + 1));
+            raw(part(b, (from - 1) as usize, (end.max(from) - 1) as usize).to_vec())
+        },
+        "textpos" => |_, _, v| {
+            let (s, sub) = (text(v, 0), text(v, 1));
+            num(s.find(sub).map_or(0, |i| text_part(s, 0, i).chars().count() as i64 + 1))
+        },
+        "byteapos" => |_, _, v| {
+            let (s, sub) = (bytes(v, 0), bytes(v, 1));
+            num((0..=s.len().saturating_sub(sub.len())).find(|i| s.len() >= sub.len() && part(s, *i, i + sub.len()) == sub).map_or(0, |i| i as i64 + 1))
+        },
+        "text_starts_with" => |_, _, v| truth(text(v, 0).starts_with(text(v, 1))),
+        "text_reverse" => |_, _, v| say(text(v, 0).chars().rev().collect::<String>()),
+        "bytea_reverse" => |_, _, v| raw(bytes(v, 0).iter().rev().copied().collect()),
+        "replace_text" => |_, _, v| say(if text(v, 1).is_empty() { text(v, 0).to_string() } else { text(v, 0).replace(text(v, 1), text(v, 2)) }),
+        "translate" => |_, _, v| {
+            let (from, to): (Vec<char>, Vec<char>) = (text(v, 1).chars().collect(), text(v, 2).chars().collect());
+            let mut out = String::new();
+            for c in text(v, 0).chars() {
+                match from.iter().position(|f| *f == c) {
+                    Some(i) => out.extend(to.get(i)),
+                    None => out.push(c),
+                }
+            }
+            say(out)
+        },
+        "repeat" => |_, _, v| {
+            let n = int(v, 1).max(0) as usize;
+            if text(v, 0).len().saturating_mul(n) > 1 << 30 {
+                return err("54000", "requested length too large".to_string());
+            }
+            say(text(v, 0).repeat(n))
+        },
+        "lpad" | "rpad" => |i, _, v| {
+            let fill: Vec<char> = if v.len() > 2 { text(v, 2).chars().collect() } else { vec![' '] };
+            let mut out: Vec<char> = text(v, 0).chars().collect();
+            let len = int(v, 1).max(0) as usize;
+            if len > 1 << 28 {
+                return err("54000", "requested length too large".to_string());
+            }
+            let more = len.saturating_sub(out.len());
+            out.truncate(len);
+            let pad: String = if fill.is_empty() { String::new() } else { fill.iter().cycle().take(more).collect() };
+            let out: String = out.into_iter().collect();
+            say(if i.name == "lpad" { format!("{pad}{out}") } else { format!("{out}{pad}") })
+        },
+        "btrim" | "btrim1" => |_, _, v| say(trim(v, true, true)),
+        "ltrim" | "ltrim1" => |_, _, v| say(trim(v, true, false)),
+        "rtrim" | "rtrim1" => |_, _, v| say(trim(v, false, true)),
+        "byteatrim" | "bytealtrim" | "byteartrim" => |i, _, v| {
+            let (b, set) = (bytes(v, 0), bytes(v, 1));
+            let start = if i.name == "rtrim" { 0 } else { b.iter().position(|b| !set.contains(b)).unwrap_or(b.len()) };
+            let end = if i.name == "ltrim" { b.len() } else { b.iter().rposition(|b| !set.contains(b)).map_or(start, |i| i + 1) };
+            raw(part(b, start, end.max(start)).to_vec())
+        },
+        "ascii" => |_, _, v| num(text(v, 0).chars().next().map_or(0, |c| c as i64)),
+        "chr" => |_, _, v| match u32::try_from(int(v, 0)).ok().and_then(char::from_u32) {
+            Some('\0') => err("54000", "null character not permitted".to_string()),
+            Some(c) => say(c),
+            None if int(v, 0) < 0 => err("22023", "character number must be positive".to_string()),
+            None => err("54000", format!("requested character not valid for encoding: {}", int(v, 0))),
+        },
+        "split_part" => |_, _, v| {
+            let (s, sep, n) = (text(v, 0), text(v, 1), int(v, 2));
+            if n == 0 {
+                return err("22023", "field position must not be zero".to_string());
+            }
+            if sep.is_empty() {
+                return say(if n.abs() == 1 { s } else { "" });
+            }
+            let parts: Vec<&str> = s.split(sep).collect();
+            let i = if n < 0 { parts.len() as i64 + n } else { n - 1 };
+            say(usize::try_from(i).ok().and_then(|i| parts.get(i).copied()).unwrap_or(""))
+        },
+        "textoverlay" | "textoverlay_no_len" => |_, _, v| {
+            let (s, new): (Vec<char>, &str) = (text(v, 0).chars().collect(), text(v, 1));
+            let start = int(v, 2);
+            if start <= 0 {
+                return err("22011", "negative substring length not allowed".to_string());
+            }
+            let len = if v.len() > 3 { int(v, 3) } else { new.chars().count() as i64 };
+            let mut out: String = s.iter().take((start - 1) as usize).collect();
+            out.push_str(new);
+            out.extend(s.iter().skip((start - 1).saturating_add(len).max(0) as usize));
+            say(out)
+        },
+        "byteaoverlay" | "byteaoverlay_no_len" => |_, _, v| {
+            let (s, new, start) = (bytes(v, 0), bytes(v, 1), int(v, 2));
+            if start <= 0 {
+                return err("22011", "negative substring length not allowed".to_string());
+            }
+            let len = if v.len() > 3 { int(v, 3) } else { new.len() as i64 };
+            let mut out: Vec<u8> = s.iter().take((start - 1) as usize).copied().collect();
+            out.extend_from_slice(new);
+            out.extend(s.iter().skip((start - 1).saturating_add(len).max(0) as usize));
+            raw(out)
+        },
+        "quote_ident" => |_, _, v| say(catalog::quote_name(text(v, 0))),
+        "quote_literal" | "quote_nullable" => |i, _, v| {
+            if !has(v, 0) {
+                return if i.name == "quote_nullable" { say("NULL") } else { Ok(Val::Null) };
+            }
+            let s = show_string(at(v, 0), ty(i, 0));
+            let quoted = catalog::quote_text(&s.replace('\\', "\\\\"));
+            say(if s.contains('\\') { format!("E{quoted}") } else { quoted })
+        },
+        "textcat" => |_, _, v| say(format!("{}{}", text(v, 0), text(v, 1))),
+        "textanycat" => |i, _, v| say(format!("{}{}", text(v, 0), show_string(at(v, 1), ty(i, 1)))),
+        "anytextcat" => |i, _, v| say(format!("{}{}", show_string(at(v, 0), ty(i, 0)), text(v, 1))),
+        "byteacat" => |_, _, v| raw([bytes(v, 0), bytes(v, 1)].concat()),
+        "textlike" | "namelike" | "bytealike" => |_, _, v| truth(like(bytes(v, 0), bytes(v, 1))),
+        "textnlike" | "namenlike" | "byteanlike" => |_, _, v| truth(!like(bytes(v, 0), bytes(v, 1))),
+        "texticlike" | "nameiclike" => |_, _, v| truth(like(lower(text(v, 0)).as_bytes(), lower(text(v, 1)).as_bytes())),
+        "texticnlike" | "nameicnlike" => |_, _, v| truth(!like(lower(text(v, 0)).as_bytes(), lower(text(v, 1)).as_bytes())),
+        "like_escape_bytea" => |_, _, v| {
+            let mut out = Vec::new();
+            let mut rest = bytes(v, 0).iter();
+            let [e] = bytes(v, 1) else {
+                return err_hint("22025", "invalid escape string".to_string(), "Escape string must be empty or one character.");
+            };
+            while let Some(b) = rest.next() {
+                if b == e || *b == b'\\' {
+                    out.push(b'\\');
+                }
+                out.extend(if b == e { rest.next() } else { Some(b) });
+            }
+            raw(out)
+        },
+        "like_escape" => |_, _, v| {
+            let mut escape = text(v, 1).chars();
+            let e = escape.next();
+            if escape.next().is_some() {
+                return err_hint("22025", "invalid escape string".to_string(), "Escape string must be empty or one character.");
+            }
+            if e == Some('\\') {
+                return say(text(v, 0));
+            }
+            let mut out = String::new();
+            let mut chars = text(v, 0).chars();
+            while let Some(c) = chars.next() {
+                if Some(c) == e {
+                    out.push('\\');
+                    out.extend(chars.next());
+                } else if c == '\\' {
+                    out.push_str("\\\\");
+                } else {
+                    out.push(c);
+                }
+            }
+            say(out)
+        },
+        "similar_to_escape_1" | "similar_to_escape_2" | "similar_escape" => |_, _, v| {
+            if !has(v, 0) {
+                return Ok(Val::Null);
+            }
+            let escape = if has(v, 1) { one_escape(text(v, 1))? } else { Some('\\') };
+            say(regex::from_similar(text(v, 0), escape)?)
+        },
+        "textregexeq" | "nameregexeq" => |_, _, v| truth(regex::is_match(text(v, 0), text(v, 1), "")?),
+        "textregexne" | "nameregexne" => |_, _, v| truth(!regex::is_match(text(v, 0), text(v, 1), "")?),
+        "texticregexeq" | "nameicregexeq" => |_, _, v| truth(regex::is_match(text(v, 0), text(v, 1), "i")?),
+        "texticregexne" | "nameicregexne" => |_, _, v| truth(!regex::is_match(text(v, 0), text(v, 1), "i")?),
+        "regexp_like" | "regexp_like_no_flags" => |_, _, v| truth(regex::is_match(text(v, 0), text(v, 1), no_global(text(v, 2), "regexp_like")?)?),
+        "substring" => |_, _, v| substring(text(v, 0), &regex::from_similar(text(v, 1), one_escape(text(v, 2))?)?, 1),
+        "textregexsubstr" => |_, _, v| {
+            let regex = regex::compile(text(v, 1), "")?;
+            substring(text(v, 0), text(v, 1), (regex.groups > 0) as usize)
+        },
+        "textregexreplace" | "textregexreplace_noopt" | "textregexreplace_extended" | "textregexreplace_extended_no_flags" | "textregexreplace_extended_no_n" => replace_matches,
+        "regexp_count" | "regexp_count_no_flags" | "regexp_count_no_start" => |_, _, v| {
+            let chars: Vec<char> = text(v, 0).chars().collect();
+            let start = start_of(v, 2)?;
+            num(matches(&chars, text(v, 1), no_global(text(v, 3), "regexp_count")?, start, usize::MAX)?.len() as i64)
+        },
+        "regexp_match" | "regexp_match_no_flags" => |_, _, v| {
+            let chars: Vec<char> = text(v, 0).chars().collect();
+            if text(v, 2).contains('g') {
+                return err_hint("22023", "regexp_match() does not support the \"global\" option".to_string(), "Use the regexp_matches function instead.");
+            }
+            Ok(matches(&chars, text(v, 1), text(v, 2), 0, 1)?.first().map_or(Val::Null, |m| groups(&chars, m)))
+        },
+        "regexp_substr" | "regexp_substr_no_flags" | "regexp_substr_no_n" | "regexp_substr_no_start" | "regexp_substr_no_subexpr" => |_, _, v| {
+            let chars: Vec<char> = text(v, 0).chars().collect();
+            let (start, n) = (start_of(v, 2)?, at_least(v, 3, 1, "n", 1)?);
+            let group = at_least(v, 5, 0, "subexpr", 0)?;
+            let found = matches(&chars, text(v, 1), no_global(text(v, 4), "regexp_substr")?, start, n)?;
+            Ok(found.get(n - 1).and_then(|m| m.get(group).copied().flatten()).map_or(Val::Null, |(a, b)| Val::text(part(&chars, a, b).iter().collect())))
+        },
+        "regexp_instr" | "regexp_instr_no_endoption" | "regexp_instr_no_flags" | "regexp_instr_no_n" | "regexp_instr_no_start" | "regexp_instr_no_subexpr" => |_, _, v| {
+            let chars: Vec<char> = text(v, 0).chars().collect();
+            let (start, n) = (start_of(v, 2)?, at_least(v, 3, 1, "n", 1)?);
+            if v.len() > 4 && !matches!(int(v, 4), 0 | 1) {
+                return err("22023", format!("invalid value for parameter \"endoption\": {}", int(v, 4)));
+            }
+            let group = at_least(v, 6, 0, "subexpr", 0)?;
+            let found = matches(&chars, text(v, 1), no_global(text(v, 5), "regexp_instr")?, start, n)?;
+            num(found.get(n - 1).and_then(|m| m.get(group).copied().flatten()).map_or(0, |(a, b)| if int(v, 4) == 1 { b as i64 + 1 } else { a as i64 + 1 }))
+        },
+        "regexp_split_to_array" | "regexp_split_to_array_no_flags" => |_, _, v| Ok(text_list(split(v, "regexp_split_to_array")?)),
+        "text_to_array" | "text_to_array_null" => |_, _, v| {
+            if !has(v, 0) {
+                return Ok(Val::Null);
+            }
+            Ok(text_list(split_plain(v)))
+        },
+        "array_to_text" | "array_to_text_null" => |_, _, v| {
+            let mut out = Vec::new();
+            for word in words(v, 0) {
+                match word {
+                    Some(w) => out.push(w),
+                    None if has(v, 2) => out.push(text(v, 2).to_string()),
+                    None => {}
+                }
+            }
+            say(out.join(text(v, 1)))
+        },
+        "unistr" => |_, _, v| {
+            let s = text(v, 0);
+            let mut out = String::new();
+            let mut rest = s;
+            let mut high = None;
+            let broken = || err("22023", "invalid Unicode surrogate pair".to_string());
+            while let Some(i) = rest.find('\\') {
+                if high.is_some() && i > 0 {
+                    return broken();
+                }
+                out.push_str(text_part(rest, 0, i));
+                rest = text_part(rest, i + 1, rest.len());
+                let (skip, len) = match rest.chars().next() {
+                    Some('\\') => {
+                        out.push('\\');
+                        rest = text_part(rest, 1, rest.len());
+                        continue;
+                    }
+                    Some('u') => (1, 4),
+                    Some('U') => (1, 8),
+                    Some('+') => (1, 6),
+                    _ => (0, 4),
+                };
+                let digits = rest.get(skip..skip + len).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+                let Some(n) = digits.and_then(|h| u32::from_str_radix(h, 16).ok()) else {
+                    return err_hint("22023", "invalid Unicode escape".to_string(), "Unicode escapes must be \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX.");
+                };
+                if n == 0 || n > 0x10ffff {
+                    return err("22023", format!("invalid Unicode code point: {n:04X}"));
+                }
+                match crate::unicode::join(&mut high, n) {
+                    Ok(c) => out.extend(c),
+                    Err(()) => return broken(),
+                }
+                rest = text_part(rest, skip + len, rest.len());
+            }
+            if high.is_some() {
+                return broken();
+            }
+            out.push_str(rest);
+            say(out)
+        },
+        "md5_text" | "md5_bytea" => |_, _, v| say(crypto::to_hex(&crypto::md5(bytes(v, 0)))),
+        "sha224_bytea" => |_, _, v| raw(crypto::sha224(bytes(v, 0))),
+        "sha256_bytea" => |_, _, v| raw(crypto::sha256(bytes(v, 0))),
+        "sha384_bytea" => |_, _, v| raw(crypto::sha384(bytes(v, 0))),
+        "sha512_bytea" => |_, _, v| raw(crypto::sha512(bytes(v, 0))),
+        "crc32_bytea" => |_, _, v| num(crypto::crc32(bytes(v, 0), 0xedb88320) as i64),
+        "crc32c_bytea" => |_, _, v| num(crypto::crc32(bytes(v, 0), 0x82f63b78) as i64),
+        "binary_encode" => encode,
+        "binary_decode" => decode,
+        "byteaGetByte" | "byteaGetBit" | "byteaSetByte" | "byteaSetBit" => byte_access,
+        "bytea_bit_count" => |_, _, v| num(bytes(v, 0).iter().map(|b| b.count_ones() as i64).sum()),
+        "pg_convert_to" => |_, _, v| raw(bytes(v, 0).to_vec()),
+        "pg_convert_from" => |_, _, v| match std::str::from_utf8(bytes(v, 0)) {
+            Ok(s) => say(s),
+            Err(_) => err("22021", "invalid byte sequence for encoding \"UTF8\"".to_string()),
+        },
+        "int2_bytea" => |_, _, v| raw((int(v, 0) as i16).to_be_bytes().to_vec()),
+        "int4_bytea" => |_, _, v| raw((int(v, 0) as i32).to_be_bytes().to_vec()),
+        "int8_bytea" => |_, _, v| raw(int(v, 0).to_be_bytes().to_vec()),
+        // Pictures of values.
+        "int4_to_char" | "int8_to_char" => |_, _, v| say(format::show_number(&int(v, 0), text(v, 1))?),
+        "numeric_to_char" => |_, _, v| say(format::show_number(&dec(v, 0), text(v, 1))?),
+        "float4_to_char" | "float8_to_char" => |i, _, v| {
+            say(format::show_number(&format::Real(float(v, 0), if ty(i, 0) == Ty::Float4 { 6 } else { 15 }), text(v, 1))?)
+        },
+        "numeric_to_number" => |_, _, v| {
+            let Some(found) = format::read_number(text(v, 0), text(v, 1))? else { return Ok(Val::Null) };
+            let n = parse(&found.text, Ty::Numeric(found.precision.min(1000) as u16, found.scale.min(1000) as i16))?;
+            // Multiplied by a power whose own scale shows, as PostgreSQL does.
+            if found.tens > 0 { exact(Number::of(&n).mul(&Number::from(10).power(&Number::from(-(found.tens as i64)))?)) } else { Ok(n) }
+        },
+        "timestamp_to_char" | "timestamptz_to_char" => |i, _, v| match format::show_moment(int(v, 0), matches!(ty(i, 0), Ty::Timestamptz(_)), text(v, 1))? {
+            Some(s) => say(s),
+            None => Ok(Val::Null),
+        },
+        "interval_to_char" => |_, _, v| format::show_interval(span(v, 0), text(v, 1))?.map_or(Ok(Val::Null), say),
+        "to_date" => |_, _, v| match format::read_moment(text(v, 0), text(v, 1), false)?.day() {
+            d @ datetime::FIRST_DAY..=2_145_031_948 => Ok(Val::Date(d)),
+            _ => err("22008", format!("date out of range: \"{}\"", text(v, 0))),
+        },
+        "to_timestamp" => |_, _, v| {
+            let found = format::read_moment(text(v, 0), text(v, 1), false)?;
+            let local = found.local();
+            let t = found.offset.map_or_else(|| settings::to_utc(local), |o| local.saturating_sub(o * 1_000_000));
+            moment(datetime::is_known(t).then_some(if found.digits > 0 { crate::types::round_to(t, found.digits) } else { t }))
+        },
+        "float8_timestamptz" => |_, _, v| {
+            let f = float(v, 0);
+            if f.is_nan() {
+                return err("22008", "timestamp cannot be NaN".to_string());
+            }
+            if f.is_infinite() {
+                return Ok(Val::Time(if f > 0.0 { FOREVER } else { NEVER }));
+            }
+            let us = multiply_floats(add_floats(f, -946_684_800.0), 1e6).round_ties_even();
+            if us.abs() > 9.2e18 {
+                return err("22008", format!("timestamp out of range: \"{}\"", crate::types::show_float(f)));
+            }
+            Ok(Val::Time(us as i64))
+        },
+        // Dates and times.
+        "now" | "transaction_timestamp" => |_, c, _| Ok(Val::Time(c.env.began)),
+        "statement_timestamp" => |_, c, _| Ok(Val::Time(c.env.now)),
+        "clock_timestamp" => |_, _, _| Ok(Val::Time(crate::session::now())),
+        "timeofday" => |_, _, _| say(format::show_moment(crate::session::now(), true, "Dy Mon DD HH24:MI:SS.US YYYY TZ")?.unwrap_or_default()),
+        "date_mi" => |_, _, v| {
+            if [int(v, 0), int(v, 1)].iter().any(|d| matches!(*d, FOREVER | NEVER)) {
+                return err("22008", "cannot subtract infinite dates".to_string());
+            }
+            num(int(v, 0) - int(v, 1))
+        },
+        "date_pli" | "integer_pl_date" | "date_mii" => |i, _, v| {
+            let (d, n) = if matches!(ty(i, 0), Ty::Date) { (int(v, 0), int(v, 1)) } else { (int(v, 1), int(v, 0)) };
+            if matches!(d, FOREVER | NEVER) {
+                return Ok(Val::Date(d));
+            }
+            let day = if i.name == "date_mii" { d - n } else { d + n };
+            if !(datetime::FIRST_DAY..=2_145_031_948).contains(&day) {
+                return err("22008", "date out of range".to_string());
+            }
+            Ok(Val::Date(day))
+        },
+        "date_pl_interval" => |_, _, v| Ok(Val::Time(shift(day_time(int(v, 0))?, span(v, 1))?)),
+        "date_mi_interval" => |_, _, v| Ok(Val::Time(shift(day_time(int(v, 0))?, span(v, 1).neg()?)?)),
+        "interval_pl_date" => |_, _, v| Ok(Val::Time(shift(day_time(int(v, 1))?, span(v, 0))?)),
+        "datetime_pl" | "datetime_timestamp" => |_, _, v| Ok(Val::Time(day_time(int(v, 0))? + int(v, 1))),
+        "timedate_pl" => |_, _, v| Ok(Val::Time(day_time(int(v, 1))? + int(v, 0))),
+        "timestamp_pl_interval" => |_, _, v| Ok(Val::Time(shift(int(v, 0), span(v, 1))?)),
+        "timestamp_mi_interval" => |_, _, v| Ok(Val::Time(shift(int(v, 0), span(v, 1).neg()?)?)),
+        "interval_pl_timestamp" => |_, _, v| Ok(Val::Time(shift(int(v, 1), span(v, 0))?)),
+        "timestamptz_pl_interval" => |_, _, v| Ok(Val::Time(shift_zoned(int(v, 0), span(v, 1))?)),
+        "timestamptz_mi_interval" => |_, _, v| Ok(Val::Time(shift_zoned(int(v, 0), span(v, 1).neg()?)?)),
+        "interval_pl_timestamptz" => |_, _, v| Ok(Val::Time(shift_zoned(int(v, 1), span(v, 0))?)),
+        "timestamptz_pl_interval_at_zone" | "timestamptz_mi_interval_at_zone" => |i, _, v| {
+            let zone = Place::named(text(v, 2))?;
+            let by = if i.name == "date_add" { span(v, 1) } else { span(v, 1).neg()? };
+            let local = shift(int(v, 0) + zone.at(int(v, 0)) * 1_000_000, by)?;
+            Ok(Val::Time(local - zone.of_local(local) * 1_000_000))
+        },
+        "timestamp_mi" => |_, _, v| {
+            let (a, b) = (int(v, 0), int(v, 1));
+            if [a, b].iter().any(|t| matches!(*t, FOREVER | NEVER)) {
+                return Ok(Val::Interval(datetime::age(a, b)?));
+            }
+            let Some(us) = a.checked_sub(b) else { return err("22008", "interval out of range".to_string()) };
+            Ok(Val::Interval(Interval { months: 0, days: us / DAY, us: us % DAY }))
+        },
+        "time_mi_time" => |_, _, v| Ok(Val::Interval(Interval { months: 0, days: 0, us: int(v, 0) - int(v, 1) })),
+        "time_pl_interval" => |_, _, v| Ok(Val::Time((int(v, 0) + check_clock(span(v, 1), false)?.us % DAY).rem_euclid(DAY))),
+        "time_mi_interval" => |_, _, v| Ok(Val::Time((int(v, 0) - check_clock(span(v, 1), true)?.us % DAY).rem_euclid(DAY))),
+        "interval_pl_time" => |_, _, v| Ok(Val::Time((int(v, 1) + check_clock(span(v, 0), false)?.us % DAY).rem_euclid(DAY))),
+        "interval_pl" => |_, _, v| Ok(Val::Interval(span(v, 0).add(span(v, 1))?)),
+        "interval_mi" => |_, _, v| Ok(Val::Interval(span(v, 0).sub(span(v, 1))?)),
+        "interval_um" => |_, _, v| Ok(Val::Interval(span(v, 0).neg()?)),
+        "interval_mul" => |_, _, v| Ok(Val::Interval(span(v, 0).times(float(v, 1))?)),
+        "mul_d_interval" => |_, _, v| Ok(Val::Interval(span(v, 1).times(float(v, 0))?)),
+        "interval_div" => |_, _, v| Ok(Val::Interval(span(v, 0).divided(float(v, 1))?)),
+        "interval_justify_hours" => |_, _, v| Ok(Val::Interval(justify_hours(span(v, 0))?)),
+        "interval_justify_days" => |_, _, v| Ok(Val::Interval(justify_days(span(v, 0))?)),
+        "interval_justify_interval" => |_, _, v| Ok(Val::Interval(justify(span(v, 0))?)),
+        "age" => |i, _, v| {
+            let zoned = matches!(ty(i, 0), Ty::Timestamptz(_));
+            let today = settings::local_now().div_euclid(DAY) * DAY;
+            Ok(Val::Interval(datetime::age(today, if zoned { settings::to_local(int(v, 0)) } else { int(v, 0) })?))
+        },
+        "timestamp_age" => |_, _, v| Ok(Val::Interval(datetime::age(int(v, 0), int(v, 1))?)),
+        "timestamptz_age" => |_, _, v| Ok(Val::Interval(datetime::age(settings::to_local(int(v, 0)), settings::to_local(int(v, 1)))?)),
+        "overlaps" | "overlaps_time" | "overlaps_timestamp" => overlaps,
+        "timetz_part" | "extract_timetz" | "timestamp_part" | "timestamptz_part" | "extract_timestamp" | "extract_timestamptz" | "extract_date" | "date_part" | "time_part" | "extract_time" | "interval_part"
+        | "extract_interval" => part_of,
+        "timestamp_trunc" => |_, _, v| truncate(int(v, 1), text(v, 0), "timestamp without time zone"),
+        "timestamptz_trunc" => |_, _, v| {
+            match truncate(settings::to_local(int(v, 1)), text(v, 0), "timestamp with time zone")? {
+                Val::Time(t) => Ok(Val::Time(settings::to_utc(t))),
+                v => Ok(v),
+            }
+        },
+        "timestamptz_trunc_zone" => |_, _, v| {
+            let zone = Place::named(text(v, 2))?;
+            match truncate(int(v, 1) + zone.at(int(v, 1)) * 1_000_000, text(v, 0), "timestamp with time zone")? {
+                Val::Time(t) => Ok(Val::Time(t - zone.of_local(t) * 1_000_000)),
+                v => Ok(v),
+            }
+        },
+        "interval_trunc" => truncate_interval,
+        "timestamp_bin" | "timestamptz_bin" => |_, _, v| {
+            let (stride, t, origin) = (span(v, 0), int(v, 1), int(v, 2));
+            if matches!(t, FOREVER | NEVER) {
+                return Ok(Val::Time(t));
+            }
+            if matches!(origin, FOREVER | NEVER) {
+                return err("22008", "origin out of range".to_string());
+            }
+            if stride.is_endless() {
+                return err("22008", "timestamps cannot be binned into infinite intervals".to_string());
+            }
+            if stride.months != 0 {
+                return err("0A000", "timestamps cannot be binned into intervals containing months or years".to_string());
+            }
+            let Ok(step) = i64::try_from(stride.span()) else { return err("22008", "interval out of range".to_string()) };
+            if step <= 0 {
+                return err("22008", "stride must be greater than zero".to_string());
+            }
+            let Some(d) = t.checked_sub(origin) else { return err("22008", "interval out of range".to_string()) };
+            moment(t.checked_sub(d.rem_euclid(step)))
+        },
+        "timestamp_zone" | "timestamptz_zone" => |i, _, v| {
+            let t = int(v, 1);
+            let place = Place::named(text(v, 0))?;
+            if matches!(t, FOREVER | NEVER) {
+                return Ok(Val::Time(t));
+            }
+            Ok(Val::Time(if matches!(ty(i, 1), Ty::Timestamptz(_)) { t + place.at(t) * 1_000_000 } else { t - place.of_local(t) * 1_000_000 }))
+        },
+        "timestamp_izone" => |_, _, v| Ok(Val::Time(int(v, 1).saturating_sub(zone_span(v)? * 1_000_000))),
+        "timestamptz_izone" => |_, _, v| Ok(Val::Time(int(v, 1).saturating_add(zone_span(v)? * 1_000_000))),
+        "timetz_zone" => |_, _, v| {
+            let east = Place::named(text(v, 0))?.at(settings::now());
+            Ok(rezoned(at(v, 1), east))
+        },
+        "timetz_izone" => |_, _, v| Ok(rezoned(at(v, 1), zone_span(v)?)),
+        "timetz_at_local" => |_, _, v| Ok(rezoned(at(v, 0), settings::offset_at(settings::now()))),
+        "timetz_pl_interval" => |_, _, v| shift_clock(at(v, 0), span(v, 1), false),
+        "timetz_mi_interval" => |_, _, v| shift_clock(at(v, 0), span(v, 1), true),
+        "interval_pl_timetz" => |_, _, v| shift_clock(at(v, 1), span(v, 0), false),
+        "datetimetz_timestamptz" => |i, _, v| {
+            let k = (ty(i, 0) != Ty::Date) as usize;
+            let Val::List(l) = at(v, 1 - k) else { return Ok(Val::Null) };
+            let utc = if let Some(Val::Time(t)) = l.vals.first() { *t } else { 0 };
+            moment(match day_time(int(v, k))? {
+                t @ (FOREVER | NEVER) => Some(t),
+                t => t.checked_add(utc),
+            })
+        },
+        "timestamptz_at_local" => |_, _, v| Ok(Val::Time(settings::to_local(int(v, 0)))),
+        "timestamp_at_local" => |_, _, v| Ok(Val::Time(settings::to_utc(int(v, 0)))),
+        "date_finite" | "timestamp_finite" => |_, _, v| truth(!matches!(int(v, 0), FOREVER | NEVER)),
+        "interval_finite" => |_, _, v| truth(!span(v, 0).is_endless()),
+        "timestamptz" => |_, _, v| Ok(Val::Time(settings::to_utc(day_time(int(v, 0))? + int(v, 1)))),
+        "make_date" => |_, _, v| Ok(Val::Date(whole_date(int(v, 0), int(v, 1), int(v, 2))?)),
+        "make_time" => |_, _, v| Ok(Val::Time(clock(int(v, 0), int(v, 1), float(v, 2))?)),
+        "make_timestamp" => |_, _, v| Ok(Val::Time(whole_date(int(v, 0), int(v, 1), int(v, 2))? * DAY + clock(int(v, 3), int(v, 4), float(v, 5))?)),
+        "make_timestamptz" | "make_timestamptz_at_timezone" => |_, _, v| {
+            let local = whole_date(int(v, 0), int(v, 1), int(v, 2))? * DAY + clock(int(v, 3), int(v, 4), float(v, 5))?;
+            if v.len() > 6 {
+                let name = text(v, 6);
+                if name.starts_with(|c: char| c.is_ascii_digit()) {
+                    return err_hint("22023", format!("invalid input syntax for type numeric time zone: \"{name}\""), "Numeric time zones must have \"-\" or \"+\" as first character.");
+                }
+                let offset = match crate::moment::read_offset(name) {
+                    Ok(offset) => offset,
+                    Err(crate::moment::Fault::Displacement) => return err("22023", format!("numeric time zone \"{name}\" out of range")),
+                    Err(_) => Place::named(name)?.of_local(local),
+                };
+                return Ok(Val::Time(local - offset * 1_000_000));
+            }
+            Ok(Val::Time(settings::to_utc(local)))
+        },
+        "make_interval" => |_, _, v| {
+            let secs = float(v, 6);
+            let us = multiply_floats(secs, 1e6).round_ties_even();
+            if secs.is_finite() && us.is_infinite() {
+                return err("22003", "value out of range: overflow".to_string());
+            }
+            // A float of 2^63 is the first that is too large.
+            let us = (us >= -9_223_372_036_854_775_808.0 && us < 9_223_372_036_854_775_808.0).then(|| us as i64);
+            let us = us.and_then(|us| us.checked_add(int(v, 4) * 3_600_000_000 + int(v, 5) * 60_000_000));
+            let sum = us.map(|us| Interval { months: int(v, 0) * 12 + int(v, 1), days: int(v, 2) * 7 + int(v, 3), us }.checked());
+            sum.map_or_else(|| err("22008", "interval out of range".to_string()), |v| Ok(Val::Interval(v?)))
+        },
+        // UUIDs.
+        "gen_random_uuid" => |_, _, _| say(uuid(None)),
+        "uuidv7" | "uuidv7_interval" => |_, _, v| {
+            let mut t = crate::session::now();
+            if v.len() == 1 {
+                let by = span(v, 0);
+                if by.is_endless() {
+                    return err_detail("22008", "interval out of range for UUID version 7".to_string(), "UUID version 7 does not support infinite intervals.".to_string());
+                }
+                t = shift(t, by)?;
+                // 48 bits have the milliseconds since 1970.
+                if !(-946_684_800_000_000..(1 << 48) * 1000 - 946_684_800_000_000).contains(&t) {
+                    let detail = "UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889.";
+                    return err_detail("22008", "timestamp out of range for UUID version 7".to_string(), detail.to_string());
+                }
+            }
+            say(uuid(Some(t)))
+        },
+        "uuid_extract_version" => |_, _, v| match text(v, 0).as_bytes() {
+            b if b.len() == 36 && matches!(*at(b, 19), b'8' | b'9' | b'a' | b'b') => num((*at(b, 14) as char).to_digit(16).unwrap_or(0) as i64),
+            _ => Ok(Val::Null),
+        },
+        "uuid_extract_timestamp" => |_, _, v| {
+            let hex: String = text(v, 0).chars().filter(|c| *c != '-').collect();
+            let Ok(n) = u128::from_str_radix(&hex, 16) else { return Ok(Val::Null) };
+            match hex.as_bytes().get(12) {
+                Some(b'7') => Ok(Val::Time((n >> 80) as i64 * 1000 - 946_684_800_000_000)),
+                Some(b'1') => {
+                    let ticks = (n >> 96) as i64 | ((n >> 80 & 0xffff) as i64) << 32 | ((n >> 64 & 0xfff) as i64) << 48;
+                    Ok(Val::Time(ticks / 10 - 12_219_292_800_000_000 - 946_684_800_000_000))
+                }
+                _ => Ok(Val::Null),
+            }
+        },
+        // Arrays.
+        "array_length" => |_, _, v| Ok(dim(v, int(v, 1)).map_or(Val::Null, |d| Val::Int(d.0))),
+        "array_lower" => |_, _, v| Ok(dim(v, int(v, 1)).map_or(Val::Null, |d| Val::Int(d.1))),
+        "array_upper" => |_, _, v| Ok(dim(v, int(v, 1)).map_or(Val::Null, |d| Val::Int(d.0 + d.1 - 1))),
+        "array_ndims" => |_, _, v| Ok(list(v, 0).filter(|l| !l.dims.is_empty()).map_or(Val::Null, |l| Val::Int(l.dims.len() as i64))),
+        "array_dims" => |_, _, v| match list(v, 0) {
+            Some(l) if !l.vals.is_empty() => say(l.dims.iter().map(|(len, low)| format!("[{low}:{}]", low + len - 1)).collect::<String>()),
+            _ => Ok(Val::Null),
+        },
+        "array_cardinality" => |_, _, v| num(list(v, 0).map_or(0, |l| l.vals.len() as i64)),
+        "array_append" | "array_prepend" | "array_cat" => array_join,
+        "array_remove" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            if l.dims.len() > 1 {
+                return err("0A000", "removing elements from multidimensional arrays is not supported".to_string());
+            }
+            Ok(List::array(l.elem(), l.vals.iter().filter(|x| x.order(at(v, 1)) != Ordering::Equal).cloned().collect()))
+        },
+        "array_replace" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            let vals = l.vals.iter().map(|x| if x.order(at(v, 1)).is_eq() { at(v, 2).owned() } else { x.clone() }).collect();
+            Ok(Val::List(Arc::new(List { tys: l.tys.clone(), dims: l.dims.clone(), vals })))
+        },
+        "array_position" | "array_position_start" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            if l.dims.len() > 1 {
+                return err("0A000", "searching for elements in multidimensional arrays is not supported".to_string());
+            }
+            let low = l.dims.first().map_or(1, |d| d.1);
+            let from = if v.len() > 2 { (int(v, 2) - low).max(0) as usize } else { 0 };
+            Ok(l.vals.iter().enumerate().skip(from).find(|(_, x)| x.order(at(v, 1)).is_eq()).map_or(Val::Null, |(i, _)| Val::Int(i as i64 + low)))
+        },
+        "array_positions" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            if l.dims.len() > 1 {
+                return err("0A000", "searching for elements in multidimensional arrays is not supported".to_string());
+            }
+            let low = l.dims.first().map_or(1, |d| d.1);
+            Ok(List::array(Ty::Int4, l.vals.iter().enumerate().filter(|(_, x)| x.order(at(v, 1)).is_eq()).map(|(i, _)| Val::Int(i as i64 + low)).collect()))
+        },
+        "arraycontains" => |_, _, v| truth(contains(list(v, 0), list(v, 1))),
+        "arraycontained" => |_, _, v| truth(contains(list(v, 1), list(v, 0))),
+        "arrayoverlap" => |_, _, v| match (list(v, 0), list(v, 1)) {
+            (Some(a), Some(b)) => truth(a.vals.iter().any(|x| !x.is_null() && b.vals.iter().any(|y| x.order(y).is_eq()))),
+            _ => Ok(Val::Null),
+        },
+        "array_fill" | "array_fill_with_lower_bounds" => |i, _, v| {
+            let numbers = |i: usize, what: &str| -> Res<Vec<i64>> {
+                let Some(l) = list(v, i) else { return err("22004", "dimension array or low bound array cannot be null".to_string()) };
+                if l.dims.len() > 1 {
+                    return err_detail("2202E", "wrong number of array subscripts".to_string(), format!("{what} array must be one dimensional."));
+                }
+                l.vals.iter().map(|v| if let Val::Int(i) = v { Ok(*i) } else { err("22004", "dimension values cannot be null".to_string()) }).collect()
+            };
+            let sizes = numbers(1, "Dimension")?;
+            let lows = if v.len() > 2 { numbers(2, "Dimension")? } else { vec![1; sizes.len()] };
+            if sizes.len() > 6 {
+                return err("54000", format!("number of array dimensions ({}) exceeds the maximum allowed (6)", sizes.len()));
+            }
+            if lows.len() != sizes.len() {
+                return err_detail("2202E", "wrong number of array subscripts".to_string(), "Low bound array has different size than dimensions array.".to_string());
+            }
+            let count = sizes.iter().try_fold(1i64, |a, b| a.checked_mul(*b).filter(|n| (0..=100_000_000).contains(n)));
+            let Some(count) = count else { return err("54000", "array size exceeds the maximum allowed".to_string()) };
+            let elem = i.ret.elem().unwrap_or(ty(i, 0));
+            if count == 0 || sizes.is_empty() {
+                return Ok(List::array(elem, Vec::new()));
+            }
+            let dims = sizes.iter().enumerate().map(|(i, n)| (*n, lows.get(i).copied().unwrap_or(1))).collect();
+            Ok(Val::List(Arc::new(List { tys: vec![elem], dims, vals: vec![at(v, 0).owned(); count as usize] })))
+        },
+        "trim_array" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            let n = int(v, 1);
+            if n < 0 || n > l.vals.len() as i64 {
+                return err("2202E", format!("number of elements to trim must be between 0 and {}", l.vals.len()));
+            }
+            Ok(List::array(l.elem(), part(&l.vals, 0, l.vals.len() - n as usize).to_vec()))
+        },
+        "array_reverse" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            Ok(Val::List(Arc::new(List { tys: l.tys.clone(), dims: l.dims.clone(), vals: l.vals.iter().rev().cloned().collect() })))
+        },
+        "array_sort" | "array_sort_order" | "array_sort_order_nulls_first" => |_, _, v| {
+            let Some(l) = list(v, 0) else { return Ok(Val::Null) };
+            if !catalog::can_sort(l.elem()) {
+                return err("42883", format!("could not identify a comparison function for type {}", l.elem().name()));
+            }
+            let desc = flag(v, 1);
+            let nulls_first = if v.len() > 2 { flag(v, 2) } else { desc };
+            let mut vals = l.vals.clone();
+            vals.sort_by(|a, b| crate::exec::compare_by(a, b, desc, nulls_first));
+            Ok(Val::List(Arc::new(List { tys: l.tys.clone(), dims: l.dims.clone(), vals })))
+        },
+        "pg_num_nulls" | "pg_num_nonnulls" => |i, _, v| {
+            if i.is_spread && !has(v, v.len() - 1) {
+                return Ok(Val::Null);
+            }
+            let given = arguments(i, v).unwrap_or_default();
+            let all = (given.iter().filter(|v| v.0.is_null()).count(), given.len());
+            num((if i.name == "num_nulls" { all.0 } else { all.1 - all.0 }) as i64)
+        },
+        // Enums.
+        "enum_first" | "enum_last" | "enum_range_all" | "enum_range_bounds" => |i, _, v| {
+            let of = match i.args.first() {
+                Some(Ty::Enum(oid)) => *oid,
+                _ => return err("22023", "could not determine actual enum type".to_string()),
+            };
+            let labels: Vec<Val<'static>> = crate::db::get().and_then(|db| db.an_enum(of)).map_or(Vec::new(), |e| e.labels.iter().map(|l| Val::Int(l.value as i64)).collect());
+            match i.name {
+                "enum_first" => Ok(labels.first().cloned().unwrap_or(Val::Null)),
+                "enum_last" => Ok(labels.last().cloned().unwrap_or(Val::Null)),
+                _ => {
+                    let inside = |x: &Val| v.len() < 2 || (!has(v, 0) || at(v, 0).order(x).is_le()) && (!has(v, 1) || at(v, 1).order(x).is_ge());
+                    Ok(List::array(Ty::Enum(of), labels.iter().filter(|x| inside(x)).cloned().collect()))
+                }
+            }
+        },
+        name if name.ends_with("send") => |i, _, v| {
+            let mut out = Vec::new();
+            crate::binary::show_binary(at(v, 0), ty(i, 0), &mut out)?;
+            raw(out)
+        },
+        _ => return None,
+    };
+    Some(f)
+}
+
+fn divisors<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let (a, b) = (int(v, 0).unsigned_abs() as u128, int(v, 1).unsigned_abs() as u128);
+    let g = math::gcd(a, b);
+    let out = if i.name == "gcd" { g } else if g == 0 { 0 } else { a / g * b };
+    match i64::try_from(out) {
+        Ok(n) => check_int(n, i.ret),
+        Err(_) => out_of_range(i.ret),
+    }
+}
+
+fn bucket<'a>(_: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let count = int(v, 3);
+    if count <= 0 {
+        return err("2201G", "count must be greater than zero".to_string());
+    }
+    let (x, low, high) = (at(v, 0), at(v, 1), at(v, 2));
+    let is = |v: &Val, exact: fn(&Number) -> bool, float: fn(f64) -> bool| match v {
+        Val::Float(f) => float(*f),
+        v => exact(&Number::of(v)),
+    };
+    if [x, low, high].into_iter().any(|v| is(v, Number::is_nan, f64::is_nan)) {
+        return err("2201G", "operand, lower bound, and upper bound cannot be NaN".to_string());
+    }
+    if [low, high].into_iter().any(|v| is(v, Number::is_infinite, f64::is_infinite)) {
+        return err("2201G", "lower and upper bounds must be finite".to_string());
+    }
+    if low.order(high).is_eq() {
+        return err("2201G", "lower bound cannot equal upper bound".to_string());
+    }
+    let is_up = low.order(high).is_lt();
+    let (below, above) = if is_up { (x.order(low).is_lt(), x.order(high).is_ge()) } else { (x.order(low).is_gt(), x.order(high).is_le()) };
+    if below {
+        return num(0);
+    }
+    if above {
+        return check_int(count + 1, Ty::Int4);
+    }
+    if !matches!(x, Val::Float(_)) {
+        let (x, low, high) = (Number::of(x), Number::of(low), Number::of(high));
+        let q = x.sub(&low)?.mul(&Number::from(count))?.div_whole(&high.sub(&low)?)?;
+        return num(q.to_int().unwrap_or(0) + 1);
+    }
+    let (mut x, mut low, mut high) = (float(v, 0), float(v, 1), float(v, 2));
+    if add_floats(high, -low).is_infinite() {
+        (x, low, high) = (x / 2.0, low / 2.0, high / 2.0);
+    }
+    num((multiply_floats(count as f64, divide_floats(add_floats(x, -low), add_floats(high, -low))) as i64).min(count - 1) + 1)
+}
+
+fn angle(x: f64, f: fn(f64) -> f64) -> R {
+    if x.is_infinite() {
+        return domain();
+    }
+    Ok(Val::Float(f(x)))
+}
+
+/// The text of each value that isn't null, where the last argument may be an array of them.
+/// The arguments with their types, with those of an array given with `VARIADIC` each by itself. None if that is null.
+pub fn arguments(i: &CallInfo, v: &[Val]) -> Option<Vec<(Val<'static>, Ty)>> {
+    let mut out: Vec<(Val<'static>, Ty)> = v.iter().enumerate().map(|(k, x)| (x.owned(), ty(i, k))).collect();
+    if i.is_spread {
+        let Some((Val::List(l), _)) = out.pop() else { return None };
+        out.extend(l.vals.iter().map(|x| (x.clone(), l.elem())));
+    }
+    Some(out)
+}
+
+fn as_text(v: &Val, ty: Ty) -> String {
+    if let Val::Bool(b) = v { (if *b { "t" } else { "f" }).to_string() } else { show_string(v, ty) }
+}
+
+/// The texts of the arguments that aren't null, without the first `skip`.
+fn gathered(i: &CallInfo, v: &[Val], skip: usize) -> Option<Vec<String>> {
+    Some(arguments(i, v)?.into_iter().skip(skip).filter(|a| !a.0.is_null()).map(|(v, ty)| as_text(&v, ty)).collect())
+}
+
+fn trim(v: &[Val], start: bool, end: bool) -> String {
+    let set: Vec<char> = if v.len() > 1 { text(v, 1).chars().collect() } else { vec![' '] };
+    let mut s = text(v, 0);
+    if start {
+        s = s.trim_start_matches(|c| set.contains(&c));
+    }
+    if end {
+        s = s.trim_end_matches(|c| set.contains(&c));
+    }
+    s.to_string()
+}
+
+fn format_text<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    if !has(v, 0) {
+        return Ok(Val::Null);
+    }
+    let args: Vec<(Val<'static>, Ty)> = arguments(i, v).unwrap_or_default().into_iter().skip(1).collect();
+    let mut out = String::new();
+    let mut chars = text(v, 0).chars().peekable();
+    let mut next = 0;
+    let few = || err("22023", "too few arguments for format()".to_string());
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+        let mut number = |chars: &mut std::iter::Peekable<std::str::Chars>| -> Option<usize> {
+            let mut n = None;
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                n = Some(n.unwrap_or(0usize).saturating_mul(10).saturating_add(d as usize));
+                chars.next();
+            }
+            n
+        };
+        let (mut position, mut width, mut is_left) = (None, None, false);
+        let first = number(&mut chars);
+        if first.is_some() && chars.peek() == Some(&'$') {
+            chars.next();
+            if first == Some(0) {
+                return err("22023", "format specifies argument 0, but arguments are numbered from 1".to_string());
+            }
+            position = first;
+        } else {
+            width = first.map(|w| w as i64);
+        }
+        if width.is_none() {
+            while chars.peek() == Some(&'-') {
+                chars.next();
+                is_left = true;
+            }
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                let at = number(&mut chars);
+                if at.is_some() {
+                    chars.next();
+                }
+                if at == Some(0) {
+                    return err("22023", "format specifies argument 0, but arguments are numbered from 1".to_string());
+                }
+                let k = at.map_or(next, |n| n - 1);
+                next = k + 1;
+                let Some((w, _)) = args.get(k) else { return few() };
+                width = Some(if let Val::Int(w) = w { *w } else { 0 });
+            } else if let Some(w) = number(&mut chars) {
+                width = Some(w as i64);
+            }
+        }
+        let Some(kind) = chars.next() else {
+            return err_hint("22023", "unterminated format() type specifier".to_string(), "For a single \"%\" use \"%%\".");
+        };
+        if !matches!(kind, 's' | 'I' | 'L') {
+            return err_hint("22023", format!("unrecognized format() type specifier \"{kind}\""), "For a single \"%\" use \"%%\".");
+        }
+        let k = position.map_or(next, |p| p - 1);
+        next = k + 1;
+        let Some((x, ty)) = args.get(k) else { return few() };
+        let word = match kind {
+            's' if x.is_null() => String::new(),
+            's' => as_text(x, *ty),
+            'I' if x.is_null() => return err("22004", "null values cannot be formatted as an SQL identifier".to_string()),
+            'I' => catalog::quote_name(&show_string(x, *ty)),
+            _ if x.is_null() => "NULL".to_string(),
+            _ => {
+                let s = show_string(x, *ty);
+                if s.contains('\\') { format!("E{}", catalog::quote_text(&s.replace('\\', "\\\\"))) } else { catalog::quote_text(&s) }
+            }
+        };
+        let width = width.unwrap_or(0);
+        let fill = " ".repeat((width.unsigned_abs() as usize).min(1 << 20).saturating_sub(word.chars().count()));
+        out.push_str(&if is_left || width < 0 { format!("{word}{fill}") } else { format!("{fill}{word}") });
+    }
+    say(out)
+}
+
+// Regular expressions.
+
+fn no_global<'v>(flags: &'v str, name: &str) -> Res<&'v str> {
+    if flags.contains('g') { err("22023", format!("{name}() does not support the \"global\" option")) } else { Ok(flags) }
+}
+
+fn start_of(v: &[Val], i: usize) -> Res<usize> {
+    Ok(at_least(v, i, 1, "start", 1)? - 1)
+}
+
+/// A function's number that can't be below another, or a usual one if it isn't given.
+fn at_least(v: &[Val], i: usize, least: i64, name: &str, usual: usize) -> Res<usize> {
+    if v.len() <= i {
+        return Ok(usual);
+    }
+    if int(v, i) < least {
+        return err("22023", format!("invalid value for parameter \"{name}\": {}", int(v, i)));
+    }
+    Ok(int(v, i) as usize)
+}
+
+fn one_escape(text: &str) -> Res<Option<char>> {
+    let mut chars = text.chars();
+    let e = chars.next();
+    if chars.next().is_some() {
+        return err_hint("22019", "invalid escape string".to_string(), "Escape string must be empty or one character.");
+    }
+    Ok(e)
+}
+
+/// The matches that don't overlap, up to a number of them.
+fn matches(chars: &[char], pattern: &str, flags: &str, from: usize, most: usize) -> Res<Vec<regex::Match>> {
+    let regex = regex::compile(pattern, &flags.replace('g', ""))?;
+    let mut out = Vec::new();
+    let mut from = from;
+    while from <= chars.len() && out.len() < most {
+        let Some(m) = regex.find(chars, from)? else { break };
+        let (start, end) = m.first().copied().flatten().unwrap_or((from, from));
+        from = if end == start { end + 1 } else { end };
+        out.push(m);
+    }
+    Ok(out)
+}
+
+/// The text of a match's groups, or of the whole one if it has none.
+fn groups(chars: &[char], m: &regex::Match) -> Val<'static> {
+    let skip = (m.len() > 1) as usize;
+    text_list(m.iter().skip(skip).map(|g| g.map_or(Val::Null, |(a, b)| Val::text(part(chars, a, b).iter().collect()))).collect())
+}
+
+fn substring(s: &str, pattern: &str, group: usize) -> R {
+    let chars: Vec<char> = s.chars().collect();
+    let found = matches(&chars, pattern, "", 0, 1)?;
+    let Some(m) = found.first() else { return Ok(Val::Null) };
+    let group = if group < m.len() { group } else { 0 };
+    Ok(m.get(group).copied().flatten().map_or(Val::Null, |(a, b)| Val::text(part(&chars, a, b).iter().collect())))
+}
+
+fn replace_matches<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let chars: Vec<char> = text(v, 0).chars().collect();
+    let by = text(v, 2);
+    let is_extended = ty(i, 3).is_int();
+    let (from, n, flags) = if is_extended { (start_of(v, 3)?, at_least(v, 4, 0, "n", 1)?, text(v, 5)) } else { (0, 1, text(v, 3)) };
+    if !is_extended && flags.starts_with(|c: char| c.is_ascii_digit()) {
+        return err_hint("22023", format!("invalid regular expression option: \"{}\"", catalog::head(flags, 1)), "If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.");
+    }
+    let is_all = flags.contains('g') && !is_extended || is_extended && n == 0;
+    let most = if is_all { usize::MAX } else { n.max(1) };
+    let found = matches(&chars, text(v, 1), flags, from, most)?;
+    let mut out = String::new();
+    let mut done = 0;
+    for (k, m) in found.iter().enumerate() {
+        if !is_all && k + 1 != most {
+            continue;
+        }
+        let (start, end) = m.first().copied().flatten().unwrap_or((0, 0));
+        out.extend(part(&chars, done, start));
+        let mut rest = by.chars();
+        while let Some(c) = rest.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let group = match rest.next() {
+                Some('&') => 0,
+                Some(d @ '1'..='9') => d.to_digit(10).unwrap_or(0) as usize,
+                Some('\\') => {
+                    out.push('\\');
+                    continue;
+                }
+                Some(c) => {
+                    out.push('\\');
+                    out.push(c);
+                    continue;
+                }
+                None => {
+                    out.push('\\');
+                    continue;
+                }
+            };
+            if let Some((a, b)) = m.get(group).copied().flatten() {
+                out.extend(part(&chars, a, b));
+            }
+        }
+        done = end;
+    }
+    out.extend(part(&chars, done, chars.len()));
+    say(out)
+}
+
+fn split(v: &[Val], name: &str) -> Res<Vec<Val<'static>>> {
+    let chars: Vec<char> = text(v, 0).chars().collect();
+    let flags = no_global(text(v, 2), name)?;
+    let mut out = Vec::new();
+    let mut done = 0;
+    for m in matches(&chars, text(v, 1), flags, 0, usize::MAX)? {
+        let (start, end) = m.first().copied().flatten().unwrap_or((0, 0));
+        // An empty match at either end, or right after another one, parts nothing.
+        if start >= chars.len() || end <= done {
+            continue;
+        }
+        out.push(Val::text(part(&chars, done, start).iter().collect()));
+        done = end;
+    }
+    out.push(Val::text(part(&chars, done, chars.len()).iter().collect()));
+    Ok(out)
+}
+
+fn split_plain(v: &[Val]) -> Vec<Val<'static>> {
+    let s = text(v, 0);
+    let null = if has(v, 2) { Some(text(v, 2)) } else { None };
+    let word = |w: &str| if Some(w) == null { Val::Null } else { Val::text(w.to_string()) };
+    if s.is_empty() {
+        return Vec::new();
+    }
+    if !has(v, 1) {
+        return s.chars().map(|c| word(&c.to_string())).collect();
+    }
+    if text(v, 1).is_empty() {
+        return vec![word(s)];
+    }
+    s.split(text(v, 1)).map(word).collect()
+}
+
+// Bytes.
+
+fn encode<'a>(_: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let b = bytes(v, 0);
+    match text(v, 1).to_ascii_lowercase().as_str() {
+        "hex" => say(crypto::to_hex(b)),
+        "base64" => {
+            let all = crypto::to_base64(b);
+            let mut out = String::new();
+            for (i, c) in all.chars().enumerate() {
+                if i > 0 && i % 76 == 0 {
+                    out.push('\n');
+                }
+                out.push(c);
+            }
+            say(out)
+        }
+        "escape" => {
+            let mut out = String::new();
+            for b in b {
+                match b {
+                    b'\\' => out.push_str("\\\\"),
+                    0 | 128..=255 => out.push_str(&format!("\\{b:03o}")),
+                    b => out.push(*b as char),
+                }
+            }
+            say(out)
+        }
+        _ => err("22023", format!("unrecognized encoding: \"{}\"", text(v, 1))),
+    }
+}
+
+fn decode<'a>(_: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let s = text(v, 0);
+    match text(v, 1).to_ascii_lowercase().as_str() {
+        "hex" => match parse(&format!("\\x{s}"), Ty::Bytea) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e),
+        },
+        "base64" => match crypto::from_base64(s) {
+            Some(b) => raw(b),
+            None => match s.chars().find(|c| !c.is_ascii_alphanumeric() && !"+/= \n\t\r".contains(*c)) {
+                Some(c) => err("22023", format!("invalid symbol \"{c}\" found while decoding base64 sequence")),
+                None => err_hint("22023", "invalid base64 end sequence".to_string(), "Input data is missing padding, is truncated, or is otherwise corrupted."),
+            },
+        },
+        "escape" => parse(s, Ty::Bytea),
+        _ => err("22023", format!("unrecognized encoding: \"{}\"", text(v, 1))),
+    }
+}
+
+fn byte_access<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let mut b = bytes(v, 0).to_vec();
+    let is_bit = i.name.ends_with("bit");
+    let n = int(v, 1);
+    let most = b.len() as i64 * if is_bit { 8 } else { 1 } - 1;
+    if n < 0 || n > most {
+        return err("2202E", format!("index {n} out of valid range, 0..{most}"));
+    }
+    let place = if is_bit { n / 8 } else { n } as usize;
+    let old = *at(&b, place);
+    let bit = 1u8 << (n % 8);
+    let new = match i.name {
+        "get_byte" => return num(old as i64),
+        "get_bit" => return num((old & bit != 0) as i64),
+        "set_byte" => crate::safe::low8(int(v, 2).cast_unsigned()),
+        _ if !(0..=1).contains(&int(v, 2)) => return err("22023", "new bit must be 0 or 1".to_string()),
+        _ if int(v, 2) == 1 => old | bit,
+        _ => old & !bit,
+    };
+    if let Some(slot) = b.get_mut(place) {
+        *slot = new;
+    }
+    raw(b)
+}
+
+// Dates and times.
+
+fn day_time(d: i64) -> Res<i64> {
+    match d {
+        FOREVER | NEVER => Ok(d),
+        _ if d > datetime::LAST_DAY => err("22008", "date out of range for timestamp".to_string()),
+        _ => Ok(d * DAY),
+    }
+}
+
+/// Adds an interval to a moment, where days and months count in the session's zone.
+fn shift_zoned(t: i64, by: Interval) -> Res<i64> {
+    if matches!(t, FOREVER | NEVER) || by.is_endless() {
+        return shift(t, by);
+    }
+    let long = Interval { us: 0, ..by };
+    let t = if by.months != 0 || by.days != 0 { settings::to_utc(shift(settings::to_local(t), long)?) } else { t };
+    shift(t, Interval { months: 0, days: 0, us: by.us })
+}
+
+/// A time zone, or a short name of one such as `MSK`, which means what it last did.
+#[derive(Drop)]
+struct Place {
+    zone: Arc<settings::Zone>,
+    short: Option<String>,
+}
+
+impl Place {
+    fn named(name: &str) -> Res<Place> {
+        match crate::moment::short_zone(name) {
+            Some(Short::Fixed(offset)) => return Ok(Place { zone: Arc::new(settings::Zone::fixed(offset, name)), short: None }),
+            Some(Short::At(zone)) => return Ok(Place { zone, short: Some(name.to_ascii_uppercase()) }),
+            None => {}
+        }
+        match settings::zone_named(name) {
+            Some(zone) => Ok(Place { zone, short: None }),
+            None => err("22023", format!("time zone \"{name}\" not recognized")),
+        }
+    }
+
+    /// The offset at a moment, in seconds to the east.
+    fn at(&self, t: i64) -> i64 {
+        let offset = self.zone.at(t).0;
+        self.short.as_ref().map_or(offset, |s| self.zone.meaning_at(s, t + offset * 1_000_000))
+    }
+
+    fn of_local(&self, local: i64) -> i64 {
+        self.short.as_ref().map_or_else(|| self.zone.offset_of_local(local), |s| self.zone.meaning_at(s, local))
+    }
+}
+
+/// The seconds of an interval that stands for a zone.
+fn zone_span(v: &[Val]) -> Res<i64> {
+    let by = span(v, 0);
+    let wrong = |what: &str| err("22023", format!("interval time zone \"{}\" must {what}", by.show()));
+    if by.is_endless() {
+        return wrong("be finite");
+    }
+    if by.months != 0 || by.days != 0 { wrong("not include months or days") } else { Ok(by.us / 1_000_000) }
+}
+
+/// Adds an interval's time to a time of day with a zone.
+fn shift_clock(v: &Val, by: Interval, is_back: bool) -> R {
+    check_clock(by, is_back)?;
+    let (us, east) = crate::types::zoned_time(v);
+    let by = if is_back { -(by.us % DAY) } else { by.us % DAY };
+    Ok(crate::types::make_zoned((us + by).rem_euclid(DAY), east))
+}
+
+fn check_clock(by: Interval, is_back: bool) -> Res<Interval> {
+    match (by.is_endless(), is_back) {
+        (false, _) => Ok(by),
+        (_, true) => err("22008", "cannot subtract infinite interval from time".to_string()),
+        _ => err("22008", "cannot add infinite interval to time".to_string()),
+    }
+}
+
+/// The same time of day in another zone.
+fn rezoned(v: &Val, east: i64) -> Val<'static> {
+    let (us, was) = crate::types::zoned_time(v);
+    crate::types::make_zoned((us + (east - was) * 1_000_000).rem_euclid(DAY), east)
+}
+
+fn whole_date(y: i64, m: i64, d: i64) -> Res<i64> {
+    let year = if y < 0 { y + 1 } else { y };
+    if y == 0 || !(1..=12).contains(&m) || d < 1 || d > month_days(year, m) || !(-4712..=294_276).contains(&year) {
+        return err("22008", format!("date field value out of range: {y}-{m:02}-{d:02}"));
+    }
+    Ok(day_of(year, m, d))
+}
+
+fn clock(h: i64, m: i64, s: f64) -> Res<i64> {
+    let us = multiply_floats(s, 1e6).round_ties_even();
+    if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0.0..=60_000_000.0).contains(&us) || h == 24 && (m > 0 || us > 0.0) {
+        let shown = crate::types::show_float(s);
+        return err("22008", format!("time field value out of range: {h}:{m:02}:{shown:0>2}"));
+    }
+    Ok(h * 3_600_000_000 + m * 60_000_000 + us as i64)
+}
+
+/// Moves a unit from one part of an interval to the next where their signs differ.
+fn same_signs(v: Interval) -> Interval {
+    if v.days > 0 && v.us < 0 {
+        Interval { days: v.days - 1, us: v.us + DAY, ..v }
+    } else if v.days < 0 && v.us > 0 {
+        Interval { days: v.days + 1, us: v.us - DAY, ..v }
+    } else {
+        v
+    }
+}
+
+fn justify_hours(v: Interval) -> Res<Interval> {
+    if v.is_endless() {
+        return Ok(v);
+    }
+    Ok(same_signs(Interval { months: v.months, days: v.days + v.us / DAY, us: v.us % DAY }.checked()?))
+}
+
+fn justify_days(v: Interval) -> Res<Interval> {
+    if v.is_endless() {
+        return Ok(v);
+    }
+    let v = Interval { months: v.months + v.days / 30, days: v.days % 30, us: v.us }.checked()?;
+    Ok(if v.months > 0 && v.days < 0 {
+        Interval { months: v.months - 1, days: v.days + 30, ..v }
+    } else if v.months < 0 && v.days > 0 {
+        Interval { months: v.months + 1, days: v.days - 30, ..v }
+    } else {
+        v
+    })
+}
+
+fn justify(v: Interval) -> Res<Interval> {
+    if v.is_endless() {
+        return Ok(v);
+    }
+    let days = v.days + v.us / DAY;
+    let v = Interval { months: v.months + days / 30, days: days % 30, us: v.us % DAY }.checked()?;
+    let v = if v.months > 0 && (v.days < 0 || v.days == 0 && v.us < 0) {
+        Interval { months: v.months - 1, days: v.days + 30, us: v.us }
+    } else if v.months < 0 && (v.days > 0 || v.days == 0 && v.us > 0) {
+        Interval { months: v.months + 1, days: v.days - 30, us: v.us }
+    } else {
+        v
+    };
+    Ok(same_signs(v))
+}
+
+fn overlaps<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    // Each period is its start and its end or length.
+    let end = |a: usize| -> Res<Option<i64>> {
+        match at(v, a + 1) {
+            Val::Null => Ok(None),
+            _ if !has(v, a) => Ok(None),
+            Val::Interval(by) if matches!(ty(i, a), Ty::Time(_)) => Ok(Some((int(v, a) + by.us).rem_euclid(DAY))),
+            Val::Interval(by) => Ok(Some(if matches!(ty(i, a), Ty::Timestamptz(_)) { shift_zoned(int(v, a), *by)? } else { shift(int(v, a), *by)? })),
+            _ => Ok(Some(int(v, a + 1))),
+        }
+    };
+    let start = |a: usize| if has(v, a) { Some(int(v, a)) } else { None };
+    let order = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (Some(a), Some(b)) => (Some(a.min(b)), Some(a.max(b))),
+        (None, b) => (b, None),
+        (a, None) => (a, None),
+    };
+    let ((s1, e1), (s2, e2)) = (order(start(0), end(0)?), order(start(2), end(2)?));
+    let (Some(s1), Some(s2)) = (s1, s2) else { return Ok(Val::Null) };
+    let ((s1, e1), (s2, e2)) = if s1 <= s2 { ((s1, e1), (s2, e2)) } else { ((s2, e2), (s1, e1)) };
+    if s1 == s2 {
+        return Ok(if e1.is_none() || e2.is_none() { Val::Null } else { Val::Bool(true) });
+    }
+    Ok(e1.map_or(Val::Null, |e1| Val::Bool(s2 < e1)))
+}
+
+fn part_of<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let name = text(v, 0).to_ascii_lowercase();
+    let give = |d: Dec| Ok(if i.ret == Ty::Float8 { Val::Float(d.to_f64()) } else { Val::Num(d) });
+    let of = ty(i, 1);
+    let unknown = |code: &'static str| {
+        let what = if code == "0A000" { "not supported" } else { "not recognized" };
+        err(code, format!("unit \"{name}\" {what} for type {}", of.name()))
+    };
+    let known = crate::moment::part_name(&name);
+    let missing = if known.is_some() { "0A000" } else { "22023" };
+    let part = known.unwrap_or("");
+    let endless = |is_late: bool| match i.ret {
+        Ty::Float8 => Ok(Val::Float(if is_late { f64::INFINITY } else { f64::NEG_INFINITY })),
+        _ => Ok(Number::infinite(!is_late).val()),
+    };
+    if let Val::Interval(x) = at(v, 1) {
+        if x.is_endless() && known.is_some() {
+            return match part {
+                "microseconds" | "milliseconds" | "second" | "minute" | "week" | "month" | "quarter" => Ok(Val::Null),
+                "hour" | "day" | "year" | "decade" | "century" | "millennium" | "epoch" => endless(*x == Interval::FOREVER),
+                _ => unknown(missing),
+            };
+        }
+        return match datetime::interval_field(part, *x) {
+            Some(d) => give(d),
+            None => unknown(missing),
+        };
+    }
+    if matches!(of, Ty::Timetz(_)) {
+        let (us, east) = crate::types::zoned_time(at(v, 1));
+        return match part {
+            "timezone" => give(Dec::int(east)),
+            "timezone_hour" => give(Dec::int(east / 3600)),
+            "timezone_minute" => give(Dec::int(east / 60 % 60)),
+            "hour" | "minute" | "second" | "milliseconds" | "microseconds" => datetime::field(part, us).map_or(Ok(Val::Null), give),
+            "epoch" => give(Dec { v: (us - east * 1_000_000) as i128, scale: 6 }),
+            _ => unknown(missing),
+        };
+    }
+    let mut t = int(v, 1);
+    if matches!(of, Ty::Time(_)) {
+        return match part {
+            "hour" | "minute" | "second" | "milliseconds" | "microseconds" => datetime::field(part, t).map_or(Ok(Val::Null), give),
+            "epoch" => give(Dec { v: t as i128, scale: 6 }),
+            _ => unknown(missing),
+        };
+    }
+    if matches!(t, FOREVER | NEVER) {
+        let grows = matches!(part, "year" | "decade" | "century" | "millennium" | "isoyear" | "epoch" | "julian");
+        let is_clock = matches!(part, "hour" | "minute" | "second" | "milliseconds" | "microseconds" | "timezone" | "timezone_hour" | "timezone_minute");
+        return if known.is_none() || of == Ty::Date && is_clock {
+            unknown(missing)
+        } else if grows {
+            endless(t > 0)
+        } else {
+            Ok(Val::Null)
+        };
+    }
+    if of == Ty::Date {
+        if matches!(part, "hour" | "minute" | "second" | "milliseconds" | "microseconds" | "timezone" | "timezone_hour" | "timezone_minute") {
+            return unknown("0A000");
+        }
+        t *= DAY;
+        if part == "epoch" {
+            return give(Dec::int(t / 1_000_000 + 946_684_800));
+        }
+    }
+    if matches!(of, Ty::Timestamptz(_)) {
+        let offset = settings::offset_at(t);
+        match part {
+            "timezone" => return give(Dec::int(offset)),
+            "timezone_hour" => return give(Dec::int(offset / 3600)),
+            "timezone_minute" => return give(Dec::int(offset / 60 % 60)),
+            "epoch" => {}
+            _ => t = settings::to_local(t),
+        }
+    }
+    match datetime::field(part, t) {
+        Some(d) => give(d),
+        None => unknown(missing),
+    }
+}
+
+fn truncate(t: i64, unit: &str, of: &str) -> R {
+    let lower = unit.to_ascii_lowercase();
+    let Some(name) = crate::moment::unit_name(&lower) else { return err("22023", format!("unit \"{lower}\" not recognized for type {of}")) };
+    match datetime::truncate(name, if matches!(t, FOREVER | NEVER) { 0 } else { t }) {
+        Some(cut) => Ok(Val::Time(if matches!(t, FOREVER | NEVER) { t } else { cut })),
+        None => err("0A000", format!("unit \"{lower}\" not supported for type {of}")),
+    }
+}
+
+fn truncate_interval<'a>(_: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let x = span(v, 1);
+    let lower = text(v, 0).to_ascii_lowercase();
+    let Some(name) = crate::moment::unit_name(&lower) else { return err("22023", format!("unit \"{lower}\" not recognized for type interval")) };
+    let months = |n: i64| Interval { months: x.months / n * n, days: 0, us: 0 };
+    let clock = |n: i64| Interval { us: x.us / n * n, ..x };
+    let cut = match name {
+        "millennium" => months(12_000),
+        "century" => months(1200),
+        "decade" => months(120),
+        "year" => months(12),
+        "quarter" => months(3),
+        "month" => months(1),
+        "day" => Interval { us: 0, ..x },
+        "hour" => clock(3_600_000_000),
+        "minute" => clock(60_000_000),
+        "second" => clock(1_000_000),
+        "milliseconds" => clock(1000),
+        "microseconds" => x,
+        _ => {
+            let detail = if name == "week" { "Months usually have fractional weeks." } else { "" };
+            return err_detail("0A000", format!("unit \"{lower}\" not supported for type interval"), detail.to_string());
+        }
+    };
+    Ok(Val::Interval(if x.is_endless() { x } else { cut }))
+}
+
+/// A random UUID, or one that begins with a time.
+fn uuid(time: Option<i64>) -> String {
+    let mut b = math::secret_bytes(16);
+    let mut version = 0x40;
+    if let Some(t) = time {
+        let us = t + 946_684_800_000_000;
+        let ms = (us / 1000).cast_unsigned().to_be_bytes();
+        for i in 0..6 {
+            *crate::safe::at_mut(&mut b, i) = *at(&ms, i + 2);
+        }
+        // The part of a millisecond keeps those of one in order.
+        let part = (us % 1000 * 4096 / 1000) as u16;
+        *crate::safe::at_mut(&mut b, 6) = *at(&part.to_be_bytes(), 0);
+        *crate::safe::at_mut(&mut b, 7) = *at(&part.to_be_bytes(), 1);
+        version = 0x70;
+    }
+    *crate::safe::at_mut(&mut b, 6) = *at(&b, 6) & 15 | version;
+    *crate::safe::at_mut(&mut b, 8) = *at(&b, 8) & 63 | 128;
+    let hex = crypto::to_hex(&b);
+    [(0, 8), (8, 12), (12, 16), (16, 20), (20, 32)].map(|(a, b)| text_part(&hex, a, b)).join("-")
+}
+
+// Arrays.
+
+fn dim(v: &[Val], n: i64) -> Option<(i64, i64)> {
+    let l = list(v, 0)?;
+    if n < 1 || l.vals.is_empty() {
+        return None;
+    }
+    l.dims.get(n as usize - 1).copied()
+}
+
+fn contains(all: Option<&Arc<List>>, some: Option<&Arc<List>>) -> bool {
+    match (all, some) {
+        (Some(all), Some(some)) => some.vals.iter().all(|x| !x.is_null() && all.vals.iter().any(|y| x.order(y).is_eq())),
+        _ => false,
+    }
+}
+
+fn array_join<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let elem = i.ret.elem().unwrap_or(Ty::Text);
+    let one = |x: &Val| Val::List(Arc::new(List { tys: vec![elem], dims: vec![(1, 1)], vals: vec![x.owned()] }));
+    let (a, b) = match i.name {
+        "array_append" => (at(v, 0).owned(), one(at(v, 1))),
+        "array_prepend" => (one(at(v, 0)), at(v, 1).owned()),
+        _ => (at(v, 0).owned(), at(v, 1).owned()),
+    };
+    let (a, b) = match (&a, &b) {
+        (Val::List(a), Val::List(b)) => (a, b),
+        (Val::Null, _) => return Ok(b),
+        _ => return Ok(a),
+    };
+    if a.vals.is_empty() {
+        return Ok(Val::List(b.clone()));
+    }
+    if b.vals.is_empty() {
+        return Ok(Val::List(a.clone()));
+    }
+    let mut vals = a.vals.clone();
+    vals.extend(b.vals.iter().cloned());
+    let dims = match a.dims.len() as i64 - b.dims.len() as i64 {
+        0 if a.dims.iter().skip(1).map(|d| d.0).eq(b.dims.iter().skip(1).map(|d| d.0)) => {
+            let mut dims = a.dims.clone();
+            // A new first element takes the place before the others.
+            if i.name == "array_prepend" {
+                dims = b.dims.clone();
+            }
+            if let (Some(first), Some(x), Some(y)) = (dims.first_mut(), a.dims.first(), b.dims.first()) {
+                first.0 = x.0 + y.0;
+            }
+            dims
+        }
+        1 if a.dims.iter().skip(1).map(|d| d.0).eq(b.dims.iter().map(|d| d.0)) => {
+            let mut dims = a.dims.clone();
+            if let Some(first) = dims.first_mut() {
+                first.0 += 1;
+            }
+            dims
+        }
+        -1 if b.dims.iter().skip(1).map(|d| d.0).eq(a.dims.iter().map(|d| d.0)) => {
+            let mut dims = b.dims.clone();
+            if let Some(first) = dims.first_mut() {
+                first.0 += 1;
+            }
+            dims
+        }
+        _ => return err("2202E", "cannot concatenate incompatible arrays".to_string()),
+    };
+    Ok(Val::List(Arc::new(List { tys: vec![elem], dims, vals })))
+}
+
+/// The bits that say which of its arguments a grouping leaves out.
+pub fn grouping<'a>(_: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let mask = int(v, 0);
+    let mut out = 0;
+    for i in 1..v.len() {
+        out = out << 1 | mask >> int(v, i) & 1;
+    }
+    num(out)
+}
+
+// Functions that give rows.
+
+pub fn find_set(p: &catalog::Proc) -> Option<SetF> {
+    if p.oid >= crate::db::FIRST_OID && p.src.is_empty() {
+        return Some(SetF(crate::routine::call_set));
+    }
+    if let Some(symbol) = p.src.strip_prefix(crate::routine::OUTSIDE) {
+        return Some(crate::ext::find_set(symbol_of(symbol)));
+    }
+    let src = if p.src.is_empty() || p.src.contains(' ') { p.name } else { p.src };
+    let f: SetFn = match src {
+        "multirange_unnest" => crate::ranges::UNNEST,
+        "pg_snapshot_xip" => |_, _, v, emit| {
+            for x in crate::kinds::running(text(v, 0)) {
+                if !emit(vec![x])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "generate_series_int4" | "generate_series_int8" | "generate_series_step_int4" | "generate_series_step_int8" => |_, _, v, emit| {
+            let (mut n, end, step) = (int(v, 0), int(v, 1), if v.len() > 2 { int(v, 2) } else { 1 });
+            if step == 0 {
+                return err("22023", "step size cannot equal zero".to_string());
+            }
+            while if step > 0 { n <= end } else { n >= end } {
+                if !emit(vec![Val::Int(n)])? {
+                    return Ok(false);
+                }
+                match n.checked_add(step) {
+                    Some(next) => n = next,
+                    None => break,
+                }
+            }
+            Ok(true)
+        },
+        "generate_series_numeric" | "generate_series_step_numeric" => |_, _, v, emit| {
+            let (mut n, end, step) = (dec(v, 0), dec(v, 1), if v.len() > 2 { dec(v, 2) } else { Number::from(1) });
+            for (v, what) in [(&n, "start"), (&end, "stop"), (&step, "step")] {
+                if let Some(odd) = v.odd_name() {
+                    return err("22023", if what == "step" { format!("step size cannot be {odd}") } else { format!("{what} value cannot be {odd}") });
+                }
+            }
+            if step.sign() == 0 {
+                return err("22023", "step size cannot equal zero".to_string());
+            }
+            while if step.sign() > 0 { n.order(&end).is_le() } else { n.order(&end).is_ge() } {
+                if !emit(vec![n.clone().val()])? {
+                    return Ok(false);
+                }
+                match n.add(&step) {
+                    Ok(next) => n = next,
+                    // It is past any end.
+                    Err(_) => break,
+                }
+            }
+            Ok(true)
+        },
+        "generate_series_timestamp" | "generate_series_timestamptz" | "generate_series_timestamptz_at_zone" => |s, _, v, emit| {
+            let (mut t, end, step) = (int(v, 0), int(v, 1), span(v, 2));
+            if step.span() == 0 {
+                return err("22023", "step size cannot equal zero".to_string());
+            }
+            if step.is_endless() {
+                return err("22023", "step size cannot be infinite".to_string());
+            }
+            let zoned = matches!(ty(&s.info, 0), Ty::Timestamptz(_));
+            while if step.span() > 0 { t <= end } else { t >= end } {
+                if !emit(vec![Val::Time(t)])? {
+                    return Ok(false);
+                }
+                t = if zoned { shift_zoned(t, step)? } else { shift(t, step)? };
+            }
+            Ok(true)
+        },
+        "generate_subscripts" | "generate_subscripts_nodir" => |_, _, v, emit| {
+            let Some((len, low)) = dim(v, int(v, 1)) else { return Ok(true) };
+            for i in 0..len {
+                let i = if flag(v, 2) { len - 1 - i } else { i };
+                if !emit(vec![Val::Int(low + i)])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "array_unnest" => |s, _, v, emit| {
+            let Some(l) = list(v, 0) else { return Ok(true) };
+            for x in &l.vals {
+                // The elements that are rows give their fields.
+                let row = match x {
+                    Val::List(r) if s.columns.len() > 1 => r.vals.clone(),
+                    Val::Null if s.columns.len() > 1 => vec![Val::Null; s.columns.len()],
+                    x => vec![x.clone()],
+                };
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "_pg_expandarray" => |_, _, v, emit| {
+            let Some(l) = list(v, 0) else { return Ok(true) };
+            for (i, x) in l.vals.iter().enumerate() {
+                if !emit(vec![x.clone(), Val::Int(i as i64 + 1)])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "regexp_matches" | "regexp_matches_no_flags" => |_, _, v, emit| {
+            let chars: Vec<char> = text(v, 0).chars().collect();
+            let most = if text(v, 2).contains('g') { usize::MAX } else { 1 };
+            for m in matches(&chars, text(v, 1), text(v, 2), 0, most)? {
+                if !emit(vec![groups(&chars, &m)])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "regexp_split_to_table" | "regexp_split_to_table_no_flags" => |_, _, v, emit| each(split(v, "regexp_split_to_table")?, emit),
+        "text_to_table" | "text_to_table_null" => |_, _, v, emit| if has(v, 0) { each(split_plain(v), emit) } else { Ok(true) },
+        _ => return crate::jsonfuncs::find_set(src).or_else(|| crate::tsdict::find_set(src)).or_else(|| crate::info::find_set(src)),
+    };
+    Some(SetF(f))
+}
+
+pub fn each(vals: Vec<Val<'static>>, emit: Emit) -> Res<bool> {
+    for v in vals {
+        if !emit(vec![v])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// Aggregates that need all their values.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AggF {
+    StringAgg,
+    ArrayAgg,
+    JsonAgg,
+    JsonObject,
+    SumInterval,
+    AvgInterval,
+    BoolAnd,
+    BoolOr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Spread,
+    PercentileCont,
+    PercentileDisc,
+    Mode,
+    AnyValue,
+    Ranges,
+    /// `rank` and the like, of a row that isn't there.
+    Rank,
+    /// One that a user made.
+    Own,
+}
+
+/// An aggregate's code, and whether it takes nulls.
+pub fn find_agg(name: &str) -> Option<(AggF, bool)> {
+    Some(match name {
+        "string_agg" => (AggF::StringAgg, false),
+        "array_agg" => (AggF::ArrayAgg, true),
+        "json_agg" | "jsonb_agg" | "json_agg_strict" | "jsonb_agg_strict" => (AggF::JsonAgg, true),
+        "json_object_agg" | "jsonb_object_agg" | "json_object_agg_strict" | "jsonb_object_agg_strict" | "json_object_agg_unique" | "jsonb_object_agg_unique"
+        | "json_object_agg_unique_strict" | "jsonb_object_agg_unique_strict" => (AggF::JsonObject, true),
+        "sum" => (AggF::SumInterval, false),
+        "avg" => (AggF::AvgInterval, false),
+        "bool_and" | "every" => (AggF::BoolAnd, false),
+        "bool_or" => (AggF::BoolOr, false),
+        "bit_and" => (AggF::BitAnd, false),
+        "bit_or" => (AggF::BitOr, false),
+        "bit_xor" => (AggF::BitXor, false),
+        "stddev" | "stddev_samp" | "stddev_pop" | "variance" | "var_samp" | "var_pop" | "corr" | "covar_pop" | "covar_samp" | "regr_count" | "regr_sxx" | "regr_syy"
+        | "regr_sxy" | "regr_avgx" | "regr_avgy" | "regr_r2" | "regr_slope" | "regr_intercept" => (AggF::Spread, false),
+        "percentile_cont" => (AggF::PercentileCont, true),
+        "percentile_disc" => (AggF::PercentileDisc, true),
+        "mode" => (AggF::Mode, false),
+        "any_value" => (AggF::AnyValue, false),
+        "range_agg" | "range_intersect_agg" => (AggF::Ranges, false),
+        "rank" | "dense_rank" | "percent_rank" | "cume_dist" => (AggF::Rank, true),
+        _ => return None,
+    })
+}
+
+/// Computes an aggregate of rows that each have its argument, the further ones and what orders them.
+pub fn aggregate(f: AggF, info: &CallInfo, c: &Ctx, rows: &[&[Val<'static>]], agg: &Agg) -> R {
+    if let Some(own) = &agg.own {
+        return crate::aggregate::fold(own, agg, rows, c);
+    }
+    let first = |r: &[Val<'static>]| at(r, 0).clone();
+    if rows.is_empty() && !matches!(info.name, "regr_count" | "rank" | "dense_rank") {
+        return Ok(Val::Null);
+    }
+    if let Some(out) = crate::kinds::gather(info.name, info.args.first().copied().unwrap_or(Ty::Text), rows) {
+        return out;
+    }
+    match f {
+        AggF::StringAgg => {
+            let mut out: Vec<u8> = Vec::new();
+            for (i, r) in rows.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(bytes(r, 1));
+                }
+                out.extend_from_slice(bytes(r, 0));
+            }
+            if info.ret == Ty::Bytea { raw(out) } else { say(String::from_utf8_lossy(&out)) }
+        }
+        AggF::ArrayAgg => {
+            let elem = info.ret.elem().unwrap_or(Ty::Text);
+            if !matches!(info.args.first(), Some(Ty::Array(_))) {
+                return Ok(List::array(elem, rows.iter().map(|r| first(r)).collect()));
+            }
+            // Arrays of one shape become an array with one more dimension.
+            let mut shape: Option<Vec<(i64, i64)>> = None;
+            let mut vals = Vec::new();
+            for r in rows {
+                let Val::List(l) = at(r, 0) else { return err("22004", "cannot accumulate null arrays".to_string()) };
+                if l.vals.is_empty() {
+                    return err("2202E", "cannot accumulate empty arrays".to_string());
+                }
+                if *shape.get_or_insert_with(|| l.dims.clone()) != l.dims {
+                    return err("2202E", "cannot accumulate arrays of different dimensionality".to_string());
+                }
+                vals.extend(l.vals.iter().cloned());
+            }
+            let mut dims = vec![(rows.len() as i64, 1)];
+            dims.extend(shape.unwrap_or_default());
+            Ok(Val::List(Arc::new(List { tys: vec![elem], dims, vals })))
+        }
+        AggF::JsonAgg | AggF::JsonObject => crate::jsonfuncs::aggregate(f == AggF::JsonObject, info, rows),
+        AggF::SumInterval | AggF::AvgInterval => {
+            // An infinity is added only at the end, as a sum on its way may be too long.
+            let mut sum = Interval { months: 0, days: 0, us: 0 };
+            for r in rows {
+                match at(r, 0) {
+                    Val::Interval(v) => sum = sum.add(*v)?,
+                    Val::Time(t) => sum = sum.add(Interval { months: 0, days: 0, us: *t })?,
+                    _ => return unsupported("this sum"),
+                }
+            }
+            Ok(Val::Interval(if f == AggF::AvgInterval { sum.divided(rows.len() as f64)? } else { sum }))
+        }
+        AggF::BoolAnd => truth(rows.iter().all(|r| flag(r, 0))),
+        AggF::BoolOr => truth(rows.iter().any(|r| flag(r, 0))),
+        AggF::BitAnd => num(rows.iter().fold(-1, |a, r| a & int(r, 0))),
+        AggF::BitOr => num(rows.iter().fold(0, |a, r| a | int(r, 0))),
+        AggF::BitXor => num(rows.iter().fold(0, |a, r| a ^ int(r, 0))),
+        AggF::Spread => spread(info, rows),
+        AggF::Own => err("XX000", "an aggregate has no functions".to_string()),
+        AggF::Ranges => crate::ranges::gather_agg(info, rows),
+        AggF::AnyValue => Ok(rows.first().map_or(Val::Null, |r| first(r))),
+        AggF::Mode => {
+            let mut best: Option<(usize, usize)> = None;
+            let mut start = 0;
+            for i in 0..rows.len() {
+                if i + 1 < rows.len() && at(at(rows, i), 0).order(at(at(rows, i + 1), 0)).is_eq() {
+                    continue;
+                }
+                let count = i + 1 - start;
+                if best.is_none_or(|b| count > b.1) {
+                    best = Some((start, count));
+                }
+                start = i + 1;
+            }
+            Ok(best.map_or(Val::Null, |b| at(at(rows, b.0), 0).clone()))
+        }
+        AggF::PercentileCont | AggF::PercentileDisc => {
+            let sorted: Vec<&Val<'static>> = rows.iter().map(|r| at(r, 1)).filter(|v| !v.is_null()).collect();
+            let direct = rows.first().map_or(Val::Null, |r| first(r));
+            if sorted.is_empty() {
+                return Ok(Val::Null);
+            }
+            let one = |p: &Val| -> R {
+                let Val::Float(p) = p else { return Ok(Val::Null) };
+                if !(0.0..=1.0).contains(p) {
+                    return err("22003", format!("percentile value {} is not between 0 and 1", crate::types::show_float(*p)));
+                }
+                if f == AggF::PercentileDisc {
+                    let i = (multiply_floats(*p, sorted.len() as f64).ceil() as usize).max(1) - 1;
+                    return Ok((*at(&sorted, i.min(sorted.len() - 1))).clone());
+                }
+                let place = multiply_floats(*p, (sorted.len() - 1) as f64);
+                let (low, high) = (*at(&sorted, place.floor() as usize), *at(&sorted, place.ceil() as usize));
+                let share = add_floats(place, -place.floor());
+                Ok(match (low, high) {
+                    (Val::Float(a), Val::Float(b)) => Val::Float(add_floats(*a, multiply_floats(add_floats(*b, -a), share))),
+                    (Val::Interval(a), Val::Interval(b)) => Val::Interval(a.add(b.sub(*a)?.times(share)?)?),
+                    _ => Val::Null,
+                })
+            };
+            match &direct {
+                Val::List(l) => {
+                    let mut out = Vec::new();
+                    for p in &l.vals {
+                        out.push(one(p)?);
+                    }
+                    let elem = info.ret.elem().unwrap_or(Ty::Float8);
+                    Ok(Val::List(Arc::new(List { tys: vec![elem], dims: l.dims.clone(), vals: out })))
+                }
+                p => one(p),
+            }
+        }
+        AggF::Rank => {
+            // The direct arguments come first, and then as many that are ordered.
+            let count = agg.order.len();
+            let (mut before, mut peers, mut distinct) = (0i64, 0i64, 0i64);
+            let mut last: Option<&[Val<'static>]> = None;
+            for r in rows {
+                let order = (0..count).map(|k| {
+                    let (_, desc, nulls_first) = at(&agg.order, k);
+                    crate::exec::compare_by(at(r, count + k), at(r, k), *desc, *nulls_first)
+                });
+                match order.into_iter().find(|o| o.is_ne()).unwrap_or(Ordering::Equal) {
+                    Ordering::Less => {
+                        before += 1;
+                        let is_new = last.is_none_or(|l| (0..count).any(|k| at(l, count + k).order(at(r, count + k)).is_ne()));
+                        distinct += is_new as i64;
+                        last = Some(*r);
+                    }
+                    Ordering::Equal => peers += 1,
+                    Ordering::Greater => {}
+                }
+            }
+            let total = rows.len() as f64;
+            Ok(match info.name {
+                "rank" => Val::Int(before + 1),
+                "dense_rank" => Val::Int(distinct + 1),
+                "percent_rank" => Val::Float(if rows.is_empty() { 0.0 } else { before as f64 / total }),
+                _ => Val::Float((before + peers + 1) as f64 / (total + 1.0)),
+            })
+        }
+    }
+}
+
+fn spread(info: &CallInfo, rows: &[&[Val<'static>]]) -> R {
+    if info.args.len() == 1 && info.ret == NUMERIC {
+        let mut s = numeric::Spread::default();
+        rows.iter().for_each(|r| s.add(at(r, 0)));
+        return exact_spread(info.name, &s);
+    }
+    let mut s = math::Spread::default();
+    let is_pair = info.args.len() == 2;
+    for r in rows {
+        if is_pair && !has(r, 1) {
+            continue;
+        }
+        // The functions of two take the dependent one first.
+        s.add(float(r, is_pair as usize), float(r, 0));
+    }
+    spread_result(info.name, &s)
+}
+
+/// The same for a deviation of exact numbers.
+pub fn exact_spread(name: &str, s: &numeric::Spread) -> R {
+    Ok(s.result(!name.ends_with("_pop"), name.starts_with("stddev"))?.map_or(Val::Null, Number::val))
+}
+
+/// What an aggregate of deviations gives in the end.
+pub fn spread_result(name: &str, s: &math::Spread) -> R {
+    let (n, sxx, syy, sxy) = (s.n, s.squares[0], s.squares[1], s.product);
+    if name == "regr_count" {
+        return num(n as i64);
+    }
+    if n < 1.0 {
+        return Ok(Val::Null);
+    }
+    let null_if = |is_null: bool, f: f64| Ok(if is_null { Val::Null } else { Val::Float(f) });
+    match name {
+        "var_pop" => null_if(false, sxx / n),
+        "stddev_pop" => null_if(false, (sxx / n).sqrt()),
+        "variance" | "var_samp" => null_if(n < 2.0, sxx / (n - 1.0)),
+        "stddev" | "stddev_samp" => null_if(n < 2.0, (sxx / (n - 1.0)).sqrt()),
+        "regr_sxx" => null_if(false, sxx),
+        "regr_syy" => null_if(false, syy),
+        "regr_sxy" => null_if(false, sxy),
+        "regr_avgx" => null_if(false, s.sums[0] / n),
+        "regr_avgy" => null_if(false, s.sums[1] / n),
+        "covar_pop" => null_if(false, sxy / n),
+        "covar_samp" => null_if(n < 2.0, sxy / (n - 1.0)),
+        "corr" => null_if(sxx == 0.0 || syy == 0.0, (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0)),
+        "regr_r2" => null_if(sxx == 0.0, if syy == 0.0 { 1.0 } else { sxy * sxy / (sxx * syy) }),
+        "regr_slope" => null_if(sxx == 0.0, sxy / sxx),
+        _ => null_if(sxx == 0.0, (s.sums[1] - s.sums[0] * sxy / sxx) / n),
+    }
+}
+
+/// Compares two values as an operator does.
+pub fn compare(op: Op, a: &Val, b: &Val) -> bool {
+    holds(op, a.order(b))
+}

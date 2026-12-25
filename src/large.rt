@@ -1,0 +1,556 @@
+//! Large objects: `lo_create` and the like, and descriptors to read and write them by. Two tables hold them, as in PostgreSQL.
+
+use crate::catalog;
+use crate::db::{Db, FIRST_ROLE, Object};
+use crate::ddl::free_name;
+use crate::eval::F;
+use crate::funcs::{bytes, int, num, text};
+use crate::heap::{Column, Heap, Index, IndexKey, Right, Table};
+use crate::invert;
+use crate::roles;
+use crate::safe::{at, len32, low32, part};
+use crate::session::{self, Kept, Session};
+use crate::settings;
+use crate::things::{Sort, Thing};
+use crate::types::{List, Res, Ty, Val, err};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// `pg_largeobject`, with a row for each piece, and `pg_largeobject_metadata`, with one for each object.
+pub const PIECES: u32 = 2613;
+pub const OWNERS: u32 = 2995;
+/// How long a piece is.
+const PIECE: usize = 2048;
+/// The largest place in an object.
+const MOST: i64 = PIECE as i64 * i32::MAX as i64;
+const WRITE: i64 = 0x20000;
+const READ: i64 = 0x40000;
+const OID: Ty = Ty::Oid;
+
+/// An object that a transaction has open.
+#[derive(Clone, Copy)]
+pub struct Open {
+    id: u32,
+    at: i64,
+    writes: bool,
+}
+
+/// Puts the tables into a new database.
+pub fn make_tables(db: &Db) {
+    let everyone = Right { role: 0, right: b'r', can_grant: false, by: FIRST_ROLE, column: 0 };
+    let all = b"arwdDxtm".iter().map(|l| Right { role: FIRST_ROLE, right: *l, can_grant: false, by: FIRST_ROLE, column: 0 });
+    let rights = Some(all.chain([everyone]).collect());
+    let acl = Ty::Array(1033);
+    let tables: [(u32, u32, &str, &[(&str, Ty)], &[usize], Option<Vec<Right>>); 2] = [
+        (PIECES, 2683, "pg_largeobject_loid_pn_index", &[("loid", OID), ("pageno", Ty::Int4), ("data", Ty::Bytea)], &[0, 1], None),
+        (OWNERS, 2996, "pg_largeobject_metadata_oid_index", &[("oid", OID), ("lomowner", OID), ("lomacl", acl)], &[0], rights),
+    ];
+    for (id, index, name, columns, keys, rights) in tables {
+        let key = |i: &usize| IndexKey { text: at(columns, *i).0.to_string(), ty: at(columns, *i).1, desc: false, nulls_first: false, class: 0, options: String::new(), kind: invert::Kind::None };
+        let index = Index {
+            id: index,
+            name: name.to_string(),
+            keys: Vec::new(),
+            shown: keys.iter().map(key).collect(),
+            include: Vec::new(),
+            filter: None,
+            filter_text: None,
+            is_unique: true,
+            is_primary: true,
+            nulls_equal: false,
+            is_deferrable: false,
+            is_deferred: false,
+            constraint: 0,
+            parent: 0,
+            method: "btree".to_string(),
+            operators: Vec::new(),
+            probes: Vec::new(),
+            is_temporal: false,
+            is_btree: true,
+            tree: db.new_tree(true),
+        };
+        let columns: Vec<Column> = columns.iter().map(|c| Column::new(c.0.to_string(), c.1)).collect();
+        let Ok(index) = db.bind_index(index, name, &crate::ddl::named(&columns)) else { crate::safe::bug("the index of large objects") };
+        let table = Table {
+            id,
+            schema: catalog::PG_CATALOG,
+            name: if id == PIECES { "pg_largeobject" } else { "pg_largeobject_metadata" }.to_string(),
+            owner: FIRST_ROLE,
+            rights,
+            tys: columns.iter().map(|c| c.ty).collect(),
+            columns,
+            heap: db.new_heap(true),
+            indexes: vec![Arc::new(index)],
+            checks: Vec::new(),
+            foreigns: Vec::new(),
+            view: None,
+            is_temporary: false,
+            is_unlogged: false,
+            options: Vec::new(),
+            on_commit: 0,
+            row_security: false,
+            force_row_security: false,
+            skips_foreigns: false,
+            clustered: 0,
+            replica: (b'n', 0),
+            kin: Default::default(),
+            guard: Arc::default(),
+        };
+        db.put(id, Some(Object::Table(Arc::new(table))), 0);
+    }
+}
+
+fn missing<T>(id: u32) -> Res<T> {
+    err("42704", format!("large object {id} does not exist"))
+}
+
+/// The object that a statement names by its number.
+pub fn number(name: &str) -> Res<u32> {
+    match name.parse() {
+        Ok(n) => Ok(n),
+        Err(_) => err("22P02", format!("invalid input syntax for type oid: \"{name}\"")),
+    }
+}
+
+/// What access lists say, read again.
+fn rights_of(v: &Val) -> Option<Vec<Right>> {
+    let Val::List(list) = v else { return None };
+    let id = |name: &str| if name.is_empty() { Some(0) } else { roles::oid_of(&name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).map_or(name.to_string(), |n| n.replace("\"\"", "\""))) };
+    let mut out = Vec::new();
+    for item in &list.vals {
+        let Val::Text(item) = item else { continue };
+        let Some((rest, by)) = item.rsplit_once('/') else { continue };
+        let Some((role, letters)) = rest.rsplit_once('=') else { continue };
+        // A role that is gone has no rights.
+        let (Some(role), Some(by)) = (id(role), id(by)) else { continue };
+        for c in letters.bytes() {
+            match out.last_mut() {
+                Some(Right { can_grant, .. }) if c == b'*' => *can_grant = true,
+                _ => out.push(Right { role, right: c, can_grant: false, by, column: 0 }),
+            }
+        }
+    }
+    Some(out)
+}
+
+impl Session {
+    /// Runs a statement on the tables of large objects, whoever asks for it and whatever that one's path is.
+    fn on_large(&mut self, text: &str, params: Vec<(Ty, Val<'static>)>) -> Res<Vec<Vec<Val<'static>>>> {
+        let stmts = crate::sql::parse(text)?;
+        let Some(stmt) = stmts.first() else { return Ok(Vec::new()) };
+        let (tys, vals): (Vec<Ty>, Vec<Val<'static>>) = params.into_iter().unzip();
+        let path = settings::current().path.clone();
+        self.as_owner(FIRST_ROLE, |s| {
+            settings::change(&mut |s| s.path = Arc::new(vec!["pg_catalog".to_string()]));
+            let mut work = || {
+                let plan = s.fresh_plan(stmt, &tys, None)?;
+                let mut kept = Kept::default();
+                s.run(&plan, vals.clone(), &mut kept)?;
+                Ok(kept.0)
+            };
+            let out = work();
+            settings::change(&mut |s| s.path = path.clone());
+            out
+        })
+    }
+
+    fn larges(&mut self, only: Option<u32>) -> Res<Vec<Thing>> {
+        let (filter, params) = match only {
+            Some(id) => (" where oid = $1", vec![(OID, Val::Int(id as i64))]),
+            None => ("", Vec::new()),
+        };
+        let rows = self.on_large(&format!("select oid, lomowner, lomacl from pg_catalog.pg_largeobject_metadata{filter}"), params)?;
+        let thing = |row: &Vec<Val<'static>>| {
+            let id = low32(int(row, 0).cast_unsigned());
+            let owner = low32(int(row, 1).cast_unsigned());
+            Thing { id, sort: Sort::Large, schema: 0, name: id.to_string(), owner, parts: Vec::new(), needs: Vec::new(), with: Vec::new(), rights: rights_of(at(row, 2)) }
+        };
+        Ok(rows.iter().map(thing).collect())
+    }
+
+    /// One as an object, for what all objects have in common.
+    pub fn large(&mut self, id: u32) -> Res<Object> {
+        match self.larges(Some(id))?.pop() {
+            Some(t) => Ok(Object::Thing(Arc::new(t))),
+            None => missing(id),
+        }
+    }
+
+    /// Those that a role owns or has rights on.
+    pub fn larges_of(&mut self, of: &[u32]) -> Res<Vec<Object>> {
+        let mut all = self.larges(None)?;
+        all.retain(|t| of.contains(&t.owner) || t.rights.iter().flatten().any(|r| of.contains(&r.role) || of.contains(&r.by)));
+        all.sort_by_key(|t| t.id);
+        Ok(all.into_iter().map(|t| Object::Thing(Arc::new(t))).collect())
+    }
+
+    pub fn store_large(&mut self, t: &Thing) -> Res<()> {
+        let acl = Ty::Array(1033);
+        let params = vec![(OID, Val::Int(t.id as i64)), (OID, Val::Int(t.owner as i64)), (acl, crate::system::acl(t.owner, &t.rights))];
+        self.on_large("update pg_catalog.pg_largeobject_metadata set lomowner = $2, lomacl = $3 where oid = $1", params)?;
+        Ok(())
+    }
+
+    pub fn drop_large(&mut self, id: u32) -> Res<()> {
+        let one = || vec![(OID, Val::Int(id as i64))];
+        self.on_large("delete from pg_catalog.pg_largeobject_metadata where oid = $1", one())?;
+        self.on_large("delete from pg_catalog.pg_largeobject where loid = $1", one())?;
+        self.set_comment(PIECES, id, 0, None)?;
+        for o in &mut self.open_larges {
+            if o.is_some_and(|o| o.id == id) {
+                *o = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn create_large(&mut self, id: u32) -> Res<u32> {
+        let owner = self.user();
+        let params = |id: u32| vec![(OID, Val::Int(id as i64)), (OID, Val::Int(owner as i64))];
+        if id != 0 {
+            self.on_large("insert into pg_catalog.pg_largeobject_metadata values ($1, $2, null)", params(id))?;
+            return Ok(id);
+        }
+        loop {
+            // After a crash, the next number may be one that a large object has.
+            let id = self.db.new_oids(1);
+            let made = self.on_large("insert into pg_catalog.pg_largeobject_metadata values ($1, $2, null) on conflict do nothing returning 1", params(id))?;
+            if !made.is_empty() {
+                return Ok(id);
+            }
+        }
+    }
+
+    /// Fails unless there is one and the current role may read it (`r`) or write it (`w`).
+    fn check_large(&mut self, id: u32, right: u8) -> Res<()> {
+        let Object::Thing(t) = self.large(id)? else { return missing(id) };
+        if roles::may(self.user(), t.owner, &t.rights, right) { Ok(()) } else { err("42501", format!("permission denied for large object {id}")) }
+    }
+
+    fn large_size(&mut self, id: u32) -> Res<i64> {
+        let rows = self.on_large("select pageno, length(data) from pg_catalog.pg_largeobject where loid = $1 order by loid desc, pageno desc limit 1", vec![(OID, Val::Int(id as i64))])?;
+        Ok(rows.first().map_or(0, |r| int(r, 0) * PIECE as i64 + int(r, 1)))
+    }
+
+    /// Up to `most` bytes from `from` on. What was never written before a later byte is zero.
+    fn read_large(&mut self, id: u32, from: i64, most: i64) -> Res<Vec<u8>> {
+        let end = from.saturating_add(most.max(0)).min(self.large_size(id)?);
+        if from >= end {
+            return Ok(Vec::new());
+        }
+        let size = end - from;
+        if size > 0x3fff_ffff {
+            return err("22023", "large object read request is too large".to_string());
+        }
+        let first = from / PIECE as i64;
+        let params = vec![(OID, Val::Int(id as i64)), (Ty::Int4, Val::Int(first)), (Ty::Int4, Val::Int((end - 1) / PIECE as i64))];
+        let rows = self.on_large("select pageno, data from pg_catalog.pg_largeobject where loid = $1 and pageno between $2 and $3", params)?;
+        let mut out = vec![0; size as usize];
+        for row in &rows {
+            let place = int(row, 0) * PIECE as i64;
+            let data = bytes(row, 1);
+            let skipped = (from - place).max(0) as usize;
+            let to = (place - from).max(0) as usize;
+            for (new, old) in out.iter_mut().skip(to).zip(data.iter().skip(skipped)) {
+                *new = *old;
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_large(&mut self, id: u32, from: i64, new: &[u8]) -> Res<()> {
+        let size = new.len() as i64;
+        if from < 0 || from > MOST - size {
+            return err("22023", format!("invalid large object write request size: {size}"));
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        let piece = PIECE as i64;
+        let first = from / piece;
+        let (start, end) = (first * piece, from + size);
+        // The pieces at both ends keep what isn't written over.
+        let mut all = self.read_large(id, start, from - start)?;
+        all.resize((from - start) as usize, 0);
+        all.extend_from_slice(new);
+        all.extend(self.read_large(id, end, (piece - end % piece) % piece)?);
+        self.put_pieces(id, first, &all)
+    }
+
+    fn put_pieces(&mut self, id: u32, first: i64, all: &[u8]) -> Res<()> {
+        for (i, some) in all.chunks(PIECE * 1024).enumerate() {
+            let pieces = some.chunks(PIECE).map(|p| Val::Bytes(Cow::Owned(p.to_vec()))).collect();
+            let params = vec![(OID, Val::Int(id as i64)), (Ty::Int4, Val::Int(first + i as i64 * 1024)), (Ty::Array(17), List::array(Ty::Bytea, pieces))];
+            self.on_large("insert into pg_catalog.pg_largeobject select $1, $2 + n::int4 - 1, d from unnest($3) with ordinality as u(d, n) on conflict (loid, pageno) do update set data = excluded.data", params)?;
+        }
+        Ok(())
+    }
+
+    fn cut_large(&mut self, id: u32, size: i64) -> Res<()> {
+        if !(0..=MOST).contains(&size) {
+            return err("22023", format!("invalid large object truncation target: {size}"));
+        }
+        let first = size / PIECE as i64;
+        let left = size % PIECE as i64;
+        let mut last = self.read_large(id, first * PIECE as i64, left)?;
+        last.resize(left as usize, 0);
+        self.on_large("delete from pg_catalog.pg_largeobject where loid = $1 and pageno >= $2", vec![(OID, Val::Int(id as i64)), (Ty::Int4, Val::Int(first))])?;
+        if size == 0 {
+            return Ok(());
+        }
+        // Even an empty piece says how long the object is.
+        self.on_large("insert into pg_catalog.pg_largeobject values ($1, $2, $3)", vec![(OID, Val::Int(id as i64)), (Ty::Int4, Val::Int(first)), (Ty::Bytea, Val::Bytes(Cow::Owned(last)))])?;
+        Ok(())
+    }
+
+    fn opened(&mut self, n: i64) -> Res<&mut Open> {
+        match usize::try_from(n).ok().and_then(|n| self.open_larges.get_mut(n)) {
+            Some(Some(o)) => Ok(o),
+            _ => err("42704", format!("invalid large-object descriptor: {n}")),
+        }
+    }
+
+    fn to_write(&mut self, n: i64) -> Res<Open> {
+        let open = *self.opened(n)?;
+        if open.writes { Ok(open) } else { err("55000", format!("large object descriptor {n} was not opened for writing")) }
+    }
+}
+
+fn oid(v: &[Val], i: usize) -> u32 {
+    low32(int(v, i).cast_unsigned())
+}
+
+fn blob(b: Vec<u8>) -> Res<Val<'static>> {
+    Ok(Val::Bytes(Cow::Owned(b)))
+}
+
+/// Moves a descriptor, and says where it is then.
+fn seek(v: &[Val]) -> Res<i64> {
+    let (n, by, from) = (int(v, 0), int(v, 1), int(v, 2));
+    session::borrow(|s| {
+        let open = *s.opened(n)?;
+        let base = match from {
+            0 => 0,
+            1 => open.at,
+            2 => s.large_size(open.id)?,
+            _ => return err("22023", format!("invalid whence setting: {from}")),
+        };
+        let place = base.saturating_add(by);
+        if !(0..=MOST).contains(&place) {
+            return err("22023", format!("invalid large object seek target: {place}"));
+        }
+        s.opened(n)?.at = place;
+        Ok(place)
+    })
+}
+
+/// A place for a client that knows only small ones.
+fn small(place: i64, what: &str, n: i64) -> Res<Val<'static>> {
+    if place > i32::MAX as i64 {
+        return err("22003", format!("{what} result out of range for large-object descriptor {n}"));
+    }
+    num(place)
+}
+
+fn cut(v: &[Val], what: &str) -> Res<Val<'static>> {
+    let (n, size) = (int(v, 0), int(v, 1));
+    session::borrow(|s| {
+        s.check_writable(what)?;
+        let open = s.to_write(n)?;
+        s.cut_large(open.id, size)?;
+        num(0)
+    })
+}
+
+/// The server's own files are for superusers, as with `COPY`.
+fn check_files() -> Res<()> {
+    if roles::is_superuser(&settings::current().user) { Ok(()) } else { err("42501", "permission denied for function lo_import or lo_export".to_string()) }
+}
+
+#[unconfined]
+fn import(path: &str, id: u32) -> Res<Val<'static>> {
+    session::borrow(|s| s.check_writable("lo_import()"))?;
+    check_files()?;
+    let all = std::fs::read(path).or_else(|e| err(file_code(&e), format!("could not open server file \"{path}\": {}", crate::system::os_error(&e))))?;
+    session::borrow(|s| {
+        let id = s.create_large(id)?;
+        s.write_large(id, 0, &all)?;
+        num(id as i64)
+    })
+}
+
+#[unconfined]
+fn export(id: u32, path: &str) -> Res<Val<'static>> {
+    use std::io::Write;
+    check_files()?;
+    let size = session::borrow(|s| {
+        s.check_large(id, b'r')?;
+        s.large_size(id)
+    })?;
+    fn failed<T>(path: &str, e: &std::io::Error) -> Res<T> {
+        err(file_code(e), format!("could not create server file \"{path}\": {}", crate::system::os_error(e)))
+    }
+    let mut file = std::fs::File::create(path).or_else(|e| failed(path, &e))?;
+    let mut from = 0;
+    while from < size {
+        let some = session::borrow(|s| s.read_large(id, from, 1 << 20))?;
+        file.write_all(&some).or_else(|e| failed(path, &e))?;
+        from += 1 << 20;
+    }
+    num(1)
+}
+
+fn file_code(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "58P01",
+        std::io::ErrorKind::PermissionDenied => "42501",
+        _ => "58030",
+    }
+}
+
+fn may(role: u32, id: u32, words: &str) -> Res<Val<'static>> {
+    let mut asked = Vec::new();
+    for word in words.split(',') {
+        let word = word.trim().to_ascii_uppercase();
+        let (name, needs_option) = word.strip_suffix(" WITH GRANT OPTION").map_or((word.as_str(), false), |w| (w, true));
+        match name {
+            "SELECT" => asked.push((b'r', needs_option)),
+            "UPDATE" => asked.push((b'w', needs_option)),
+            _ => return err("22023", format!("unrecognized privilege type: \"{}\"", words.trim())),
+        }
+    }
+    session::borrow(|s| {
+        let Some(t) = s.larges(Some(id))?.pop() else { return Ok(Val::Null) };
+        Ok(Val::Bool(asked.iter().any(|a| if a.1 { roles::may_give(role, t.owner, &t.rights, a.0) } else { roles::may(role, t.owner, &t.rights, a.0) })))
+    })
+}
+
+pub fn find(src: &str) -> Option<F> {
+    let f: F = match src {
+        "be_lo_creat" => |_, _, _| {
+            session::borrow(|s| {
+                s.check_writable("lo_creat()")?;
+                num(s.create_large(0)? as i64)
+            })
+        },
+        "be_lo_create" => |_, _, v| {
+            session::borrow(|s| {
+                s.check_writable("lo_create()")?;
+                num(s.create_large(oid(v, 0))? as i64)
+            })
+        },
+        "be_lo_unlink" => |_, _, v| {
+            session::borrow(|s| {
+                s.check_writable("lo_unlink()")?;
+                let object = s.large(oid(v, 0))?;
+                s.check_owns(&object)?;
+                s.drop_large(oid(v, 0))?;
+                num(1)
+            })
+        },
+        "be_lo_open" => |_, _, v| {
+            session::borrow(|s| {
+                let (id, mode) = (oid(v, 0), int(v, 1));
+                let writes = mode & WRITE != 0;
+                if writes {
+                    s.check_writable("lo_open(INV_WRITE)")?;
+                } else if mode & READ == 0 {
+                    return err("22023", format!("invalid flags for opening a large object: {mode}"));
+                }
+                if writes {
+                    s.check_large(id, b'w')?;
+                }
+                if mode & READ != 0 {
+                    s.check_large(id, b'r')?;
+                }
+                let open = Some(Open { id, at: 0, writes });
+                let n = s.open_larges.iter().position(|o| o.is_none()).unwrap_or(s.open_larges.len());
+                match s.open_larges.get_mut(n) {
+                    Some(place) => *place = open,
+                    None => s.open_larges.push(open),
+                }
+                num(n as i64)
+            })
+        },
+        "be_lo_close" => |_, _, v| {
+            session::borrow(|s| {
+                s.opened(int(v, 0))?;
+                if let Some(place) = s.open_larges.get_mut(int(v, 0) as usize) {
+                    *place = None;
+                }
+                num(0)
+            })
+        },
+        "be_loread" => |_, _, v| {
+            session::borrow(|s| {
+                let open = *s.opened(int(v, 0))?;
+                let out = s.read_large(open.id, open.at, int(v, 1))?;
+                s.opened(int(v, 0))?.at += out.len() as i64;
+                blob(out)
+            })
+        },
+        "be_lowrite" => |_, _, v| {
+            session::borrow(|s| {
+                s.check_writable("lowrite()")?;
+                let open = s.to_write(int(v, 0))?;
+                let new = bytes(v, 1);
+                s.write_large(open.id, open.at, new)?;
+                s.opened(int(v, 0))?.at += new.len() as i64;
+                num(new.len() as i64)
+            })
+        },
+        "be_lo_lseek" => |_, _, v| small(seek(v)?, "lo_lseek", int(v, 0)),
+        "be_lo_lseek64" => |_, _, v| num(seek(v)?),
+        "be_lo_tell" => |_, _, v| small(session::borrow(|s| Ok(s.opened(int(v, 0))?.at))?, "lo_tell", int(v, 0)),
+        "be_lo_tell64" => |_, _, v| num(session::borrow(|s| Ok(s.opened(int(v, 0))?.at))?),
+        "be_lo_truncate" => |_, _, v| cut(v, "lo_truncate()"),
+        "be_lo_truncate64" => |_, _, v| cut(v, "lo_truncate64()"),
+        "be_lo_from_bytea" => |_, _, v| {
+            session::borrow(|s| {
+                s.check_writable("lo_from_bytea()")?;
+                let id = s.create_large(oid(v, 0))?;
+                s.write_large(id, 0, bytes(v, 1))?;
+                num(id as i64)
+            })
+        },
+        "be_lo_get" => |_, _, v| {
+            session::borrow(|s| {
+                s.check_large(oid(v, 0), b'r')?;
+                blob(s.read_large(oid(v, 0), 0, i64::MAX)?)
+            })
+        },
+        "be_lo_get_fragment" => |_, _, v| {
+            session::borrow(|s| {
+                let (from, size) = (int(v, 1), int(v, 2));
+                if size < 0 {
+                    return err("22023", "requested length cannot be negative".to_string());
+                }
+                s.check_large(oid(v, 0), b'r')?;
+                if !(0..=MOST).contains(&from) {
+                    return err("22023", format!("invalid large object seek target: {from}"));
+                }
+                blob(s.read_large(oid(v, 0), from, size)?)
+            })
+        },
+        "be_lo_put" => |_, _, v| {
+            session::borrow(|s| {
+                s.check_writable("lo_put()")?;
+                s.check_large(oid(v, 0), b'w')?;
+                if !(0..=MOST).contains(&int(v, 1)) {
+                    return err("22023", format!("invalid large object seek target: {}", int(v, 1)));
+                }
+                s.write_large(oid(v, 0), int(v, 1), bytes(v, 2))?;
+                Ok(Val::text(String::new()))
+            })
+        },
+        "be_lo_import" => |_, _, v| import(text(v, 0), 0),
+        "be_lo_import_with_oid" => |_, _, v| import(text(v, 0), oid(v, 1)),
+        "be_lo_export" => |_, _, v| export(oid(v, 0), text(v, 1)),
+        "has_largeobject_privilege_id" => |_, _, v| may(roles::current(), oid(v, 0), text(v, 1)),
+        "has_largeobject_privilege_name_id" => |_, _, v| may(roles::needed(text(v, 0))?.id, oid(v, 1), text(v, 2)),
+        "has_largeobject_privilege_id_id" => |_, _, v| may(oid(v, 0), oid(v, 1), text(v, 2)),
+        _ => return None,
+    };
+    session::needs_session();
+    Some(f)
+}

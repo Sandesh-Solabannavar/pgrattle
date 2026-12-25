@@ -1,0 +1,2074 @@
+//! The path language of SQL/JSON: how a path is read and shown, and what it finds in a document.
+//! It follows PostgreSQL's jsonpath_scan.l, jsonpath_gram.y, jsonpath.c and jsonpath_exec.c.
+
+use crate::format;
+use crate::invert::Need;
+use crate::json::{self, Json};
+use crate::numeric::Number;
+use crate::regex;
+use crate::safe::{at, text_part};
+use crate::settings;
+use crate::types::{FULL, PgErr, Res, Ty, Val, cast, err, err_detail, err_hint, make_zoned, parse, show_string};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+#[derive(Debug, Drop)]
+struct Node {
+    kind: Kind,
+    /// What is applied to the result.
+    next: Option<Box<Node>>,
+}
+
+#[derive(Debug, Drop)]
+enum Kind {
+    Null,
+    Bool(bool),
+    Number(Number),
+    Text(String),
+    Variable(String),
+    Root,
+    Current,
+    Last,
+    Key(String),
+    AnyKey,
+    AnyArray,
+    /// Each index, or the first and the last one.
+    Items(Vec<(Node, Option<Node>)>),
+    /// `.**` from one depth to another. None is the last.
+    Any(Option<u32>, Option<u32>),
+    Filter(Box<Node>),
+    /// An operator of two operands, a predicate or an arithmetic one.
+    Two(&'static str, Box<Node>, Box<Node>),
+    Sign(char, Box<Node>),
+    Not(Box<Node>),
+    IsUnknown(Box<Node>),
+    Exists(Box<Node>),
+    /// The pattern and the flags.
+    Like(Box<Node>, String, String),
+    Method(&'static str),
+    /// A method for dates and times, with its template or its precision.
+    Timed(&'static str, Option<Box<Node>>),
+    Decimal(Option<Box<Node>>, Option<Box<Node>>),
+}
+
+impl Kind {
+    fn is_predicate(&self) -> bool {
+        match self {
+            Kind::Two(op, _, _) => !matches!(*op, "+" | "-" | "*" | "/" | "%"),
+            Kind::Not(_) | Kind::IsUnknown(_) | Kind::Exists(_) | Kind::Like(_, _, _) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Drop)]
+pub struct Path {
+    is_lax: bool,
+    node: Node,
+}
+
+const WORDS: [&str; 33] = [
+    "is", "to", "abs", "lax", "date", "flag", "last", "null", "size", "time", "true", "type", "with", "false", "floor", "bigint", "double", "exists", "number",
+    "starts", "strict", "string", "boolean", "ceiling", "decimal", "integer", "time_tz", "unknown", "datetime", "keyvalue", "timestamp", "like_regex", "timestamp_tz",
+];
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+enum Tok {
+    /// A word, and which keyword it is, if it is one.
+    Word(String, &'static str),
+    Text(String),
+    Variable(String),
+    Int(String),
+    Decimal(String),
+    Op(&'static str),
+    End,
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+    tok: Tok,
+    /// What an error at the current token is said to be near. Nothing is the end.
+    near: String,
+}
+
+fn is_special(c: char) -> bool {
+    "?%$.[]{}()|&!=<>@#,*:-+/".contains(c)
+}
+
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')
+}
+
+/// The characters of names and numbers.
+fn is_other(c: char) -> bool {
+    !is_special(c) && !is_blank(c) && c != '\\' && c != '"'
+}
+
+fn wrong<T>(detail: &str) -> Res<T> {
+    err_detail("22P02", "invalid input syntax for type jsonpath".to_string(), detail.to_string())
+}
+
+fn say_near<T>(what: &str, near: &str) -> Res<T> {
+    err("42601", if near.is_empty() { format!("{what} at end of jsonpath input") } else { format!("{what} at or near \"{near}\" of jsonpath input") })
+}
+
+/// How many bytes digits take, between which there may be single underscores.
+fn digits(s: &str, is: fn(char) -> bool) -> usize {
+    let mut len = 0;
+    for (i, c) in s.char_indices() {
+        if is(c) {
+            len = i + 1;
+        } else if c != '_' || len != i || i == 0 {
+            break;
+        }
+    }
+    len
+}
+
+/// The length of the number that a text starts with, or 0, and whether it is a whole one.
+fn number(s: &str) -> (usize, bool) {
+    let ten = |c: char| c.is_ascii_digit();
+    let rest = |from: usize| text_part(s, from, s.len());
+    if s.starts_with('0') {
+        let len = match s.as_bytes().get(1).map(|b| b.to_ascii_lowercase()) {
+            Some(b'x') => digits(rest(2), |c| c.is_ascii_hexdigit()),
+            Some(b'o') => digits(rest(2), |c| ('0'..='7').contains(&c)),
+            Some(b'b') => digits(rest(2), |c| c == '0' || c == '1'),
+            _ => 0,
+        };
+        if len > 0 {
+            return (len + 2, true);
+        }
+    }
+    let mut len = if s.starts_with('0') { 1 } else { digits(s, ten) };
+    let mut is_whole = true;
+    if rest(len).starts_with('.') {
+        let after = digits(rest(len + 1), ten);
+        if len + after == 0 {
+            return (0, false);
+        }
+        len += 1 + after;
+        is_whole = false;
+    }
+    if len > 0 && rest(len).starts_with(['e', 'E']) {
+        let sign = rest(len + 1).starts_with(['+', '-']) as usize;
+        let power = digits(rest(len + 1 + sign), ten);
+        if power > 0 {
+            return (len + 1 + sign + power, false);
+        }
+    }
+    (len, is_whole)
+}
+
+impl<'a> Reader<'a> {
+    fn rest(&self) -> &'a str {
+        text_part(self.text, self.at, self.text.len())
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn fail<T>(&self) -> Res<T> {
+        say_near("syntax error", &self.near)
+    }
+
+    fn step(&mut self) -> Res<()> {
+        self.tok = self.read()?;
+        Ok(())
+    }
+
+    fn take(&mut self, len: usize) -> &'a str {
+        let out = text_part(self.text, self.at, self.at + len);
+        self.at += len;
+        self.near = out.to_string();
+        out
+    }
+
+    fn skip_comment(&mut self) -> Res<()> {
+        match self.rest().find("*/") {
+            Some(n) => self.at += n + 2,
+            None => return say_near("unexpected end of comment", ""),
+        }
+        Ok(())
+    }
+
+    fn read(&mut self) -> Res<Tok> {
+        loop {
+            let rest = self.rest();
+            let Some(c) = rest.chars().next() else {
+                self.near = String::new();
+                return Ok(Tok::End);
+            };
+            if is_blank(c) {
+                self.at += 1;
+                continue;
+            }
+            if rest.starts_with("/*") {
+                self.at += 2;
+                self.skip_comment()?;
+                continue;
+            }
+            if c == '"' {
+                self.at += 1;
+                return Ok(Tok::Text(self.quoted()?));
+            }
+            if c == '$' {
+                let after = text_part(rest, 1, rest.len());
+                if after.starts_with('"') {
+                    self.at += 2;
+                    return Ok(Tok::Variable(self.quoted()?));
+                }
+                let len = after.find(|c| !is_other(c)).unwrap_or(after.len());
+                if len > 0 {
+                    return Ok(Tok::Variable(text_part(self.take(len + 1), 1, len + 1).to_string()));
+                }
+            }
+            for op in ["&&", "||", "**", "<=", "==", "<>", "!=", ">="] {
+                if rest.starts_with(op) {
+                    self.take(2);
+                    return Ok(Tok::Op(if op == "<>" { "!=" } else { op }));
+                }
+            }
+            // The longest reading counts, and a number comes before a name of the same length.
+            let word = rest.find(|c| !is_other(c)).unwrap_or(rest.len());
+            let (len, is_whole) = number(rest);
+            if len > 0 {
+                let after = text_part(rest, len, rest.len());
+                if after.starts_with(['e', 'E']) && text_part(after, 1, after.len()).starts_with(['+', '-']) && len + 2 > word {
+                    let near = self.take(len + 2);
+                    return say_near("invalid numeric literal", near);
+                }
+                let junk = after.chars().next().filter(|c| is_other(*c)).map_or(0, |c| c.len_utf8());
+                let is_decimal = !rest.starts_with("0") || !text_part(rest, 1, len).starts_with(|c: char| c.is_ascii_alphabetic());
+                if junk > 0 && is_decimal && len + junk >= word {
+                    let near = self.take(len + junk);
+                    return say_near("trailing junk after numeric literal", near);
+                }
+                if junk == 0 && len >= word {
+                    let text = self.take(len).to_string();
+                    return Ok(if is_whole { Tok::Int(text) } else { Tok::Decimal(text) });
+                }
+            }
+            if word > 0 || c == '\\' {
+                match self.word()? {
+                    Some(word) => return Ok(word),
+                    None => continue,
+                }
+            }
+            let ops = ["?", "%", "$", ".", "[", "]", "{", "}", "(", ")", "|", "&", "!", "=", "<", ">", "@", "#", ",", "*", ":", "-", "+", "/"];
+            self.take(1);
+            return Ok(Tok::Op(ops.into_iter().find(|o| o.starts_with(c)).unwrap_or("?")));
+        }
+    }
+
+    /// Reads a name, in which a backslash quotes. None if it is lost, which happens before a comment as in PostgreSQL.
+    fn word(&mut self) -> Res<Option<Tok>> {
+        let mut out = String::new();
+        loop {
+            let rest = self.rest();
+            let len = rest.find(|c| !is_other(c)).unwrap_or(rest.len());
+            out.push_str(text_part(rest, 0, len));
+            self.at += len;
+            match self.peek() {
+                Some('\\') => self.escape(&mut out)?,
+                Some(c) if is_blank(c) => {
+                    let rest = self.rest();
+                    self.take(rest.find(|c| !is_blank(c)).unwrap_or(rest.len()));
+                    break;
+                }
+                Some('/') if self.rest().starts_with("/*") => {
+                    self.at += 2;
+                    self.skip_comment()?;
+                    return Ok(None);
+                }
+                _ => {
+                    self.near = String::new();
+                    break;
+                }
+            }
+        }
+        let known = WORDS.iter().find(|w| if matches!(**w, "null" | "true" | "false") { **w == out } else { w.eq_ignore_ascii_case(&out) });
+        Ok(Some(Tok::Word(out, known.copied().unwrap_or(""))))
+    }
+
+    /// Reads up to a quote that ends a string.
+    fn quoted(&mut self) -> Res<String> {
+        let mut out = String::new();
+        loop {
+            let rest = self.rest();
+            let Some(len) = rest.find(['"', '\\']) else { return say_near("unterminated quoted string", "") };
+            out.push_str(text_part(rest, 0, len));
+            self.at += len;
+            if self.peek() == Some('"') {
+                self.take(1);
+                return Ok(out);
+            }
+            self.escape(&mut out)?;
+        }
+    }
+
+    fn hex(&mut self, from: usize, most: usize) -> Option<(u32, usize)> {
+        let rest = self.rest();
+        let part = text_part(rest, from.min(rest.len()), rest.len());
+        let len = part.bytes().take(most).take_while(|b| b.is_ascii_hexdigit()).count();
+        Some((u32::from_str_radix(text_part(part, 0, len), 16).ok()?, len))
+    }
+
+    fn escape(&mut self, out: &mut String) -> Res<()> {
+        let rest = self.rest();
+        let Some(c) = rest.chars().nth(1) else {
+            self.take(1);
+            return say_near("unexpected end after backslash", "\\");
+        };
+        match c {
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{b}'),
+            'x' => {
+                let found = self.hex(2, 2);
+                let Some((code, 2)) = found else {
+                    let near = self.take(2 + found.map_or(0, |f| f.1));
+                    return say_near("invalid hexadecimal character sequence", near);
+                };
+                self.at += 4;
+                return push_code(code, out);
+            }
+            'u' => return self.unicode(out),
+            c => out.push(c),
+        }
+        self.at += 1 + c.len_utf8();
+        Ok(())
+    }
+
+    /// Reads any number of `\uXXXX` and `\u{X}` that follow each other.
+    fn unicode(&mut self, out: &mut String) -> Res<()> {
+        let start = self.at;
+        let mut high = None;
+        while self.rest().starts_with("\\u") {
+            let is_open = self.rest().starts_with("\\u{");
+            let found = self.hex(if is_open { 3 } else { 2 }, if is_open { 6 } else { 4 });
+            let len = found.map_or(0, |f| f.1);
+            let is_whole = if is_open { len > 0 && self.rest().as_bytes().get(3 + len) == Some(&b'}') } else { len == 4 };
+            let (true, Some((code, _))) = (is_whole, found) else {
+                let end = self.at + 2 + is_open as usize + len;
+                self.at = start;
+                let near = self.take(end - start);
+                return say_near("invalid Unicode escape sequence", near);
+            };
+            self.at += if is_open { 4 + len } else { 6 };
+            match (code, high) {
+                (0xd800..=0xdbff, None) => high = Some(code),
+                (0xd800..=0xdbff, Some(_)) => return wrong("Unicode high surrogate must not follow a high surrogate."),
+                (0xdc00..=0xdfff, Some(h)) => {
+                    push_code(0x10000 + ((h - 0xd800) << 10) + (code - 0xdc00), out)?;
+                    high = None;
+                }
+                (0xdc00..=0xdfff, None) | (_, Some(_)) => return wrong("Unicode low surrogate must follow a high surrogate."),
+                _ => push_code(code, out)?,
+            }
+        }
+        if high.is_some() { wrong("Unicode low surrogate must follow a high surrogate.") } else { Ok(()) }
+    }
+
+    fn eat(&mut self, op: &'static str) -> Res<bool> {
+        let is = self.tok == Tok::Op(op);
+        if is {
+            self.step()?;
+        }
+        Ok(is)
+    }
+
+    fn need(&mut self, op: &'static str) -> Res<()> {
+        if self.eat(op)? { Ok(()) } else { self.fail() }
+    }
+
+    fn is_word(&self, word: &str) -> bool {
+        matches!(&self.tok, Tok::Word(_, w) if *w == word)
+    }
+
+    fn eat_word(&mut self, word: &str) -> Res<bool> {
+        let is = self.is_word(word);
+        if is {
+            self.step()?;
+        }
+        Ok(is)
+    }
+
+    /// Reads what binds at least as tightly as a level: 0 `||`, 1 `&&`, 2 comparisons, 3 sums, 4 products.
+    fn level(&mut self, level: u8, depth: usize) -> Res<Node> {
+        if depth > 1000 {
+            return err("54001", "stack depth limit exceeded".to_string());
+        }
+        if level > 4 {
+            return self.sign(depth);
+        }
+        let mut left = self.level(level + 1, depth)?;
+        loop {
+            let ops: &[&'static str] = match level {
+                0 => &["||"],
+                1 => &["&&"],
+                2 => &["==", "!=", "<", ">", "<=", ">="],
+                3 => &["+", "-"],
+                _ => &["*", "/", "%"],
+            };
+            let found = if let Tok::Op(op) = &self.tok { ops.iter().find(|o| *o == op).copied() } else { None };
+            let Some(op) = found else { break };
+            if left.kind.is_predicate() && left.next.is_none() != (level < 2) {
+                return self.fail();
+            }
+            if left.kind.is_predicate() != (level < 2) && left.next.is_none() {
+                return self.fail();
+            }
+            self.step()?;
+            let right = self.level(level + 1, depth)?;
+            if is_plain_predicate(&right) != (level < 2) {
+                return self.fail();
+            }
+            left = node(Kind::Two(op, Box::new(left), Box::new(right)));
+        }
+        if level == 2 && !is_plain_predicate(&left) {
+            if self.eat_word("starts")? {
+                if !self.eat_word("with")? {
+                    return self.fail();
+                }
+                let what = match self.tok.clone() {
+                    Tok::Text(s) => Kind::Text(s),
+                    Tok::Variable(s) => Kind::Variable(s),
+                    _ => return self.fail(),
+                };
+                self.step()?;
+                left = node(Kind::Two("starts with", Box::new(left), Box::new(node(what))));
+            } else if self.eat_word("like_regex")? {
+                let Tok::Text(pattern) = self.tok.clone() else { return self.fail() };
+                self.step()?;
+                let mut flags = String::new();
+                if self.eat_word("flag")? {
+                    let Tok::Text(f) = self.tok.clone() else { return self.fail() };
+                    self.step()?;
+                    flags = f;
+                }
+                if let Some(c) = flags.chars().find(|c| !"ismxq".contains(*c)) {
+                    return err_detail(
+                        "42601",
+                        "invalid input syntax for type jsonpath".to_string(),
+                        format!("Unrecognized flag character \"{c}\" in LIKE_REGEX predicate."),
+                    );
+                }
+                if flags.contains('x') && !flags.contains('q') {
+                    return err("0A000", "XQuery \"x\" flag (expanded regular expressions) is not implemented".to_string());
+                }
+                regex::compile(&pattern, regex_options(&flags))?;
+                let flags = "ismxq".chars().filter(|c| flags.contains(*c)).collect();
+                left = node(Kind::Like(Box::new(left), pattern, flags));
+            }
+        }
+        Ok(left)
+    }
+
+    fn sign(&mut self, depth: usize) -> Res<Node> {
+        let sign = match &self.tok {
+            Tok::Op("+") => '+',
+            Tok::Op("-") => '-',
+            _ => return self.accessor(depth),
+        };
+        self.step()?;
+        let arg = self.level(5, depth + 1)?;
+        if is_plain_predicate(&arg) {
+            return self.fail();
+        }
+        Ok(signed(sign, arg))
+    }
+
+    fn accessor(&mut self, depth: usize) -> Res<Node> {
+        let kind = match self.tok.clone() {
+            Tok::Text(s) => Kind::Text(s),
+            Tok::Variable(s) => Kind::Variable(s),
+            Tok::Int(s) | Tok::Decimal(s) => Kind::Number(Number::read(&s, &s)?),
+            Tok::Word(_, "null") => Kind::Null,
+            Tok::Word(_, w @ ("true" | "false")) => Kind::Bool(w == "true"),
+            Tok::Word(_, "last") => Kind::Last,
+            Tok::Op("$") => Kind::Root,
+            Tok::Op("@") => Kind::Current,
+            Tok::Op("!") => {
+                self.step()?;
+                let is_exists = self.is_word("exists");
+                if !is_exists && self.tok != Tok::Op("(") {
+                    return self.fail();
+                }
+                if is_exists {
+                    return Ok(node(Kind::Not(Box::new(self.accessor(depth + 1)?))));
+                }
+                self.step()?;
+                let arg = self.predicate(depth)?;
+                self.need(")")?;
+                return Ok(node(Kind::Not(Box::new(arg))));
+            }
+            Tok::Word(_, "exists") => {
+                self.step()?;
+                self.need("(")?;
+                let arg = self.expression(depth)?;
+                self.need(")")?;
+                return Ok(node(Kind::Exists(Box::new(arg))));
+            }
+            Tok::Op("(") => {
+                self.step()?;
+                let mut inner = self.level(0, depth + 1)?;
+                self.need(")")?;
+                if is_plain_predicate(&inner) && self.eat_word("is")? {
+                    if !self.eat_word("unknown")? {
+                        return self.fail();
+                    }
+                    return Ok(node(Kind::IsUnknown(Box::new(inner))));
+                }
+                self.accessors(&mut inner, depth)?;
+                return Ok(inner);
+            }
+            _ => return self.fail(),
+        };
+        self.step()?;
+        let mut out = node(kind);
+        self.accessors(&mut out, depth)?;
+        Ok(out)
+    }
+
+    fn predicate(&mut self, depth: usize) -> Res<Node> {
+        let out = self.level(0, depth + 1)?;
+        if is_plain_predicate(&out) { Ok(out) } else { self.fail() }
+    }
+
+    fn expression(&mut self, depth: usize) -> Res<Node> {
+        let out = self.level(0, depth + 1)?;
+        if is_plain_predicate(&out) { self.fail() } else { Ok(out) }
+    }
+
+    /// Reads the accessors after an item, and appends them to it.
+    fn accessors(&mut self, to: &mut Node, depth: usize) -> Res<()> {
+        let mut list = Vec::new();
+        loop {
+            let kind = if self.eat("[")? {
+                self.items(depth)?
+            } else if self.eat("?")? {
+                self.need("(")?;
+                let arg = self.predicate(depth)?;
+                self.need(")")?;
+                Kind::Filter(Box::new(arg))
+            } else if self.eat(".")? {
+                self.member()?
+            } else {
+                break;
+            };
+            list.push(kind);
+            if list.len() > 3000 {
+                return err("54001", "stack depth limit exceeded".to_string());
+            }
+        }
+        append(to, list.into_iter().rfold(None, |next, kind| Some(Box::new(Node { kind, next }))));
+        Ok(())
+    }
+
+    fn items(&mut self, depth: usize) -> Res<Kind> {
+        if self.eat("*")? {
+            self.need("]")?;
+            return Ok(Kind::AnyArray);
+        }
+        let mut items = Vec::new();
+        loop {
+            let from = self.expression(depth)?;
+            let to = if self.eat_word("to")? { Some(self.expression(depth)?) } else { None };
+            items.push((from, to));
+            if !self.eat(",")? {
+                break;
+            }
+        }
+        self.need("]")?;
+        Ok(Kind::Items(items))
+    }
+
+    fn any_level(&mut self) -> Res<Option<u32>> {
+        let out = match &self.tok {
+            Tok::Int(s) => match parse(s, Ty::Int4)? {
+                Val::Int(n) => u32::try_from(n).ok(),
+                _ => None,
+            },
+            Tok::Word(_, "last") => None,
+            _ => return self.fail(),
+        };
+        self.step()?;
+        Ok(out)
+    }
+
+    fn member(&mut self) -> Res<Kind> {
+        if self.eat("*")? {
+            return Ok(Kind::AnyKey);
+        }
+        if self.eat("**")? {
+            if !self.eat("{")? {
+                return Ok(Kind::Any(Some(0), None));
+            }
+            let from = self.any_level()?;
+            let to = if self.eat_word("to")? { self.any_level()? } else { from };
+            self.need("}")?;
+            return Ok(Kind::Any(from, to));
+        }
+        let (name, word) = match self.tok.clone() {
+            Tok::Text(s) => (s, ""),
+            Tok::Word(s, w) => (s, w),
+            _ => return self.fail(),
+        };
+        self.step()?;
+        let is_method = !matches!(word, "" | "is" | "to" | "lax" | "flag" | "last" | "null" | "true" | "with" | "false" | "exists" | "starts" | "strict" | "unknown" | "like_regex");
+        if !is_method || !self.eat("(")? {
+            return Ok(Kind::Key(name));
+        }
+        let kind = match word {
+            "decimal" => {
+                let mut list = Vec::new();
+                while self.tok != Tok::Op(")") {
+                    if !list.is_empty() {
+                        self.need(",")?;
+                    }
+                    let sign = if self.eat("-")? { '-' } else { '+' };
+                    if sign == '+' {
+                        self.eat("+")?;
+                    }
+                    list.push(Box::new(signed(sign, self.whole()?)));
+                }
+                if list.len() > 2 {
+                    return err_detail("42601", "invalid input syntax for type jsonpath".to_string(), ".decimal() can only have an optional precision[,scale].".to_string());
+                }
+                let mut list = list.into_iter();
+                Kind::Decimal(list.next(), list.next())
+            }
+            "datetime" => {
+                let mut arg = None;
+                if let Tok::Text(s) = self.tok.clone() {
+                    self.step()?;
+                    arg = Some(Box::new(node(Kind::Text(s))));
+                }
+                Kind::Timed("datetime", arg)
+            }
+            "time" | "time_tz" | "timestamp" | "timestamp_tz" => {
+                let arg = if self.tok == Tok::Op(")") { None } else { Some(Box::new(self.whole()?)) };
+                Kind::Timed(word, arg)
+            }
+            "date" => Kind::Timed("date", None),
+            _ => Kind::Method(word),
+        };
+        self.need(")")?;
+        Ok(kind)
+    }
+
+    fn whole(&mut self) -> Res<Node> {
+        let Tok::Int(s) = self.tok.clone() else { return self.fail() };
+        self.step()?;
+        Ok(node(Kind::Number(Number::read(&s, &s)?)))
+    }
+}
+
+fn push_code(code: u32, out: &mut String) -> Res<()> {
+    match char::from_u32(code) {
+        Some('\0') | None => err_detail("22P05", "unsupported Unicode escape sequence".to_string(), "\\u0000 cannot be converted to text.".to_string()),
+        Some(c) => {
+            out.push(c);
+            Ok(())
+        }
+    }
+}
+
+fn node(kind: Kind) -> Node {
+    Node { kind, next: None }
+}
+
+fn append(to: &mut Node, rest: Option<Box<Node>>) {
+    match &mut to.next {
+        Some(next) => append(next, rest),
+        None => to.next = rest,
+    }
+}
+
+/// A predicate, unless something is applied to it.
+fn is_plain_predicate(n: &Node) -> bool {
+    n.kind.is_predicate() && n.next.is_none()
+}
+
+fn signed(sign: char, arg: Node) -> Node {
+    match arg {
+        Node { kind: Kind::Number(n), next: None } => node(Kind::Number(if sign == '-' { n.neg() } else { n })),
+        arg => node(Kind::Sign(sign, Box::new(arg))),
+    }
+}
+
+/// The regular expression's own letters for the flags of XQuery.
+fn regex_options(flags: &str) -> &'static str {
+    let has = |c: char| flags.contains(c);
+    match (has('q'), has('s'), has('m'), has('i')) {
+        (true, _, _, true) => "iq",
+        (true, _, _, _) => "q",
+        (_, false, false, true) => "ip",
+        (_, false, false, _) => "p",
+        (_, false, true, true) => "in",
+        (_, false, true, _) => "n",
+        (_, true, true, true) => "iw",
+        (_, true, true, _) => "w",
+        (_, true, false, true) => "is",
+        (_, true, false, _) => "s",
+    }
+}
+
+/// Refuses `@` outside a filter and `last` outside a subscript.
+fn check(n: &Node, in_filter: bool, in_items: bool) -> Res<()> {
+    let one = |n: &Node| check(n, in_filter, in_items);
+    match &n.kind {
+        Kind::Current if !in_filter => return err("42601", "@ is not allowed in root expressions".to_string()),
+        Kind::Last if !in_items => return err("42601", "LAST is allowed only in array subscripts".to_string()),
+        Kind::Two(_, a, b) => {
+            one(a)?;
+            one(b)?;
+        }
+        Kind::Like(a, _, _) | Kind::Not(a) | Kind::IsUnknown(a) | Kind::Exists(a) | Kind::Sign(_, a) => one(a)?,
+        Kind::Filter(a) => check(a, true, in_items)?,
+        Kind::Items(items) => {
+            for (from, to) in items {
+                check(from, in_filter, true)?;
+                if let Some(to) = to {
+                    check(to, in_filter, true)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(next) = &n.next { one(next) } else { Ok(()) }
+}
+
+/// What a document must have for a path's keys, whether only arrays may be between them, and a value at their end.
+type Look<'x> = &'x dyn Fn(&[String], bool, Option<&Json>) -> Need;
+
+fn literal(n: &Node) -> Option<Json> {
+    if n.next.is_some() {
+        return None;
+    }
+    match &n.kind {
+        Kind::Null => Some(Json::Null),
+        Kind::Bool(b) => Some(Json::Bool(*b)),
+        Kind::Number(x) => Some(Json::Num(x.show())),
+        Kind::Text(t) => Some(Json::Str(t.clone())),
+        _ => None,
+    }
+}
+
+/// What a path needs to find something, starting at the keys of `base` for `@`. A value is what it has to be.
+fn chain(n: &Node, base: &(Vec<String>, bool), value: Option<&Json>, look: Look) -> Need {
+    let (mut path, mut is_exact) = match n.kind {
+        Kind::Root => (Vec::new(), true),
+        Kind::Current => base.clone(),
+        _ => return Need::Any,
+    };
+    let mut all = Vec::new();
+    let mut now = n.next.as_deref();
+    let mut has_end = true;
+    while let Some(n) = now {
+        match &n.kind {
+            Kind::Key(k) => path.push(k.clone()),
+            Kind::AnyArray | Kind::Items(_) => {}
+            Kind::Filter(p) => all.push(predicate(p, &(path.clone(), is_exact), look)),
+            Kind::AnyKey | Kind::Any(_, _) => is_exact = false,
+            _ => {
+                has_end = false;
+                break;
+            }
+        }
+        now = n.next.as_deref();
+    }
+    all.push(look(&path, is_exact, value.filter(|_| has_end)));
+    Need::all(all)
+}
+
+/// What a document must have for a predicate to be true.
+fn predicate(n: &Node, base: &(Vec<String>, bool), look: Look) -> Need {
+    match &n.kind {
+        Kind::Two("&&", a, b) => Need::all(vec![predicate(a, base, look), predicate(b, base, look)]),
+        Kind::Two("||", a, b) => Need::any(vec![predicate(a, base, look), predicate(b, base, look)]),
+        Kind::Two("==", a, b) => match (literal(a), literal(b)) {
+            (None, Some(v)) => chain(a, base, Some(&v), look),
+            (Some(v), None) => chain(b, base, Some(&v), look),
+            _ => Need::all(vec![chain(a, base, None, look), chain(b, base, None, look)]),
+        },
+        Kind::Two(_, a, b) if n.kind.is_predicate() => Need::all(vec![chain(a, base, None, look), chain(b, base, None, look)]),
+        Kind::Exists(a) | Kind::Like(a, _, _) => chain(a, base, None, look),
+        _ => Need::Any,
+    }
+}
+
+impl Path {
+    /// What a document must have for the path to find something, or to give true with `is_match`.
+    pub fn needs(&self, is_match: bool, look: Look) -> Need {
+        let base = (Vec::new(), true);
+        match (self.node.kind.is_predicate(), is_match) {
+            (true, true) if self.node.next.is_none() => predicate(&self.node, &base, look),
+            (true, _) => Need::Any,
+            (false, true) => chain(&self.node, &base, None, look),
+            (false, false) => chain(&self.node, &base, None, look),
+        }
+    }
+}
+
+pub fn read(text: &str) -> Res<Path> {
+    let mut r = Reader { text, at: 0, tok: Tok::End, near: String::new() };
+    r.step()?;
+    if r.tok == Tok::End {
+        return err("22P02", format!("invalid input syntax for type jsonpath: \"{text}\""));
+    }
+    let is_strict = r.eat_word("strict")?;
+    if !is_strict {
+        r.eat_word("lax")?;
+    }
+    let node = r.level(0, 0)?;
+    if r.tok != Tok::End {
+        return r.fail();
+    }
+    check(&node, false, false)?;
+    Ok(Path { is_lax: !is_strict, node })
+}
+
+thread_local! {
+    static KEPT: RefCell<Option<(String, Arc<Path>)>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    static MANY: RefCell<Vec<(String, Arc<Path>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The same for the paths of a table's columns, which take turns.
+pub fn compile_often(text: &str) -> Res<Arc<Path>> {
+    if let Some(known) = MANY.with(|k| k.borrow().iter().find(|k| k.0 == text).map(|k| k.1.clone())) {
+        return Ok(known);
+    }
+    let new = Arc::new(read(text)?);
+    MANY.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() > 100 {
+            k.clear();
+        }
+        k.push((text.to_string(), new.clone()));
+    });
+    Ok(new)
+}
+
+/// Reads a path, unless it is the one that was read last.
+pub fn compile(text: &str) -> Res<Arc<Path>> {
+    if let Some(known) = KEPT.with(|k| k.borrow().as_ref().filter(|k| k.0 == text).map(|k| k.1.clone())) {
+        return Ok(known);
+    }
+    let new = Arc::new(read(text)?);
+    KEPT.with(|k| drop(k.replace(Some((text.to_string(), new.clone())))));
+    Ok(new)
+}
+
+fn priority(kind: &Kind) -> u8 {
+    match kind {
+        Kind::Two("||", _, _) => 0,
+        Kind::Two("&&", _, _) => 1,
+        Kind::Two("+" | "-", _, _) => 3,
+        Kind::Two("*" | "/" | "%", _, _) => 4,
+        Kind::Two(_, _, _) => 2,
+        Kind::Sign(_, _) => 5,
+        _ => 6,
+    }
+}
+
+/// Shows an item with all that is applied to it.
+fn show(n: &Node, is_member: bool, brackets: bool, out: &mut String) {
+    let dot = if is_member { "." } else { "" };
+    let (open, close) = if brackets { ("(", ")") } else { ("", "") };
+    let inner = |a: &Node, out: &mut String| show(a, false, priority(&a.kind) <= priority(&n.kind), out);
+    let depth = |d: Option<u32>| d.map_or("last".to_string(), |d| d.to_string());
+    match &n.kind {
+        Kind::Null => out.push_str("null"),
+        Kind::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Kind::Number(v) => out.push_str(&if n.next.is_some() { format!("({})", v.show()) } else { v.show() }),
+        Kind::Text(s) => out.push_str(&json::quote(s)),
+        Kind::Variable(s) => out.push_str(&format!("${}", json::quote(s))),
+        Kind::Root => out.push('$'),
+        Kind::Current => out.push('@'),
+        Kind::Last => out.push_str("last"),
+        Kind::Key(s) => out.push_str(&format!("{dot}{}", json::quote(s))),
+        Kind::AnyKey => out.push_str(&format!("{dot}*")),
+        Kind::AnyArray => out.push_str("[*]"),
+        Kind::Items(items) => {
+            for (i, (from, to)) in items.iter().enumerate() {
+                out.push(if i == 0 { '[' } else { ',' });
+                show(from, false, false, out);
+                if let Some(to) = to {
+                    out.push_str(" to ");
+                    show(to, false, false, out);
+                }
+            }
+            out.push(']');
+        }
+        Kind::Any(Some(0), None) => out.push_str(&format!("{dot}**")),
+        Kind::Any(a, b) if a == b => out.push_str(&format!("{dot}**{{{}}}", depth(*a))),
+        Kind::Any(a, b) => out.push_str(&format!("{dot}**{{{} to {}}}", depth(*a), depth(*b))),
+        Kind::Filter(a) => {
+            out.push_str("?(");
+            show(a, false, false, out);
+            out.push(')');
+        }
+        Kind::Two(op, a, b) => {
+            out.push_str(open);
+            inner(a, out);
+            out.push_str(&format!(" {op} "));
+            inner(b, out);
+            out.push_str(close);
+        }
+        Kind::Sign(sign, a) => {
+            out.push_str(open);
+            out.push(*sign);
+            inner(a, out);
+            out.push_str(close);
+        }
+        Kind::Not(a) => {
+            out.push_str("!(");
+            show(a, false, false, out);
+            out.push(')');
+        }
+        Kind::IsUnknown(a) => {
+            out.push('(');
+            show(a, false, false, out);
+            out.push_str(") is unknown");
+        }
+        Kind::Exists(a) => {
+            out.push_str("exists (");
+            show(a, false, false, out);
+            out.push(')');
+        }
+        Kind::Like(a, pattern, flags) => {
+            out.push_str(open);
+            inner(a, out);
+            out.push_str(&format!(" like_regex {}", json::quote(pattern)));
+            if !flags.is_empty() {
+                out.push_str(&format!(" flag \"{flags}\""));
+            }
+            out.push_str(close);
+        }
+        Kind::Method(name) => out.push_str(&format!(".{name}()")),
+        Kind::Timed(name, arg) => {
+            out.push_str(&format!(".{name}("));
+            if let Some(a) = arg {
+                show(a, false, false, out);
+            }
+            out.push(')');
+        }
+        Kind::Decimal(a, b) => {
+            out.push_str(".decimal(");
+            if let Some(a) = a {
+                show(a, false, false, out);
+            }
+            if let Some(b) = b {
+                out.push(',');
+                show(b, false, false, out);
+            }
+            out.push(')');
+        }
+    }
+    if let Some(next) = &n.next {
+        show(next, true, true, out);
+    }
+}
+
+impl Path {
+    /// The normal text, which a value of the type is kept as.
+    pub fn show(&self) -> String {
+        let mut out = if self.is_lax { String::new() } else { "strict ".to_string() };
+        show(&self.node, false, true, &mut out);
+        out
+    }
+
+}
+
+/// What is known about a date or time without looking at it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    /// It is no date or time.
+    None,
+    Without,
+    With,
+    Unknown,
+}
+
+/// Looks for what depends on the session's time zone.
+#[derive(Drop)]
+struct Search<'a> {
+    is_lax: bool,
+    vars: &'a [(&'a str, Ty)],
+    current: Zone,
+    found: bool,
+}
+
+impl Search<'_> {
+    fn look(&mut self, n: &Node) -> Zone {
+        let mut zone = Zone::None;
+        let mut next = Some(n);
+        while let Some(n) = next {
+            match &n.kind {
+                Kind::Current => zone = self.current,
+                Kind::Filter(a) => {
+                    let saved = std::mem::replace(&mut self.current, zone);
+                    self.look(a);
+                    self.current = saved;
+                }
+                Kind::Variable(name) => {
+                    zone = match self.vars.iter().find(|v| v.0 == name).map(|v| v.1) {
+                        Some(Ty::Date | Ty::Time(_) | Ty::Timestamp(_)) => Zone::Without,
+                        Some(Ty::Timetz(_) | Ty::Timestamptz(_)) => Zone::With,
+                        _ => Zone::None,
+                    }
+                }
+                Kind::Two(op, a, b) => {
+                    let (a, b) = (self.look(a), self.look(b));
+                    let is_unsure = a == Zone::Unknown || b == Zone::Unknown || a != b;
+                    self.found |= matches!(*op, "==" | "!=" | "<" | ">" | "<=" | ">=") && a != Zone::None && b != Zone::None && is_unsure;
+                }
+                Kind::Not(a) | Kind::IsUnknown(a) | Kind::Exists(a) | Kind::Sign(_, a) | Kind::Like(a, _, _) => {
+                    self.look(a);
+                }
+                Kind::Items(items) => {
+                    for (from, to) in items {
+                        self.look(from);
+                        if let Some(to) = to {
+                            self.look(to);
+                        }
+                    }
+                    if !self.is_lax {
+                        zone = Zone::None;
+                    }
+                }
+                Kind::AnyArray if self.is_lax => {}
+                Kind::Any(Some(0), _) => {}
+                Kind::Null | Kind::Bool(_) | Kind::Number(_) | Kind::Text(_) | Kind::Root => {}
+                Kind::Timed("datetime", arg) => {
+                    zone = match arg.as_deref() {
+                        Some(Node { kind: Kind::Text(picture), .. }) if ["TZ", "OF"].iter().any(|w| picture.to_uppercase().contains(w)) => Zone::With,
+                        Some(_) => Zone::Without,
+                        None => Zone::Unknown,
+                    }
+                }
+                Kind::Timed(_, _) => {
+                    zone = Zone::Without;
+                    self.found = true;
+                }
+                _ => zone = Zone::None,
+            }
+            next = n.next.as_deref();
+        }
+        zone
+    }
+}
+
+impl Path {
+    /// Whether what it finds depends on the session's time zone, given the types of its variables.
+    pub fn is_mutable(&self, vars: &[(&str, Ty)]) -> bool {
+        let mut search = Search { is_lax: self.is_lax, vars, current: Zone::None, found: false };
+        search.look(&self.node);
+        search.found
+    }
+}
+
+/// What a path finds.
+#[derive(Clone, Debug, Drop)]
+pub enum Item<'a> {
+    /// A part of a document.
+    Of(&'a Json),
+    /// A part of a value that the path made, by the places of the parts that hold it.
+    Made(Arc<Json>, Vec<u32>),
+    /// A date or time, and its zone's offset from UTC in seconds.
+    Moment(Val<'static>, Ty, i64),
+}
+
+impl<'a> Item<'a> {
+    fn made(json: Json) -> Item<'a> {
+        Item::Made(Arc::new(json), Vec::new())
+    }
+
+    pub fn of_json(json: Json) -> Item<'a> {
+        Item::made(json)
+    }
+
+    pub fn has_parts(&self) -> bool {
+        matches!(self.json(), Some(Json::Arr(_) | Json::Obj(_)))
+    }
+
+    fn number(n: Number) -> Item<'a> {
+        Item::made(Json::Num(n.show()))
+    }
+
+    fn json(&self) -> Option<&Json> {
+        match self {
+            Item::Of(j) => Some(*j),
+            Item::Made(root, path) => {
+                let mut out: &Json = root;
+                for step in path {
+                    out = match out {
+                        Json::Arr(items) => items.get(*step as usize)?,
+                        Json::Obj(fields) => &fields.get(*step as usize)?.1,
+                        _ => return None,
+                    };
+                }
+                Some(out)
+            }
+            Item::Moment(_, _, _) => None,
+        }
+    }
+
+    /// One of the parts, by its place.
+    fn part(&self, i: usize) -> Item<'a> {
+        match self {
+            Item::Of(Json::Arr(items)) => items.get(i).map(Item::Of),
+            Item::Of(Json::Obj(fields)) => fields.get(i).map(|f| Item::Of(&f.1)),
+            Item::Made(root, path) => {
+                let mut path = path.clone();
+                path.push(i as u32);
+                Some(Item::Made(root.clone(), path))
+            }
+            _ => None,
+        }
+        .unwrap_or(Item::made(Json::Null))
+    }
+
+    fn size(&self) -> usize {
+        match self.json() {
+            Some(Json::Arr(items)) => items.len(),
+            Some(Json::Obj(fields)) => fields.len(),
+            _ => 0,
+        }
+    }
+
+    fn is_array(&self) -> bool {
+        matches!(self.json(), Some(Json::Arr(_)))
+    }
+
+    fn as_number(&self) -> Option<Number> {
+        if let Some(Json::Num(n)) = self.json() { Number::read(n, n).ok() } else { None }
+    }
+
+    fn as_text(&self) -> Option<&str> {
+        if let Some(Json::Str(s)) = self.json() { Some(s) } else { None }
+    }
+
+    pub fn into_json(self) -> Json {
+        match &self {
+            Item::Moment(v, ty, offset) => Json::Str(show_moment(v, *ty, *offset)),
+            _ => self.json().cloned().unwrap_or(Json::Null),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Item::Moment(_, ty, _) => match ty {
+                Ty::Date => "date",
+                Ty::Time(_) => "time without time zone",
+                Ty::Timetz(_) => "time with time zone",
+                Ty::Timestamp(_) => "timestamp without time zone",
+                _ => "timestamp with time zone",
+            },
+            _ => self.json().map_or("null", |j| j.kind()),
+        }
+    }
+}
+
+/// A date or time as JSON has it, in the zone that it was given in.
+fn show_moment(v: &Val, ty: Ty, offset: i64) -> String {
+    settings::in_iso(|| match (v, ty) {
+        (Val::Time(t), Ty::Timestamp(_)) => json::stamp_text(*t, None),
+        (Val::Time(t), Ty::Timestamptz(_)) => json::stamp_text(*t, Some(offset)),
+        (_, Ty::Timetz(_)) => {
+            let text = show_string(v, ty);
+            if crate::types::zoned_time(v).1 % 3600 == 0 { text + ":00" } else { text }
+        }
+        _ => show_string(v, ty),
+    })
+}
+
+/// The values of a path's variables.
+#[derive(Clone, Copy)]
+pub enum Vars<'a> {
+    None,
+    /// The fields of a document.
+    Object(&'a Json),
+    List(&'a [(String, Item<'a>)]),
+}
+
+/// Why a path ends early.
+#[derive(Debug, Drop)]
+enum Stop {
+    /// An error that a predicate around it makes unknown, or that is silent.
+    Soft,
+    Hard(Box<PgErr>),
+}
+
+impl From<Box<PgErr>> for Stop {
+    fn from(e: Box<PgErr>) -> Stop {
+        Stop::Hard(e)
+    }
+}
+
+/// Whether anything was found.
+type Found = Result<bool, Stop>;
+type List<'x, 'a> = Option<&'x mut Vec<Item<'a>>>;
+
+#[derive(Drop)]
+struct Run<'a> {
+    vars: Vars<'a>,
+    is_lax: bool,
+    ignores: bool,
+    throws: bool,
+    use_zone: bool,
+    root: Item<'a>,
+    current: Item<'a>,
+    /// What the ids of `keyvalue()` are counted from.
+    base: (Option<Item<'a>>, i64),
+    next_id: i64,
+    /// The length of the array around, or -1.
+    size: i64,
+}
+
+fn both<'x, 'a>(found: &'x mut List<'_, 'a>) -> List<'x, 'a> {
+    found.as_deref_mut()
+}
+
+impl<'a> Run<'a> {
+    fn fail<T>(&self, code: &'static str, msg: String) -> Result<T, Stop> {
+        self.stop(err(code, msg))
+    }
+
+    /// Gives an error, if errors are wanted.
+    fn stop<T>(&self, e: Res<T>) -> Result<T, Stop> {
+        match e {
+            Ok(v) => Ok(v),
+            Err(e) => Err(if self.throws { Stop::Hard(e) } else { Stop::Soft }),
+        }
+    }
+
+    fn item(&mut self, n: &Node, v: &Item<'a>, found: List<'_, 'a>) -> Found {
+        self.target(n, v, found, self.is_lax)
+    }
+
+    fn next(&mut self, n: &Node, v: Item<'a>, found: List<'_, 'a>) -> Found {
+        match (&n.next, found) {
+            (Some(next), found) => self.item(next, &v, found),
+            (None, Some(found)) => {
+                found.push(v);
+                Ok(true)
+            }
+            (None, None) => Ok(true),
+        }
+    }
+
+    /// Applies an item to each part of an array, or gives them as they are.
+    fn unwrap_array(&mut self, n: Option<&Node>, v: &Item<'a>, found: List<'_, 'a>, unwraps: bool) -> Found {
+        self.any(n, v, found, (1, Some(1), Some(1)), false, unwraps)
+    }
+
+    fn any(&mut self, n: Option<&Node>, v: &Item<'a>, found: List<'_, 'a>, levels: (u32, Option<u32>, Option<u32>), ignores: bool, unwraps: bool) -> Found {
+        let (level, first, last) = levels;
+        let mut found = found;
+        let mut out = false;
+        if last.is_some_and(|l| level > l) {
+            return Ok(false);
+        }
+        for i in 0..v.size() {
+            let part = v.part(i);
+            let is_nested = matches!(part.json(), Some(Json::Arr(_) | Json::Obj(_)));
+            if first.is_some_and(|f| level >= f) || first.is_none() && last.is_none() && !is_nested {
+                match (n, both(&mut found)) {
+                    (Some(n), list) => {
+                        let saved = self.ignores;
+                        self.ignores |= ignores;
+                        let done = self.target(n, &part, list, unwraps);
+                        self.ignores = saved;
+                        out = done?;
+                        if out && found.is_none() {
+                            break;
+                        }
+                    }
+                    (None, Some(list)) => list.push(part.clone()),
+                    (None, None) => return Ok(true),
+                }
+            }
+            if last.is_none_or(|l| level < l) && is_nested {
+                out = self.any(n, &part, both(&mut found), (level + 1, first, last), ignores, unwraps)?;
+                if out && found.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn target(&mut self, n: &Node, v: &Item<'a>, found: List<'_, 'a>, unwraps: bool) -> Found {
+        let mut found = found;
+        let is_array = v.is_array();
+        match &n.kind {
+            Kind::Null | Kind::Bool(_) | Kind::Number(_) | Kind::Text(_) | Kind::Variable(_) => {
+                let saved = self.base.clone();
+                let new = match &n.kind {
+                    Kind::Bool(b) => Item::made(Json::Bool(*b)),
+                    Kind::Number(v) => Item::number(v.clone()),
+                    Kind::Text(s) => Item::made(Json::Str(s.clone())),
+                    Kind::Variable(name) => self.variable(name)?,
+                    _ => Item::made(Json::Null),
+                };
+                let out = self.next(n, new, found);
+                self.base = saved;
+                out
+            }
+            kind if kind.is_predicate() => {
+                let is = self.truth(n, v)?;
+                if n.next.is_none() && found.is_none() {
+                    return Ok(true);
+                }
+                self.next(n, Item::made(is.map_or(Json::Null, Json::Bool)), found)
+            }
+            Kind::Two(op, a, b) => {
+                let mut sides = Vec::new();
+                for x in [a, b] {
+                    let mut list = Vec::new();
+                    self.unwrapped(x, v, true, Some(&mut list))?;
+                    sides.push(list);
+                }
+                let mut numbers = Vec::new();
+                for (list, name) in sides.iter().zip(["left", "right"]) {
+                    match list.as_slice() {
+                        [one] if one.as_number().is_some() => numbers.extend(one.as_number()),
+                        _ => return self.fail("22038", format!("{name} operand of jsonpath operator {op} is not a single numeric value")),
+                    }
+                }
+                let (a, b) = (at(&numbers, 0), at(&numbers, 1));
+                let out = self.stop(match *op {
+                    "+" => a.add(b),
+                    "-" => a.sub(b),
+                    "*" => a.mul(b),
+                    "/" => a.div(b),
+                    _ => a.rem(b),
+                })?;
+                self.next(n, Item::number(out), found)
+            }
+            Kind::Sign(sign, a) => {
+                let mut list = Vec::new();
+                self.unwrapped(a, v, true, Some(&mut list))?;
+                let mut out = false;
+                for one in list {
+                    let is_last = found.is_none() && n.next.is_none();
+                    match one.as_number() {
+                        Some(_) if is_last => return Ok(true),
+                        Some(v) => {
+                            if self.next(n, Item::number(if *sign == '-' { v.neg() } else { v }), both(&mut found))? {
+                                if found.is_none() {
+                                    return Ok(true);
+                                }
+                                out = true;
+                            }
+                        }
+                        None if is_last => {}
+                        None => return self.fail("2203B", format!("operand of unary jsonpath operator {sign} is not a numeric value")),
+                    }
+                }
+                Ok(out)
+            }
+            Kind::AnyArray => {
+                if is_array {
+                    return self.unwrap_array(n.next.as_deref(), v, found, self.is_lax);
+                }
+                if self.is_lax {
+                    return self.next(n, v.clone(), found);
+                }
+                self.missing("22039", "jsonpath wildcard array accessor can only be applied to an array")
+            }
+            Kind::AnyKey => {
+                if matches!(v.json(), Some(Json::Obj(_))) {
+                    return self.any(n.next.as_deref(), v, found, (1, Some(1), Some(1)), false, self.is_lax);
+                }
+                if unwraps && is_array {
+                    return self.unwrap_array(Some(n), v, found, false);
+                }
+                self.missing("2203C", "jsonpath wildcard member accessor can only be applied to an object")
+            }
+            Kind::Items(items) => {
+                if !is_array && !self.is_lax {
+                    return self.missing("22039", "jsonpath array accessor can only be applied to an array");
+                }
+                let saved = self.size;
+                let out = self.subscripts(n, items, v, is_array, found);
+                self.size = saved;
+                out
+            }
+            Kind::Any(first, last) => {
+                let mut out = false;
+                if *first == Some(0) {
+                    let saved = self.ignores;
+                    self.ignores = true;
+                    let done = self.next(n, v.clone(), both(&mut found));
+                    self.ignores = saved;
+                    out = done?;
+                    if out && found.is_none() {
+                        return Ok(true);
+                    }
+                }
+                if v.size() > 0 || is_array {
+                    out = self.any(n.next.as_deref(), v, found, (1, *first, *last), true, self.is_lax)?;
+                }
+                Ok(out)
+            }
+            Kind::Key(key) => {
+                if let Some(Json::Obj(fields)) = v.json() {
+                    return match fields.iter().position(|f| f.0 == *key) {
+                        Some(i) => self.next(n, v.part(i), found),
+                        None => self.missing("2203A", &format!("JSON object does not contain key \"{key}\"")),
+                    };
+                }
+                if unwraps && is_array {
+                    return self.unwrap_array(Some(n), v, found, false);
+                }
+                self.missing("2203A", "jsonpath member accessor can only be applied to an object")
+            }
+            Kind::Current => self.next(n, self.current.clone(), found),
+            Kind::Root => {
+                let saved = std::mem::replace(&mut self.base, (Some(self.root.clone()), 0));
+                let out = self.next(n, self.root.clone(), found);
+                self.base = saved;
+                out
+            }
+            Kind::Filter(_) | Kind::Timed(_, _) | Kind::Decimal(_, _) if unwraps && is_array => self.unwrap_array(Some(n), v, found, false),
+            Kind::Method(name) if unwraps && is_array && !matches!(*name, "type" | "size") => self.unwrap_array(Some(n), v, found, false),
+            Kind::Filter(a) => {
+                let saved = std::mem::replace(&mut self.current, v.clone());
+                let is = self.truth(a, v);
+                self.current = saved;
+                if is? == Some(true) { self.next(n, v.clone(), found) } else { Ok(false) }
+            }
+            Kind::Last => {
+                if n.next.is_none() && found.is_none() {
+                    return Ok(true);
+                }
+                self.next(n, Item::number(Number::from(self.size - 1)), found)
+            }
+            Kind::Timed(name, arg) => {
+                let new = self.moment(name, arg.as_deref(), v)?;
+                self.next(n, new, found)
+            }
+            Kind::Decimal(precision, scale) => {
+                let new = self.decimal(precision.as_deref(), scale.as_deref(), v)?;
+                self.next(n, Item::number(new), found)
+            }
+            Kind::Method("keyvalue") => self.key_values(n, v, found),
+            Kind::Method("size") if !is_array && !self.is_lax => {
+                self.missing("22039", "jsonpath item method .size() can only be applied to an array")
+            }
+            Kind::Method(name) => {
+                let new = self.method(name, v)?;
+                self.next(n, new, found)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// An error of a document's structure, which the lax mode takes for nothing found.
+    fn missing(&self, code: &'static str, msg: &str) -> Found {
+        if self.ignores { Ok(false) } else { self.fail(code, msg.to_string()) }
+    }
+
+    fn variable(&mut self, name: &str) -> Res<Item<'a>> {
+        let missing = || err("42704", format!("could not find jsonpath variable \"{name}\""));
+        match self.vars {
+            Vars::None => missing(),
+            Vars::Object(all) => {
+                let Json::Obj(fields) = all else { return missing() };
+                let Some(found) = fields.iter().find(|f| f.0 == name) else { return missing() };
+                self.base = (Some(Item::Of(all)), 1);
+                Ok(Item::Of(&found.1))
+            }
+            Vars::List(list) => {
+                let Some(i) = list.iter().position(|f| f.0 == name) else { return missing() };
+                let item = at(list, i).1.clone();
+                self.base = (Some(item.clone()), i as i64 + 1);
+                Ok(item)
+            }
+        }
+    }
+
+    fn subscripts(&mut self, n: &Node, items: &[(Node, Option<Node>)], v: &Item<'a>, is_array: bool, found: List<'_, 'a>) -> Found {
+        let mut found = found;
+        let size = if is_array { v.size() as i64 } else { 1 };
+        self.size = size;
+        let mut out = false;
+        for (from, to) in items {
+            let from = self.subscript(from, v)?;
+            let to = match to {
+                Some(to) => self.subscript(to, v)?,
+                None => from,
+            };
+            if !self.ignores && (from < 0 || from > to || to >= size) {
+                return self.fail("22033", "jsonpath array subscript is out of bounds".to_string());
+            }
+            out = false;
+            for i in from.max(0)..=to.min(size - 1) {
+                let part = if is_array { v.part(i as usize) } else { v.clone() };
+                if n.next.is_none() && found.is_none() {
+                    return Ok(true);
+                }
+                out = self.next(n, part, both(&mut found))?;
+                if out && found.is_none() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn subscript(&mut self, n: &Node, v: &Item<'a>) -> Result<i64, Stop> {
+        let mut list = Vec::new();
+        self.item(n, v, Some(&mut list))?;
+        let number = match list.as_slice() {
+            [one] => one.as_number(),
+            _ => None,
+        };
+        let Some(number) = number else { return self.fail("22033", "jsonpath array subscript is not a single numeric value".to_string()) };
+        match number.trunc(0)?.to_int().filter(|n| i32::try_from(*n).is_ok()) {
+            Some(n) => Ok(n),
+            None => self.fail("22033", "jsonpath array subscript is out of integer range".to_string()),
+        }
+    }
+
+    /// Finds items and takes arrays among them apart, in the lax mode.
+    fn unwrapped(&mut self, n: &Node, v: &Item<'a>, unwraps: bool, found: List<'_, 'a>) -> Found {
+        if !unwraps || !self.is_lax {
+            return self.item(n, v, found);
+        }
+        let mut list = Vec::new();
+        self.item(n, v, Some(&mut list))?;
+        let mut found = found;
+        for one in list {
+            if one.is_array() {
+                self.unwrap_array(None, &one, both(&mut found), false)?;
+            } else if let Some(found) = both(&mut found) {
+                found.push(one);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The same, where an error is only unknown.
+    fn quietly(&mut self, n: &Node, v: &Item<'a>, unwraps: bool, found: List<'_, 'a>) -> Result<Option<bool>, Stop> {
+        let saved = std::mem::replace(&mut self.throws, false);
+        let out = self.unwrapped(n, v, unwraps, found);
+        self.throws = saved;
+        match out {
+            Ok(is) => Ok(Some(is)),
+            Err(Stop::Soft) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a predicate holds. None is unknown.
+    fn truth(&mut self, n: &Node, v: &Item<'a>) -> Result<Option<bool>, Stop> {
+        Ok(match &n.kind {
+            Kind::Two(op @ ("&&" | "||"), a, b) => {
+                let decides = Some(*op == "||");
+                let a = self.truth(a, v)?;
+                if a == decides {
+                    return Ok(a);
+                }
+                let b = self.truth(b, v)?;
+                if b == decides || a == decides.map(|d| !d) { b } else { a }
+            }
+            Kind::Not(a) => self.truth(a, v)?.map(|is| !is),
+            Kind::IsUnknown(a) => Some(self.truth(a, v)?.is_none()),
+            Kind::Exists(a) if self.is_lax => self.quietly(a, v, false, None)?,
+            Kind::Exists(a) => {
+                let mut list = Vec::new();
+                self.quietly(a, v, false, Some(&mut list))?.map(|_| !list.is_empty())
+            }
+            Kind::Two(op, a, b) => {
+                let (mut left, mut right) = (Vec::new(), Vec::new());
+                if self.quietly(a, v, true, Some(&mut left))?.is_none() || self.quietly(b, v, *op != "starts with", Some(&mut right))?.is_none() {
+                    return Ok(None);
+                }
+                let (mut has_true, mut has_unknown) = (false, false);
+                for a in &left {
+                    for b in &right {
+                        let is = if *op == "starts with" {
+                            a.as_text().and_then(|a| b.as_text().map(|b| a.starts_with(b)))
+                        } else {
+                            compare(op, a, b, self.use_zone)?
+                        };
+                        if is == Some(true) && self.is_lax || is.is_none() && !self.is_lax {
+                            return Ok(is);
+                        }
+                        has_true |= is == Some(true);
+                        has_unknown |= is.is_none();
+                    }
+                }
+                if has_true { Some(true) } else if has_unknown { None } else { Some(false) }
+            }
+            Kind::Like(a, pattern, flags) => {
+                let mut list = Vec::new();
+                if self.quietly(a, v, true, Some(&mut list))?.is_none() {
+                    return Ok(None);
+                }
+                let (mut has_true, mut has_unknown) = (false, false);
+                for one in &list {
+                    let is = match one.as_text() {
+                        Some(s) => Some(regex::is_match(s, pattern, regex_options(flags))?),
+                        None => None,
+                    };
+                    if is == Some(true) && self.is_lax || is.is_none() && !self.is_lax {
+                        return Ok(is);
+                    }
+                    has_true |= is == Some(true);
+                    has_unknown |= is.is_none();
+                }
+                if has_true { Some(true) } else if has_unknown { None } else { Some(false) }
+            }
+            _ => None,
+        })
+    }
+
+    fn key_values(&mut self, n: &Node, v: &Item<'a>, found: List<'_, 'a>) -> Found {
+        let mut found = found;
+        let fields = match v.json() {
+            Some(Json::Obj(fields)) => fields.clone(),
+            _ => return self.fail("2203C", "jsonpath item method .keyvalue() can only be applied to an object".to_string()),
+        };
+        let place = match (self.base.0.as_ref().and_then(|b| b.json()), v.json()) {
+            (Some(base), Some(v)) => place_of(base, 0, v).err().unwrap_or(0),
+            _ => 0,
+        };
+        let id = Number::from(place as i64 + self.base.1 * 10_000_000_000);
+        let mut out = false;
+        for (key, value) in fields {
+            if n.next.is_none() && found.is_none() {
+                return Ok(true);
+            }
+            let new = Item::made(Json::Obj(vec![
+                ("id".to_string(), Json::Num(id.show())),
+                ("key".to_string(), Json::Str(key)),
+                ("value".to_string(), value),
+            ]));
+            let saved = std::mem::replace(&mut self.base, (Some(new.clone()), self.next_id));
+            self.next_id += 1;
+            let done = self.next(n, new, both(&mut found));
+            self.base = saved;
+            out = done?;
+            if out && found.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads a string or number as another type, for the methods that are named so.
+    fn read_as(&self, name: &str, what: &str, v: &Item<'a>, ty: Ty) -> Result<Val<'static>, Stop> {
+        let text = match v.json() {
+            Some(Json::Num(s) | Json::Str(s)) => s,
+            _ => return self.fail("22036", format!("jsonpath item method .{name}() can only be applied to a {what}string or numeric value")),
+        };
+        // A number is rounded to a whole one, but a string has to be one.
+        let read = match v.as_number() {
+            Some(n) if matches!(ty, Ty::Int4 | Ty::Int8) => cast(n.val(), crate::types::NUMERIC, ty, false),
+            _ => parse(text, ty),
+        };
+        match read {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let of = if name == "boolean" { Ty::Bool } else { ty };
+                self.fail("22036", format!("argument \"{text}\" of jsonpath item method .{name}() is invalid for type {}", of.name()))
+            }
+        }
+    }
+
+    fn method(&mut self, name: &str, v: &Item<'a>) -> Result<Item<'a>, Stop> {
+        let finite = |n: &Number| {
+            if n.is_finite() { Ok(()) } else { self.fail("22036", format!("NaN or Infinity is not allowed for jsonpath item method .{name}()")) }
+        };
+        Ok(match name {
+            "type" => Item::made(Json::Str(v.kind().to_string())),
+            "size" => Item::number(Number::from(if v.is_array() { v.size() as i64 } else { 1 })),
+            "abs" | "floor" | "ceiling" => {
+                let Some(n) = v.as_number() else {
+                    return self.fail("22036", format!("jsonpath item method .{name}() can only be applied to a numeric value"));
+                };
+                Item::number(match name {
+                    "abs" => n.abs(),
+                    "floor" => n.floor()?,
+                    _ => n.ceil()?,
+                })
+            }
+            "double" => {
+                let read = self.read_as(name, "", v, Ty::Float8)?;
+                let n = Number::of(&cast(read, Ty::Float8, crate::types::NUMERIC, false)?);
+                finite(&n)?;
+                // A number stays as it is.
+                if v.as_number().is_some() { v.clone() } else { Item::number(n) }
+            }
+            "bigint" | "integer" => Item::number(Number::of(&self.read_as(name, "", v, if name == "bigint" { Ty::Int8 } else { Ty::Int4 })?)),
+            "number" => {
+                let n = Number::of(&self.read_as(name, "", v, crate::types::NUMERIC)?);
+                finite(&n)?;
+                Item::number(n)
+            }
+            "boolean" => match v.json() {
+                Some(Json::Bool(_)) => v.clone(),
+                Some(Json::Num(text)) => match parse(text, Ty::Int4) {
+                    Ok(Val::Int(n)) => Item::made(Json::Bool(n != 0)),
+                    _ => return self.fail("22036", format!("argument \"{text}\" of jsonpath item method .boolean() is invalid for type boolean")),
+                },
+                Some(Json::Str(_)) => match self.read_as(name, "", v, Ty::Bool)? {
+                    Val::Bool(b) => Item::made(Json::Bool(b)),
+                    _ => Item::made(Json::Null),
+                },
+                _ => return self.fail("22036", "jsonpath item method .boolean() can only be applied to a boolean, string, or numeric value".to_string()),
+            },
+            _ => match v.clone().into_json() {
+                Json::Str(s) | Json::Num(s) => Item::made(Json::Str(s)),
+                Json::Bool(b) => Item::made(Json::Str(b.to_string())),
+                _ => {
+                    return self.fail("22036", "jsonpath item method .string() can only be applied to a boolean, string, numeric, or datetime value".to_string());
+                }
+            },
+        })
+    }
+
+    fn decimal(&mut self, precision: Option<&Node>, scale: Option<&Node>, v: &Item<'a>) -> Result<Number, Stop> {
+        let n = Number::of(&self.read_as("decimal", "", v, crate::types::NUMERIC)?);
+        if !n.is_finite() {
+            return self.fail("22036", "NaN or Infinity is not allowed for jsonpath item method .decimal()".to_string());
+        }
+        let mut limits = [0i64; 2];
+        for ((arg, name), limit) in [(precision, "precision"), (scale, "scale")].into_iter().zip(&mut limits) {
+            if let Some(Node { kind: Kind::Number(n), .. }) = arg {
+                let Some(n) = n.to_int().filter(|n| i32::try_from(*n).is_ok()) else {
+                    return self.fail("22036", format!("{name} of jsonpath item method .decimal() is out of range for type integer"));
+                };
+                *limit = n;
+            }
+        }
+        if precision.is_none() {
+            return Ok(n);
+        }
+        let [p, s] = limits;
+        if !(1..=1000).contains(&p) {
+            return self.fail("22023", format!("NUMERIC precision {p} must be between 1 and 1000"));
+        }
+        if !(-1000..=1000).contains(&s) {
+            return self.fail("22023", format!("NUMERIC scale {s} must be between -1000 and 1000"));
+        }
+        match n.fit(p, s) {
+            Ok(n) => Ok(n),
+            Err(_) => {
+                let text = if let Some(Json::Str(s)) = v.json() { s.clone() } else { n.show() };
+                self.fail("22036", format!("argument \"{text}\" of jsonpath item method .decimal() is invalid for type numeric"))
+            }
+        }
+    }
+
+    fn moment(&mut self, name: &str, arg: Option<&Node>, v: &Item<'a>) -> Result<Item<'a>, Stop> {
+        let code = "22031";
+        let Some(text) = v.as_text() else { return self.fail(code, format!("jsonpath item method .{name}() can only be applied to a string")) };
+        let mut precision = None;
+        let (mut value, mut ty, mut offset);
+        if let ("datetime", Some(Node { kind: Kind::Text(picture), .. })) = (name, arg) {
+            (value, ty, offset) = self.stop(read_moment(text, picture))?;
+        } else {
+            if let Some(Node { kind: Kind::Number(n), .. }) = arg {
+                let Some(n) = n.to_int().filter(|n| i32::try_from(*n).is_ok()) else {
+                    return self.fail(code, format!("time precision of jsonpath item method .{name}() is out of range for type integer"));
+                };
+                precision = Some(n.clamp(0, 6) as u8);
+            }
+            let pictures = [
+                "yyyy-mm-dd",
+                "HH24:MI:SS.USTZ",
+                "HH24:MI:SSTZ",
+                "HH24:MI:SS.US",
+                "HH24:MI:SS",
+                "yyyy-mm-dd HH24:MI:SS.USTZ",
+                "yyyy-mm-dd HH24:MI:SSTZ",
+                "yyyy-mm-dd\"T\"HH24:MI:SS.USTZ",
+                "yyyy-mm-dd\"T\"HH24:MI:SSTZ",
+                "yyyy-mm-dd HH24:MI:SS.US",
+                "yyyy-mm-dd HH24:MI:SS",
+                "yyyy-mm-dd\"T\"HH24:MI:SS.US",
+                "yyyy-mm-dd\"T\"HH24:MI:SS",
+            ];
+            let Some(found) = pictures.iter().find_map(|p| read_moment(text, p).ok()) else {
+                let what = format!("{name} format is not recognized: \"{text}\"");
+                if name == "datetime" {
+                    return self.stop(err_hint(code, what, "Use a datetime template argument to specify the input data format."));
+                }
+                return self.fail(code, what);
+            };
+            (value, ty, offset) = found;
+        }
+        let to = match name {
+            "date" => Ty::Date,
+            "time" => Ty::Time(FULL),
+            "time_tz" => Ty::Timetz(FULL),
+            "timestamp" => Ty::Timestamp(FULL),
+            "timestamp_tz" => Ty::Timestamptz(FULL),
+            _ => return Ok(Item::Moment(value, ty, offset)),
+        };
+        let allowed = match (ty.plain(), to) {
+            (Ty::Date, Ty::Time(_) | Ty::Timetz(_)) | (Ty::Time(_) | Ty::Timetz(_), Ty::Date | Ty::Timestamp(_) | Ty::Timestamptz(_)) => false,
+            (Ty::Timestamp(_), Ty::Timetz(_)) => false,
+            _ => true,
+        };
+        if !allowed {
+            return self.fail(code, format!("{name} format is not recognized: \"{text}\""));
+        }
+        let is_zoned = |ty: Ty| matches!(ty, Ty::Timestamptz(_) | Ty::Timetz(_));
+        if is_zoned(ty) != is_zoned(to) {
+            need_zone(self.use_zone, ty, to)?;
+            if let Ty::Timestamptz(_) = to {
+                value = cast(value, ty, to, false)?;
+                offset = if let Val::Time(t) = &value { settings::offset_at(*t) } else { 0 };
+                ty = to;
+            } else if let Ty::Timetz(_) = to {
+                value = cast(value, ty, to, false)?;
+                offset = crate::types::zoned_time(&value).1;
+                ty = to;
+            }
+        }
+        if ty.plain() != to {
+            value = cast(value, ty, to, false)?;
+        }
+        if let Some(p) = precision {
+            let short = match to {
+                Ty::Time(_) => Ty::Time(p),
+                Ty::Timetz(_) => Ty::Timetz(p),
+                Ty::Timestamp(_) => Ty::Timestamp(p),
+                _ => Ty::Timestamptz(p),
+            };
+            value = cast(value, to, short, false)?;
+        }
+        Ok(Item::Moment(value, to, offset))
+    }
+}
+
+/// Where a part of a document is in PostgreSQL's binary form of it, as an error, or else where the document ends.
+fn place_of(json: &Json, start: usize, part: &Json) -> Result<usize, usize> {
+    let words = |n: usize| n.div_ceil(4) * 4;
+    match json {
+        Json::Null | Json::Bool(_) => Ok(start),
+        Json::Str(s) => Ok(start + s.len()),
+        Json::Num(n) => {
+            let Ok(n) = Number::read(n, n) else { return Ok(start) };
+            let (digits, weight, _, scale) = n.parts();
+            Ok(words(start) + if scale <= 63 && (-64..64).contains(&weight) { 6 } else { 8 } + digits.len() * 2)
+        }
+        Json::Arr(items) => {
+            let start = words(start);
+            if std::ptr::eq(json, part) {
+                return Err(start);
+            }
+            items.iter().try_fold(start + 4 + items.len() * 4, |at, i| place_of(i, at, part))
+        }
+        Json::Obj(fields) => {
+            let start = words(start);
+            if std::ptr::eq(json, part) {
+                return Err(start);
+            }
+            let keys: usize = fields.iter().map(|f| f.0.len()).sum();
+            fields.iter().try_fold(start + 4 + fields.len() * 8 + keys, |at, f| place_of(&f.1, at, part))
+        }
+    }
+}
+
+fn need_zone(use_zone: bool, from: Ty, to: Ty) -> Res<()> {
+    let name = |ty: Ty| match ty {
+        Ty::Date => "date",
+        Ty::Time(_) => "time",
+        Ty::Timetz(_) => "timetz",
+        Ty::Timestamp(_) => "timestamp",
+        _ => "timestamptz",
+    };
+    if use_zone {
+        return Ok(());
+    }
+    err_hint("0A000", format!("cannot convert value from {} to {} without time zone usage", name(from), name(to)), "Use *_tz() function for time zone support.")
+}
+
+/// Reads a date or time by a picture, which also decides its type.
+fn read_moment(text: &str, picture: &str) -> Res<(Val<'static>, Ty, i64)> {
+    let t = format::read_moment(text, picture, true)?;
+    let digits = if t.digits == 0 { FULL } else { t.digits };
+    let offset = t.offset.unwrap_or(0);
+    let range = |ok: bool, what: &str| if ok { Ok(()) } else { err("22008", format!("{what} out of range")) };
+    match (t.is_dated, t.is_timed, t.is_zoned) {
+        (true, true, is_zoned) => {
+            let local = t.local();
+            let utc = local.saturating_sub(offset * 1_000_000);
+            let (at, ty, name) = if is_zoned { (utc, Ty::Timestamptz(digits), "timestamptz") } else { (local, Ty::Timestamp(digits), "timestamp") };
+            range(crate::datetime::is_known(at), name)?;
+            Ok((cast(Val::Time(at), ty.plain(), ty, false)?, ty.plain(), offset))
+        }
+        (true, false, true) => err("22007", "datetime format is zoned but not timed".to_string()),
+        (true, false, false) => Ok((Val::Date(t.day()), Ty::Date, 0)),
+        (false, true, true) => Ok((cast(make_zoned(t.us, offset), Ty::Timetz(FULL), Ty::Timetz(digits), false)?, Ty::Timetz(FULL), offset)),
+        (false, true, false) => Ok((cast(Val::Time(t.us), Ty::Time(FULL), Ty::Time(digits), false)?, Ty::Time(FULL), 0)),
+        _ => err("22007", "datetime format is not dated and not timed".to_string()),
+    }
+}
+
+/// Compares two items. None is unknown.
+fn compare(op: &str, a: &Item, b: &Item, use_zone: bool) -> Res<Option<bool>> {
+    let order = match (a, b) {
+        (Item::Moment(x, s, _), Item::Moment(y, t, _)) => {
+            let rank = |ty: Ty| match ty {
+                Ty::Date => 0,
+                Ty::Timestamp(_) => 1,
+                Ty::Timestamptz(_) => 2,
+                Ty::Time(_) => 10,
+                _ => 11,
+            };
+            let (ra, rb) = (rank(*s), rank(*t));
+            if ra / 10 != rb / 10 {
+                return Ok(None);
+            }
+            // The simpler one becomes one of the other's type.
+            let to = if ra >= rb { *s } else { *t };
+            if matches!(to, Ty::Timestamptz(_) | Ty::Timetz(_)) && ra != rb {
+                need_zone(use_zone, if ra < rb { *s } else { *t }, to)?;
+            }
+            let turned = |v: &Val<'static>, ty: Ty| match cast(v.clone(), ty, to, false) {
+                _ if rank(ty) == rank(to) => Ok(v.clone()),
+                // A day that no timestamp can have is before or after all of them.
+                Err(e) if matches!(v, Val::Date(_)) => match v {
+                    Val::Date(d) => Ok(Val::Time(if *d < 0 { i64::MIN } else { i64::MAX })),
+                    _ => Err(e),
+                },
+                other => other,
+            };
+            turned(x, *s)?.order(&turned(y, *t)?)
+        }
+        _ => match (a.json(), b.json()) {
+            (Some(Json::Null), Some(Json::Null)) => Ordering::Equal,
+            (Some(Json::Null), _) | (_, Some(Json::Null)) => return Ok(Some(op == "!=")),
+            (Some(Json::Bool(a)), Some(Json::Bool(b))) => a.cmp(b),
+            (Some(Json::Num(_)), Some(Json::Num(_))) => match (a.as_number(), b.as_number()) {
+                (Some(a), Some(b)) => a.order(&b),
+                _ => return Ok(None),
+            },
+            (Some(Json::Str(a)), Some(Json::Str(b))) => a.as_bytes().cmp(b.as_bytes()),
+            _ => return Ok(None),
+        },
+    };
+    Ok(Some(match op {
+        "==" => order.is_eq(),
+        "!=" => order.is_ne(),
+        "<" => order.is_lt(),
+        ">" => order.is_gt(),
+        "<=" => order.is_le(),
+        _ => order.is_ge(),
+    }))
+}
+
+/// Runs a path. None is an error that was silent, and else whether anything was found.
+fn run<'a>(path: &Path, vars: Vars<'a>, json: &'a Json, throws: bool, found: List<'_, 'a>, use_zone: bool) -> Res<Option<bool>> {
+    if let Vars::Object(all) = vars {
+        if !matches!(all, Json::Obj(_)) {
+            return err_detail(
+                "22023",
+                "\"vars\" argument is not an object".to_string(),
+                "Jsonpath parameters should be encoded as key-value pairs of \"vars\" object.".to_string(),
+            );
+        }
+    }
+    let root = Item::Of(json);
+    let next_id = 1 + match vars {
+        Vars::None => 0,
+        Vars::Object(_) => 1,
+        Vars::List(list) => list.len() as i64,
+    };
+    let is_lax = path.is_lax;
+    let mut r = Run { vars, is_lax, ignores: is_lax, throws, use_zone, root: root.clone(), current: root.clone(), base: (None, 0), next_id, size: -1 };
+    let out = if !is_lax && found.is_none() {
+        let mut list = Vec::new();
+        r.item(&path.node, &root, Some(&mut list)).map(|_| !list.is_empty())
+    } else {
+        r.item(&path.node, &root, found)
+    };
+    match out {
+        Ok(is) => Ok(Some(is)),
+        Err(Stop::Soft) => Ok(None),
+        Err(Stop::Hard(e)) => Err(e),
+    }
+}
+
+/// Whether a path finds anything. None is an error that was silent.
+pub fn exists(path: &Path, vars: Vars, json: &Json, throws: bool, use_zone: bool) -> Res<Option<bool>> {
+    run(path, vars, json, throws, None, use_zone)
+}
+
+/// All that a path finds. None is an error that was silent.
+pub fn query<'a>(path: &Path, vars: Vars<'a>, json: &'a Json, throws: bool, use_zone: bool) -> Res<(Vec<Item<'a>>, bool)> {
+    let mut found = Vec::new();
+    let done = run(path, vars, json, throws, Some(&mut found), use_zone)?;
+    Ok((found, done.is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        for (text, wanted) in [
+            ("$", "$"),
+            ("strict $", "strict $"),
+            ("lax  $.a[*].b", "$.\"a\"[*].\"b\""),
+            ("$.a.**{2 to last}.b", "$.\"a\".**{2 to last}.\"b\""),
+            ("$[1,2 to last -1]", "$[1,2 to last - 1]"),
+            ("$.a ? (@.b == 1 && !(@.c > 2) || exists(@.d))", "$.\"a\"?(@.\"b\" == 1 && !(@.\"c\" > 2) || exists (@.\"d\"))"),
+            ("($.a + 1) * -2", "(($.\"a\" + 1) * -2)"),
+            ("$.a.type().size", "$.\"a\".type().\"size\""),
+            ("$ ? (@ like_regex \"x\" flag \"mi\")", "$?(@ like_regex \"x\" flag \"im\")"),
+            ("(1).a", "(1).\"a\""),
+            ("1e3", "1000"),
+            ("$.$foo", ""),
+            ("1a", ""),
+            ("@ + 1", ""),
+            ("last", ""),
+            ("$ ? (@.a)", ""),
+            ("1 && 2", ""),
+            ("$.a[1", ""),
+        ] {
+            assert_eq!(read(text).map(|p| p.show()).ok().unwrap_or_default(), wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn found() {
+        let doc = json::read("{\"a\": [1, 2, {\"b\": \"x\"}], \"c\": {\"d\": 5}}").unwrap();
+        for (path, wanted) in [
+            ("$.a[*]", "[1,2,{\"b\":\"x\"}]"),
+            ("$.a.b", "[\"x\"]"),
+            ("strict $.a.b", "none"),
+            ("$.a[last].b", "[\"x\"]"),
+            ("$.a[*] ? (@ > 1)", "[2]"),
+            ("$.c.keyvalue()", "[{\"id\":72,\"key\":\"d\",\"value\":5}]"),
+            ("$.a.size() + 1", "[4]"),
+            ("$.c.d / 0", "none"),
+            ("\"2017-03-10\".datetime() < \"2017-03-11\".datetime()", "[true]"),
+        ] {
+            let (found, is_done) = query(&read(path).unwrap(), Vars::None, &doc, false, false).unwrap();
+            let shown = if is_done { Json::Arr(found.into_iter().map(|i| i.into_json()).collect()).show_tight() } else { "none".to_string() };
+            assert_eq!(shown, wanted, "{path}");
+        }
+    }
+}

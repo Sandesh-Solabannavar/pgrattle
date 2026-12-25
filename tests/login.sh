@@ -1,0 +1,105 @@
+#!/bin/bash
+# login.sh PGRATTLE: passwords, access rules and TLS, with psql and openssl as clients.
+bin=$(realpath "$1"); d=$(mktemp -d); port=${PORT:-5561}; failed=0
+trap 'kill $server 2>/dev/null; wait 2>/dev/null; rm -rf "$d"' EXIT
+start() {
+    "$bin" -D "$d/data" -p $port -h "${1:-127.0.0.1}" 2> "$d/log" & server=$!
+    for _ in $(seq 100); do grep -q ready "$d/log" && return; sleep 0.05; done
+    echo "did not start: $(cat "$d/log")"
+}
+stop() { kill $server; wait $server 2>/dev/null; }
+q() { PGCONNECT_TIMEOUT=5 psql -X -w "host=127.0.0.1 port=$port $1" -Atc "${2:-select current_user}" 2>&1 | tr '\n' ' '; }
+is() { # is NAME WANTED GOT
+    [[ $3 == $2 ]] || { echo "$1: wanted $2"; echo "  got ${3:0:400}"; failed=1; }
+}
+rules() { printf '%s\n' "$@" > "$d/data/pg_hba.conf"; }
+
+printf '[req]\ndistinguished_name = name\n[name]\n' > "$d/openssl.cnf"
+
+start
+is "a new folder trusts this machine" "postgres " "$(q user=postgres)"
+is "its mode" 700 "$(stat -c %a "$d/data")"
+is "a second server" "*in use by another server*" "$(timeout 5 "$bin" -D "$d/data" -p 5999 2>&1)"
+is "roles" "CREATE ROLE *" "$(q user=postgres "create role ann login password 'pass ü'; set password_encryption = md5; create role old login password 'old'; reset password_encryption;
+    create role nologin password 'x'; create role late login password 'x' valid until '2020-01-01'; create role ever login password 'x' valid until 'infinity';
+    create role one login password 'x' connection limit 1; create role empty login; create role staff; grant staff to ann")"
+is "hidden passwords" "*permission denied*" "$(q user=ann "select rolpassword from pg_authid")"
+is "hidden passwords" "*permission denied*" "$(q user=ann "select passwd from pg_shadow")"
+is "hidden passwords" "\*\*\*\*\*\*\*\* " "$(q user=ann "select distinct rolpassword from pg_roles")"
+
+rules "host all postgres all trust" "host all all all scram-sha-256"
+is "right password" "ann " "$(q "user=ann password='pass ü'")"
+is "wrong password" '*password authentication failed for user "ann"*' "$(q "user=ann password=no")"
+is "no password" '*no password supplied*' "$(q "user=ann")"
+is "no such role" '*password authentication failed for user "nobody"*' "$(q "user=nobody password=x")"
+is "role without a password" '*password authentication failed*' "$(q "user=empty password=x")"
+is "MD5 is not enough" '*password authentication failed*' "$(q "user=old password=old")"
+is "expired" '*password authentication failed*' "$(q "user=late password=x")"
+is "never expires" 'ever ' "$(q "user=ever password=x")"
+is "no login" '*role "nologin" is not permitted to log in*' "$(q "user=nologin password=x")"
+rules "host all all all md5"
+is "MD5" "old " "$(q "user=old password=old")"
+is "wrong MD5" '*password authentication failed*' "$(q "user=old password=new")"
+is "SCRAM where MD5 is asked" "ann " "$(q "user=ann password='pass ü'")"
+rules "host all all all password"
+is "plain" "old ann " "$(q "user=old password=old")$(q "user=ann password='pass ü'")"
+is "wrong plain" '*password authentication failed*' "$(q "user=old password=new")"
+rules "host shop +staff all trust" "host all all 127.0.0.0/8 reject"
+is "member of a group" "ann " "$(q "user=ann dbname=shop")"
+is "rejected" '*pg_hba.conf rejects connection for host "127.0.0.1", user "ann", database "other", no encryption*' "$(q "user=ann dbname=other")"
+rules "host all all 10.0.0.0/8 trust"
+is "no rule" '*no pg_hba.conf entry for host "127.0.0.1", user "postgres"*' "$(q user=postgres)"
+rules "host all all nonsense trust"
+is "broken rules" '*could not load pg_hba.conf*' "$(q user=postgres)"
+rules "host all all all trust"
+is "connection limit" '*too many connections for role "one"*' "$( (q user=one "select pg_sleep(1)" > /dev/null) & sleep 0.4; q user=one)"
+is "no TLS" '*server does not support SSL*' "$(q "user=postgres sslmode=require")"
+stop
+
+certificate() { # certificate OPTION...: a new key and certificate
+    OPENSSL_CONF=$d/openssl.cnf openssl req -new -x509 -days 30 -nodes -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout "$d/data/server.key" -out "$d/data/server.crt" "$@" 2>/dev/null
+}
+rules "hostssl all all all scram-sha-256" "hostnossl all all all reject"
+for kind in "rsa:2048 -sha256" "rsa:3072 -sha384" "ec -pkeyopt ec_paramgen_curve:prime256v1 -sha256" "ec -pkeyopt ec_paramgen_curve:prime256v1 -sha512"; do
+    certificate -newkey $kind
+    start
+    c="user=ann password='pass ü' sslrootcert=$d/data/server.crt"
+    is "$kind: checked certificate" "ann " "$(q "$c sslmode=verify-full")"
+    is "$kind: bound to the certificate" "ann " "$(q "$c sslmode=require channel_binding=require")"
+    is "$kind: TLS at once" "ann " "$(q "$c sslmode=require sslnegotiation=direct")"
+    is "$kind: P-256" "*prime256v1, 256 bits*Verify return code: 0*" "$(echo | timeout 5 openssl s_client -starttls postgres -groups P-256 -connect 127.0.0.1:$port -CAfile "$d/data/server.crt" 2>&1 | tr '\n' ' ')"
+    is "$kind: wrong password" "*password authentication failed*" "$(q "user=ann password=no sslmode=require")"
+    is "$kind: without TLS" '*pg_hba.conf rejects connection*no encryption*' "$(q "user=ann sslmode=disable")"
+    stop
+done
+is "a key that others may read" "*group or world access*" "$(chmod 644 "$d/data/server.key"; timeout 5 "$bin" -D "$d/data" -p $port 2>&1)"
+chmod 600 "$d/data/server.key"
+cp "$d/data/server.key" "$d/old.key"; certificate -newkey rsa:2048; cp "$d/old.key" "$d/data/server.key"
+is "another certificate's key" "*doesn't belong*" "$(timeout 5 "$bin" -D "$d/data" -p $port 2>&1)"
+
+certificate -newkey rsa:2048
+rules "host all all all trust"
+start
+c="user=postgres sslmode=require"
+is "what the server says of it" "on" "$(q "$c" "show ssl" | tr -d ' ')"
+is "what a session sees" "t|TLSv1.3|TLS_CHACHA20_POLY1305_SHA256|256 " "$(q "$c" "select ssl, version, cipher, bits from pg_stat_ssl where pid = pg_backend_pid()")"
+# Large data both ways, in records of every size.
+q "$c" "create table big as select g, repeat(md5(g::text), 1 + g % 300) as t from generate_series(1, 20000) g" > /dev/null
+PGOPTIONS= psql -X "host=127.0.0.1 port=$port $c" -c "copy big to stdout" > "$d/big"
+is "large COPY in" "COPY 20000 " "$(q "$c" "create table back (g int, t text)" > /dev/null; q "$c" "\\copy back from $d/big")"
+is "the same data" "0 " "$(q "$c" "select count(*) from (select * from big except select * from back) x")"
+is "a notification" "*Asynchronous notification \"n\" with payload \"hello\"*" "$( (echo "listen n;"; sleep 1; echo "select 1;") | psql -X "host=127.0.0.1 port=$port $c" 2>&1 & sleep 0.5; q "$c" "notify n, 'hello'" > /dev/null; wait $!)"
+# Keys are renewed when the client asks: K makes openssl do that.
+is "new keys" "*KEYUPDATE*" "$( (sleep 0.5; echo K; sleep 0.5; echo k; sleep 0.5; echo Q) | timeout 5 openssl s_client -connect 127.0.0.1:$port -alpn postgresql -CAfile "$d/data/server.crt" 2>&1 | tr '\n' ' ')"
+is "another protocol" "*alert*" "$(echo | timeout 5 openssl s_client -connect 127.0.0.1:$port -alpn http/1.1 2>&1 | tr '\n' ' ')"
+is "TLS 1.2 only" "*alert protocol version*" "$(echo | timeout 5 openssl s_client -starttls postgres -tls1_2 -connect 127.0.0.1:$port 2>&1 | tr '\n' ' ')"
+# Noise must not end the server.
+for i in $(seq 40); do
+    head -c $((RANDOM % 300 + 1)) /dev/urandom | timeout 0.2 bash -c "cat > /dev/tcp/127.0.0.1/$port" 2>/dev/null
+    { printf '\x16\x03\x01\x00\xc8\x01\x00\x00\xc4\x03\x03'; head -c 194 /dev/urandom; } | timeout 0.2 bash -c "cat > /dev/tcp/127.0.0.1/$port" 2>/dev/null
+done
+is "after noise" "postgres " "$(q "$c")"
+certificate -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
+is "a new certificate without a restart" "t postgres " "$(q "$c" "select pg_reload_conf()")$(q "$c sslmode=verify-full sslrootcert=$d/data/server.crt")"
+stop
+[[ $failed == 0 ]] && echo "login: passed" || { echo "login: FAILED"; exit 1; }

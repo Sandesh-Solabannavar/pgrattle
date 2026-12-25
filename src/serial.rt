@@ -1,0 +1,139 @@
+//! Keeps serializable transactions as if they had run one after another, in the order of their commits: one that has
+//! changed something can't commit if another has since changed what it read. PostgreSQL lets some more of them through,
+//! and fails some that this doesn't.
+
+use crate::exec::Exec;
+use crate::heap::{Heap, Index, Table, Tid, page_of, slot_of};
+use crate::plan::Path;
+use crate::tree::Key;
+use crate::txn::{Snapshot, Txns};
+use crate::types::{Res, err_hint};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// How many ranges are kept apart before their tables count as read whole.
+const MOST: usize = 10_000;
+
+/// What a transaction has read.
+#[derive(Default, Drop)]
+pub struct Reads {
+    snap: Option<Snapshot>,
+    whole: HashSet<u32>,
+    heaps: Vec<Arc<Heap>>,
+    ranges: Vec<Part>,
+}
+
+/// The entries of an index between two.
+#[derive(Drop)]
+struct Part {
+    heap: Arc<Heap>,
+    index: Arc<Index>,
+    from: (Key, Tid),
+    to: (Key, Tid),
+}
+
+pub type Shared = Arc<Mutex<Reads>>;
+
+thread_local! {
+    /// Those of the session's transaction, if it is serializable.
+    static READS: RefCell<Option<Shared>> = const { RefCell::new(None) };
+}
+
+/// Held from the check of a transaction until it has committed.
+static TURN: Mutex<()> = Mutex::new(());
+
+pub fn begin(is_serializable: bool) {
+    READS.with(|r| *r.borrow_mut() = if is_serializable { Some(Shared::default()) } else { None });
+}
+
+pub fn reads() -> Option<Shared> {
+    READS.with(|r| r.borrow().clone())
+}
+
+impl Reads {
+    fn add_table(&mut self, table: &Table) {
+        if self.whole.insert(table.id) {
+            self.ranges.retain(|p| !Arc::ptr_eq(&p.heap, &table.heap));
+            self.heaps.push(table.heap.clone());
+        }
+    }
+
+    /// Whether a transaction that this one's snapshot doesn't show has changed something here.
+    fn are_stale(&self, txns: &Txns, own: &Snapshot) -> bool {
+        self.heaps.iter().any(|heap| (0..heap.page_count()).any(|i| heap.page(i).read().has_news(None, i, txns, own)))
+            || self.ranges.iter().any(|p| {
+                let mut found = Vec::new();
+                p.index.tree.search(&p.from, &p.to, &mut found);
+                found.iter().any(|t| p.heap.page(page_of(*t)).read().has_news(Some(slot_of(*t)), page_of(*t), txns, own))
+            })
+    }
+}
+
+impl Exec<'_> {
+    /// Notes that rows are read this way, if the transaction is serializable.
+    #[inline]
+    pub fn note_read(&self, table: &Table, path: &Path) -> Res<()> {
+        match path {
+            Path::Seq => &table.heap,
+            Path::Index { index, .. } | Path::Each { index, .. } => &index.tree.heap,
+            _ => return self.note_serial(table, path),
+        }
+        .scans
+        .fetch_add(1, Ordering::Relaxed);
+        self.note_serial(table, path)
+    }
+
+    #[inline]
+    fn note_serial(&self, table: &Table, path: &Path) -> Res<()> {
+        match &self.constants.env.reads {
+            None => Ok(()),
+            Some(reads) => self.note(reads, table, path),
+        }
+    }
+
+    #[inline(never)]
+    fn note(&self, reads: &Shared, table: &Table, path: &Path) -> Res<()> {
+        let range = if let Path::Index { .. } = path { self.range(path)?.map(|r| r.ends()) } else { None };
+        let mut reads = reads.lock();
+        if reads.snap.is_none() {
+            reads.snap = Some(self.snap.clone());
+        }
+        if reads.whole.contains(&table.id) {
+            return Ok(());
+        }
+        match (path, range) {
+            (Path::Index { equal, low, high, .. }, _) if equal.is_empty() && low.is_none() && high.is_none() => reads.add_table(table),
+            (Path::Index { index, .. }, Some((from, to))) if reads.ranges.len() < MOST => {
+                // Planning may look at the same ones before.
+                if reads.ranges.last().is_some_and(|p| Arc::ptr_eq(&p.index, index) && p.from == from && p.to == to) {
+                    return Ok(());
+                }
+                reads.ranges.push(Part { heap: table.heap.clone(), index: index.clone(), from, to });
+            }
+            // Compared with null, so that no row fits.
+            (Path::Index { .. }, None) => {}
+            _ => reads.add_table(table),
+        }
+        Ok(())
+    }
+}
+
+/// Fails if a transaction that wants to commit has read what others have changed since. Others of its kind wait until
+/// the result is dropped.
+pub fn check(txns: &Txns, own: &crate::txn::Own) -> Res<Option<MutexGuard<'static, ()>>> {
+    let Some(reads) = reads() else { return Ok(None) };
+    let turn = TURN.lock();
+    let reads = reads.lock();
+    if let Some(snap) = &reads.snap {
+        let mut now = snap.clone();
+        now.own = own.clone();
+        if reads.are_stale(txns, &now) {
+            drop(turn);
+            let msg = "could not serialize access due to read/write dependencies among transactions".to_string();
+            return err_hint("40001", msg, "The transaction might succeed if retried.");
+        }
+    }
+    Ok(Some(turn))
+}

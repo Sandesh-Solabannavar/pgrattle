@@ -1,0 +1,671 @@
+//! Rules: what a statement does instead of changing a table or view, or besides that.
+//!
+//! PostgreSQL rewrites the statement. Here the rows that it would change are found first, and then each action runs for
+//! each of them, with `old` and `new` as the columns of a query around it.
+
+use crate::ast::{Name, Returning, RuleDef, Stmt};
+use crate::catalog;
+use crate::db::{self, Object, Relation};
+use crate::eval::{Ctx, NO_ROW, Row, eval};
+use crate::exec::{Exec, Sink};
+use crate::catalog::quote_name;
+use crate::expr::{Column, Scope, X, columns_of, place_all};
+use crate::heap::Table;
+use crate::modify::{DELETE, INSERT, UPDATE};
+use crate::plan::{Binder, OLD, Plan, Query};
+use crate::roles;
+use crate::session::Session;
+use crate::settings;
+use crate::types::{PgErr, Res, Ty, Val, err, err_detail, err_hint, placed, unsupported};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+#[derive(Clone, Debug, Drop)]
+pub struct Rewrite {
+    pub id: u32,
+    /// The table or view that it is for.
+    pub table: u32,
+    pub name: String,
+    /// `INSERT`, `UPDATE` or `DELETE`.
+    pub event: u8,
+    pub is_instead: bool,
+    pub when: Option<String>,
+    /// The statements that it runs. None for `NOTHING`.
+    pub actions: Vec<String>,
+    /// Where names in it were looked for.
+    pub path: Vec<String>,
+    /// The relations and functions in it.
+    pub needs: Vec<u32>,
+    /// `O` or `D`, or `A` or `R`, as for triggers.
+    pub enabled: u8,
+}
+
+/// A statement that rules change.
+#[derive(Clone, Debug, Drop)]
+pub struct Ruled {
+    /// The rows that the statement is about: the old columns, then the new ones, as far as there are such.
+    rows: Plan,
+    /// The cell that has them while it runs.
+    id: usize,
+    steps: Vec<Step>,
+    /// How many columns the relation has, and whether the rows have old ones.
+    width: usize,
+    has_old: bool,
+}
+
+#[derive(Clone, Debug, Drop)]
+struct Step {
+    act: Act,
+    /// What a row has to meet, over its columns.
+    when: Option<X>,
+    /// What the action needs of a row.
+    args: Vec<X>,
+    /// Whether it has nothing to do with the rows, and runs once.
+    is_once: bool,
+    /// Whether its rows are the statement's, and what that makes of them, over the row that was made, the one before
+    /// it and three more as in `modify`.
+    gives: bool,
+    returning: Option<Vec<X>>,
+    counts: bool,
+}
+
+#[derive(Clone, Debug, Drop)]
+enum Act {
+    /// The statement itself, for all rows at once.
+    Own(Plan),
+    Query(Plan),
+    Notify(String, String),
+}
+
+impl Ruled {
+    pub fn inputs(&self) -> Vec<&Plan> {
+        let mut out = vec![&self.rows];
+        for step in &self.steps {
+            if let Act::Own(plan) | Act::Query(plan) = &step.act {
+                out.push(plan);
+            }
+        }
+        out
+    }
+}
+
+/// The columns `old` and `new` that a rule sees. `is_outer` is for an action, which can't leave out those names.
+fn event_scope(table: &Table, event: u8, is_outer: bool) -> Scope {
+    let mut scope = Scope { clause: "WHERE", ..Scope::default() };
+    for (name, is_there) in [("old", event != INSERT), ("new", event != DELETE)] {
+        if !is_there {
+            continue;
+        }
+        let shown: Arc<str> = name.into();
+        scope.tables.push((name.to_string(), scope.columns.len(), table.columns.len(), table.id + 1));
+        for c in &table.columns {
+            scope.columns.push(Column { table: shown.clone(), name: c.name.clone(), ty: c.ty, is_merged: is_outer, is_system: false });
+        }
+    }
+    scope
+}
+
+pub fn word_of(event: u8) -> &'static str {
+    match event {
+        INSERT => "INSERT",
+        UPDATE => "UPDATE",
+        _ => "DELETE",
+    }
+}
+
+impl Binder<'_> {
+    /// The relation's rules for an event that are switched on, by their names.
+    fn rules_for(&self, id: u32, event: u8) -> Vec<Arc<Rewrite>> {
+        let mut all = self.db.rules_of(id);
+        all.retain(|r| r.event & event != 0 && matches!(r.enabled, b'O' | b'A'));
+        all
+    }
+
+    /// The first relation that a statement changes rows of, or that a view shows them from, that has rules for it.
+    fn ruled_relation(&mut self, name: &Name, event: u8) -> Res<Option<u32>> {
+        match self.db.relation(name) {
+            Ok(Relation::Table(t)) => Ok(Some(t.id).filter(|id| !self.db.rules_of(*id).is_empty())),
+            Ok(Relation::View(_)) if self.db.has_rules.load(Ordering::Acquire) => {
+                // What is on the way to the table is noted, whether that leads to one or not.
+                let uses = self.uses.len();
+                self.passed = Some(Vec::new());
+                let _ = self.destination(name, event);
+                self.uses.truncate(uses);
+                let passed = self.passed.take().unwrap_or_default();
+                Ok(passed.into_iter().find(|id| !self.db.rules_of(*id).is_empty()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Plans a statement whose target has rules. None if it hasn't, or if they don't matter.
+    pub fn ruled(&mut self, stmt: &Stmt, name: &Name, event: u8) -> Res<Option<Query>> {
+        if self.rows_of.is_some() || self.passed.is_some() || self.is_checking_rule {
+            return Ok(None);
+        }
+        let Some(id) = self.ruled_relation(name, event)? else { return Ok(None) };
+        let (table, owner, is_view) = match self.db.object(id) {
+            Some(Object::Table(t)) => (t.clone(), t.owner, false),
+            Some(Object::View(v)) => (Arc::new(v.form()), if v.is_on("security_invoker") { 0 } else { v.owner }, true),
+            _ => return Ok(None),
+        };
+        if let Stmt::Insert(s) = stmt {
+            if s.conflict.is_some() && !self.rules_for(id, INSERT | UPDATE).is_empty() {
+                return err("0A000", "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules".to_string());
+            }
+        }
+        if matches!(stmt, Stmt::Merge(_)) {
+            return err_detail("0A000", format!("cannot execute MERGE on relation \"{}\"", table.name), "MERGE is not supported for relations with rules.".to_string());
+        }
+        let rules = self.rules_for(id, event);
+        if rules.is_empty() {
+            return Ok(None);
+        }
+        if self.firing.contains(&(id, event)) {
+            return err("42P17", format!("infinite recursion detected in rules for relation \"{}\"", table.name));
+        }
+        self.firing.push((id, event));
+        let result = self.fire(stmt, &table, owner, is_view, event, &rules);
+        self.firing.pop();
+        result.map(Some)
+    }
+
+    fn fire(&mut self, stmt: &Stmt, table: &Arc<Table>, owner: u32, is_view: bool, event: u8, rules: &[Arc<Rewrite>]) -> Res<Query> {
+        let own = table.columns.len();
+        self.rows_of = Some(table.id);
+        let rows = self.modify_only(stmt);
+        self.rows_of = None;
+        let rows = rows?.plan;
+        let id = self.cell();
+        let is_replaced = rules.iter().any(|r| r.is_instead && r.when.is_none());
+        let (given, returning, has_filter) = match stmt {
+            Stmt::Insert(s) => (&s.alias, &s.returning, true),
+            Stmt::Change(s) => (&s.alias, &s.returning, s.filter.is_some() || !s.from.is_empty()),
+            _ => return err("XX000", "a statement of this kind has no rules".to_string()),
+        };
+        let mut steps: Vec<Step> = Vec::new();
+        let mut unless: Vec<X> = Vec::new();
+        let (mut names, mut tys): (Vec<String>, Vec<Ty>) = (Vec::new(), Vec::new());
+        for rule in rules {
+            let when = match &rule.when {
+                Some(text) => {
+                    let mut scope = event_scope(table, event, false);
+                    Some(self.apart(Some((owner, &rule.path)), &mut |b| b.condition(&crate::sql::parse_expr(text)?, &mut scope, "WHERE"))?)
+                }
+                None => None,
+            };
+            if let (true, Some(x)) = (rule.is_instead, &when) {
+                unless.push(x.clone());
+            }
+            for text in &rule.actions {
+                let Some(action) = catalog::trusting(|| crate::sql::parse(text))?.into_iter().next() else { continue };
+                if let Stmt::Notify(channel, text) = &action {
+                    steps.push(Step { act: Act::Notify(channel.clone(), text.clone()), when: when.clone(), args: Vec::new(), is_once: !has_filter && when.is_none(), gives: false, returning: None, counts: false });
+                    continue;
+                }
+                let mut scope = event_scope(table, event, true);
+                let (query, args) = self.apart(Some((owner, &rule.path)), &mut |b| {
+                    b.nested(&mut scope, &mut |b| match &action {
+                        Stmt::Select(s) => b.select(s).map(Query::known),
+                        stmt => b.modify(stmt),
+                    })
+                })?;
+                let is_select = matches!(action, Stmt::Select(_));
+                let counts = rule.is_instead && match &action {
+                    Stmt::Insert(_) => event == INSERT,
+                    Stmt::Change(c) => event == if c.sets.is_some() { UPDATE } else { DELETE },
+                    _ => false,
+                };
+                if counts {
+                    steps.iter_mut().for_each(|s| s.counts = false);
+                }
+                let mut step = Step { act: Act::Query(query.plan), when: when.clone(), is_once: event != INSERT && args.is_empty() && when.is_none() && !has_filter, args, gives: false, returning: None, counts };
+                if !returning.items.is_empty() {
+                    if is_replaced && !is_select && rule.is_instead && !query.tys.is_empty() && !steps.iter().any(|s| s.gives) {
+                        let list;
+                        (list, names, tys) = self.rule_returning(stmt, given, returning, table, event)?;
+                        step.gives = true;
+                        step.returning = Some(list);
+                    }
+                } else if is_select && !steps.iter().any(|s| s.gives) {
+                    // shortcut: a statement has rows of one kind, so only the first query's are given. PostgreSQL sends them all.
+                    (names, tys) = (query.names, query.tys);
+                    step.gives = true;
+                }
+                steps.push(step);
+            }
+        }
+        if !is_replaced {
+            if is_view && !unless.is_empty() {
+                return conditional(&table.name, event);
+            }
+            steps.iter_mut().for_each(|s| s.counts = false);
+            if event == INSERT && !is_view {
+                let mut rows = Plan::Work(id, Arc::default());
+                if let Some(x) = none_of(&unless) {
+                    rows = Plan::Filter(Box::new(rows), x);
+                }
+                self.given_rows = Some(rows);
+            } else {
+                self.unless = std::mem::take(&mut unless);
+            }
+            let query = self.modify_only(stmt);
+            (self.given_rows, self.unless) = (None, Vec::new());
+            let query = query?;
+            if !query.tys.is_empty() {
+                steps.iter_mut().for_each(|s| s.gives = false);
+                (names, tys) = (query.names, query.tys);
+            }
+            let step = Step { act: Act::Own(query.plan), when: None, args: Vec::new(), is_once: false, gives: !returning.items.is_empty(), returning: None, counts: true };
+            if event == INSERT { steps.insert(0, step) } else { steps.push(step) }
+        } else if !returning.items.is_empty() && !steps.iter().any(|s| s.gives) {
+            let word = word_of(event);
+            return err_hint(
+                "0A000",
+                format!("cannot perform {word} RETURNING on relation \"{}\"", table.name),
+                &format!("You need an unconditional ON {word} DO INSTEAD rule with a RETURNING clause."),
+            );
+        }
+        let plan = Plan::Ruled(Box::new(Ruled { rows, id, steps, width: own, has_old: event != INSERT }));
+        Ok(Query { plan, names, tys, locks: Vec::new() })
+    }
+
+    /// Binds the statement's `RETURNING` over the rows that a rule's action gives for it.
+    fn rule_returning(&mut self, stmt: &Stmt, alias: &Option<String>, r: &Returning, table: &Table, event: u8) -> Res<(Vec<X>, Vec<String>, Vec<Ty>)> {
+        let name = match stmt {
+            Stmt::Insert(s) => &s.table,
+            Stmt::Change(s) => &s.table,
+            _ => return err("XX000", "a statement of this kind has no rules".to_string()),
+        };
+        self.rows_of = Some(table.id);
+        let target = self.destination(name, event);
+        self.rows_of = None;
+        let target = target?;
+        let mut scope = self.target_scope(&target, alias.as_ref().unwrap_or(&name.name), &[])?;
+        let (list, names, tys) = self.returning(r, &target, event, &mut scope)?;
+        let mut used = Vec::new();
+        list.iter().for_each(|x| columns_of(x, &mut used));
+        let own = table.columns.len();
+        if used.iter().any(|c| *c >= own && *c < OLD) {
+            return unsupported("RETURNING of other tables or system columns from a rule");
+        }
+        let places: Vec<usize> = (0..own).chain(OLD..OLD + own + 3).collect();
+        Ok((place_all(&list, &places)?, names, tys))
+    }
+}
+
+/// What holds if none of some conditions does.
+fn none_of(all: &[X]) -> Option<X> {
+    match all {
+        [] => None,
+        all => Some(X::IsBool(Box::new(X::Or(all.to_vec())), Some(true), true)),
+    }
+}
+
+/// Fails since only some rows have something to do instead.
+pub fn conditional<T>(view: &str, event: u8) -> Res<T> {
+    let (doing, enabling) = match event {
+        INSERT => ("insert into", "inserting into"),
+        UPDATE => ("update", "updating"),
+        _ => ("delete from", "deleting from"),
+    };
+    let word = word_of(event);
+    let hint = format!("To enable {enabling} the view, provide an INSTEAD OF {word} trigger or an unconditional ON {word} DO INSTEAD rule.");
+    err_hint("55000", format!("cannot {doing} view \"{view}\""), &hint).map_err(|mut e: Box<PgErr>| {
+        e.detail = Some("Views with conditional DO INSTEAD rules are not automatically updatable.".to_string());
+        e
+    })
+}
+
+impl Exec<'_> {
+    pub fn ruled(&self, r: &Ruled, sink: Sink) -> Res<bool> {
+        let c = self.constants;
+        let rows = Arc::new(self.rows(&r.rows)?);
+        if let Some(cell) = c.env.cells.get(r.id) {
+            *cell.work.write() = rows.clone();
+        }
+        let changed = &c.env.changed;
+        let mut count = 0u64;
+        let mut is_open = true;
+        for step in &r.steps {
+            if let Act::Own(plan) = &step.act {
+                changed.store(0, Ordering::Relaxed);
+                self.run(plan, &mut |row| {
+                    if step.gives && is_open {
+                        is_open = sink(row)?;
+                    }
+                    Ok(true)
+                })?;
+                count += changed.load(Ordering::Relaxed);
+                continue;
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let row = Row::Vals(row);
+                if let Some(x) = &step.when {
+                    if !matches!(eval(x, &row, c)?, Val::Bool(true)) {
+                        continue;
+                    }
+                }
+                if i > 0 && step.is_once {
+                    break;
+                }
+                self.act(r, step, &row, &mut count, &mut is_open, sink)?;
+            }
+            if step.is_once && rows.is_empty() {
+                self.act(r, step, &NO_ROW, &mut count, &mut is_open, sink)?;
+            }
+        }
+        changed.store(count, Ordering::Relaxed);
+        Ok(is_open)
+    }
+
+    /// Runs an action for one row.
+    fn act(&self, r: &Ruled, step: &Step, row: &Row, count: &mut u64, is_open: &mut bool, sink: Sink) -> Res<()> {
+        let c = self.constants;
+        let plan = match &step.act {
+            Act::Notify(channel, text) => {
+                crate::session::note_notify(channel, text);
+                return Ok(());
+            }
+            Act::Own(plan) | Act::Query(plan) => plan,
+        };
+        let mut vars = Vec::with_capacity(step.args.len());
+        for x in &step.args {
+            vars.push(eval(x, row, c)?.owned());
+        }
+        c.env.changed.store(0, Ordering::Relaxed);
+        let inner = Ctx { env: c.env, vars: &vars };
+        Exec::new(&inner).run(plan, &mut |found| {
+            if !step.gives || !*is_open {
+                return Ok(true);
+            }
+            let Some(returning) = &step.returning else {
+                *is_open = sink(found)?;
+                return Ok(true);
+            };
+            let mut seen = found.owned();
+            seen.resize(r.width, Val::Null);
+            seen.extend((0..r.width).map(|i| if r.has_old { row.get(i).owned() } else { Val::Null }));
+            seen.extend([Val::Bool(r.has_old), Val::Bool(true), Val::Null]);
+            let seen = Row::Vals(&seen);
+            let mut out = Vec::with_capacity(returning.len());
+            for x in returning {
+                out.push(eval(x, &seen, c)?.owned());
+            }
+            *is_open = sink(&Row::Vals(&out))?;
+            Ok(true)
+        })?;
+        if step.counts {
+            *count += c.env.changed.load(Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// Fails because a rule isn't there.
+fn missing<T>(rule: &str, table: &str) -> Res<T> {
+    err("42704", format!("rule \"{rule}\" for relation \"{table}\" does not exist"))
+}
+
+impl Session {
+    /// The relation that a rule is for, which the current role has to own: its form, and whether it is a view.
+    fn rule_table(&mut self, name: &Name) -> Res<(Arc<Table>, bool)> {
+        Ok(match placed(self.db.relation(name), name.at)? {
+            Relation::Table(t) => {
+                roles::check_owner(t.owner, "table", &t.name)?;
+                (self.lock_named(name, true)?, false)
+            }
+            Relation::View(v) => {
+                roles::check_owner(v.owner, "view", &v.name)?;
+                (Arc::new(v.form()), true)
+            }
+            Relation::Sequence(s) => return err_detail("42809", format!("relation \"{}\" cannot have rules", s.name), "This operation is not supported for sequences.".to_string()),
+            Relation::System(s) => return err("42501", format!("permission denied: \"{}\" is a system catalog", s.name)),
+        })
+    }
+
+    pub fn create_rule(&mut self, d: &RuleDef) -> Res<String> {
+        self.check_writable("CREATE RULE")?;
+        let (table, is_view) = self.rule_table(&d.table)?;
+        let refuse = |msg: &str| err("0A000", msg.to_string());
+        let is_select = d.event == 0;
+        if is_select {
+            if !is_view {
+                let what = if table.kin.split.is_some() { "partitioned tables" } else { "tables" };
+                return err_detail("42809", format!("relation \"{}\" cannot have ON SELECT rules", table.name), format!("This operation is not supported for {what}."));
+            }
+            let [(Stmt::Select(_), _)] = d.actions.as_slice() else { return refuse("rules on SELECT must have action INSTEAD SELECT") };
+            if d.name != "_RETURN" {
+                return err("42P17", format!("view rule for \"{}\" must be named \"_RETURN\"", table.name));
+            }
+            if !d.or_replace {
+                return err("55000", format!("\"{}\" is already a view", table.name));
+            }
+            return unsupported("replacing a view's query by a rule");
+        }
+        if d.name == "_RETURN" {
+            return err("42P17", format!("non-view rule for \"{}\" must not be named \"_RETURN\"", table.name));
+        }
+        let mut b = Binder::new(self.db, Vec::new());
+        b.skips_policies = true;
+        // What its actions lead to isn't followed.
+        b.is_checking_rule = true;
+        let mut has_returning = false;
+        let unseen = |e: Box<PgErr>| -> Box<PgErr> {
+            let word = word_of(d.event);
+            for (event, name) in [(INSERT, "old"), (DELETE, "new")] {
+                if d.event == event && e.msg == format!("missing FROM-clause entry for table \"{name}\"") {
+                    return err::<()>("42P17", format!("ON {word} rule cannot use {}", name.to_uppercase())).err().unwrap_or(e);
+                }
+            }
+            e
+        };
+        let when = match &d.when {
+            Some((e, text)) => {
+                let mut scope = event_scope(&table, d.event, false);
+                b.condition(e, &mut scope, "WHERE").map_err(unseen)?;
+                b.stars.clear();
+                b.condition(&crate::sql::parse_expr(text)?, &mut scope, "WHERE")?;
+                Some(crate::ddl::expand_stars(text, std::mem::take(&mut b.stars)))
+            }
+            None => None,
+        };
+        let mut actions = Vec::new();
+        for (action, text) in &d.actions {
+            if let Stmt::Notify(..) = action {
+                actions.push(text.clone());
+                continue;
+            }
+            if let Stmt::Change(change) = action {
+                let name = &change.table;
+                for (own, hint) in [("old", "Use views or triggers instead."), ("new", "Use triggers instead.")] {
+                    if name.schema.is_none() && name.name == own {
+                        return err_hint("0A000", format!("rule actions on {} are not implemented", own.to_uppercase()), hint);
+                    }
+                }
+            }
+            let bind = |b: &mut Binder, stmt: &Stmt| -> Res<Query> {
+                let mut scope = event_scope(&table, d.event, true);
+                Ok(b.nested(&mut scope, &mut |b| match stmt {
+                    Stmt::Select(s) => b.select(s).map(Query::known),
+                    stmt => b.modify(stmt),
+                })?.0)
+            };
+            let query = bind(&mut b, action).map_err(unseen)?;
+            b.stars.clear();
+            if let Some(stmt) = crate::sql::parse(text)?.first() {
+                bind(&mut b, stmt)?;
+            }
+            actions.push(crate::ddl::expand_stars(text, std::mem::take(&mut b.stars)));
+            if matches!(action, Stmt::Select(_)) || query.tys.is_empty() {
+                continue;
+            }
+            if has_returning {
+                return refuse("cannot have multiple RETURNING lists in a rule");
+            }
+            has_returning = true;
+            if d.when.is_some() {
+                return refuse("RETURNING lists are not supported in conditional rules");
+            }
+            if !d.is_instead {
+                return refuse("RETURNING lists are not supported in non-INSTEAD rules");
+            }
+            self.check_returned(&table, &query)?;
+        }
+        if !b.params.is_empty() {
+            return err("42P02", "there is no parameter $1".to_string());
+        }
+        if d.actions.is_empty() && !d.is_instead {
+            return Ok("CREATE RULE".to_string());
+        }
+        let old = self.db.rules_of(table.id).into_iter().find(|r| r.name == d.name);
+        if old.is_some() && !d.or_replace {
+            return err("42710", format!("rule \"{}\" for relation \"{}\" already exists", d.name, table.name));
+        }
+        let needs = b.uses.iter().map(|u| u.id).filter(|id| *id != table.id).collect();
+        let id = old.as_ref().map_or_else(|| self.db.new_oids(1), |o| o.id);
+        let new = Rewrite {
+            id,
+            table: table.id,
+            name: d.name.clone(),
+            event: d.event,
+            is_instead: d.is_instead,
+            when,
+            actions,
+            path: settings::current().path.to_vec(),
+            needs,
+            enabled: b'O',
+        };
+        let new = Object::Rewrite(Arc::new(new));
+        if old.is_some() { self.store(new)? } else { self.add(new)? }
+        Ok("CREATE RULE".to_string())
+    }
+
+    fn check_returned(&self, table: &Table, query: &Query) -> Res<()> {
+        for (i, ty) in query.tys.iter().enumerate() {
+            let Some(c) = table.columns.get(i) else { return err("42P17", "RETURNING list has too many entries".to_string()) };
+            if c.ty.base().plain() != ty.base().plain() {
+                let detail = format!("RETURNING list entry has type {}, but column has type {}.", ty.name(), c.ty.name());
+                return err_detail("42P17", format!("RETURNING list's entry {} has different type from column \"{}\"", i + 1, c.name), detail);
+            }
+        }
+        if query.tys.len() < table.columns.len() { err("42P17", "RETURNING list has too few entries".to_string()) } else { Ok(()) }
+    }
+
+    pub fn rule_named(&self, table: &Name, name: &str) -> Res<Arc<Rewrite>> {
+        let id = match self.db.relation(table)? {
+            Relation::Table(t) => t.id,
+            Relation::View(v) => {
+                if name == "_RETURN" {
+                    return err("42809", format!("rule \"_RETURN\" of view \"{}\" is the view itself", v.name));
+                }
+                v.id
+            }
+            _ => 0,
+        };
+        self.db.rules_of(id).into_iter().find(|r| r.name == name).map_or_else(|| missing(name, &table.name), Ok)
+    }
+
+    pub fn drop_rule(&mut self, table: &Name, name: &str, if_exists: bool) -> Res<()> {
+        let skip = |s: &mut Self, msg: String| {
+            s.notice(format!("{msg}, skipping"));
+            Ok(())
+        };
+        match self.db.relation(table) {
+            Err(e) if if_exists && matches!(e.code, "42P01" | "3F000") => return skip(self, e.msg.clone()),
+            found => found?,
+        };
+        if let (Relation::View(v), "_RETURN") = (self.db.relation(table)?, name) {
+            return err_hint("2BP01", format!("cannot drop rule _RETURN on view {0} because view {0} requires it", v.name), &format!("You can drop view {} instead.", v.name));
+        }
+        let rule = match self.rule_named(table, name) {
+            Err(e) if if_exists => return skip(self, e.msg.clone()),
+            found => found?,
+        };
+        self.rule_table(table)?;
+        self.remove(rule.id)
+    }
+
+    pub fn rename_rule(&mut self, table: &Name, name: &str, to: &str) -> Res<()> {
+        let (form, is_view) = self.rule_table(table)?;
+        if is_view && name == "_RETURN" {
+            return err("42P17", "renaming an ON SELECT rule is not allowed".to_string());
+        }
+        let old = self.rule_named(table, name)?;
+        if is_view && to == "_RETURN" || self.db.rules_of(form.id).iter().any(|r| r.name == to) {
+            return err("42710", format!("rule \"{to}\" for relation \"{}\" already exists", form.name));
+        }
+        if to == "_RETURN" {
+            return err("42P17", format!("non-view rule for \"{}\" must not be named \"_RETURN\"", form.name));
+        }
+        self.store(Object::Rewrite(Arc::new(Rewrite { name: to.to_string(), ..Rewrite::clone(&old) })))
+    }
+
+    /// Switches a rule on or off, for `ALTER TABLE`.
+    pub fn enable_rule(&mut self, table: u32, name: &str, enabled: u8) -> Res<()> {
+        let Some(old) = self.db.rules_of(table).into_iter().find(|r| r.name == name) else {
+            return missing(name, &self.db.relation_name(table).unwrap_or_default());
+        };
+        self.store(Object::Rewrite(Arc::new(Rewrite { enabled, ..Rewrite::clone(&old) })))
+    }
+
+    /// Whether a rule still means something after a change.
+    pub fn is_rule_fine(&self, r: &Rewrite) -> bool {
+        let table = match self.db.object(r.table) {
+            Some(Object::Table(t)) => t,
+            Some(Object::View(v)) => Arc::new(v.form()),
+            _ => return false,
+        };
+        let mut b = Binder::new(self.db, Vec::new());
+        b.skips_policies = true;
+        b.is_checking_rule = true;
+        let mut bind = |text: &str, is_condition: bool| -> Res<()> {
+            let mut scope = event_scope(&table, r.event, !is_condition);
+            b.apart(Some((0, &r.path)), &mut |b| {
+                if is_condition {
+                    return b.condition(&crate::sql::parse_expr(text)?, &mut scope, "WHERE").map(|_| ());
+                }
+                match crate::sql::parse(text)?.first() {
+                    None | Some(Stmt::Notify(..)) => Ok(()),
+                    Some(Stmt::Select(s)) => b.nested(&mut scope, &mut |b| b.select(s)).map(|_| ()),
+                    Some(stmt) => b.nested(&mut scope, &mut |b| b.modify(stmt)).map(|_| ()),
+                }
+            })
+        };
+        r.when.iter().all(|w| bind(w, true).is_ok()) && r.actions.iter().all(|a| bind(a, false).is_ok())
+    }
+}
+
+/// The statement that makes a rule.
+/// shortcut: its actions are shown as they were written. Deparse queries to show them as PostgreSQL does.
+pub fn definition(r: &Rewrite, is_pretty: bool) -> String {
+    let form = db::the().form(r.table);
+    let table = form.map_or(String::new(), |t| match catalog::schema_name(t.schema) {
+        Some(schema) if !is_pretty => format!("{}.{}", quote_name(&schema), quote_name(&t.name)),
+        _ => db::the().shown_name(t.schema, &t.name),
+    });
+    let mut out = format!("CREATE RULE {} AS\n    ON {} TO {table}", quote_name(&r.name), word_of(r.event));
+    if let Some(when) = &r.when {
+        let when = when.trim();
+        out.push_str(&if is_pretty { format!("\n  WHERE {when}") } else { format!("\n   WHERE ({when})") });
+    }
+    out.push_str(if r.is_instead { " DO INSTEAD " } else { " DO " });
+    match r.actions.as_slice() {
+        [] => out.push_str("NOTHING;"),
+        [one] => {
+            out.push(' ');
+            out.push_str(one.trim());
+            out.push(';');
+        }
+        all => {
+            out.push('(');
+            all.iter().for_each(|a| {
+                out.push(' ');
+                out.push_str(a.trim());
+                out.push_str(";\n");
+            });
+            out.push_str(");");
+        }
+    }
+    out
+}

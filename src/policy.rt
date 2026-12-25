@@ -1,0 +1,379 @@
+//! Row-level security: which rows of a table a role can see and change.
+
+use crate::ast::{Expr, PolicyDef};
+use crate::catalog;
+use crate::db::{self, Object, Relation};
+use crate::deparse::show_as;
+use crate::expr::{Scope, X, columns_of, rewrite, split, walk};
+use crate::heap::{Column, Table};
+use crate::modify::{DELETE, INSERT, UPDATE};
+use crate::plan::{Binder, SYSTEM_COLUMNS};
+use crate::roles;
+use crate::session::Session;
+use crate::settings;
+use crate::types::{Res, Ty, Val, err, err_hint, unsupported};
+use crate::view::Target;
+use std::sync::Arc;
+
+/// A condition of a policy, over a row of its table.
+#[derive(Clone, Debug, Drop)]
+pub struct Rule {
+    pub text: String,
+    /// Whether it reads other rows.
+    pub has_query: bool,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Policy {
+    pub id: u32,
+    pub table: u32,
+    pub name: String,
+    /// `*` for all, or `r`, `a`, `w` or `d`.
+    pub command: u8,
+    pub is_permissive: bool,
+    /// 0 is for everyone.
+    pub roles: Vec<u32>,
+    pub using: Option<Rule>,
+    pub check: Option<Rule>,
+    /// Where names in it were looked for.
+    pub path: Vec<String>,
+    /// The relations and functions in it.
+    pub needs: Vec<u32>,
+}
+
+/// What a row has to meet when a statement changes it.
+#[derive(Clone, Debug, Drop)]
+pub struct Guard {
+    /// `INSERT` and `UPDATE` for new rows, `OLD` with `UPDATE` or `DELETE` for the row that is there.
+    pub kind: u8,
+    /// The policy that says so, if it is a restrictive one.
+    pub name: Option<String>,
+    pub x: X,
+}
+
+pub const OLD: u8 = 16;
+
+/// Whether a table's policies hold for a role, and if so whether it is the table's owner.
+fn holds(table: &Table, role: u32) -> Option<bool> {
+    let db = db::get()?;
+    if !table.row_security || db.role(role).is_some_and(|r| r.is_super || r.bypasses_rls) {
+        return None;
+    }
+    let is_owner = roles::has_rights_of(role, table.owner);
+    if is_owner && !table.force_row_security { None } else { Some(is_owner) }
+}
+
+/// Whether the current role is subject to a table's policies.
+pub fn is_active(table: &Table) -> bool {
+    holds(table, roles::current()).is_some()
+}
+
+/// The same, but fails if the session wants no rows to be hidden from it without a word.
+pub fn check_active(table: &Table, role: u32) -> Res<bool> {
+    let Some(is_owner) = holds(table, if role == 0 { roles::current() } else { role }) else { return Ok(false) };
+    if settings::current().row_security {
+        return Ok(true);
+    }
+    let msg = format!("query would be affected by row-level security policy for table \"{}\"", table.name);
+    if is_owner { err_hint("42501", msg, "To disable the policy for the table's owner, use ALTER TABLE NO FORCE ROW LEVEL SECURITY.") } else { err("42501", msg) }
+}
+
+impl Binder<'_> {
+    /// The names of a table's own row.
+    pub fn row_scope(&mut self, table: &Arc<Table>) -> Res<Scope> {
+        let mut scope = Scope { clause: "policy expressions", ..Scope::default() };
+        self.table_rel(table, true, &table.name, &[], &mut scope)?;
+        Ok(scope)
+    }
+
+    fn rule(&mut self, table: &Arc<Table>, p: &Policy, rule: &Rule, role: u32) -> Res<X> {
+        if rule.has_query {
+            if self.guarded.contains(&table.id) {
+                return err("42P17", format!("infinite recursion detected in policy for relation \"{}\"", table.name));
+            }
+            self.guarded.push(table.id);
+        }
+        let result = self.apart(Some((role, &p.path)), &mut |b| {
+            let mut scope = b.row_scope(table)?;
+            b.condition(&crate::sql::parse_expr(&rule.text)?, &mut scope, "POLICY")
+        });
+        if rule.has_query {
+            self.guarded.pop();
+        }
+        result
+    }
+
+    /// What a table's policies ask of a row for one command: one that any of the permissive ones allows, and the others
+    /// with their names. None if they don't hold for the role. `by_using` leaves out what is only for new rows.
+    #[allow(clippy::type_complexity)]
+    fn policies(&mut self, table: &Arc<Table>, role: u32, command: u8, by_using: bool) -> Res<Option<(X, Vec<(String, X)>)>> {
+        if !table.row_security || self.skips_policies || self.is_system || !check_active(table, role)? {
+            return Ok(None);
+        }
+        let own = if role == 0 { roles::current() } else { role };
+        let (mut any, mut others) = (Vec::new(), Vec::new());
+        for p in self.db.policies_of(table.id) {
+            let is_meant = (p.command == b'*' || p.command == command) && p.roles.iter().any(|r| *r == 0 || roles::has_rights_of(own, *r));
+            let rule = p.check.as_ref().filter(|_| !by_using).or(p.using.as_ref());
+            let (true, Some(rule)) = (is_meant, rule) else { continue };
+            let x = self.rule(table, &p, rule, role)?;
+            if p.is_permissive { any.push(x) } else { others.push((p.name.clone(), x)) }
+        }
+        // Without one that allows it, nothing is allowed.
+        if any.is_empty() {
+            return Ok(Some((X::Const(Val::Bool(false)), Vec::new())));
+        }
+        let any = if any.len() == 1 { any.remove(0) } else { X::Or(any) };
+        Ok(Some((any, others)))
+    }
+
+    /// What a row of a table has to meet to be there at all for a role. This has to be checked before anything else.
+    pub fn hidden(&mut self, table: &Arc<Table>, role: u32, command: u8) -> Res<Vec<X>> {
+        let mut out = Vec::new();
+        if let Some((any, others)) = self.policies(table, role, command, true)? {
+            others.into_iter().for_each(|(_, x)| split(x, &mut out));
+            split(any, &mut out);
+        }
+        out.retain(|x| !matches!(x, X::Const(Val::Bool(true))));
+        Ok(out)
+    }
+
+    /// The same for the rows that a statement changes. `is_read` is whether it also reads them.
+    pub fn hidden_of(&mut self, t: &Target, event: u8, is_read: bool) -> Res<Vec<X>> {
+        let mut out = match event {
+            UPDATE => self.hidden(&t.table, t.role(), b'w')?,
+            DELETE => self.hidden(&t.table, t.role(), b'd')?,
+            _ => Vec::new(),
+        };
+        if is_read {
+            out.extend(self.hidden(&t.table, t.role(), b'r')?);
+        }
+        Ok(out)
+    }
+
+    /// What the rows that a statement leaves have to meet. `events` are what it does to them.
+    /// An insert with `OLD` may update a row that is there, and a merge has `is_merge`.
+    pub fn guards_of(&mut self, t: &Target, events: u8, is_read: bool, is_merge: bool, has_returning: bool) -> Res<Vec<Guard>> {
+        let mut out = Vec::new();
+        let is_conflict = !is_merge && events & INSERT != 0 && events & UPDATE != 0;
+        let mut wanted: Vec<(u8, u8, bool)> = Vec::new();
+        if events & INSERT != 0 {
+            wanted.push((INSERT, b'a', false));
+            if is_read && (has_returning || !is_merge) {
+                wanted.push((INSERT, b'r', true));
+            }
+        }
+        if events & UPDATE != 0 {
+            if is_conflict || is_merge {
+                wanted.push((OLD | UPDATE, b'w', true));
+                if is_conflict && is_read {
+                    wanted.push((OLD | UPDATE, b'r', true));
+                }
+            }
+            wanted.push((UPDATE, b'w', false));
+            if is_read {
+                wanted.push((UPDATE, b'r', true));
+            }
+        }
+        if is_merge && events & DELETE != 0 {
+            wanted.push((OLD | DELETE, b'd', true));
+        }
+        let own = t.table.columns.len();
+        for (kind, command, by_using) in wanted {
+            let Some((any, others)) = self.policies(&t.table, t.role(), command, by_using)? else { continue };
+            for (name, x) in std::iter::once((None, any)).chain(others.into_iter().map(|(n, x)| (Some(n), x))) {
+                // A row that isn't stored yet has no place.
+                let is_there = kind & OLD != 0 && is_conflict;
+                let x = rewrite(&x, &mut |x| match x {
+                    X::Col(_) if is_there => Ok(None),
+                    X::Col(c) if *c == own => Ok(Some(X::Const(Val::Int(t.table.id as i64)))),
+                    X::Col(c) if *c == own + 1 && kind & OLD == 0 => Ok(Some(X::Const(Val::text("(4294967295,0)".to_string())))),
+                    X::Col(c) if *c > own && *c < own + SYSTEM_COLUMNS.len() => unsupported("a policy for changed rows with system columns"),
+                    _ => Ok(None),
+                })?;
+                out.push(Guard { kind, name, x });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The columns of a table with those that every table has.
+fn all_columns(table: &Table) -> Vec<Column> {
+    let system = SYSTEM_COLUMNS.iter().map(|(name, ty)| Column::new(name.to_string(), *ty));
+    table.columns.iter().cloned().chain(system).collect()
+}
+
+/// A condition of a policy in PostgreSQL's words.
+pub fn shown(table: &Arc<Table>, p: &Policy, rule: &Rule) -> String {
+    let mut b = Binder::new(db::the(), Vec::new());
+    b.skips_policies = true;
+    match b.rule(table, p, rule, 0) {
+        Ok(x) if !rule.has_query => show_as(&x, Some(Ty::Bool), &all_columns(table)),
+        // shortcut: one with a query is shown as it was written. Deparse queries to show it as PostgreSQL does.
+        _ => format!("({})", rule.text),
+    }
+}
+
+/// Fails because of a guard that a row doesn't meet.
+pub fn refuse<T>(g: &Guard, table: &Table, is_merge: bool) -> Res<T> {
+    let row = if is_merge { "target row" } else { "new row" };
+    let name = g.name.as_ref().map_or(String::new(), |n| format!(" \"{n}\""));
+    let which = if g.kind & OLD != 0 { " (USING expression)" } else { "" };
+    err("42501", format!("{row} violates row-level security policy{name}{which} for table \"{}\"", table.name))
+}
+
+fn wrong<T>(msg: &str) -> Res<T> {
+    err("42601", msg.to_string())
+}
+
+impl Session {
+    /// The table that a policy is for, which the current role has to own.
+    fn guarded_table(&mut self, d: &PolicyDef) -> Res<Arc<Table>> {
+        match self.db.relation(&d.table)? {
+            Relation::Table(t) if t.view.is_none() => roles::check_owner(t.owner, "table", &t.name)?,
+            Relation::System(s) => return err("42501", format!("permission denied: \"{}\" is a system catalog", s.name)),
+            _ => return err("42809", format!("\"{}\" is not a table", d.table.name)),
+        }
+        self.lock_named(&d.table, true)
+    }
+
+    fn policy_roles(&mut self, names: &[String]) -> Res<Vec<u32>> {
+        if names.iter().any(|n| n == "public") {
+            if names.len() > 1 {
+                self.tell_all("WARNING", err_hint("22023", "ignoring specified roles other than PUBLIC".to_string(), "All roles are members of the PUBLIC role."));
+            }
+            return Ok(vec![0]);
+        }
+        let mut out = Vec::new();
+        for name in names {
+            out.push(roles::needed(name)?.id);
+        }
+        Ok(out)
+    }
+
+    /// Checks a policy's condition and gives the text to keep, which means the same whatever the search path is.
+    fn policy_rule(&self, table: &Arc<Table>, given: &Option<(Expr, String)>) -> Res<Option<Rule>> {
+        // As in PostgreSQL, no place is told.
+        self.bind_rule(table, given).map_err(|mut e| {
+            e.at = 0;
+            e
+        })
+    }
+
+    fn bind_rule(&self, table: &Arc<Table>, given: &Option<(Expr, String)>) -> Res<Option<Rule>> {
+        let Some((e, text)) = given else { return Ok(None) };
+        let mut b = Binder::new(self.db, Vec::new());
+        b.skips_policies = true;
+        let mut scope = b.row_scope(table)?;
+        let x = b.condition(e, &mut scope, "POLICY")?;
+        if !b.params.is_empty() {
+            return err("42P02", "there is no parameter $1".to_string());
+        }
+        let mut has_query = false;
+        walk(&x, &mut |x| has_query |= matches!(x, X::Sub(..)));
+        let text = if has_query {
+            // The text is read by itself, so that places in it are its own.
+            b.stars.clear();
+            let mut scope = b.row_scope(table)?;
+            b.condition(&crate::sql::parse_expr(text)?, &mut scope, "POLICY")?;
+            crate::ddl::expand_stars(text, std::mem::take(&mut b.stars))
+        } else {
+            db::storing(|| show_as(&x, Some(Ty::Bool), &all_columns(table)))
+        };
+        Ok(Some(Rule { text, has_query }))
+    }
+
+    pub fn create_policy(&mut self, d: &PolicyDef) -> Res<String> {
+        self.check_writable("CREATE POLICY")?;
+        if matches!(d.command, b'r' | b'd') && d.check.is_some() {
+            return wrong("WITH CHECK cannot be applied to SELECT or DELETE");
+        }
+        if d.command == b'a' && d.using.is_some() {
+            return wrong("only WITH CHECK expression allowed for INSERT");
+        }
+        let roles = match &d.roles {
+            Some(names) => self.policy_roles(names)?,
+            None => vec![0],
+        };
+        let table = self.guarded_table(d)?;
+        let using = self.policy_rule(&table, &d.using)?;
+        let check = self.policy_rule(&table, &d.check)?;
+        if self.db.policies_of(table.id).iter().any(|p| p.name == d.name) {
+            return err("42710", format!("policy \"{}\" for table \"{}\" already exists", d.name, table.name));
+        }
+        let path = settings::current().path.to_vec();
+        let id = self.db.new_oids(1);
+        let mut new = Policy { id, table: table.id, name: d.name.clone(), command: d.command, is_permissive: d.is_permissive, roles, using, check, path, needs: Vec::new() };
+        new.needs = self.policy_uses(&table, &new)?.0;
+        self.add(Object::Policy(Arc::new(new)))?;
+        Ok("CREATE POLICY".to_string())
+    }
+
+    pub fn alter_policy(&mut self, d: &PolicyDef) -> Res<String> {
+        self.check_writable("ALTER POLICY")?;
+        let roles = match &d.roles {
+            Some(names) => Some(self.policy_roles(names)?),
+            None => None,
+        };
+        let table = self.guarded_table(d)?;
+        let using = self.policy_rule(&table, &d.using)?;
+        let check = self.policy_rule(&table, &d.check)?;
+        let old = self.policy_named(&table, &d.name)?;
+        if matches!(old.command, b'r' | b'd') && check.is_some() {
+            return wrong("only USING expression allowed for SELECT, DELETE");
+        }
+        if old.command == b'a' && using.is_some() {
+            return wrong("only WITH CHECK expression allowed for INSERT");
+        }
+        let mut new = Policy::clone(&old);
+        new.roles = roles.unwrap_or(new.roles);
+        if using.is_some() || check.is_some() {
+            let has_rest = |new: &Option<Rule>, old: &Option<Rule>| new.is_none() && old.as_ref().is_some_and(|r| r.has_query);
+            // shortcut: both parts have one search path. Give each its own if someone writes them with different ones.
+            if has_rest(&using, &old.using) || has_rest(&check, &old.check) {
+                if old.path != *settings::current().path {
+                    return unsupported("changing a part of a policy with another search_path than that of the rest");
+                }
+            }
+            new.path = settings::current().path.to_vec();
+        }
+        new.using = using.or(new.using);
+        new.check = check.or(new.check);
+        new.needs = self.policy_uses(&table, &new)?.0;
+        self.store(Object::Policy(Arc::new(new)))?;
+        Ok("ALTER POLICY".to_string())
+    }
+
+    pub fn policy_named(&self, table: &Table, name: &str) -> Res<Arc<Policy>> {
+        match self.db.policies_of(table.id).into_iter().find(|p| p.name == name) {
+            Some(p) => Ok(p),
+            None => err("42704", format!("policy \"{name}\" for table \"{}\" does not exist", table.name)),
+        }
+    }
+
+    /// The relations and functions in a policy, and the columns of its table. An error if it means nothing any more.
+    pub fn policy_uses(&self, table: &Arc<Table>, p: &Policy) -> Res<(Vec<u32>, Vec<usize>)> {
+        let mut b = Binder::new(self.db, Vec::new());
+        b.skips_policies = true;
+        let mut columns = Vec::new();
+        for rule in [&p.using, &p.check].into_iter().flatten() {
+            columns_of(&b.rule(table, p, rule, 0)?, &mut columns);
+        }
+        Ok((b.uses.iter().map(|u| u.id).collect(), columns))
+    }
+
+    /// Writes a table's policies as its columns are called after a change. Those with queries are kept from it before.
+    pub fn rename_in_policies(&mut self, old: &Arc<Table>, new: &Table) -> Res<()> {
+        for p in self.db.policies_of(old.id) {
+            let mut b = Binder::new(self.db, Vec::new());
+            let mut changed = Policy::clone(&p);
+            for rule in [&mut changed.using, &mut changed.check].into_iter().flatten() {
+                let x = catalog::trusting(|| b.rule(old, &p, rule, 0))?;
+                rule.text = db::storing(|| show_as(&x, Some(Ty::Bool), &all_columns(new)));
+            }
+            self.store(Object::Policy(Arc::new(changed)))?;
+        }
+        Ok(())
+    }
+}

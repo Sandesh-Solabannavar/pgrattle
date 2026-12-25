@@ -1,0 +1,580 @@
+//! Aggregates that users define from functions: one that takes each row into a state, and maybe one that makes the
+//! result of the last state.
+
+use crate::ast::{AggregateDef, Arg, DefArg, Kind, RoutineDef, RoutineOptions};
+use crate::catalog::{self, Proc, lines};
+use crate::db::{self, Aggregate, Function, Object};
+use crate::eval::{Ctx, F, NO_ROW, Row, eval};
+use crate::expr::{Agg, X};
+use crate::funcs::{flag, float, int};
+use crate::interp::real_type;
+use crate::math::Spread;
+use crate::numeric::Number;
+use crate::plan::Binder;
+use crate::roles;
+use crate::routine::{NO_PROC, is_any, proc_of};
+use crate::safe::{add_floats, at, at_mut, divide_floats, multiply_floats, part};
+use crate::session::Session;
+use crate::types::{List, Res, Ty, Val, cast, check_int, out_of_range, err, err_detail, placed};
+use std::sync::Arc;
+
+const INTERNAL: u32 = 2281;
+
+/// An aggregate as one call of it needs it. Both functions see the state as the first column of a row.
+#[derive(Debug, Drop)]
+pub struct OwnAgg {
+    step: X,
+    is_strict: bool,
+    /// The function that makes the result, and how many nulls it gets after the state and what is given once.
+    last: Option<(X, usize)>,
+    is_last_strict: bool,
+    initial: Val<'static>,
+    direct: usize,
+    count: usize,
+}
+
+/// Runs an aggregate over its rows, which start with its arguments.
+pub fn fold(own: &OwnAgg, agg: &Agg, rows: &[&[Val<'static>]], c: &Ctx) -> Res<Val<'static>> {
+    let mut state = own.initial.clone();
+    let mut is_started = !own.is_strict || !state.is_null();
+    for row in rows {
+        let args = part(row, own.direct, own.count);
+        if own.is_strict {
+            if args.iter().any(|v| v.is_null()) || is_started && state.is_null() {
+                continue;
+            }
+            if !is_started {
+                state = at(args, 0).clone();
+                is_started = true;
+                continue;
+            }
+        }
+        let mut vals = Vec::with_capacity(1 + args.len());
+        vals.push(state);
+        vals.extend(args.iter().cloned());
+        state = eval(&own.step, &Row::Vals(&vals), c)?.owned();
+    }
+    let Some((last, nulls)) = &own.last else { return Ok(state) };
+    let mut vals = vec![state];
+    match rows.first() {
+        Some(row) => vals.extend(part(row, 0, own.direct).iter().cloned()),
+        None => {
+            for x in agg.arg.iter().chain(&agg.more).take(own.direct) {
+                vals.push(eval(x, &NO_ROW, c)?.owned());
+            }
+        }
+    }
+    vals.extend((0..*nulls).map(|_| Val::Null));
+    if own.is_last_strict && vals.iter().any(|v| v.is_null()) {
+        return Ok(Val::Null);
+    }
+    Ok(eval(last, &Row::Vals(&vals), c)?.owned())
+}
+
+/// The aggregate of the system's own that has the same functions, which can run in this one's place. Those whose state
+/// only the server can read have to have one.
+pub fn twin(agg: &Aggregate) -> Option<&'static Proc> {
+    if agg.state.oid() != INTERNAL {
+        return None;
+    }
+    let (step, last) = (agg.step.to_string(), agg.last.to_string());
+    let found = lines(include_str!("catalog/pg_aggregate.tsv")).into_iter().find(|f| *at(f, 3) == step && *at(f, 4) == last)?;
+    catalog::proc(at(&found, 0).parse().ok()?)
+}
+
+impl Binder<'_> {
+    /// Makes a call of an aggregate ready, for arguments of some types.
+    pub fn own_agg(&mut self, f: &Function, agg: &Aggregate, tys: &[Ty], place: usize) -> Res<OwnAgg> {
+        let state = real_type(f, agg.state, tys);
+        let mut call = |id: u32, tys: Vec<Ty>| -> Res<(X, bool)> {
+            let found = catalog::proc(id).and_then(|p| Some((p, catalog::fitted(p, &tys)?)));
+            let Some((p, chosen)) = found else { return err("42883", format!("function with OID {id} does not exist")) };
+            if let Some(Object::Function(called)) = self.db.object(id) {
+                if !roles::may(f.owner, called.owner, &called.rights, b'X') {
+                    return err("42501", format!("permission denied for function {}", called.name));
+                }
+            }
+            let args = tys.into_iter().enumerate().map(|(i, ty)| (X::Col(i), ty)).collect();
+            Ok((self.call(chosen, args, place)?.0, p.is_strict))
+        };
+        let direct = agg.direct.min(tys.len());
+        let (step, is_strict) = call(agg.step, [state].iter().chain(part(tys, direct, tys.len())).copied().collect())?;
+        let (last, is_last_strict) = match agg.last {
+            0 => (None, false),
+            id => {
+                let shown = if agg.extra { tys.len() } else { direct };
+                let (x, is_strict) = call(id, [state].iter().chain(part(tys, 0, shown)).copied().collect())?;
+                (Some((x, shown - direct)), is_strict)
+            }
+        };
+        let initial = match &agg.initial {
+            Some(text) => cast(Val::text(text.clone()), Ty::Unknown, state, false)?.owned(),
+            None => Val::Null,
+        };
+        if is_strict && initial.is_null() && !tys.get(direct).is_some_and(|t| catalog::is_same_form(t.oid(), state.oid())) {
+            return err("42P13", format!("aggregate {} needs to have compatible input type and transition type", f.id));
+        }
+        Ok(OwnAgg { step, is_strict, last, is_last_strict, initial, direct, count: tys.len() })
+    }
+}
+
+fn signature(name: &str, tys: &[u32]) -> String {
+    format!("{name}({})", tys.iter().map(|t| catalog::format_type(*t, -1)).collect::<Vec<_>>().join(", "))
+}
+
+/// Finds a function that an aggregate calls, and what it gives for arguments of these types.
+fn support(name: &[String], tys: &[u32], takes_any: bool) -> Res<(&'static Proc, u32)> {
+    let shown = signature(&name.join("."), tys);
+    let missing = || err("42883", format!("function {shown} does not exist"));
+    let (schema, bare) = match name {
+        [name] => (None, name),
+        [schema, name] => (Some(schema.as_str()), name),
+        _ => return missing(),
+    };
+    let actual: Vec<Ty> = tys.iter().map(|t| Ty::from_oid(*t)).collect();
+    let Ok(chosen) = catalog::find_proc(schema, bare, &actual, true) else { return missing() };
+    let Some(p) = catalog::proc(chosen.proc).filter(|p| p.kind == b'f' && p.args.len() == tys.len()) else { return missing() };
+    let wrong = |msg: String| err("42804", msg);
+    if p.gives_set {
+        return wrong(format!("function {shown} returns a set"));
+    }
+    if takes_any && p.variadic != 2276 {
+        return wrong(format!("function {shown} must accept VARIADIC ANY to be used in this aggregate"));
+    }
+    if tys.iter().zip(&chosen.args).any(|(a, d)| !catalog::is_same_form(*a, d.oid())) {
+        let wanted: Vec<u32> = chosen.args.iter().map(|t| t.oid()).collect();
+        return wrong(format!("function {} requires run-time type coercion", signature(&name.join("."), &wanted)));
+    }
+    roles::check(p.oid, b'X', 0)?;
+    Ok((p, chosen.ret.oid()))
+}
+
+/// Why a type can't be a result, if it depends on the arguments' types and none of those says which it is.
+pub fn open_problem(ty: Ty, args: &[u32]) -> Option<String> {
+    let has = |oids: &[u32]| args.iter().any(|a| oids.contains(a));
+    let (is_known, needs) = match ty.oid() {
+        2283 | 2277 | 2776 | 3500 => {
+            (has(&[2283, 2277, 2776, 3500, 3831, 4537]), "anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange")
+        }
+        3831 | 4537 => (has(&[3831, 4537]), "anyrange or anymultirange"),
+        5077..=5079 => {
+            (has(&[5077, 5078, 5079, 5080, 4538]), "anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange")
+        }
+        5080 | 4538 => (has(&[5080, 4538]), "anycompatiblerange or anycompatiblemultirange"),
+        INTERNAL => (has(&[INTERNAL]), "internal"),
+        _ => return None,
+    };
+    (!is_known).then(|| format!("A result of type {} requires at least one input of type {needs}.", ty.name()))
+}
+
+impl Session {
+    pub fn create_aggregate(&mut self, d: &AggregateDef) -> Res<String> {
+        let tag = "CREATE AGGREGATE".to_string();
+        self.check_writable(&tag)?;
+        let schema = self.schema_to(d.name.schema.as_deref())?;
+        self.may_create(schema)?;
+        let bad = |msg: &str| err("42P13", msg.to_string());
+        let wrong = |msg: &str| err::<()>("42P13", msg.to_string());
+        let mut kind = if d.direct.is_some() { b'o' } else { b'n' };
+        const KNOWN: [&str; 25] = [
+            "sfunc", "finalfunc", "combinefunc", "serialfunc", "deserialfunc", "msfunc", "minvfunc", "mfinalfunc", "finalfunc_extra", "mfinalfunc_extra",
+            "finalfunc_modify", "mfinalfunc_modify", "sortop", "basetype", "hypothetical", "stype", "sspace", "mstype", "msspace", "initcond", "minitcond",
+            "parallel", "sfunc1", "stype1", "initcond1",
+        ];
+        let mut options: Vec<(&str, DefArg)> = Vec::new();
+        for (name, value) in &d.options {
+            if !KNOWN.contains(&name.as_str()) {
+                self.tell("WARNING", "42601", format!("aggregate attribute \"{name}\" not recognized"));
+                continue;
+            }
+            let value = value.clone().unwrap_or(DefArg::Name(vec!["true".to_string()]));
+            if name == "hypothetical" && truth(name, &value)? {
+                if kind == b'n' {
+                    return bad("only ordered-set aggregates can be hypothetical");
+                }
+                kind = b'h';
+            }
+            options.push((name.strip_suffix('1').unwrap_or(name), value));
+        }
+        let get = |name: &str| options.iter().rev().find(|o| o.0 == name).map(|o| &o.1);
+        let flag = |name: &str| get(name).map_or(Ok(false), |v| truth(name, v));
+        let function = |name: &str| get(name).map(|v| v.name());
+        let text = |name: &str| get(name).map(|v| v.text());
+        let modify = |name: &str| -> Res<&'static str> {
+            Ok(match text(name).as_deref() {
+                None => if kind == b'n' { "r" } else { "w" },
+                Some("read_only") => "r",
+                Some("shareable") => "s",
+                Some("read_write") => "w",
+                Some(_) => return err("42601", format!("parameter \"{name}\" must be READ_ONLY, SHAREABLE, or READ_WRITE")),
+            })
+        };
+        let (modify, moving_modify) = (modify("finalfunc_modify")?, modify("mfinalfunc_modify")?);
+        let Some(state) = ty_of(get("stype"))? else { return bad("aggregate stype must be specified") };
+        let Some(step_name) = function("sfunc") else { return bad("aggregate sfunc must be specified") };
+        let moving = ty_of(get("mstype"))?;
+        for (name, is_needed) in [("msfunc", true), ("minvfunc", true), ("mfinalfunc", false), ("msspace", false), ("minitcond", false)] {
+            if moving.is_some() && is_needed && get(name).is_none() {
+                return bad(&format!("aggregate {name} must be specified when mstype is specified"));
+            }
+            if moving.is_none() && get(name).is_some() {
+                return bad(&format!("aggregate {name} must not be specified without mstype"));
+            }
+        }
+        let args = match (&d.args, get("basetype")) {
+            (None, None) => return bad("aggregate input type must be specified"),
+            (None, Some(base)) if base.text().eq_ignore_ascii_case("any") => Vec::new(),
+            (None, base) => ty_of(base)?.into_iter().map(|ty| Arg { name: String::new(), mode: b'i', ty, default: None }).collect(),
+            (Some(_), Some(_)) => return bad("basetype is redundant with aggregate input type specification"),
+            (Some(args), None) => args.clone(),
+        };
+        let direct = d.direct.unwrap_or(0).min(args.len());
+        let tys: Vec<u32> = args.iter().map(|a| a.ty.oid()).collect();
+        let is_super = roles::is_superuser(&crate::settings::current().user);
+        let check_state = |ty: Ty| {
+            let is_pseudo = catalog::type_row(ty.oid()).is_some_and(|t| t.kind == b'p');
+            if is_pseudo && !is_any(ty) && !(ty.oid() == INTERNAL && is_super) {
+                return wrong(&format!("aggregate transition data type cannot be {}", ty.name()));
+            }
+            match open_problem(ty, &tys) {
+                Some(detail) if ty.oid() != INTERNAL => err_detail("42P13", "cannot determine transition data type".to_string(), detail),
+                _ => Ok(()),
+            }
+        };
+        let is_internal = state.oid() == INTERNAL;
+        match (get("serialfunc"), get("deserialfunc")) {
+            (Some(_), Some(_)) if !is_internal => return bad("serialization functions may be specified only when the aggregate transition data type is internal"),
+            (Some(_), None) | (None, Some(_)) => return bad("must specify both or neither of serialization and deserialization functions"),
+            _ => {}
+        }
+        for (ty, initial) in [(Some(state), text("initcond")), (moving, text("minitcond"))] {
+            let Some(ty) = ty else { continue };
+            check_state(ty)?;
+            if let (Some(initial), false) = (initial, is_any(ty) || ty.oid() == INTERNAL) {
+                cast(Val::text(initial), Ty::Unknown, ty, false)?;
+            }
+        }
+        let parallel = match text("parallel").as_deref() {
+            None | Some("unsafe") => b'u',
+            Some("safe") => b's',
+            Some("restricted") => b'r',
+            Some(_) => return err("42601", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE".to_string()),
+        };
+        let variadic = args.iter().find(|a| a.mode == b'v').map(|a| a.ty.oid());
+        if kind != b'n' && variadic.is_some_and(|v| v != 2276) {
+            return err("0A000", "a variadic ordered-set aggregate must use VARIADIC type ANY".to_string());
+        }
+        if kind == b'h' && direct < tys.len() {
+            let count = tys.len() - direct;
+            if variadic.is_some() || direct < count || part(&tys, direct - count, direct) != part(&tys, direct, tys.len()) {
+                return bad("a hypothetical-set aggregate must have direct arguments matching its aggregated arguments");
+            }
+        }
+        let takes_any = variadic == Some(2276);
+        // One argument for any number of values is both what is given once and what is ordered.
+        let ordered = if direct < tys.len() { direct } else { tys.len().saturating_sub((kind != b'n') as usize) };
+        let of_step = |state: Ty| -> Vec<u32> { [state.oid()].iter().chain(part(&tys, ordered, tys.len())).copied().collect() };
+        let check_start = |p: &Proc, state: Ty, initial: &str| {
+            if p.is_strict && get(initial).is_none() && !tys.first().is_some_and(|t| catalog::is_same_form(*t, state.oid())) {
+                return wrong("must not omit initial value when transition function is strict and transition type is not compatible with input type");
+            }
+            Ok(())
+        };
+        let gives = |what: &str, name: &[String], got: u32, ty: u32| {
+            if got == ty { Ok(()) } else { err("42804", format!("return type of {what} function {} is not {}", name.join("."), catalog::format_type(ty, -1))) }
+        };
+        let (step, got) = support(&step_name, &of_step(state), takes_any)?;
+        gives("transition", &step_name, got, state.oid())?;
+        check_start(step, state, "initcond")?;
+        let mut found: Vec<(&str, u32)> = Vec::new();
+        if let (Some(moving), Some(forward), Some(back)) = (moving, function("msfunc"), function("minvfunc")) {
+            let (p, got) = support(&forward, &of_step(moving), takes_any)?;
+            gives("transition", &forward, got, moving.oid())?;
+            check_start(p, moving, "minitcond")?;
+            let (q, got) = support(&back, &of_step(moving), takes_any)?;
+            gives("inverse transition", &back, got, moving.oid())?;
+            if p.is_strict != q.is_strict {
+                return bad("strictness of aggregate's forward and inverse transition functions must match");
+            }
+            found.extend([("aggmtransfn", p.oid), ("aggminvtransfn", q.oid)]);
+        }
+        let finish = |name: &str, state: Ty, extra: bool| -> Res<(u32, u32)> {
+            let Some(name) = function(name) else { return Ok((0, state.oid())) };
+            let shown = if extra { tys.len() } else { direct };
+            let own: Vec<u32> = [state.oid()].iter().chain(part(&tys, 0, shown)).copied().collect();
+            let (p, ret) = support(&name, &own, takes_any && (extra || direct == tys.len()))?;
+            if extra && p.is_strict {
+                return err("42P13", "final function with extra arguments must not be declared STRICT".to_string());
+            }
+            Ok((p.oid, ret))
+        };
+        let extra = flag("finalfunc_extra")?;
+        let (last, ret) = finish("finalfunc", state, extra)?;
+        if let Some(name) = function("combinefunc") {
+            let (p, got) = support(&name, &[state.oid(), state.oid()], false)?;
+            gives("combine", &name, got, state.oid())?;
+            if is_internal && p.is_strict {
+                return bad("combine function with transition type internal must not be declared STRICT");
+            }
+            found.push(("aggcombinefn", p.oid));
+        }
+        for (option, column, what, args, ty) in [
+            ("serialfunc", "aggserialfn", "serialization", &[INTERNAL][..], 17),
+            ("deserialfunc", "aggdeserialfn", "deserialization", &[17, INTERNAL][..], INTERNAL),
+        ] {
+            if let Some(name) = function(option) {
+                let (p, got) = support(&name, args, false)?;
+                gives(what, &name, got, ty)?;
+                found.push((column, p.oid));
+            }
+        }
+        if let Some(detail) = open_problem(Ty::from_oid(ret), &tys) {
+            let is_internal = ret == INTERNAL;
+            let msg = if is_internal { "unsafe use of pseudo-type \"internal\"" } else { "cannot determine result data type" };
+            return err_detail(if is_internal { "42P13" } else { "42804" }, msg.to_string(), detail);
+        }
+        let moving_extra = flag("mfinalfunc_extra")?;
+        if let Some(moving) = moving {
+            let (id, got) = finish("mfinalfunc", moving, moving_extra)?;
+            if got != ret {
+                let (got, ret) = (catalog::format_type(got, -1), catalog::format_type(ret, -1));
+                return bad(&format!("moving-aggregate implementation returns type {got}, but plain implementation returns type {ret}"));
+            }
+            found.push(("aggmfinalfn", id));
+        }
+        let mut parts: Vec<(String, String)> = Vec::new();
+        if let Some(sort) = get("sortop") {
+            let [one] = tys.as_slice() else { return bad("sort operator can only be specified for single-argument aggregates") };
+            let (schema, name) = match sort {
+                DefArg::Operator(schema, name) => (schema.clone(), name.clone()),
+                other => (None, other.text()),
+            };
+            let id = catalog::operator_named(schema.as_deref(), &name, *one, *one)?;
+            parts.push(("aggsortop".to_string(), id.to_string()));
+        }
+        let mut needs: Vec<u32> = [step.oid, last].into_iter().chain(found.iter().map(|f| f.1)).filter(|id| *id >= db::FIRST_OID).collect();
+        needs.dedup();
+        parts.extend(found.into_iter().map(|(column, id)| (column.to_string(), id.to_string())));
+        for (column, value) in [
+            ("aggfinalmodify", Some(modify.to_string())),
+            ("aggmfinalmodify", Some(moving_modify.to_string())),
+            ("aggtransspace", text("sspace")),
+            ("aggmtransspace", text("msspace")),
+            ("aggmtranstype", moving.map(|t| t.oid().to_string())),
+            ("aggminitval", text("minitcond")),
+            ("aggmfinalextra", Some(if moving_extra { "t" } else { "f" }.to_string())),
+        ] {
+            parts.extend(value.map(|v| (column.to_string(), v)));
+        }
+        let agg = Aggregate { kind, direct, step: step.oid, last, state, initial: text("initcond"), extra, parts, needs };
+        let ret = Ty::from_oid(ret);
+        let of = RoutineDef { name: d.name.clone(), args, ret: Some(ret), gives_set: false, or_replace: d.or_replace, is_procedure: false, options: RoutineOptions::default() };
+        let old = self.replaced(&of, schema, ret, Kind::Aggregate)?;
+        if let Some(before) = old.as_ref().and_then(|f| f.agg.as_ref()) {
+            if before.kind != kind {
+                let what = match before.kind {
+                    b'n' => "an ordinary aggregate function",
+                    b'o' => "an ordered-set aggregate",
+                    _ => "a hypothetical-set aggregate",
+                };
+                return err_detail("42809", "cannot change routine kind".to_string(), format!("\"{}\" is {what}.", d.name.name));
+            }
+            if before.direct != direct {
+                return bad("cannot change number of direct arguments of an aggregate function");
+            }
+        }
+        let mut f = Function {
+            id: old.as_ref().map_or_else(|| self.db.new_oids(1), |f| f.id),
+            schema,
+            name: of.name.name,
+            owner: old.as_ref().map_or_else(|| self.user(), |f| f.owner),
+            rights: old.as_ref().and_then(|f| f.rights.clone()),
+            language: "internal".to_string(),
+            body: "aggregate_dummy".to_string(),
+            is_bare: false,
+            is_procedure: false,
+            args: of.args,
+            ret,
+            gives_set: false,
+            volatile: b'i',
+            is_strict: false,
+            is_definer: false,
+            is_leakproof: false,
+            parallel,
+            cost: 1.0,
+            rows: 0.0,
+            settings: Vec::new(),
+            agg: Some(Arc::new(agg)),
+            proc: NO_PROC,
+        };
+        f.proc = proc_of(&f);
+        let is_new = old.is_none();
+        let f = Object::Function(Arc::new(f));
+        if is_new { self.add(f)? } else { self.store(f)? }
+        Ok(tag)
+    }
+}
+
+/// The type that an option names.
+fn ty_of(value: Option<&DefArg>) -> Res<Option<Ty>> {
+    Ok(match value {
+        None => None,
+        Some(DefArg::Type(ty)) => Some(*ty),
+        Some(other) => Some(Ty::from_oid(catalog::reg_named(2206, &other.text())?)),
+    })
+}
+
+pub fn truth(name: &str, value: &DefArg) -> Res<bool> {
+    match value.text().to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => err("42601", format!("{name} requires a Boolean value")),
+    }
+}
+
+/// Functions that only aggregates are made of.
+pub fn find(src: &str) -> Option<F> {
+    Some(match src {
+        "int8inc_any" | "int8inc_float8_float8" => |i, _, v| check_int(int(v, 0).saturating_add(1), i.ret),
+        "int8dec_any" => |i, _, v| check_int(int(v, 0).saturating_sub(1), i.ret),
+        "int2_sum" | "int4_sum" => |i, _, v| match (at(v, 0), at(v, 1)) {
+            (Val::Int(a), Val::Int(b)) => a.checked_add(*b).map_or_else(|| out_of_range(i.ret), |n| Ok(Val::Int(n))),
+            (Val::Null, b) => Ok(b.owned()),
+            (a, _) => Ok(a.owned()),
+        },
+        "int2_avg_accum" | "int4_avg_accum" | "int2_avg_accum_inv" | "int4_avg_accum_inv" => |i, _, v| {
+            let (count, sum) = pair(v, 0)?;
+            let sign = if i.name.ends_with("_inv") { -1 } else { 1 };
+            Ok(List::array(Ty::Int8, vec![Val::Int(count + sign), Val::Int(sum.wrapping_add(sign * int(v, 1)))]))
+        },
+        "int4_avg_combine" => |_, _, v| {
+            let (a, b) = (pair(v, 0)?, pair(v, 1)?);
+            Ok(List::array(Ty::Int8, vec![Val::Int(a.0 + b.0), Val::Int(a.1.wrapping_add(b.1))]))
+        },
+        "int8_avg" => |_, _, v| {
+            let (count, sum) = pair(v, 0)?;
+            if count == 0 { Ok(Val::Null) } else { Ok(Number::from(sum).div(&Number::from(count))?.val()) }
+        },
+        "int2int4_sum" => |_, _, v| {
+            let (count, sum) = pair(v, 0)?;
+            Ok(if count == 0 { Val::Null } else { Val::Int(sum) })
+        },
+        "booland_statefunc" => |_, _, v| Ok(Val::Bool(flag(v, 0) && flag(v, 1))),
+        "boolor_statefunc" => |_, _, v| Ok(Val::Bool(flag(v, 0) || flag(v, 1))),
+        "any_value_transfn" => |_, _, v| Ok(at(v, 0).owned()),
+        "float4_accum" | "float8_accum" => |i, _, v| {
+            let mut s = spread(v, 0, i.name)?;
+            let x = float(v, 1);
+            add(&mut s, x, x)?;
+            Ok(shown(&s, false))
+        },
+        "float8_regr_accum" => |i, _, v| {
+            let mut s = spread(v, 0, i.name)?;
+            add(&mut s, float(v, 2), float(v, 1))?;
+            Ok(shown(&s, true))
+        },
+        "float8_combine" | "float8_regr_combine" => |i, _, v| {
+            let (a, b) = (spread(v, 0, i.name)?, spread(v, 1, i.name)?);
+            Ok(shown(&joined(a, b)?, i.name == "float8_regr_combine"))
+        },
+        "float8_avg" => |i, _, v| {
+            let s = spread(v, 0, i.name)?;
+            Ok(if s.n == 0.0 { Val::Null } else { Val::Float(divide_floats(s.sums[0], s.n)) })
+        },
+        "float8_var_pop" | "float8_var_samp" | "float8_stddev_pop" | "float8_stddev_samp" | "float8_covar_pop" | "float8_covar_samp" | "float8_corr"
+        | "float8_regr_avgx" | "float8_regr_avgy" | "float8_regr_intercept" | "float8_regr_r2" | "float8_regr_slope" | "float8_regr_sxx" | "float8_regr_sxy"
+        | "float8_regr_syy" => |i, _, v| {
+            crate::funcs::spread_result(i.name.trim_start_matches("float8_"), &spread(v, 0, i.name)?)
+        },
+        _ => return None,
+    })
+}
+
+/// A count and a sum, as averages of whole numbers have them.
+fn pair(v: &[Val], i: usize) -> Res<(i64, i64)> {
+    match at(v, i) {
+        Val::List(l) => match l.vals.as_slice() {
+            [Val::Int(a), Val::Int(b)] => Ok((*a, *b)),
+            _ => err("XX000", "expected 2-element int8 array".to_string()),
+        },
+        _ => err("XX000", "expected 2-element int8 array".to_string()),
+    }
+}
+
+/// The deviations that an array of 3 or 6 numbers holds.
+fn spread(v: &[Val], i: usize, name: &str) -> Res<Spread> {
+    let is_pair = name.contains("regr") || name.contains("covar") || name.contains("corr");
+    let count = if is_pair { 6 } else { 3 };
+    let all: Vec<f64> = match at(v, i) {
+        Val::List(l) => l.vals.iter().filter_map(|v| if let Val::Float(f) = v { Some(*f) } else { None }).collect(),
+        _ => Vec::new(),
+    };
+    match all.as_slice() {
+        [n, sx, sxx] if !is_pair => Ok(Spread { n: *n, sums: [*sx, 0.0], squares: [*sxx, 0.0], product: 0.0 }),
+        [n, sx, sxx, sy, syy, sxy] if is_pair => Ok(Spread { n: *n, sums: [*sx, *sy], squares: [*sxx, *syy], product: *sxy }),
+        _ => err("XX000", format!("{name}: expected {count}-element float8 array")),
+    }
+}
+
+fn shown(s: &Spread, is_pair: bool) -> Val<'static> {
+    let mut out = vec![s.n, s.sums[0], s.squares[0]];
+    if is_pair {
+        out.extend([s.sums[1], s.squares[1], s.product]);
+    }
+    List::array(Ty::Float8, out.into_iter().map(Val::Float).collect())
+}
+
+fn too_big<T>() -> Res<T> {
+    err("22003", "value out of range: overflow".to_string())
+}
+
+fn add(s: &mut Spread, x: f64, y: f64) -> Res<()> {
+    let old = s.sums;
+    s.add(x, y);
+    for (i, new) in [x, y].into_iter().enumerate() {
+        let is_infinite = at(&s.sums, i).is_infinite() || at(&s.squares, i).is_infinite();
+        if s.n > 1.0 && is_infinite {
+            if !at(&old, i).is_infinite() && !new.is_infinite() {
+                return too_big();
+            }
+            *at_mut(&mut s.squares, i) = f64::NAN;
+        }
+    }
+    if s.product.is_infinite() {
+        s.product = f64::NAN;
+    }
+    Ok(())
+}
+
+fn joined(a: Spread, b: Spread) -> Res<Spread> {
+    if a.n == 0.0 {
+        return Ok(b);
+    }
+    if b.n == 0.0 {
+        return Ok(a);
+    }
+    let n = add_floats(a.n, b.n);
+    let off = |i: usize| add_floats(divide_floats(*at(&a.sums, i), a.n), -divide_floats(*at(&b.sums, i), b.n));
+    let share = multiply_floats(a.n, b.n);
+    let sum = |x: f64, y: f64, d: f64, e: f64| -> Res<f64> {
+        let out = add_floats(add_floats(x, y), divide_floats(multiply_floats(multiply_floats(share, d), e), n));
+        if out.is_infinite() && x.is_finite() && y.is_finite() { too_big() } else { Ok(out) }
+    };
+    Ok(Spread {
+        n,
+        sums: [sum(a.sums[0], b.sums[0], 0.0, 0.0)?, sum(a.sums[1], b.sums[1], 0.0, 0.0)?],
+        squares: [sum(a.squares[0], b.squares[0], off(0), off(0))?, sum(a.squares[1], b.squares[1], off(1), off(1))?],
+        product: sum(a.product, b.product, off(0), off(1))?,
+    })
+}
+
+/// Fails with the place of an aggregate that is used in the wrong way.
+pub fn check_use(name: &str, kind: u8, is_within: bool, is_over: bool, place: usize) -> Res<()> {
+    let msg = match (kind, is_within) {
+        (b'n', true) => format!("{name} is not an ordered-set aggregate, so it cannot have WITHIN GROUP"),
+        (b'o' | b'h', false) => format!("WITHIN GROUP is required for ordered-set aggregate {name}"),
+        (b'o' | b'h', true) if is_over => format!("OVER is not supported for ordered-set aggregate {name}"),
+        _ => return Ok(()),
+    };
+    placed(err(if is_over { "0A000" } else { "42809" }, msg), place)
+}

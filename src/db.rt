@@ -1,0 +1,2731 @@
+//! What a database holds: tables, views, sequences, types, schemas and roles. Also checkpoints and recovery.
+
+use crate::ast::{Action, Arg, Expr, Name};
+use crate::catalog::{self, INFORMATION_SCHEMA, Oper, PG_CATALOG, PUBLIC, Proc, SystemRel, quote_name};
+use crate::domain::Domain;
+use crate::bases::BaseType;
+use crate::ranges::RangeType;
+use crate::expr::{Column as ScopeColumn, Scope, X};
+use crate::family::{Bound, End, Kin, Split, SplitKey};
+use crate::invert::Kind;
+use crate::heap::{Check, Column, Foreign, Heap, Index, IndexKey, NotNull, Right, Storage, Table, Tid};
+use crate::plan::Binder;
+use crate::policy::{Policy, Rule};
+use crate::rules::Rewrite;
+use crate::safe::{at, len32, part};
+use crate::settings;
+use crate::things::{Sort, Thing};
+use crate::store::Frame;
+use crate::tree::{Key, Tree};
+use crate::txn::{FIRST, Own, Txns};
+use crate::types::{Res, Ty, Val, err};
+use crate::wal::{self, Wal, u32_at, u64_at};
+use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A checkpoint is due once the log has grown by this much, as with PostgreSQL's `max_wal_size`.
+const MOST_LOG: u64 = 1 << 30;
+/// Pages with ids that are this many transactions old are written anew without them.
+const OLD: u64 = 50_000_000;
+
+/// Oids below this one are PostgreSQL's own.
+pub const FIRST_OID: u32 = 16_384;
+/// The role that a new database has.
+pub const FIRST_ROLE: u32 = 10;
+
+#[derive(Clone, Debug, Drop)]
+pub struct View {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    pub rights: Option<Vec<Right>>,
+    pub columns: Vec<(String, Ty)>,
+    pub text: String,
+    /// The `search_path` that its names were found by.
+    pub path: Vec<String>,
+    /// The tables, views and types that it needs.
+    pub needs: Vec<u32>,
+    /// By their names, as they were given.
+    pub options: Vec<(String, String)>,
+    /// What an insert puts into columns that it has no value for.
+    pub defaults: Vec<(usize, String)>,
+}
+
+impl View {
+    pub fn option(&self, name: &str) -> Option<&str> {
+        self.options.iter().find(|o| o.0 == name).map(|o| o.1.as_str())
+    }
+
+    /// Whether one that is on or off is on. Its value has been checked.
+    pub fn is_on(&self, name: &str) -> bool {
+        self.option(name).is_some_and(|v| matches!(crate::types::parse(v, Ty::Bool), Ok(crate::types::Val::Bool(true))))
+    }
+
+    /// The view as a table that has no rows, for what triggers and changes need of it.
+    pub fn form(&self) -> Table {
+        let mut columns = Vec::new();
+        for (i, (name, ty)) in self.columns.iter().enumerate() {
+            let default = self.defaults.iter().find(|d| d.0 == i).map(|d| d.1.clone());
+            columns.push(Column { default, ..Column::new(name.clone(), *ty) });
+        }
+        Table {
+            id: self.id,
+            schema: self.schema,
+            name: self.name.clone(),
+            owner: self.owner,
+            rights: self.rights.clone(),
+            tys: self.columns.iter().map(|c| c.1).collect(),
+            columns,
+            heap: Arc::new(Heap::new(0, false)),
+            indexes: Vec::new(),
+            checks: Vec::new(),
+            foreigns: Vec::new(),
+            view: None,
+            is_temporary: false,
+            is_unlogged: false,
+            options: Vec::new(),
+            on_commit: 0,
+            row_security: false,
+            force_row_security: false,
+            skips_foreigns: false,
+            clustered: 0,
+            replica: (b'd', 0),
+            kin: Kin::default(),
+            guard: Arc::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Sequence {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    pub rights: Option<Vec<Right>>,
+    pub ty: Ty,
+    pub start: i64,
+    pub step: i64,
+    pub min: i64,
+    pub max: i64,
+    pub cache: i64,
+    pub cycles: bool,
+    /// The table and column that it goes with, and whether as an identity.
+    pub part_of: Option<(u32, usize, bool)>,
+    pub is_temporary: bool,
+    pub state: Arc<SeqState>,
+}
+
+/// The last value, whether it was given out, and how many more the log already covers.
+#[derive(Debug, Drop)]
+pub struct SeqState(pub Mutex<(i64, bool, i64)>);
+
+/// How far apart the values of an enum's labels are, so that others fit in between.
+pub const LABEL_STEP: i32 = 1 << 20;
+
+/// A label of an enum. Rows have its value, which sorts as the labels do.
+#[derive(Clone, Debug, Drop)]
+pub struct Label {
+    pub oid: u32,
+    pub name: String,
+    pub value: i32,
+    /// What `pg_enum` shows for its place.
+    pub order: f32,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Enum {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    /// In their order.
+    pub labels: Vec<Label>,
+    pub rights: Option<Vec<Right>>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Composite {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    pub columns: Vec<(String, Ty)>,
+    pub rights: Option<Vec<Right>>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Schema {
+    pub id: u32,
+    pub name: String,
+    pub owner: u32,
+    pub rights: Option<Vec<Right>>,
+}
+
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Role {
+    pub id: u32,
+    pub name: String,
+    pub is_super: bool,
+    pub inherits: bool,
+    pub can_create_role: bool,
+    pub can_create_db: bool,
+    pub can_login: bool,
+    pub can_replicate: bool,
+    pub bypasses_rls: bool,
+    pub limit: i64,
+    pub password: Option<String>,
+    pub valid_until: Option<String>,
+    pub member_of: Vec<Member>,
+    pub settings: Vec<(String, String)>,
+}
+
+/// A role's membership in another.
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Member {
+    pub of: u32,
+    /// Who gave it.
+    pub by: u32,
+    /// Whether it may add others.
+    pub can_add: bool,
+    /// Whether it has the other's privileges without becoming it.
+    pub inherits: bool,
+    /// Whether it may become the other.
+    pub can_set: bool,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Comment {
+    pub id: u32,
+    pub class: u32,
+    pub object: u32,
+    pub column: u32,
+    pub text: String,
+}
+
+/// A function or procedure that a user wrote.
+#[derive(Clone, Debug, Drop)]
+pub struct Function {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    pub rights: Option<Vec<Right>>,
+    pub language: String,
+    pub body: String,
+    /// Whether the body was written as SQL, and not as a string.
+    pub is_bare: bool,
+    pub is_procedure: bool,
+    pub args: Vec<Arg>,
+    pub ret: Ty,
+    pub gives_set: bool,
+    /// `i`, `s` or `v`.
+    pub volatile: u8,
+    pub is_strict: bool,
+    pub is_definer: bool,
+    pub is_leakproof: bool,
+    /// `s`, `r` or `u`.
+    pub parallel: u8,
+    pub cost: f64,
+    pub rows: f64,
+    pub settings: Vec<(String, String)>,
+    /// What makes it an aggregate, if it is one.
+    pub agg: Option<Arc<Aggregate>>,
+    /// What a call is bound by, as with the system's own functions.
+    pub proc: &'static Proc,
+}
+
+impl Function {
+    /// The library of a function in C, and its name there.
+    pub fn linked(&self) -> Option<(&str, &str)> {
+        if self.language == "c" { self.body.split_once('/') } else { None }
+    }
+
+    pub fn word(&self) -> &'static str {
+        if self.agg.is_some() { "aggregate" } else if self.is_procedure { "procedure" } else { "function" }
+    }
+}
+
+/// How an aggregate goes from row to row.
+#[derive(Clone, Debug, Drop)]
+pub struct Aggregate {
+    /// `n`, or `o` and `h` for those that are used `WITHIN GROUP`.
+    pub kind: u8,
+    /// How many of its arguments are given once.
+    pub direct: usize,
+    pub step: u32,
+    /// The function that makes the result of the last state, or 0.
+    pub last: u32,
+    pub state: Ty,
+    pub initial: Option<String>,
+    /// Whether the last function gets nulls in the place of the other arguments.
+    pub extra: bool,
+    /// The columns of `pg_aggregate` that only that table shows.
+    pub parts: Vec<(String, String)>,
+    /// What it can't be without.
+    pub needs: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Trigger {
+    pub id: u32,
+    pub table: u32,
+    pub name: String,
+    pub function: u32,
+    /// `b`, `a` or `i`.
+    pub timing: u8,
+    /// Any of `INSERT`, `DELETE`, `UPDATE` and `TRUNCATE` as the bits 1, 2, 4 and 8.
+    pub events: u8,
+    /// The columns whose `UPDATE` it is for, or none for all.
+    pub columns: Vec<usize>,
+    pub for_row: bool,
+    pub when: Option<String>,
+    pub args: Vec<String>,
+    pub old_table: Option<String>,
+    pub new_table: Option<String>,
+    pub is_constraint: bool,
+    pub is_deferrable: bool,
+    pub is_deferred: bool,
+    /// `O` for on, `D` for off, `R` or `A`.
+    pub enabled: u8,
+    /// The trigger of the partitioned table that a partition has it from, or 0.
+    pub parent: u32,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub enum Object {
+    Function(Arc<Function>),
+    Trigger(Arc<Trigger>),
+    Policy(Arc<Policy>),
+    Rewrite(Arc<Rewrite>),
+    Table(Arc<Table>),
+    View(Arc<View>),
+    Sequence(Arc<Sequence>),
+    Enum(Arc<Enum>),
+    Composite(Arc<Composite>),
+    Domain(Arc<Domain>),
+    Range(Arc<RangeType>),
+    Base(Arc<BaseType>),
+    Schema(Arc<Schema>),
+    Role(Arc<Role>),
+    Comment(Arc<Comment>),
+    Thing(Arc<Thing>),
+    /// The database itself, once its rights are other than usual. It has no name, as it is there under every one.
+    Database(Arc<Schema>),
+}
+
+/// What a name in a `FROM` can be.
+#[derive(Drop)]
+pub enum Relation {
+    Table(Arc<Table>),
+    View(Arc<View>),
+    Sequence(Arc<Sequence>),
+    System(&'static SystemRel),
+}
+
+/// A change of an object, by what it was before. That takes it back.
+pub type Undo = (u32, Option<Object>);
+
+#[derive(Default, Drop)]
+struct State {
+    objects: HashMap<u32, Object>,
+    /// Tables, their indexes, views and sequences, by schema and name.
+    relations: HashMap<(u32, String), u32>,
+    /// Types that aren't a table's rows.
+    types: HashMap<(u32, String), u32>,
+    things: HashMap<(Sort, u32, String), u32>,
+    /// The operators of users, by name.
+    operators: HashMap<String, Vec<Oper>>,
+    schemas: HashMap<String, u32>,
+    roles: HashMap<String, u32>,
+    /// By name, whatever their schemas.
+    functions: HashMap<String, Vec<u32>>,
+    /// By table, in the order in which they fire.
+    triggers: HashMap<u32, Vec<Arc<Trigger>>>,
+    /// The same, by their names.
+    policies: HashMap<u32, Vec<Arc<Policy>>>,
+    rules: HashMap<u32, Vec<Arc<Rewrite>>>,
+    /// By parent, the oldest first.
+    children: HashMap<u32, Vec<Arc<Table>>>,
+    /// What open transactions changed, in order: each one's id, the object's, and what was there before.
+    open: Vec<(u64, u32, Option<Object>)>,
+}
+
+/// Where the files are.
+#[derive(Drop)]
+struct Files {
+    /// The number of the current log file.
+    log: u64,
+    /// The oldest transaction whose outcome the last checkpoint has.
+    floor: u64,
+    /// The oldest one whose outcome is still in memory.
+    forgotten: u64,
+}
+
+#[derive(Drop)]
+pub struct Db {
+    pub storage: Storage,
+    state: RwLock<State>,
+    next_oid: AtomicU32,
+    next_heap: AtomicU32,
+    /// Changes with the catalog, so that a kept plan knows when it is stale.
+    pub version: AtomicU64,
+    /// Whether there are functions that users wrote. Until then, no statement has to be ready to call one.
+    pub has_routines: AtomicBool,
+    /// Whether there has ever been a rule.
+    pub has_rules: AtomicBool,
+    /// Whether there may be privileges on single columns.
+    pub has_column_rights: AtomicBool,
+    pub folder: String,
+    /// Whoever makes a checkpoint holds this.
+    files: Mutex<Files>,
+    /// Where the log was at the last checkpoint.
+    checked: AtomicU64,
+    /// The sessions that are open: number, user, and what they run.
+    pub sessions: Mutex<Vec<(u32, String, String)>>,
+    pub started: i64,
+    /// Keeps other servers out of the folder.
+    lock: File,
+}
+
+thread_local! {
+    static STORING: Cell<bool> = const { Cell::new(false) };
+    static PLANNING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether SQL is written to be kept, so that it has to mean the same in any session and after a rename.
+/// Whether expressions are shown for `EXPLAIN`, which has them as they are after planning.
+pub fn is_planning() -> bool {
+    PLANNING.with(|s| s.get())
+}
+
+pub fn planning<T: Drop>(write: impl FnOnce() -> T + Drop) -> T {
+    PLANNING.with(|s| s.set(true));
+    let out = write();
+    PLANNING.with(|s| s.set(false));
+    out
+}
+
+pub fn is_storing() -> bool {
+    STORING.with(|s| s.get())
+}
+
+pub fn storing<T: Drop>(write: impl FnOnce() -> T + Drop) -> T {
+    STORING.with(|s| s.set(true));
+    let out = crate::settings::in_iso(write);
+    STORING.with(|s| s.set(false));
+    out
+}
+
+static DB: OnceLock<Arc<Db>> = OnceLock::new();
+
+pub fn get() -> Option<Arc<Db>> {
+    DB.get().cloned()
+}
+
+/// The database that is open. Only code that runs statements may ask, so there is one.
+pub fn the() -> &'static Db {
+    match DB.get() {
+        Some(db) => db,
+        None => crate::safe::bug("no database is open"),
+    }
+}
+
+const MAGIC: &[u8] = b"pgrattle base 13\n";
+
+impl Object {
+    pub fn id(&self) -> u32 {
+        match self {
+            Object::Table(o) => o.id,
+            Object::View(o) => o.id,
+            Object::Sequence(o) => o.id,
+            Object::Enum(o) => o.id,
+            Object::Composite(o) => o.id,
+            Object::Domain(o) => o.id,
+            Object::Range(o) => o.id,
+            Object::Base(o) => o.id,
+            Object::Schema(o) => o.id,
+            Object::Role(o) => o.id,
+            Object::Comment(o) => o.id,
+            Object::Function(o) => o.id,
+            Object::Trigger(o) => o.id,
+            Object::Policy(o) => o.id,
+            Object::Rewrite(o) => o.id,
+            Object::Database(o) => o.id,
+            Object::Thing(o) => o.id,
+        }
+    }
+
+    pub fn rights(&self) -> Option<&Vec<Right>> {
+        match self {
+            Object::Table(o) => o.rights.as_ref(),
+            Object::View(o) => o.rights.as_ref(),
+            Object::Sequence(o) => o.rights.as_ref(),
+            Object::Schema(o) | Object::Database(o) => o.rights.as_ref(),
+            Object::Function(o) => o.rights.as_ref(),
+            Object::Enum(o) => o.rights.as_ref(),
+            Object::Composite(o) => o.rights.as_ref(),
+            Object::Range(o) => o.rights.as_ref(),
+            Object::Base(o) => o.rights.as_ref(),
+            Object::Domain(o) => o.rights.as_ref(),
+            Object::Thing(o) => o.rights.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The owner, and the rights that were given.
+    pub fn owned(&self) -> Option<(u32, &[Right])> {
+        let owner = match self {
+            Object::Table(o) => o.owner,
+            Object::View(o) => o.owner,
+            Object::Sequence(o) => o.owner,
+            Object::Enum(o) => o.owner,
+            Object::Composite(o) => o.owner,
+            Object::Domain(o) => o.owner,
+            Object::Range(o) => o.owner,
+            Object::Base(o) => o.owner,
+            Object::Schema(o) | Object::Database(o) => o.owner,
+            Object::Function(o) => o.owner,
+            Object::Thing(o) if o.owner != 0 => o.owner,
+            Object::Thing(_) | Object::Role(_) | Object::Comment(_) | Object::Trigger(_) | Object::Policy(_) | Object::Rewrite(_) => return None,
+        };
+        Some((owner, self.rights().map_or(&[], |r| r.as_slice())))
+    }
+
+    /// The schema that it is in.
+    pub fn schema(&self) -> Option<u32> {
+        match self {
+            Object::Table(o) => Some(o.schema),
+            Object::View(o) => Some(o.schema),
+            Object::Sequence(o) => Some(o.schema),
+            Object::Enum(o) => Some(o.schema),
+            Object::Composite(o) => Some(o.schema),
+            Object::Domain(o) => Some(o.schema),
+            Object::Range(o) => Some(o.schema),
+            Object::Base(o) => Some(o.schema),
+            Object::Function(o) => Some(o.schema),
+            Object::Thing(o) => Some(o.schema).filter(|s| *s != 0),
+            _ => None,
+        }
+    }
+
+    /// What messages call it.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Object::Table(t) if t.view.is_some() => "materialized view",
+            Object::Table(_) => "table",
+            Object::View(_) => "view",
+            Object::Sequence(_) => "sequence",
+            Object::Enum(_) | Object::Composite(_) | Object::Range(_) | Object::Base(_) => "type",
+            Object::Domain(_) => "domain",
+            Object::Schema(_) => "schema",
+            Object::Database(_) => "database",
+            Object::Function(f) => f.word(),
+            Object::Role(_) => "role",
+            Object::Trigger(_) => "trigger",
+            Object::Policy(_) => "policy",
+            Object::Rewrite(_) => "rule",
+            Object::Comment(_) => "comment",
+            Object::Thing(o) => o.sort.word(),
+        }
+    }
+
+    /// The schema and name of a relation.
+    fn relation(&self) -> Option<(u32, &str)> {
+        match self {
+            Object::Table(o) => Some((o.schema, &o.name)),
+            Object::View(o) => Some((o.schema, &o.name)),
+            Object::Sequence(o) => Some((o.schema, &o.name)),
+            _ => None,
+        }
+    }
+
+    pub fn is_temporary(&self) -> bool {
+        match self {
+            Object::Table(o) => o.is_temporary,
+            Object::Sequence(o) => o.is_temporary,
+            Object::Schema(o) => o.name.starts_with("pg_temp_"),
+            _ => false,
+        }
+    }
+}
+
+impl State {
+    fn unlink(&mut self, o: &Object) {
+        if let Some((schema, name)) = o.relation() {
+            self.relations.remove(&(schema, name.to_string()));
+        }
+        match o {
+            Object::Table(t) => {
+                for index in &t.indexes {
+                    self.relations.remove(&(t.schema, index.name.clone()));
+                }
+                for parent in &t.kin.parents {
+                    if let Some(all) = self.children.get_mut(parent) {
+                        all.retain(|c| c.id != t.id);
+                        if all.is_empty() {
+                            self.children.remove(parent);
+                        }
+                    }
+                }
+            }
+            Object::Enum(e) => {
+                self.types.remove(&(e.schema, e.name.clone()));
+            }
+            Object::Composite(c) => {
+                self.types.remove(&(c.schema, c.name.clone()));
+            }
+            Object::Domain(d) => {
+                self.types.remove(&(d.schema, d.name.clone()));
+            }
+            Object::Base(b) => {
+                self.types.remove(&(b.schema, b.name.clone()));
+            }
+            Object::Range(r) => {
+                self.types.remove(&(r.schema, r.name.clone()));
+                self.types.remove(&(r.schema, r.multi.clone()));
+            }
+            Object::Schema(s) => {
+                self.schemas.remove(s.name.as_str());
+            }
+            Object::Thing(t) => {
+                self.things.remove(&(t.sort, t.schema, t.name.clone()));
+                if let Some(all) = self.operators.get_mut(t.title()).filter(|_| t.sort == Sort::Operator) {
+                    all.retain(|o| o.oid != t.id);
+                }
+            }
+            Object::Role(r) => {
+                self.roles.remove(r.name.as_str());
+            }
+            Object::Function(f) => {
+                if let Some(all) = self.functions.get_mut(f.name.as_str()) {
+                    all.retain(|id| *id != f.id);
+                    if all.is_empty() {
+                        self.functions.remove(f.name.as_str());
+                    }
+                }
+            }
+            Object::Trigger(t) => {
+                if let Some(all) = self.triggers.get_mut(&t.table) {
+                    all.retain(|o| o.id != t.id);
+                    if all.is_empty() {
+                        self.triggers.remove(&t.table);
+                    }
+                }
+            }
+            Object::Rewrite(p) => {
+                if let Some(all) = self.rules.get_mut(&p.table) {
+                    all.retain(|o| o.id != p.id);
+                }
+            }
+            Object::Policy(p) => {
+                if let Some(all) = self.policies.get_mut(&p.table) {
+                    all.retain(|o| o.id != p.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn link(&mut self, o: &Object) {
+        if let Some((schema, name)) = o.relation() {
+            self.relations.insert((schema, name.to_string()), o.id());
+        }
+        match o {
+            Object::Table(t) => {
+                for index in &t.indexes {
+                    self.relations.insert((t.schema, index.name.clone()), t.id);
+                }
+                for parent in &t.kin.parents {
+                    let all = self.children.entry(*parent).or_default();
+                    all.push(t.clone());
+                    all.sort_by_key(|c| c.id);
+                }
+            }
+            Object::Enum(e) => {
+                self.types.insert((e.schema, e.name.clone()), e.id);
+            }
+            Object::Composite(c) => {
+                self.types.insert((c.schema, c.name.clone()), c.id);
+            }
+            Object::Domain(d) => {
+                self.types.insert((d.schema, d.name.clone()), d.id);
+            }
+            Object::Base(b) => {
+                self.types.insert((b.schema, b.name.clone()), b.id);
+            }
+            Object::Range(r) => {
+                self.types.insert((r.schema, r.name.clone()), r.id);
+                self.types.insert((r.schema, r.multi.clone()), r.id + 2);
+            }
+            Object::Schema(s) => {
+                self.schemas.insert(s.name.clone(), s.id);
+            }
+            Object::Thing(t) => {
+                self.things.insert((t.sort, t.schema, t.name.clone()), t.id);
+                match t.sort {
+                    Sort::Cast => crate::things::HAS_CASTS.store(true, Ordering::Relaxed),
+                    Sort::Publication => crate::things::HAS_PUBLICATIONS.store(true, Ordering::Relaxed),
+                    Sort::DefaultRights => crate::things::HAS_DEFAULTS.store(true, Ordering::Relaxed),
+                    _ => {}
+                }
+                if t.sort == Sort::Operator {
+                    self.operators.entry(t.title().to_string()).or_default().push(crate::operators::oper_of(t));
+                }
+            }
+            Object::Role(r) => {
+                self.roles.insert(r.name.clone(), r.id);
+            }
+            Object::Function(f) => self.functions.entry(f.name.clone()).or_default().push(f.id),
+            Object::Trigger(t) => {
+                let all = self.triggers.entry(t.table).or_default();
+                all.push(t.clone());
+                all.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            Object::Rewrite(p) => {
+                let all = self.rules.entry(p.table).or_default();
+                all.push(p.clone());
+                all.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            Object::Policy(p) => {
+                let all = self.policies.entry(p.table).or_default();
+                all.push(p.clone());
+                all.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Db {
+    pub fn object(&self, id: u32) -> Option<Object> {
+        self.state.read().objects.get(&id).cloned()
+    }
+
+    /// All but the system's own tables, which its catalogs already have.
+    pub fn all(&self) -> Vec<Object> {
+        let mut out: Vec<Object> = self.state.read().objects.values().filter(|o| !matches!(o, Object::Table(t) if t.id < FIRST_OID)).cloned().collect();
+        out.sort_by_key(|o| o.id());
+        out
+    }
+
+    /// The tables of users.
+    pub fn tables(&self) -> Vec<Arc<Table>> {
+        let mut out = self.every_table();
+        out.retain(|t| t.id >= FIRST_OID);
+        out
+    }
+
+    fn every_table(&self) -> Vec<Arc<Table>> {
+        let state = self.state.read();
+        let tables = state.objects.values().filter_map(|o| if let Object::Table(t) = o { Some(t.clone()) } else { None });
+        let mut out: Vec<Arc<Table>> = tables.collect();
+        out.sort_by_key(|t| t.id);
+        out
+    }
+
+    pub fn table_by_id(&self, id: u32) -> Option<Arc<Table>> {
+        match self.state.read().objects.get(&id) {
+            Some(Object::Table(t)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn function(&self, id: u32) -> Option<Arc<Function>> {
+        match self.state.read().objects.get(&id) {
+            Some(Object::Function(f)) => Some(f.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn thing(&self, id: u32) -> Option<Arc<Thing>> {
+        match self.state.read().objects.get(&id) {
+            Some(Object::Thing(t)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn operators_named(&self, schema: Option<&str>, name: &str) -> Vec<Oper> {
+        let Some(all) = self.state.read().operators.get(name).cloned() else { return Vec::new() };
+        let path = match schema {
+            Some(schema) => self.schema_oid(schema).into_iter().collect(),
+            None => catalog::search_path(),
+        };
+        path.into_iter().flat_map(|s| all.iter().filter(|o| o.schema == s).copied().collect::<Vec<_>>()).collect()
+    }
+
+    pub fn operator_with(&self, is_it: impl Fn(&Oper) -> bool + Drop) -> Option<Oper> {
+        self.state.read().operators.values().flatten().find(|o| is_it(o)).copied()
+    }
+
+    pub fn thing_named(&self, sort: Sort, schema: u32, name: &str) -> Option<u32> {
+        self.state.read().things.get(&(sort, schema, name.to_string())).copied()
+    }
+
+    /// The functions of a name, by the order of the search path or in one schema. One hides those after it that take
+    /// the same.
+    pub fn functions_named(&self, schema: Option<&str>, name: &str) -> Vec<Arc<Function>> {
+        let mut out: Vec<Arc<Function>> = Vec::new();
+        if !self.has_routines.load(Ordering::Acquire) {
+            return out;
+        }
+        let path: Vec<u32> = match schema {
+            Some(schema) => self.schema_oid(schema).into_iter().collect(),
+            // One of a temporary schema has to be called by that name.
+            None => {
+                let temporary = settings::current().temporary;
+                catalog::search_path().into_iter().filter(|s| temporary == 0 || *s != temporary).collect()
+            }
+        };
+        let state = self.state.read();
+        let Some(ids) = state.functions.get(name) else { return out };
+        for schema in path {
+            for id in ids {
+                if let Some(Object::Function(f)) = state.objects.get(id) {
+                    if f.schema == schema && !out.iter().any(|o| o.proc.args == f.proc.args) {
+                        out.push(f.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether an object goes with its session, so that neither the log nor the base file has it.
+    pub fn is_temporary(&self, o: &Object) -> bool {
+        o.is_temporary()
+            || match o {
+                Object::Trigger(t) => self.object(t.table).is_some_and(|o| self.is_temporary(&o)),
+                Object::Policy(p) => self.object(p.table).is_some_and(|o| self.is_temporary(&o)),
+                Object::Rewrite(p) => self.object(p.table).is_some_and(|o| self.is_temporary(&o)),
+                o => o.schema().and_then(|s| self.object(s)).is_some_and(|s| s.is_temporary()),
+            }
+    }
+
+    /// A table, or a view's form.
+    pub fn form(&self, id: u32) -> Option<Arc<Table>> {
+        match self.object(id)? {
+            Object::Table(t) => Some(t),
+            Object::View(v) => Some(Arc::new(v.form())),
+            _ => None,
+        }
+    }
+
+    pub fn triggers_of(&self, table: u32) -> Vec<Arc<Trigger>> {
+        self.state.read().triggers.get(&table).cloned().unwrap_or_default()
+    }
+
+    pub fn children(&self, table: u32) -> Vec<Arc<Table>> {
+        self.state.read().children.get(&table).cloned().unwrap_or_default()
+    }
+
+    pub fn rules_of(&self, table: u32) -> Vec<Arc<Rewrite>> {
+        if !self.has_rules.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.state.read().rules.get(&table).cloned().unwrap_or_default()
+    }
+
+    pub fn policies_of(&self, table: u32) -> Vec<Arc<Policy>> {
+        self.state.read().policies.get(&table).cloned().unwrap_or_default()
+    }
+
+    /// Puts an object in the place of the one with its oid, or removes that one. Gives how to take it back.
+    /// `xid` is the transaction that does so, or 0 if nothing is to be taken back.
+    pub fn put(&self, id: u32, new: Option<Object>, xid: u64) -> Undo {
+        let mut state = self.state.write();
+        let old = state.objects.remove(&id);
+        if let Some(old) = &old {
+            state.unlink(old);
+            if let (Object::Table(t), None) = (old, &new) {
+                t.guard.is_dropped.store(true, Ordering::Release);
+            }
+        }
+        if let Some(new) = new {
+            state.link(&new);
+            if let Object::Table(t) = &new {
+                t.guard.is_dropped.store(false, Ordering::Release);
+            }
+            if new.rights().is_some_and(|r| r.iter().any(|r| r.column > 0)) {
+                self.has_column_rights.store(true, Ordering::Release);
+            }
+            state.objects.insert(id, new);
+        }
+        if xid != 0 {
+            state.open.push((xid, id, old.clone()));
+        }
+        if !state.functions.is_empty() || !state.triggers.is_empty() {
+            self.has_routines.store(true, Ordering::Release);
+        }
+        if !state.rules.is_empty() {
+            self.has_rules.store(true, Ordering::Release);
+        }
+        drop(state);
+        self.version.fetch_add(1, Ordering::AcqRel);
+        (id, old)
+    }
+
+    /// A transaction has ended, so what it changed is there to stay, or taken back.
+    pub fn settle(&self, own: &Own) {
+        self.state.write().open.retain(|o| !own.has(o.0));
+    }
+
+    /// The objects as committed transactions left them, and what open ones did.
+    fn as_committed(&self) -> (Vec<Object>, Vec<(u64, u32, Option<Object>)>) {
+        let state = self.state.read();
+        let mut objects = state.objects.clone();
+        let mut open = Vec::new();
+        for (xid, id, old) in state.open.iter().rev() {
+            open.push((*xid, *id, objects.remove(id)));
+            if let Some(old) = old {
+                objects.insert(*id, old.clone());
+            }
+        }
+        open.reverse();
+        let mut all: Vec<Object> = objects.into_values().collect();
+        // A table's definition needs its types, which may be newer than it is.
+        all.sort_by_key(|o| (matches!(o, Object::Table(_) | Object::View(_)), o.id()));
+        (all, open)
+    }
+
+    /// Puts a new object there, unless something else has its name.
+    pub fn add(&self, new: Object, xid: u64) -> Res<Undo> {
+        let is_taken = {
+            let state = self.state.read();
+            let name = new.relation().map(|(schema, name)| (schema, name.to_string()));
+            match &new {
+                Object::Function(_) | Object::Trigger(_) | Object::Policy(_) | Object::Rewrite(_) => false,
+                Object::Schema(s) => state.schemas.contains_key(s.name.as_str()),
+                Object::Role(r) => state.roles.contains_key(r.name.as_str()),
+                Object::Thing(t) => state.things.contains_key(&(t.sort, t.schema, t.name.clone())),
+                Object::Enum(e) => {
+                    let key = (e.schema, e.name.clone());
+                    state.types.contains_key(&key) || state.relations.contains_key(&key)
+                }
+                Object::Composite(c) => {
+                    let key = (c.schema, c.name.clone());
+                    state.types.contains_key(&key) || state.relations.contains_key(&key)
+                }
+                Object::Base(d) => {
+                    let key = (d.schema, d.name.clone());
+                    state.types.contains_key(&key) || state.relations.contains_key(&key)
+                }
+                Object::Range(d) => {
+                    let key = (d.schema, d.name.clone());
+                    state.types.contains_key(&key) || state.relations.contains_key(&key)
+                }
+                Object::Domain(d) => {
+                    let key = (d.schema, d.name.clone());
+                    state.types.contains_key(&key) || state.relations.contains_key(&key)
+                }
+                _ => name.is_some_and(|key| state.relations.contains_key(&key) || state.types.contains_key(&key)),
+            }
+        };
+        if is_taken {
+            if let Object::Thing(t) = &new {
+                return crate::things::taken(t);
+            }
+            let (code, what, name) = match &new {
+                Object::Schema(s) => ("42P06", "schema", s.name.clone()),
+                Object::Role(r) => ("42710", "role", r.name.clone()),
+                Object::Enum(e) => ("42710", "type", e.name.clone()),
+                Object::Composite(c) => ("42710", "type", c.name.clone()),
+                Object::Domain(d) => ("42710", "type", d.name.clone()),
+                Object::Range(d) => ("42710", "type", d.name.clone()),
+                Object::Base(d) => ("42710", "type", d.name.clone()),
+                o => ("42P07", "relation", o.relation().map_or(String::new(), |r| r.1.to_string())),
+            };
+            return err(code, format!("{what} \"{name}\" already exists"));
+        }
+        Ok(self.put(new.id(), Some(new), xid))
+    }
+
+    /// The first of some oids that belong together.
+    pub fn new_oids(&self, count: u32) -> u32 {
+        self.next_oid.fetch_add(count, Ordering::Relaxed)
+    }
+
+    pub fn new_heap(&self, is_logged: bool) -> Arc<Heap> {
+        make_heap(self.next_heap.fetch_add(1, Ordering::Relaxed), is_logged)
+    }
+
+    pub fn new_tree(&self, is_logged: bool) -> Arc<Tree> {
+        Arc::new(Tree::new(self.new_heap(is_logged)))
+    }
+
+    /// The object that has a name, and the schema where it was found.
+    pub fn lookup(&self, name: &Name) -> Option<Object> {
+        let state = self.state.read();
+        let schemas = match &name.schema {
+            Some(schema) => vec![self.schema_in(&state, schema)?],
+            None => {
+                let mut path = Vec::new();
+                let temporary = settings::current().temporary;
+                if temporary != 0 {
+                    path.push(temporary);
+                }
+                drop(state);
+                path.extend(catalog::search_path());
+                return self.lookup_in(&path, &name.name);
+            }
+        };
+        drop(state);
+        self.lookup_in(&schemas, &name.name)
+    }
+
+    fn lookup_in(&self, schemas: &[u32], name: &str) -> Option<Object> {
+        let state = self.state.read();
+        let id = schemas.iter().find_map(|s| state.relations.get(&(*s, name.to_string())))?;
+        state.objects.get(id).cloned()
+    }
+
+    fn schema_in(&self, state: &State, name: &str) -> Option<u32> {
+        if name == "pg_temp" {
+            let temporary = settings::current().temporary;
+            return if temporary == 0 { None } else { Some(temporary) };
+        }
+        state.schemas.get(name).copied()
+    }
+
+    pub fn is_taken(&self, schema: u32, name: &str) -> bool {
+        self.state.read().relations.contains_key(&(schema, name.to_string()))
+    }
+
+    pub fn relation(&self, name: &Name) -> Res<Relation> {
+        if let Some(system) = catalog::system_rel_in(name.schema.as_deref(), &name.name) {
+            return Ok(Relation::System(system));
+        }
+        catalog::check_schema(name.schema.as_deref())?;
+        match self.lookup(name) {
+            Some(Object::Table(t)) if t.name == name.name => Ok(Relation::Table(t)),
+            Some(Object::Table(_)) => err("42809", format!("cannot open relation \"{}\"", name.name)),
+            Some(Object::View(v)) => Ok(Relation::View(v)),
+            Some(Object::Sequence(s)) => Ok(Relation::Sequence(s)),
+            _ => err("42P01", format!("relation \"{}\" does not exist", name.show())),
+        }
+    }
+
+    /// The same for a statement that reads or changes rows, for which some system tables are tables.
+    pub fn relation_with_rows(&self, name: &Name) -> Res<Relation> {
+        Ok(match self.relation(name)? {
+            Relation::System(s) => self.table_by_id(s.oid).map_or(Relation::System(s), Relation::Table),
+            other => other,
+        })
+    }
+
+    pub fn table(&self, name: &Name) -> Res<Arc<Table>> {
+        match self.relation(name)? {
+            Relation::Table(t) => Ok(t),
+            Relation::View(v) => err("42809", format!("\"{}\" is not a table", v.name)),
+            Relation::Sequence(s) => err("42809", format!("\"{}\" is not a table", s.name)),
+            Relation::System(s) => err("42501", format!("permission denied: \"{}\" is a system catalog", s.name)),
+        }
+    }
+
+    pub fn sequence(&self, name: &Name) -> Res<Arc<Sequence>> {
+        catalog::check_schema(name.schema.as_deref())?;
+        match self.lookup(name) {
+            Some(Object::Sequence(s)) => Ok(s),
+            Some(_) => err("42809", format!("\"{}\" is not a sequence", name.name)),
+            None => err("42P01", format!("relation \"{}\" does not exist", name.show())),
+        }
+    }
+
+    pub fn find_index(&self, name: &Name) -> Option<(Arc<Table>, Arc<Index>)> {
+        match self.lookup(name)? {
+            Object::Table(t) => {
+                let index = t.indexes.iter().find(|i| i.name == name.name)?.clone();
+                Some((t, index))
+            }
+            _ => None,
+        }
+    }
+
+    /// The table and index that an index's oid stands for.
+    pub fn index_by_id(&self, id: u32) -> Option<(Arc<Table>, Arc<Index>)> {
+        self.tables().into_iter().find_map(|t| {
+            let index = t.indexes.iter().find(|i| i.id == id)?.clone();
+            Some((t, index))
+        })
+    }
+
+    /// The tables whose foreign keys lead to one.
+    pub fn referrers(&self, target: u32) -> Vec<(Arc<Table>, Foreign)> {
+        let mut out = Vec::new();
+        for t in self.tables() {
+            for f in &t.foreigns {
+                if f.target == target {
+                    out.push((t.clone(), f.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn role(&self, id: u32) -> Option<Arc<Role>> {
+        match self.state.read().objects.get(&id) {
+            Some(Object::Role(r)) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn role_named(&self, name: &str) -> Option<Arc<Role>> {
+        let state = self.state.read();
+        match state.objects.get(state.roles.get(name)?) {
+            Some(Object::Role(r)) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    // What the catalog module needs for the types and names that users made.
+
+    pub fn array_type_of(&self, elem: u32) -> u32 {
+        match self.object(elem) {
+            Some(Object::Enum(_) | Object::Composite(_) | Object::Domain(_) | Object::Range(_) | Object::Base(_)) => elem + 1,
+            _ if elem.checked_sub(2).is_some_and(|id| self.range(id).is_some()) => elem + 1,
+            _ => match elem.checked_sub(1).and_then(|id| self.object(id)) {
+                Some(Object::Table(_) | Object::View(_)) => elem + 1,
+                _ => 0,
+            },
+        }
+    }
+
+    /// A table's oid is followed by its row type's and that type's array's. Other types are followed by their array's.
+    pub fn type_of(&self, oid: u32) -> Option<Ty> {
+        match self.object(oid) {
+            Some(Object::Enum(_)) => return Some(Ty::Enum(oid)),
+            Some(Object::Composite(_)) => return Some(Ty::Record(oid)),
+            Some(Object::Domain(_)) => return Some(Ty::Domain(oid)),
+            Some(Object::Range(_)) => return Some(Ty::Range(oid)),
+            Some(Object::Base(b)) => return Some(b.ty()),
+            _ => {}
+        }
+        match self.object(oid.checked_sub(1)?) {
+            Some(Object::Enum(_) | Object::Composite(_) | Object::Domain(_) | Object::Range(_) | Object::Base(_)) => return Some(Ty::Array(oid - 1)),
+            Some(Object::Table(_) | Object::View(_)) => return Some(Ty::Record(oid)),
+            _ => {}
+        }
+        match self.object(oid.checked_sub(2)?) {
+            Some(Object::Table(_) | Object::View(_)) => Some(Ty::Array(oid - 1)),
+            Some(Object::Range(_)) => Some(Ty::Multi(oid)),
+            _ if oid.checked_sub(3).is_some_and(|id| self.range(id).is_some()) => Some(Ty::Array(oid - 1)),
+            _ => None,
+        }
+    }
+
+    pub fn type_named(&self, schema: Option<&str>, name: &str) -> Option<Ty> {
+        let path = match schema {
+            Some(schema) => vec![self.schema_oid(schema)?],
+            None => catalog::search_path(),
+        };
+        for schema in path {
+            let found = self.state.read().types.get(&(schema, name.to_string())).copied();
+            if let Some(oid) = found {
+                return self.type_of(oid);
+            }
+        }
+        match self.lookup(&Name { schema: schema.map(|s| s.to_string()), name: name.to_string(), at: 0, only: false }) {
+            Some(Object::Table(t)) if t.name == name => Some(Ty::Record(t.id + 1)),
+            Some(Object::View(v)) => Some(Ty::Record(v.id + 1)),
+            _ => None,
+        }
+    }
+
+    /// A name with its schema if it can't be found without.
+    pub fn shown_name(&self, schema: u32, name: &str) -> String {
+        if is_storing() {
+            return format!("{}.{}", quote_name(&self.schema_name(schema).unwrap_or_default()), quote_name(name));
+        }
+        let path = catalog::search_path();
+        let is_seen = {
+            let state = self.state.read();
+            let first = path.iter().find(|s| {
+                let key = (**s, name.to_string());
+                state.relations.contains_key(&key) || state.types.contains_key(&key)
+            });
+            first == Some(&schema) || schema == settings::current().temporary
+        };
+        if is_seen {
+            return quote_name(name);
+        }
+        let schema = self.schema_name(schema).unwrap_or_default();
+        format!("{}.{}", quote_name(&schema), quote_name(name))
+    }
+
+    pub fn type_name(&self, oid: u32) -> Option<String> {
+        match self.type_of(oid)? {
+            Ty::Array(elem) => Some(format!("{}[]", catalog::format_type(elem, -1))),
+            Ty::Multi(_) => self.range(oid - 2).map(|r| self.shown_name(r.schema, &r.multi)),
+            _ => match self.object(oid).or_else(|| self.object(oid - 1))? {
+                Object::Enum(e) => Some(self.shown_name(e.schema, &e.name)),
+                Object::Composite(c) => Some(self.shown_name(c.schema, &c.name)),
+                Object::Domain(d) => Some(self.shown_name(d.schema, &d.name)),
+                Object::Range(d) => Some(self.shown_name(d.schema, &d.name)),
+                Object::Base(d) => Some(self.shown_name(d.schema, &d.name)),
+                Object::Table(t) => Some(self.shown_name(t.schema, &t.name)),
+                Object::View(v) => Some(self.shown_name(v.schema, &v.name)),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn relation_name(&self, oid: u32) -> Option<String> {
+        match self.object(oid) {
+            Some(o) => {
+                let (schema, name) = o.relation()?;
+                Some(self.shown_name(schema, name))
+            }
+            None => self.index_by_id(oid).map(|(t, i)| self.shown_name(t.schema, &i.name)),
+        }
+    }
+
+    pub fn relation_oid(&self, schema: Option<&str>, name: &str) -> Option<u32> {
+        match self.lookup(&Name { schema: schema.map(|s| s.to_string()), name: name.to_string(), at: 0, only: false })? {
+            Object::Table(t) if t.name != name => t.indexes.iter().find(|i| i.name == name).map(|i| i.id),
+            o => Some(o.id()),
+        }
+    }
+
+    pub fn schema_name(&self, oid: u32) -> Option<String> {
+        match self.object(oid)? {
+            Object::Schema(s) => Some(s.name.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn database(&self) -> Arc<Schema> {
+        match self.object(crate::system::DATABASE) {
+            Some(Object::Database(d)) => d,
+            _ => Arc::new(Schema { id: crate::system::DATABASE, name: String::new(), owner: FIRST_ROLE, rights: None }),
+        }
+    }
+
+    pub fn schema_oid(&self, name: &str) -> Option<u32> {
+        self.schema_in(&self.state.read(), name)
+    }
+
+    pub fn an_enum(&self, id: u32) -> Option<Arc<Enum>> {
+        match self.object(id) {
+            Some(Object::Enum(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn range(&self, oid: u32) -> Option<Arc<RangeType>> {
+        match self.object(oid) {
+            Some(Object::Range(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    pub fn domain(&self, oid: u32) -> Option<Arc<Domain>> {
+        match self.object(oid) {
+            Some(Object::Domain(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn type_columns(&self, oid: u32) -> Option<Vec<(String, Ty)>> {
+        if let Some(Object::Composite(c)) = self.object(oid) {
+            return Some(c.columns.clone());
+        }
+        match self.object(oid.checked_sub(1)?)? {
+            Object::Table(t) => Some(t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect()),
+            Object::View(v) => Some(v.columns.clone()),
+            _ => None,
+        }
+    }
+
+    /// A table's column that keeps values of a composite type, itself or inside others.
+    pub fn keeper_of(&self, oid: u32) -> Option<(String, String)> {
+        let mut wanted = vec![oid];
+        let is_in = |wanted: &[u32], ty: Ty| matches!(ty, Ty::Record(of) | Ty::Array(of) | Ty::Domain(of) | Ty::Range(of) | Ty::Multi(of) if wanted.contains(&of));
+        let all = self.all();
+        loop {
+            let count = wanted.len();
+            for o in &all {
+                if let Object::Composite(c) = o {
+                    if !wanted.contains(&c.id) && c.columns.iter().any(|c| is_in(&wanted, c.1)) {
+                        wanted.push(c.id);
+                    }
+                }
+                if let Object::Range(r) = o {
+                    if !wanted.contains(&r.id) && is_in(&wanted, r.sub) {
+                        wanted.extend([r.id, r.id + 2]);
+                    }
+                }
+                if let Object::Domain(d) = o {
+                    if !wanted.contains(&d.id) && is_in(&wanted, d.base) {
+                        wanted.push(d.id);
+                    }
+                }
+            }
+            if wanted.len() == count {
+                break;
+            }
+        }
+        all.iter().find_map(|o| match o {
+            Object::Table(t) => t.columns.iter().find(|c| is_in(&wanted, c.ty)).map(|c| (t.name.clone(), c.name.clone())),
+            _ => None,
+        })
+    }
+
+    /// A comment on an object, of any kind if the class is 0.
+    pub fn comment(&self, class: u32, object: u32, column: u32) -> Option<Arc<Comment>> {
+        self.state.read().objects.values().find_map(|o| match o {
+            Object::Comment(c) if (c.class == class || class == 0) && c.object == object && c.column == column => Some(c.clone()),
+            _ => None,
+        })
+    }
+
+    /// Binds a stored expression over a table's columns, as defaults, checks and indexes have.
+    pub fn bind_over(&self, table: &str, columns: &[(String, Ty)], text: &str) -> Res<(X, Ty)> {
+        catalog::trusting(|| self.bind_new(table, columns, &crate::sql::parse_expr(text)?, ""))
+    }
+
+    /// Binds a condition over a table's rows.
+    pub fn bind_row(&self, table: &Table, e: &Expr, clause: &'static str) -> Res<X> {
+        let columns: Vec<(String, Ty)> = table.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+        let (x, ty) = self.bind_new(&table.name, &columns, e, clause)?;
+        if ty != Ty::Bool && ty != Ty::Unknown {
+            return err("42804", format!("argument of WHERE must be type boolean, not type {}", ty.name()));
+        }
+        Binder::new(self, Vec::new()).assign(x, ty, Ty::Bool, "", 0)
+    }
+
+    /// The same for one that the current role has just written. `clause` is what it is in.
+    pub fn bind_new(&self, table: &str, columns: &[(String, Ty)], e: &Expr, clause: &'static str) -> Res<(X, Ty)> {
+        let mut b = Binder::new(self, Vec::new());
+        let mut scope = Scope { clause, ..Scope::default() };
+        for (name, ty) in columns {
+            scope.columns.push(ScopeColumn { table: table.into(), name: name.clone(), ty: *ty, is_merged: false, is_system: false });
+        }
+        scope.tables.push((table.to_string(), 0, columns.len(), 0));
+        let bound = b.bind(e, &mut scope)?;
+        b.known(bound)
+    }
+
+    /// Opens a data folder. `memory` is how many bytes of pages may be in memory.
+    pub fn open(folder: &str, memory: usize) -> Res<Arc<Db>> {
+        match Db::recover(folder, memory) {
+            Ok(db) => db,
+            Err(e) => err("58030", format!("could not open the data folder \"{folder}\": {e}")),
+        }
+    }
+
+    #[unconfined]
+    fn recover(folder: &str, memory: usize) -> io::Result<Res<Arc<Db>>> {
+        // It holds passwords, so it is for its owner only.
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+        let lock = File::create(format!("{folder}/lock"))?;
+        // LOCK_EX and LOCK_NB. The system lets go of it when this process ends, however it does.
+        // A server that is ending may still have it for a moment.
+        let is_free = |_| {
+            let is_free = std::os::linux::flock(lock.as_raw_fd() as u32, 6) == 0;
+            if !is_free {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            is_free
+        };
+        if !(0..100).any(is_free) {
+            return Ok(err("55006", format!("the data folder \"{folder}\" is in use by another server")));
+        }
+        let (mut newest, mut logs) = (0, Vec::new());
+        for entry in fs::read_dir(folder)? {
+            let name = entry?.file_name().to_string_lossy().to_string();
+            if let Some(n) = name.strip_prefix("base.").and_then(|n| n.parse::<u64>().ok()) {
+                newest = newest.max(n);
+            }
+            logs.extend(name.strip_prefix("wal.").and_then(|n| n.parse::<u64>().ok()));
+        }
+        logs.sort();
+        crate::store::open(folder, memory)?;
+        let base = if newest > 0 { read_file(&format!("{folder}/base.{newest}"))? } else { Vec::new() };
+        let head = match read_head(&base) {
+            Ok(head) => head,
+            Err(e) => return Ok(Err(e)),
+        };
+        // The logs from the last checkpoint on. Without one, nothing had begun yet.
+        logs.retain(|n| newest > 0 && *n >= newest);
+        let txns = Txns::new();
+        txns.load(head.floor, head.next, &head.committed);
+        // The first pass finds which transactions committed.
+        let (mut end, mut next) = (head.start, head.next);
+        for (i, n) in logs.iter().enumerate() {
+            let path = format!("{folder}/wal.{n}");
+            let before = end;
+            let read = wal::replay(&path, end, &mut |r, _| {
+                next = next.max(r.xid + 1);
+                if r.kind == wal::COMMIT {
+                    txns.commit_again(r.xid);
+                    (0..r.body.len() / 8).for_each(|i| txns.commit_again(u64_at(r.body, i * 8)));
+                }
+                Ok(())
+            })?;
+            end = match read {
+                Ok(end) => end,
+                Err(e) => return Ok(Err(e)),
+            };
+            // Only the last file can end in a record that a crash cut short.
+            let file = OpenOptions::new().write(true).open(&path)?;
+            if file.metadata()?.len() != end - before {
+                if i + 1 < logs.len() {
+                    return Ok(err("XX001", format!("the log file \"{path}\" is damaged")));
+                }
+                file.set_len(end - before)?;
+                file.sync_all()?;
+            }
+        }
+        let log = logs.last().copied().unwrap_or(newest) + 1;
+        let file = File::create(format!("{folder}/wal.{log}"))?;
+        File::open(folder)?.sync_all()?;
+        let db = Arc::new(Db {
+            lock,
+            storage: Storage { txns, wal: Wal::new(file, end), gate: RwLock::new(()) },
+            state: RwLock::new(State::default()),
+            next_oid: AtomicU32::new(head.next_oid),
+            next_heap: AtomicU32::new(head.next_heap),
+            version: AtomicU64::new(1),
+            has_routines: AtomicBool::new(false),
+            has_rules: AtomicBool::new(false),
+            has_column_rights: AtomicBool::new(false),
+            folder: folder.to_string(),
+            files: Mutex::new(Files { log, floor: head.floor, forgotten: head.floor }),
+            checked: AtomicU64::new(end),
+            sessions: Mutex::new(Vec::new()),
+            started: crate::session::now(),
+        });
+        // Expressions of tables look up types by way of this.
+        let _ = DB.set(db.clone());
+        if newest == 0 {
+            db.first_objects();
+        }
+        let mut files = Found::default();
+        if let Err(e) = db.load(&base, head.end, &mut files) {
+            return Ok(Err(e));
+        }
+        // The second pass brings the pages up to date, whoever changed them, and the catalog.
+        let mut at = head.start;
+        for n in &logs {
+            match wal::replay(&format!("{folder}/wal.{n}"), at, &mut |r, lsn| db.redo(r, lsn, &mut files))? {
+                Ok(end) => at = end,
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        db.storage.txns.end_recovery(next);
+        files.added.values_mut().for_each(|a| {
+            a.sort_unstable();
+            a.dedup();
+        });
+        // Once all rows are back, the indexes can follow.
+        for table in db.every_table() {
+            let enter = || {
+                table.enter_again(files.freed.get(&table.heap.id), files.added.get(&table.heap.id).map_or(&[], |a| a.as_slice()))?;
+                for index in table.indexes.iter().filter(|i| !i.tree.is_ready()) {
+                    table.build(index, &db.storage.txns, &Own::default())?;
+                }
+                Ok(())
+            };
+            // Functions that make keys need a session.
+            let again = if db.has_routines.load(Ordering::Relaxed) && !table.indexes.is_empty() {
+                let peer = crate::peers::Peer::new(0, 0, "", "", "", false, None);
+                let mut s = crate::session::Session::new(Arc::new(peer), 0);
+                let result = s.as_owner(table.owner, |s| s.lend(enter));
+                s.close();
+                result
+            } else {
+                enter()
+            };
+            if let Err(e) = again {
+                return Ok(Err(e));
+            }
+        }
+        drop(files);
+        db.checkpoint(true)?;
+        Ok(Ok(db))
+    }
+
+    /// What `initdb` makes.
+    fn first_objects(&self) {
+        let everyone = |right: u8| Right { role: 0, right, can_grant: false, by: FIRST_ROLE, column: 0 };
+        let owner = |right: u8, role: u32| Right { role, right, can_grant: false, by: role, column: 0 };
+        let role = Role {
+            id: FIRST_ROLE,
+            name: "postgres".to_string(),
+            is_super: true,
+            inherits: true,
+            can_create_role: true,
+            can_create_db: true,
+            can_login: true,
+            can_replicate: true,
+            bypasses_rls: true,
+            limit: -1,
+            ..Role::default()
+        };
+        self.put(FIRST_ROLE, Some(Object::Role(Arc::new(role))), 0);
+        for (id, name) in crate::roles::PREDEFINED {
+            let role = Role { id: *id, name: name.to_string(), inherits: true, limit: -1, ..Role::default() };
+            self.put(*id, Some(Object::Role(Arc::new(role))), 0);
+        }
+        let of_db = 6171;
+        let rights = vec![owner(b'U', of_db), owner(b'C', of_db), Right { by: of_db, ..everyone(b'U') }];
+        let schema = Schema { id: PUBLIC, name: "public".to_string(), owner: of_db, rights: Some(rights) };
+        self.put(PUBLIC, Some(Object::Schema(Arc::new(schema))), 0);
+        crate::large::make_tables(self);
+    }
+
+    /// Reads a base file from after its head: the heaps' pages, the objects, and what open transactions did.
+    fn load(&self, base: &[u8], start: usize, files: &mut Found) -> Res<()> {
+        if base.is_empty() {
+            return Ok(());
+        }
+        let mut r = Reader { bytes: base, at: start };
+        let mut places = Vec::new();
+        for _ in 0..r.num() {
+            let heap = make_heap(r.num(), true);
+            let mut pages = heap.pages.write();
+            for i in 0..r.num() as usize {
+                let (place, oldest) = (r.long().cast_unsigned(), r.long().cast_unsigned());
+                places.push(place);
+                pages.push(Arc::new(Frame::stored(i, place, oldest)));
+            }
+            drop(pages);
+            files.heaps.insert(heap.id, heap);
+        }
+        for _ in 0..r.num() {
+            let tree = Tree::new(make_heap(r.num(), true));
+            let (is_int, count, next) = (r.flag(), r.long(), r.long());
+            let leaves = r.list(|r| {
+                let key = if is_int { Key::Int(r.long()) } else { Key::Bytes(r.blob()) };
+                (key, r.long().cast_unsigned(), r.long() as usize, r.long().cast_unsigned())
+            });
+            places.extend(leaves.iter().map(|l| l.3));
+            tree.restore(is_int, count as usize, next as usize, leaves);
+            files.trees.insert(tree.heap.id, Arc::new(tree));
+        }
+        if let Some(store) = crate::store::get() {
+            store.claim(places);
+        }
+        for _ in 0..r.num() {
+            let object = self.decode(&r.blob(), files)?;
+            self.put(object.id(), Some(object), 0);
+        }
+        // Tables may use functions, and those the types of tables, which are only known now.
+        for o in self.all() {
+            if matches!(o, Object::Function(_)) {
+                self.put(o.id(), Some(self.decode(&encode(&o), files)?), 0);
+            }
+        }
+        for _ in 0..r.num() {
+            let (xid, id, bytes) = (r.long().cast_unsigned(), r.num(), r.blob());
+            if self.storage.txns.is_committed(xid) {
+                self.redo_object(id, &bytes, files)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts an object there that a committed transaction made, or removes one if there are no bytes.
+    fn redo_object(&self, id: u32, bytes: &[u8], files: &mut Found) -> Res<()> {
+        if bytes.is_empty() {
+            self.put(id, None, 0);
+            return Ok(());
+        }
+        let object = self.decode(bytes, files)?;
+        let last = match &object {
+            Object::Table(t) => t.indexes.iter().map(|i| i.id).chain([t.id + 2]).max().unwrap_or(0),
+            Object::Enum(e) => e.labels.iter().map(|l| l.oid).max().unwrap_or(e.id + 1),
+            o => o.id() + 2,
+        };
+        self.next_oid.fetch_max(last + 1, Ordering::Relaxed);
+        self.put(object.id(), Some(object), 0);
+        Ok(())
+    }
+
+    fn redo(&self, r: &wal::Record, lsn: u64, files: &mut Found) -> Res<()> {
+        match r.kind {
+            wal::COMMIT => Ok(()),
+            wal::SEQUENCE => {
+                // Numbers that were given out stay so, whatever became of who took them.
+                if let Some(Object::Sequence(s)) = self.object(r.table) {
+                    *s.state.0.lock() = (u64_at(r.body, 0).cast_signed(), u64_at(r.body, 8) != 0, 0);
+                }
+                Ok(())
+            }
+            wal::PUT | wal::REMOVE => if self.storage.txns.is_committed(r.xid) { self.redo_object(r.table, r.body, files) } else { Ok(()) },
+            _ => {
+                let first = u64_at(r.body, 0);
+                match r.kind {
+                    wal::INSERT | wal::ENTER => files.added.entry(r.table).or_default().push(first),
+                    wal::FREE => {
+                        let slots = part(r.body, 8, r.body.len()).chunks_exact(5);
+                        let slots = slots.map(|s| first << 16 | *at(s, 0) as u64 | (*at(s, 1) as u64) << 8);
+                        files.freed.entry(r.table).or_default().extend(slots);
+                    }
+                    _ => {}
+                }
+                if r.kind == wal::ENTER { Ok(()) } else { files.heap(self, r.table).redo(r, lsn) }
+            }
+        }
+    }
+
+    /// Writes what changed since the last checkpoint, after which the log before this one isn't needed. Transactions
+    /// go on meanwhile. Unless it is urgent, it takes its time.
+    #[unconfined]
+    pub fn checkpoint(&self, is_urgent: bool) -> io::Result<()> {
+        let Some(store) = crate::store::get() else { return Ok(()) };
+        let mut files = self.files.lock();
+        let (storage, next) = (&self.storage, files.log + 1);
+        let fail = |e: Box<crate::types::PgErr>| io::Error::other(e.msg);
+        let file = File::create(format!("{}/wal.{next}", self.folder))?;
+        file.sync_all()?;
+        File::open(&self.folder)?.sync_all()?;
+        // Most of the log is written before anyone has to wait.
+        storage.wal.sync(storage.wal.end()).map_err(fail)?;
+        let (start, oldest) = {
+            let _gate = storage.gate.write();
+            (storage.wal.switch(file).map_err(fail)?, storage.txns.oldest())
+        };
+        files.log = next;
+        // Every page that was changed before `start` is written once from here on.
+        let (objects, mut open) = self.as_committed();
+        open.retain(|o| !o.2.as_ref().is_some_and(|o| self.is_temporary(o)));
+        let (mut heaps, mut trees): (Vec<Arc<Heap>>, Vec<Arc<Tree>>) = (Vec::new(), Vec::new());
+        for o in objects.iter().chain(open.iter().filter_map(|o| o.2.as_ref())) {
+            if let Object::Table(t) = o {
+                if !t.is_temporary && !heaps.iter().any(|h| Arc::ptr_eq(h, &t.heap)) {
+                    heaps.push(t.heap.clone());
+                }
+                for index in t.indexes.iter().filter(|i| i.has_entries() && !t.is_temporary) {
+                    if !trees.iter().any(|t| Arc::ptr_eq(t, &index.tree)) {
+                        trees.push(index.tree.clone());
+                    }
+                }
+            }
+        }
+        let limit = oldest.saturating_sub(OLD).max(files.forgotten);
+        if limit - files.forgotten > OLD / 10 {
+            store.forget_before(limit, storage, oldest).map_err(fail)?;
+        }
+        let mut count = 0;
+        let mut pace = || {
+            count += 1;
+            if count % 4096 == 0 {
+                // Little is then left for the last sync, which others' would have to wait for.
+                store.sync()?;
+            }
+            if count % 64 == 0 && !is_urgent && storage.wal.end() - start < MOST_LOG / 2 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+        let generation = store.generation();
+        let mut shapes = Vec::new();
+        for tree in &trees {
+            shapes.push(store.save_tree(tree, &mut pace)?);
+        }
+        for heap in &heaps {
+            store.save_heap(heap, storage, oldest, &mut pace)?;
+        }
+        let places = store.look(&heaps);
+        // All that the pages have must be in the log first, and the pages in the file.
+        storage.wal.sync(storage.wal.end()).map_err(fail)?;
+        store.sync()?;
+        let floor = places.iter().flatten().map(|p| p.1).min().unwrap_or(u64::MAX).min(oldest).max(files.floor);
+        let mut out = Out(MAGIC.to_vec());
+        out.num(self.next_oid.load(Ordering::Relaxed));
+        out.num(self.next_heap.load(Ordering::Relaxed));
+        out.long(start.cast_signed());
+        let (next_xid, committed) = storage.txns.save(floor);
+        out.long(floor.cast_signed());
+        out.long(next_xid.cast_signed());
+        out.blob(&committed);
+        out.num(len32(heaps.len()));
+        for (heap, pages) in heaps.iter().zip(&places) {
+            out.num(heap.id);
+            out.num(len32(pages.len()));
+            for (place, oldest) in pages {
+                out.long(place.cast_signed());
+                out.long(oldest.cast_signed());
+            }
+        }
+        out.num(len32(trees.len()));
+        for (tree, shape) in trees.iter().zip(&shapes) {
+            out.num(tree.heap.id);
+            out.flag(shape.is_int);
+            out.long(shape.count as i64);
+            out.long(shape.next as i64);
+            out.list(&shape.leaves, |out, (key, tid, frame, place, _)| {
+                match key {
+                    Key::Int(i) => out.long(*i),
+                    Key::Bytes(b) => out.blob(b),
+                }
+                out.long(tid.cast_signed());
+                out.long(frame.number as i64);
+                out.long(place.cast_signed());
+            });
+        }
+        let kept: Vec<&Object> = objects.iter().filter(|o| !self.is_temporary(o)).collect();
+        out.list(&kept, |out, o| out.blob(&encode(o)));
+        out.list(&open, |out, (xid, id, o)| {
+            out.long(xid.cast_signed());
+            out.num(*id);
+            out.blob(&o.as_ref().map_or(Vec::new(), encode));
+        });
+        let sum = wal::checksum(&out.0);
+        let temporary = format!("{}/new", self.folder);
+        let mut file = File::create(&temporary)?;
+        file.write_all(&out.0)?;
+        file.write_all(&sum.to_le_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, format!("{}/base.{next}", self.folder))?;
+        // The rename has to be on disk before the old files go.
+        File::open(&self.folder)?.sync_all()?;
+        store.publish(generation);
+        files.floor = floor;
+        if limit - files.forgotten > OLD / 10 {
+            storage.txns.forget_before(files.forgotten, limit);
+            files.forgotten = limit;
+        }
+        self.checked.store(start, Ordering::Relaxed);
+        for entry in fs::read_dir(&self.folder)? {
+            let name = entry?.file_name().to_string_lossy().to_string();
+            let number = name.strip_prefix("base.").or_else(|| name.strip_prefix("wal.")).and_then(|n| n.parse::<u64>().ok());
+            if number.is_some_and(|n| n < next) {
+                let _ = fs::remove_file(format!("{}/{name}", self.folder));
+            }
+        }
+        Ok(())
+    }
+
+    /// Vacuums tables of which much has died, for as long as the server runs. Who wants one alone needn't wait for that.
+    #[unconfined]
+    pub fn tidy(&self) {
+        loop {
+            thread::sleep(Duration::from_secs(20));
+            for table in self.every_table() {
+                if !table.is_worn() || table.lock(false, false, false).is_err() {
+                    continue;
+                }
+                // Whoever had it alone may have changed it.
+                if let Some(now) = self.table_by_id(table.id) {
+                    if let Err(e) = now.vacuum(&self.storage, &|| now.is_wanted()) {
+                        eprintln!("ERROR: could not vacuum \"{}\": {}", now.name, e.msg);
+                    }
+                }
+                table.unlock(false);
+            }
+        }
+    }
+
+    /// Makes checkpoints and keeps memory free, for as long as the server runs.
+    #[unconfined]
+    pub fn keep(&self) {
+        let mut last = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            if let Some(store) = crate::store::get() {
+                store.make_room(&self.storage.txns);
+            }
+            let grown = self.storage.wal.end() - self.checked.load(Ordering::Relaxed);
+            if grown > MOST_LOG || (grown > 0 && last.elapsed() > Duration::from_secs(300)) {
+                if let Err(e) = self.checkpoint(false) {
+                    eprintln!("ERROR: could not write a checkpoint: {e}");
+                }
+                last = Instant::now();
+            }
+        }
+    }
+
+    fn decode(&self, bytes: &[u8], files: &mut Found) -> Res<Object> {
+        let mut r = Reader { bytes, at: 1 };
+        let id = r.num();
+        Ok(match *at(bytes, 0) {
+            b't' => {
+                let (schema, name, owner, rights) = (r.num(), r.text(), r.num(), r.rights());
+                let heap = files.heap(self, r.num()).clone();
+                let columns = r.list(|r| Column {
+                    name: r.text(),
+                    ty: r.ty(),
+                    not_null: r.flag(),
+                    rule: NotNull { name: r.text(), no_inherit: r.flag(), is_local: r.flag(), is_invalid: r.flag() },
+                    default: r.option(),
+                    is_generated: r.flag(),
+                    is_virtual: r.flag(),
+                    storage: if r.flag() { Some(r.num() as u8) } else { None },
+                    stats: if r.flag() { Some(r.num().cast_signed()) } else { None },
+                    collation: r.option(),
+                    identity: match r.num() {
+                        0 => None,
+                        n => Some(n as u8),
+                    },
+                    is_local: r.flag(),
+                });
+                let named: Vec<(String, Ty)> = columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+                let mut table = Table {
+                    id,
+                    schema,
+                    name,
+                    owner,
+                    rights,
+                    tys: columns.iter().map(|c| c.ty).collect(),
+                    columns,
+                    heap,
+                    indexes: Vec::new(),
+                    checks: Vec::new(),
+                    foreigns: Vec::new(),
+                    view: None,
+                    is_temporary: false,
+                    is_unlogged: r.flag(),
+                    options: r.list(|r| (r.text(), r.text())),
+                    on_commit: 0,
+                    row_security: false,
+                    force_row_security: false,
+            skips_foreigns: false,
+            clustered: 0,
+            replica: (b'd', 0),
+                    kin: Kin::default(),
+                    guard: Arc::default(),
+                };
+                for _ in 0..r.num() {
+                    let index = Index {
+                        id: r.num(),
+                        name: r.text(),
+                        shown: r.list(|r| IndexKey { text: r.text(), ty: r.ty(), desc: r.flag(), nulls_first: r.flag(), class: r.num(), options: r.text(), kind: Kind::numbered(r.num()) }),
+                        include: r.list(|r| r.num() as usize),
+                        filter_text: r.option(),
+                        is_unique: r.flag(),
+                        is_primary: r.flag(),
+                        nulls_equal: r.flag(),
+                        is_deferrable: r.flag(),
+                        is_deferred: r.flag(),
+                        constraint: r.num(),
+                        parent: r.num(),
+                        method: r.text(),
+                        operators: r.list(|r| r.num()),
+                        is_temporal: r.flag(),
+                        is_btree: r.flag(),
+                        probes: Vec::new(),
+                        keys: Vec::new(),
+                        filter: None,
+                        tree: files.tree(self, r.num()),
+                    };
+                    table.indexes.push(Arc::new(self.bind_index(index, &table.name, &named)?));
+                }
+                table.checks = r.list(|r| Check { id: r.num(), name: r.text(), text: r.text(), is_valid: r.flag(), is_local: r.flag(), no_inherit: r.flag(), is_enforced: r.flag() });
+                table.foreigns = r.list(|r| Foreign {
+                    id: r.num(),
+                    name: r.text(),
+                    columns: r.list(|r| r.num() as usize),
+                    target: r.num(),
+                    targets: r.list(|r| r.num() as usize),
+                    on_delete: action(r.num()),
+                    on_update: action(r.num()),
+                    only: r.list(|r| r.num() as usize),
+                    is_full: r.flag(),
+                    is_period: r.flag(),
+                    is_deferrable: r.flag(),
+                    is_deferred: r.flag(),
+                    is_valid: r.flag(),
+                    is_enforced: r.flag(),
+                    parent: r.num(),
+                });
+                table.view = r.option().map(|text| (text, r.flag()));
+                table.row_security = r.flag();
+                table.force_row_security = r.flag();
+                table.skips_foreigns = r.flag();
+                table.clustered = r.num();
+                table.replica = (r.num() as u8, r.num());
+                table.kin.parents = r.list(|r| r.num());
+                match r.num() as u8 {
+                    0 => {}
+                    strategy => {
+                        let shown = r.list(|r| SplitKey { text: r.text(), ty: r.ty(), collation: r.option(), class: r.option() });
+                        let mut keys = Vec::new();
+                        for key in &shown {
+                            keys.push(self.bind_over(&table.name, &named, &key.text)?.0);
+                        }
+                        table.kin.split = Some(Arc::new(Split { strategy, shown, keys }));
+                    }
+                }
+                table.kin.bound = match r.num() {
+                    0 => None,
+                    1 => Some(Bound::Default),
+                    2 => Some(Bound::List(r.vals())),
+                    3 => Some(Bound::Range(r.ends(), r.ends())),
+                    _ => Some(Bound::Hash(r.long().cast_unsigned(), r.long().cast_unsigned())),
+                }
+                .map(Arc::new);
+                // A guard goes on from the version of the table before this one.
+                if let Some(old) = self.table_by_id(id) {
+                    table.guard = old.guard.clone();
+                }
+                Object::Table(Arc::new(table))
+            }
+            b'v' => Object::View(Arc::new(View {
+                id,
+                schema: r.num(),
+                name: r.text(),
+                owner: r.num(),
+                rights: r.rights(),
+                columns: r.list(|r| (r.text(), r.ty())),
+                text: r.text(),
+                path: r.list(|r| r.text()),
+                needs: r.list(|r| r.num()),
+                options: r.list(|r| (r.text(), r.text())),
+                defaults: r.list(|r| (r.num() as usize, r.text())),
+            })),
+            b'f' => {
+                let mut f = Function {
+                    id,
+                    schema: r.num(),
+                    name: r.text(),
+                    owner: r.num(),
+                    rights: r.rights(),
+                    language: r.text(),
+                    body: r.text(),
+                    is_bare: r.flag(),
+                    is_procedure: r.flag(),
+                    args: r.list(|r| Arg { name: r.text(), mode: r.num() as u8, ty: r.ty(), default: r.option() }),
+                    ret: r.ty(),
+                    gives_set: r.flag(),
+                    volatile: r.num() as u8,
+                    is_strict: r.flag(),
+                    is_definer: r.flag(),
+                    is_leakproof: r.flag(),
+                    parallel: r.num() as u8,
+                    cost: f64::from_bits(r.long().cast_unsigned()),
+                    rows: f64::from_bits(r.long().cast_unsigned()),
+                    settings: r.list(|r| (r.text(), r.text())),
+                    agg: if r.flag() {
+                        Some(Arc::new(Aggregate {
+                            kind: r.num() as u8,
+                            direct: r.num() as usize,
+                            step: r.num(),
+                            last: r.num(),
+                            state: r.ty(),
+                            initial: r.option(),
+                            extra: r.flag(),
+                            parts: r.list(|r| (r.text(), r.text())),
+                            needs: r.list(|r| r.num()),
+                        }))
+                    } else {
+                        None
+                    },
+                    proc: crate::routine::NO_PROC,
+                };
+                f.proc = crate::routine::proc_of(&f);
+                Object::Function(Arc::new(f))
+            }
+            b'g' => Object::Trigger(Arc::new(Trigger {
+                id,
+                table: r.num(),
+                name: r.text(),
+                function: r.num(),
+                timing: r.num() as u8,
+                events: r.num() as u8,
+                columns: r.list(|r| r.num() as usize),
+                for_row: r.flag(),
+                when: r.option(),
+                args: r.list(|r| r.text()),
+                old_table: r.option(),
+                new_table: r.option(),
+                is_constraint: r.flag(),
+                is_deferrable: r.flag(),
+                is_deferred: r.flag(),
+                enabled: r.num() as u8,
+                parent: r.num(),
+            })),
+            b'W' => Object::Rewrite(Arc::new(Rewrite {
+                id,
+                table: r.num(),
+                name: r.text(),
+                event: r.num() as u8,
+                is_instead: r.flag(),
+                when: r.option(),
+                actions: r.list(|r| r.text()),
+                path: r.list(|r| r.text()),
+                needs: r.list(|r| r.num()),
+                enabled: r.num() as u8,
+            })),
+            b'p' => Object::Policy(Arc::new(Policy {
+                id,
+                table: r.num(),
+                name: r.text(),
+                command: r.num() as u8,
+                is_permissive: r.flag(),
+                roles: r.list(|r| r.num()),
+                using: r.option().map(|text| Rule { text, has_query: r.flag() }),
+                check: r.option().map(|text| Rule { text, has_query: r.flag() }),
+                path: r.list(|r| r.text()),
+                needs: r.list(|r| r.num()),
+            })),
+            b's' => Object::Sequence(Arc::new(Sequence {
+                id,
+                schema: r.num(),
+                name: r.text(),
+                owner: r.num(),
+                rights: r.rights(),
+                ty: r.ty(),
+                start: r.long(),
+                step: r.long(),
+                min: r.long(),
+                max: r.long(),
+                cache: r.long(),
+                cycles: r.flag(),
+                part_of: if r.flag() { Some((r.num(), r.num() as usize, r.flag())) } else { None },
+                is_temporary: false,
+                state: Arc::new(SeqState(Mutex::new((r.long(), r.flag(), 0)))),
+            })),
+            b'y' => {
+                let Some(sort) = Sort::of_letter(r.num() as u8) else { return err("XX001", "an object of an unknown kind is stored".to_string()) };
+                let (schema, name, owner) = (r.num(), r.text(), r.num());
+                let parts = r.list(|r| (r.text(), r.text()));
+                Object::Thing(Arc::new(Thing { id, sort, schema, name, owner, parts, needs: r.list(|r| r.num()), with: r.list(|r| r.num()), rights: r.rights() }))
+            }
+            b'e' => Object::Enum(Arc::new(Enum {
+                id,
+                schema: r.num(),
+                name: r.text(),
+                owner: r.num(),
+                labels: r.list(|r| Label { oid: r.num(), name: r.text(), value: r.num().cast_signed(), order: f32::from_bits(r.num()) }),
+                rights: r.rights(),
+            })),
+            b'c' => Object::Composite(Arc::new(Composite {
+                id,
+                schema: r.num(),
+                name: r.text(),
+                owner: r.num(),
+                columns: r.list(|r| (r.text(), r.ty())),
+                rights: r.rights(),
+            })),
+            b'B' => Object::Base(Arc::new(BaseType { id, schema: r.num(), name: r.text(), owner: r.num(), kind: r.text(), rights: r.rights() })),
+            b'G' => Object::Range(Arc::new(RangeType {
+                id,
+                schema: r.num(),
+                name: r.text(),
+                owner: r.num(),
+                sub: r.ty(),
+                multi: r.text(),
+                class: r.num(),
+                collation: r.num(),
+                distance: r.num(),
+                rights: r.rights(),
+            })),
+            b'o' => Object::Domain(Arc::new(
+                crate::domain::Parts {
+                    id,
+                    schema: r.num(),
+                    name: r.text(),
+                    owner: r.num(),
+                    base: r.ty(),
+                    not_null: r.option(),
+                    default: r.option(),
+                    checks: r.list(|r| Check { id: r.num(), name: r.text(), text: r.text(), is_valid: r.flag(), is_local: r.flag(), no_inherit: r.flag(), is_enforced: r.flag() }),
+                    rights: r.rights(),
+                }
+                .finish(),
+            )),
+            b'D' => Object::Database(Arc::new(Schema { id, name: String::new(), owner: r.num(), rights: r.rights() })),
+            b'n' => Object::Schema(Arc::new(Schema { id, name: r.text(), owner: r.num(), rights: r.rights() })),
+            b'r' => Object::Role(Arc::new(Role {
+                id,
+                name: r.text(),
+                is_super: r.flag(),
+                inherits: r.flag(),
+                can_create_role: r.flag(),
+                can_create_db: r.flag(),
+                can_login: r.flag(),
+                can_replicate: r.flag(),
+                bypasses_rls: r.flag(),
+                limit: r.long(),
+                password: r.option(),
+                valid_until: r.option(),
+                member_of: r.list(|r| Member { of: r.num(), by: r.num(), can_add: r.flag(), inherits: r.flag(), can_set: r.flag() }),
+                settings: r.list(|r| (r.text(), r.text())),
+            })),
+            b'd' => Object::Comment(Arc::new(Comment {
+                id,
+                class: r.num(),
+                object: r.num(),
+                column: r.num(),
+                text: r.text(),
+            })),
+            _ => return err("XX001", "an object of an unknown kind is stored".to_string()),
+        })
+    }
+
+    /// Reads an index's keys and condition from their SQL.
+    pub fn bind_index(&self, mut index: Index, table: &str, columns: &[(String, Ty)]) -> Res<Index> {
+        index.keys = Vec::new();
+        for key in &mut index.shown {
+            let (x, ty) = self.bind_new(table, columns, &crate::sql::parse_expr(&key.text)?, "index expressions")?;
+            key.ty = ty;
+            index.keys.push(x);
+        }
+        index.probes = Vec::new();
+        for (i, op) in index.operators.iter().enumerate() {
+            let ty = at(&index.shown, i).ty;
+            let pair = [("a".to_string(), ty), ("b".to_string(), ty)];
+            let (x, _) = self.bind_over("", &pair, &format!("a {} b", catalog::operator_sql(*op)))?;
+            index.probes.push(crate::family::moved(&x, Some(&[i, i + index.shown.len()]))?);
+        }
+        if let Some(text) = &index.filter_text {
+            index.filter = Some(self.bind_new(table, columns, &crate::sql::parse_expr(text)?, "index predicates")?.0);
+        }
+        Ok(index)
+    }
+}
+
+fn action(n: u32) -> Action {
+    match n {
+        1 => Action::Restrict,
+        2 => Action::Cascade,
+        3 => Action::SetNull,
+        4 => Action::SetDefault,
+        _ => Action::Nothing,
+    }
+}
+
+fn action_number(a: Action) -> u32 {
+    match a {
+        Action::Nothing => 0,
+        Action::Restrict => 1,
+        Action::Cascade => 2,
+        Action::SetNull => 3,
+        Action::SetDefault => 4,
+    }
+}
+
+/// Reads what `Out` wrote.
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn num(&mut self) -> u32 {
+        self.at += 4;
+        u32_at(self.bytes, self.at - 4)
+    }
+
+    fn long(&mut self) -> i64 {
+        self.at += 8;
+        u64_at(self.bytes, self.at - 8).cast_signed()
+    }
+
+    fn flag(&mut self) -> bool {
+        self.num() != 0
+    }
+
+    fn text(&mut self) -> String {
+        let len = self.num() as usize;
+        self.at += len;
+        String::from_utf8_lossy(part(self.bytes, self.at - len, self.at)).to_string()
+    }
+
+    fn blob(&mut self) -> Vec<u8> {
+        let len = self.num() as usize;
+        self.at += len;
+        part(self.bytes, self.at - len, self.at).to_vec()
+    }
+
+    fn option(&mut self) -> Option<String> {
+        if self.flag() { Some(self.text()) } else { None }
+    }
+
+    fn ty(&mut self) -> Ty {
+        let (oid, typmod) = (self.num(), self.num());
+        Ty::from_oid(oid).with_typmod(typmod.cast_signed())
+    }
+
+    fn list<T>(&mut self, read: impl Fn(&mut Self) -> T + Drop) -> Vec<T> {
+        let count = self.num();
+        let mut out = Vec::new();
+        for _ in 0..count {
+            out.push(read(self));
+        }
+        out
+    }
+
+    fn vals(&mut self) -> Vec<Val<'static>> {
+        crate::spill::unpack_row(&self.blob()).iter().map(|v| v.owned()).collect()
+    }
+
+    fn ends(&mut self) -> Vec<End> {
+        self.list(|r| match r.num() {
+            0 => End::Low,
+            1 => End::High,
+            _ => r.vals().pop().map_or(End::High, End::At),
+        })
+    }
+
+    fn rights(&mut self) -> Option<Vec<Right>> {
+        if !self.flag() {
+            return None;
+        }
+        Some(self.list(|r| Right { role: r.num(), right: r.num() as u8, can_grant: r.flag(), by: r.num(), column: r.num() }))
+    }
+}
+
+#[derive(Drop)]
+struct Out(Vec<u8>);
+
+impl Out {
+    fn num(&mut self, n: u32) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn long(&mut self, n: i64) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn flag(&mut self, b: bool) {
+        self.num(b as u32);
+    }
+
+    fn blob(&mut self, bytes: &[u8]) {
+        self.num(len32(bytes.len()));
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn text(&mut self, t: &str) {
+        self.blob(t.as_bytes());
+    }
+
+    fn option(&mut self, t: Option<&str>) {
+        self.flag(t.is_some());
+        if let Some(t) = t {
+            self.text(t);
+        }
+    }
+
+    fn vals(&mut self, list: &[Val]) {
+        let mut bytes = Vec::new();
+        list.iter().for_each(|v| v.pack(&mut bytes));
+        self.blob(&bytes);
+    }
+
+    fn ends(&mut self, list: &[End]) {
+        self.list(list, |o, end| match end {
+            End::Low => o.num(0),
+            End::High => o.num(1),
+            End::At(v) => {
+                o.num(2);
+                o.vals(std::slice::from_ref(v));
+            }
+        });
+    }
+
+    fn ty(&mut self, ty: Ty) {
+        self.num(ty.oid());
+        self.num(ty.typmod().cast_unsigned());
+    }
+
+    fn list<T>(&mut self, list: &[T], mut write: impl FnMut(&mut Self, &T) + Drop) {
+        self.num(len32(list.len()));
+        for item in list {
+            write(self, item);
+        }
+    }
+
+    fn rights(&mut self, rights: &Option<Vec<Right>>) {
+        self.flag(rights.is_some());
+        if let Some(rights) = rights {
+            self.list(rights, |o, r| {
+                o.num(r.role);
+                o.num(r.right as u32);
+                o.flag(r.can_grant);
+                o.num(r.by);
+                o.num(r.column);
+            });
+        }
+    }
+}
+
+/// An object as the log and the base file have it.
+pub fn encode(object: &Object) -> Vec<u8> {
+    let mut o = Out(Vec::new());
+    let mut start = |kind: u8, id: u32| {
+        o.0.push(kind);
+        o.num(id);
+    };
+    match object {
+        Object::Table(t) => {
+            start(b't', t.id);
+            o.num(t.schema);
+            o.text(&t.name);
+            o.num(t.owner);
+            o.rights(&t.rights);
+            o.num(t.heap.id);
+            o.list(&t.columns, |o, c| {
+                o.text(&c.name);
+                o.ty(c.ty);
+                o.flag(c.not_null);
+                o.text(&c.rule.name);
+                o.flag(c.rule.no_inherit);
+                o.flag(c.rule.is_local);
+                o.flag(c.rule.is_invalid);
+                o.option(c.default.as_deref());
+                o.flag(c.is_generated);
+                o.flag(c.is_virtual);
+                o.flag(c.storage.is_some());
+                c.storage.iter().for_each(|s| o.num(*s as u32));
+                o.flag(c.stats.is_some());
+                c.stats.iter().for_each(|s| o.num(s.cast_unsigned()));
+                o.option(c.collation.as_deref());
+                o.num(c.identity.unwrap_or(0) as u32);
+                o.flag(c.is_local);
+            });
+            o.flag(t.is_unlogged);
+            o.list(&t.options, |o, p| {
+                o.text(&p.0);
+                o.text(&p.1);
+            });
+            o.list(&t.indexes, |o, i| {
+                o.num(i.id);
+                o.text(&i.name);
+                o.list(&i.shown, |o, k| {
+                    o.text(&k.text);
+                    o.ty(k.ty);
+                    o.flag(k.desc);
+                    o.flag(k.nulls_first);
+                    o.num(k.class);
+                    o.text(&k.options);
+                    o.num(k.kind.number());
+                });
+                o.list(&i.include, |o, c| o.num(len32(*c)));
+                o.option(i.filter_text.as_deref());
+                o.flag(i.is_unique);
+                o.flag(i.is_primary);
+                o.flag(i.nulls_equal);
+                o.flag(i.is_deferrable);
+                o.flag(i.is_deferred);
+                o.num(i.constraint);
+                o.num(i.parent);
+                o.text(&i.method);
+                o.list(&i.operators, |o, op| o.num(*op));
+                o.flag(i.is_temporal);
+                o.flag(i.is_btree);
+                o.num(i.tree.heap.id);
+            });
+            o.list(&t.checks, |o, c| {
+                o.num(c.id);
+                o.text(&c.name);
+                o.text(&c.text);
+                o.flag(c.is_valid);
+                o.flag(c.is_local);
+                o.flag(c.no_inherit);
+                o.flag(c.is_enforced);
+            });
+            o.list(&t.foreigns, |o, f| {
+                o.num(f.id);
+                o.text(&f.name);
+                o.list(&f.columns, |o, c| o.num(len32(*c)));
+                o.num(f.target);
+                o.list(&f.targets, |o, c| o.num(len32(*c)));
+                o.num(action_number(f.on_delete));
+                o.num(action_number(f.on_update));
+                o.list(&f.only, |o, c| o.num(len32(*c)));
+                o.flag(f.is_full);
+                o.flag(f.is_period);
+                o.flag(f.is_deferrable);
+                o.flag(f.is_deferred);
+                o.flag(f.is_valid);
+                o.flag(f.is_enforced);
+                o.num(f.parent);
+            });
+            o.option(t.view.as_ref().map(|v| v.0.as_str()));
+            if let Some(view) = &t.view {
+                o.flag(view.1);
+            }
+            o.flag(t.row_security);
+            o.flag(t.force_row_security);
+            o.flag(t.skips_foreigns);
+            o.num(t.clustered);
+            o.num(t.replica.0 as u32);
+            o.num(t.replica.1);
+            o.list(&t.kin.parents, |o, p| o.num(*p));
+            o.num(t.kin.split.as_ref().map_or(0, |s| s.strategy) as u32);
+            if let Some(split) = &t.kin.split {
+                o.list(&split.shown, |o, k| {
+                    o.text(&k.text);
+                    o.ty(k.ty);
+                    o.option(k.collation.as_deref());
+                    o.option(k.class.as_deref());
+                });
+            }
+            match t.kin.bound.as_deref() {
+                None => o.num(0),
+                Some(Bound::Default) => o.num(1),
+                Some(Bound::List(list)) => {
+                    o.num(2);
+                    o.vals(list);
+                }
+                Some(Bound::Range(low, high)) => {
+                    o.num(3);
+                    o.ends(low);
+                    o.ends(high);
+                }
+                Some(Bound::Hash(modulus, remainder)) => {
+                    o.num(4);
+                    o.long(modulus.cast_signed());
+                    o.long(remainder.cast_signed());
+                }
+            }
+        }
+        Object::View(v) => {
+            start(b'v', v.id);
+            o.num(v.schema);
+            o.text(&v.name);
+            o.num(v.owner);
+            o.rights(&v.rights);
+            o.list(&v.columns, |o, c| {
+                o.text(&c.0);
+                o.ty(c.1);
+            });
+            o.text(&v.text);
+            o.list(&v.path, |o, p| o.text(p));
+            o.list(&v.needs, |o, n| o.num(*n));
+            o.list(&v.options, |o, p| {
+                o.text(&p.0);
+                o.text(&p.1);
+            });
+            o.list(&v.defaults, |o, d| {
+                o.num(len32(d.0));
+                o.text(&d.1);
+            });
+        }
+        Object::Sequence(s) => {
+            start(b's', s.id);
+            o.num(s.schema);
+            o.text(&s.name);
+            o.num(s.owner);
+            o.rights(&s.rights);
+            o.ty(s.ty);
+            for n in [s.start, s.step, s.min, s.max, s.cache] {
+                o.long(n);
+            }
+            o.flag(s.cycles);
+            o.flag(s.part_of.is_some());
+            if let Some((table, column, is_identity)) = s.part_of {
+                o.num(table);
+                o.num(len32(column));
+                o.flag(is_identity);
+            }
+            let mut state = s.state.0.lock();
+            let (last, is_called, _) = *state;
+            // The log has to say anew how far numbers are given out, since this may count from here.
+            state.2 = 0;
+            drop(state);
+            o.long(last);
+            o.flag(is_called);
+        }
+        Object::Thing(t) => {
+            start(b'y', t.id);
+            o.num(t.sort.letter() as u32);
+            o.num(t.schema);
+            o.text(&t.name);
+            o.num(t.owner);
+            o.list(&t.parts, |o, p| {
+                o.text(&p.0);
+                o.text(&p.1);
+            });
+            o.list(&t.needs, |o, n| o.num(*n));
+            o.list(&t.with, |o, n| o.num(*n));
+            o.rights(&t.rights);
+        }
+        Object::Enum(e) => {
+            start(b'e', e.id);
+            o.num(e.schema);
+            o.text(&e.name);
+            o.num(e.owner);
+            o.list(&e.labels, |o, l| {
+                o.num(l.oid);
+                o.text(&l.name);
+                o.num(l.value.cast_unsigned());
+                o.num(l.order.to_bits());
+            });
+            o.rights(&e.rights);
+        }
+        Object::Composite(c) => {
+            start(b'c', c.id);
+            o.num(c.schema);
+            o.text(&c.name);
+            o.num(c.owner);
+            o.list(&c.columns, |o, c| {
+                o.text(&c.0);
+                o.ty(c.1);
+            });
+            o.rights(&c.rights);
+        }
+        Object::Base(b) => {
+            start(b'B', b.id);
+            o.num(b.schema);
+            o.text(&b.name);
+            o.num(b.owner);
+            o.text(&b.kind);
+            o.rights(&b.rights);
+        }
+        Object::Range(g) => {
+            start(b'G', g.id);
+            o.num(g.schema);
+            o.text(&g.name);
+            o.num(g.owner);
+            o.ty(g.sub);
+            o.text(&g.multi);
+            o.num(g.class);
+            o.num(g.collation);
+            o.num(g.distance);
+            o.rights(&g.rights);
+        }
+        Object::Domain(d) => {
+            start(b'o', d.id);
+            o.num(d.schema);
+            o.text(&d.name);
+            o.num(d.owner);
+            o.ty(d.base);
+            o.option(d.not_null.as_deref());
+            o.option(d.default.as_deref());
+            o.list(&d.checks, |o, c| {
+                o.num(c.id);
+                o.text(&c.name);
+                o.text(&c.text);
+                o.flag(c.is_valid);
+                o.flag(c.is_local);
+                o.flag(c.no_inherit);
+                o.flag(c.is_enforced);
+            });
+            o.rights(&d.rights);
+        }
+        Object::Database(s) => {
+            start(b'D', s.id);
+            o.num(s.owner);
+            o.rights(&s.rights);
+        }
+        Object::Schema(s) => {
+            start(b'n', s.id);
+            o.text(&s.name);
+            o.num(s.owner);
+            o.rights(&s.rights);
+        }
+        Object::Role(r) => {
+            start(b'r', r.id);
+            o.text(&r.name);
+            for flag in [r.is_super, r.inherits, r.can_create_role, r.can_create_db, r.can_login, r.can_replicate, r.bypasses_rls] {
+                o.flag(flag);
+            }
+            o.long(r.limit);
+            o.option(r.password.as_deref());
+            o.option(r.valid_until.as_deref());
+            o.list(&r.member_of, |o, m| {
+                o.num(m.of);
+                o.num(m.by);
+                for flag in [m.can_add, m.inherits, m.can_set] {
+                    o.flag(flag);
+                }
+            });
+            o.list(&r.settings, |o, s| {
+                o.text(&s.0);
+                o.text(&s.1);
+            });
+        }
+        Object::Function(f) => {
+            start(b'f', f.id);
+            o.num(f.schema);
+            o.text(&f.name);
+            o.num(f.owner);
+            o.rights(&f.rights);
+            o.text(&f.language);
+            o.text(&f.body);
+            o.flag(f.is_bare);
+            o.flag(f.is_procedure);
+            o.list(&f.args, |o, a| {
+                o.text(&a.name);
+                o.num(a.mode as u32);
+                o.ty(a.ty);
+                o.option(a.default.as_deref());
+            });
+            o.ty(f.ret);
+            o.flag(f.gives_set);
+            o.num(f.volatile as u32);
+            o.flag(f.is_strict);
+            o.flag(f.is_definer);
+            o.flag(f.is_leakproof);
+            o.num(f.parallel as u32);
+            o.long(f.cost.to_bits().cast_signed());
+            o.long(f.rows.to_bits().cast_signed());
+            o.list(&f.settings, |o, s| {
+                o.text(&s.0);
+                o.text(&s.1);
+            });
+            o.flag(f.agg.is_some());
+            if let Some(a) = &f.agg {
+                o.num(a.kind as u32);
+                o.num(len32(a.direct));
+                o.num(a.step);
+                o.num(a.last);
+                o.ty(a.state);
+                o.option(a.initial.as_deref());
+                o.flag(a.extra);
+                o.list(&a.parts, |o, p| {
+                    o.text(&p.0);
+                    o.text(&p.1);
+                });
+                o.list(&a.needs, |o, n| o.num(*n));
+            }
+        }
+        Object::Trigger(t) => {
+            start(b'g', t.id);
+            o.num(t.table);
+            o.text(&t.name);
+            o.num(t.function);
+            o.num(t.timing as u32);
+            o.num(t.events as u32);
+            o.list(&t.columns, |o, c| o.num(len32(*c)));
+            o.flag(t.for_row);
+            o.option(t.when.as_deref());
+            o.list(&t.args, |o, a| o.text(a));
+            o.option(t.old_table.as_deref());
+            o.option(t.new_table.as_deref());
+            o.flag(t.is_constraint);
+            o.flag(t.is_deferrable);
+            o.flag(t.is_deferred);
+            o.num(t.enabled as u32);
+            o.num(t.parent);
+        }
+        Object::Rewrite(p) => {
+            start(b'W', p.id);
+            o.num(p.table);
+            o.text(&p.name);
+            o.num(p.event as u32);
+            o.flag(p.is_instead);
+            o.option(p.when.as_deref());
+            o.list(&p.actions, |o, n| o.text(n));
+            o.list(&p.path, |o, n| o.text(n));
+            o.list(&p.needs, |o, n| o.num(*n));
+            o.num(p.enabled as u32);
+        }
+        Object::Policy(p) => {
+            start(b'p', p.id);
+            o.num(p.table);
+            o.text(&p.name);
+            o.num(p.command as u32);
+            o.flag(p.is_permissive);
+            o.list(&p.roles, |o, r| o.num(*r));
+            for rule in [&p.using, &p.check] {
+                o.option(rule.as_ref().map(|r| r.text.as_str()));
+                if let Some(rule) = rule {
+                    o.flag(rule.has_query);
+                }
+            }
+            o.list(&p.path, |o, n| o.text(n));
+            o.list(&p.needs, |o, n| o.num(*n));
+        }
+        Object::Comment(c) => {
+            start(b'd', c.id);
+            o.num(c.class);
+            o.num(c.object);
+            o.num(c.column);
+            o.text(&c.text);
+        }
+    }
+    o.0
+}
+
+/// What a base file starts with.
+#[derive(Drop)]
+struct Head {
+    next_oid: u32,
+    next_heap: u32,
+    /// Where the log starts that comes after it.
+    start: u64,
+    floor: u64,
+    next: u64,
+    committed: Vec<u8>,
+    /// Where the rest of the file starts.
+    end: usize,
+}
+
+fn read_head(base: &[u8]) -> Res<Head> {
+    if base.is_empty() {
+        return Ok(Head { next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), end: 0 });
+    }
+    let end = base.len().saturating_sub(8);
+    if !base.starts_with(MAGIC) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {
+        return err("XX001", "the base file is damaged, or of an older version".to_string());
+    }
+    let mut r = Reader { bytes: base, at: MAGIC.len() };
+    Ok(Head {
+        next_oid: r.num(),
+        next_heap: r.num(),
+        start: r.long().cast_unsigned(),
+        floor: r.long().cast_unsigned(),
+        next: r.long().cast_unsigned(),
+        committed: r.blob(),
+        end: r.at,
+    })
+}
+
+/// What recovery has found of the files so far.
+#[derive(Default, Drop)]
+struct Found {
+    heaps: HashMap<u32, Arc<Heap>>,
+    trees: HashMap<u32, Arc<Tree>>,
+    /// The versions of each heap that indexes may not have yet, and the slots that a vacuum has freed.
+    added: HashMap<u32, Vec<Tid>>,
+    freed: HashMap<u32, HashSet<Tid>>,
+}
+
+impl Found {
+    fn heap(&mut self, db: &Db, id: u32) -> &Arc<Heap> {
+        db.next_heap.fetch_max(id + 1, Ordering::Relaxed);
+        self.heaps.entry(id).or_insert_with(|| make_heap(id, true))
+    }
+
+    fn tree(&mut self, db: &Db, id: u32) -> Arc<Tree> {
+        db.next_heap.fetch_max(id + 1, Ordering::Relaxed);
+        self.trees.entry(id).or_insert_with(|| Arc::new(Tree::new(make_heap(id, true)))).clone()
+    }
+}
+
+fn make_heap(id: u32, is_logged: bool) -> Arc<Heap> {
+    let heap = Arc::new(Heap::new(id, is_logged));
+    if let Some(store) = crate::store::get() {
+        store.add_heap(&heap);
+    }
+    heap
+}
+
+#[unconfined]
+fn read_file(path: &str) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    File::open(path)?.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// The schema that a new object goes into.
+pub fn schema_for(db: &Db, schema: Option<&str>) -> Res<u32> {
+    if let Some(name) = schema {
+        return match catalog::schema_oid(name) {
+            Some(PG_CATALOG | INFORMATION_SCHEMA) => err("42501", format!("permission denied for schema {name}")),
+            Some(oid) => Ok(oid),
+            None => err("3F000", format!("schema \"{name}\" does not exist")),
+        };
+    }
+    let _ = db;
+    match catalog::search_path().into_iter().find(|s| *s != PG_CATALOG && *s != INFORMATION_SCHEMA) {
+        Some(oid) => Ok(oid),
+        None => err("3F000", "no schema has been selected to create in".to_string()),
+    }
+}

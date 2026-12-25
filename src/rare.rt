@@ -1,0 +1,947 @@
+//! Statements about objects that few databases have many of: publications, extended statistics, default privileges,
+//! conversions and casts. They are kept as `Thing`s.
+
+use crate::ast::{Expr, Kind, Name};
+use crate::catalog::{self, format_type, quote_name};
+use crate::classes::{self, Member, type_object};
+use crate::db::{self, FIRST_OID, FIRST_ROLE, Object, Relation};
+use crate::deparse::show_as;
+use crate::expr::{X, columns_of, is_changing, walk};
+use crate::grants::Grant;
+use crate::heap::{Right, Table};
+use crate::roles;
+use crate::safe::{at, len16};
+use crate::session::Session;
+use crate::things::{Sort, Thing, find, needed};
+use crate::types::{List, Res, Ty, Val, err, err_detail, err_hint, unsupported};
+use std::sync::Arc;
+
+/// Stands between texts that are kept in one part.
+const NEXT: char = '\u{2}';
+
+#[derive(Clone, Debug, Drop)]
+pub enum Published {
+    /// A table, maybe with some of its columns, and a condition with its text.
+    Table(Name, Option<Vec<String>>, Option<(Expr, String)>),
+    /// A schema, or the current one.
+    Schema(Option<String>),
+}
+
+pub type Options = Vec<(String, Option<String>)>;
+
+#[derive(Clone, Debug, Drop)]
+pub enum Rare {
+    BaseType(Name),
+    Family(Name, String),
+    Class { name: Name, method: String, ty: Ty, is_default: bool, family: Option<Name>, members: Vec<Member> },
+    AlterFamily { name: Name, method: String, members: Vec<Member> },
+    /// Each item is a column, or an expression with its text.
+    Statistics { name: Option<Name>, if_not_exists: bool, kinds: Vec<String>, items: Vec<(Option<String>, Expr, String)>, table: Name },
+    AlterStatistics { name: Name, if_exists: bool, target: Option<i64> },
+    Publication { name: String, is_all: bool, objects: Vec<Published>, options: Options },
+    /// What changes is `a` to add, `d` to drop, `s` to set, or `o` for the options.
+    AlterPublication { name: String, how: u8, objects: Vec<Published>, options: Options },
+    /// For which roles and in which schemas, or in all.
+    DefaultRights { roles: Vec<String>, schemas: Vec<String>, grant: Grant },
+    Conversion { name: Name, is_default: bool, from: String, to: String, function: Name },
+    /// The context is `e`, `a` or `i`.
+    Cast { from: Ty, to: Ty, function: Option<Name>, is_inout: bool, context: u8 },
+    Extension { name: String, if_not_exists: bool, schema: Option<String>, version: Option<String> },
+    UpdateExtension(String, Option<String>),
+}
+
+/// PostgreSQL's encodings, by their numbers.
+pub const ENCODINGS: [&str; 42] = [
+    "SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL", "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6",
+    "LATIN7", "LATIN8", "LATIN9", "LATIN10", "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R", "WIN1251", "WIN1252", "ISO_8859_5", "ISO_8859_6", "ISO_8859_7",
+    "ISO_8859_8", "WIN1250", "WIN1253", "WIN1254", "WIN1255", "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004",
+];
+
+/// The number of an encoding, whose name may be written in many ways.
+pub fn encoding(name: &str) -> Option<usize> {
+    let plain = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let wanted = match plain(name).as_str() {
+        "unicode" => "utf8".to_string(),
+        "iso88591" => "latin1".to_string(),
+        "iso88592" => "latin2".to_string(),
+        "iso88593" => "latin3".to_string(),
+        "iso88594" => "latin4".to_string(),
+        "iso88599" => "latin5".to_string(),
+        "iso885910" => "latin6".to_string(),
+        "iso885913" => "latin7".to_string(),
+        "iso885914" => "latin8".to_string(),
+        "iso885915" => "latin9".to_string(),
+        "iso885916" => "latin10".to_string(),
+        "koi8" => "koi8r".to_string(),
+        "shiftjis" | "mskanji" | "win932" | "windows932" => "sjis".to_string(),
+        "win949" | "windows949" => "uhc".to_string(),
+        "win950" | "windows950" => "big5".to_string(),
+        "win936" | "windows936" => "gbk".to_string(),
+        "abc" | "tcvn" | "tcvn5712" | "vscii" => "win1258".to_string(),
+        "alt" => "win866".to_string(),
+        "win" => "win1251".to_string(),
+        other => other.strip_prefix("windows").map_or(other.to_string(), |n| format!("win{n}")),
+    };
+    ENCODINGS.iter().position(|e| plain(e) == wanted)
+}
+
+/// What a publication or statistics can't be about.
+fn refuse_kind<T: Drop>(msg: String, kind: &str) -> Res<T> {
+    err_detail("22023", msg, format!("This operation is not supported for {kind}."))
+}
+
+fn numbers(text: &str) -> Vec<usize> {
+    text.split_whitespace().filter_map(|n| n.parse().ok()).collect()
+}
+
+fn joined(numbers: &[usize]) -> String {
+    numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
+}
+
+impl Session {
+    pub fn do_rare(&mut self, stmt: &Rare) -> Res<String> {
+        match stmt {
+            Rare::Family(name, method) => self.create_family(name, method),
+            Rare::Class { name, method, ty, is_default, family, members } => self.create_class(name, method, *ty, *is_default, family.as_ref(), members),
+            Rare::AlterFamily { name, method, members } => self.alter_members(name, method, members),
+            Rare::Statistics { name, if_not_exists, kinds, items, table } => self.create_statistics(name.as_ref(), *if_not_exists, kinds, items, table),
+            Rare::AlterStatistics { name, if_exists, target } => self.alter_statistics(name, *if_exists, *target),
+            Rare::Publication { name, is_all, objects, options } => self.create_publication(name, *is_all, objects, options),
+            Rare::AlterPublication { name, how, objects, options } => self.alter_publication(name, *how, objects, options),
+            Rare::DefaultRights { roles, schemas, grant } => self.alter_default_rights(roles, schemas, grant),
+            Rare::Conversion { name, is_default, from, to, function } => self.create_conversion(name, *is_default, from, to, function),
+            Rare::BaseType(name) => self.create_base_type(name),
+            Rare::Extension { name, if_not_exists, schema, version } => self.create_extension(name, *if_not_exists, schema.as_deref(), version.as_deref()),
+            Rare::UpdateExtension(name, version) => self.update_extension(name, version.as_deref()),
+            Rare::Cast { from, to, function, is_inout, context } => self.create_cast(*from, *to, function.as_ref(), *is_inout, *context),
+        }
+    }
+
+    // Extended statistics.
+
+    // shortcut: they are only listed. The planner has no use for them yet.
+    fn create_statistics(&mut self, name: Option<&Name>, if_not_exists: bool, kinds: &[String], items: &[(Option<String>, Expr, String)], table: &Name) -> Res<String> {
+        let tag = "CREATE STATISTICS".to_string();
+        self.check_writable(&tag)?;
+        let refused = |name: &str, kind: &str| err_detail("42809", format!("cannot define statistics for relation \"{name}\""), format!("This operation is not supported for {kind}."));
+        let t = match self.db.relation(table)? {
+            Relation::Table(t) => t,
+            Relation::View(v) => return refused(&v.name, "views"),
+            Relation::Sequence(s) => return refused(&s.name, "sequences"),
+            Relation::System(s) => return err("42501", format!("permission denied: \"{}\" is a system catalog", s.name)),
+        };
+        roles::check_owner(t.owner, "table", &t.name)?;
+        let schema = match name {
+            Some(n) => self.schema_to(n.schema.as_deref())?,
+            None => t.schema,
+        };
+        let is_taken = |s: &Session, n: &str| s.db.thing_named(Sort::Statistics, schema, n).is_some();
+        let name = match name {
+            Some(n) => n.name.clone(),
+            None => {
+                let parts: Vec<&str> = items.iter().map(|i| i.0.as_deref().unwrap_or("expr")).collect();
+                crate::ddl::free_name(&t.name, &parts.join("_"), "stat", &|n| is_taken(self, n))
+            }
+        };
+        self.may_create(schema)?;
+        if is_taken(self, &name) {
+            let msg = format!("statistics object \"{name}\" already exists");
+            if if_not_exists {
+                self.notice(format!("{msg}, skipping"));
+                return Ok(tag);
+            }
+            return err("42710", msg);
+        }
+        if items.len() > 8 {
+            return err("54011", "cannot have more than 8 columns in statistics".to_string());
+        }
+        let named: Vec<(String, Ty)> = t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+        let mut keys: Vec<usize> = Vec::new();
+        let mut shown: Vec<String> = Vec::new();
+        let is_multi = items.len() > 1;
+        for (column, e, text) in items {
+            if let Some(name) = column {
+                let Some(i) = named.iter().position(|n| n.0 == *name) else {
+                    if matches!(name.as_str(), "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax") {
+                        return err("0A000", "statistics creation on system columns is not supported".to_string());
+                    }
+                    return err("42703", format!("column \"{name}\" does not exist"));
+                };
+                let ty = at(&named, i).1;
+                if at(&t.columns, i).is_virtual {
+                    return err("0A000", "statistics creation on virtual generated columns is not supported".to_string());
+                }
+                if !catalog::can_sort(ty) {
+                    return err("0A000", format!("column \"{name}\" cannot be used in statistics because its type {} has no default btree operator class", ty.name()));
+                }
+                keys.push(i + 1);
+                continue;
+            }
+            let (x, ty) = self.db.bind_new(&t.name, &named, e, "statistics expressions")?;
+            let mut used = Vec::new();
+            columns_of(&x, &mut used);
+            if used.iter().any(|c| t.columns.get(*c).is_some_and(|c| c.is_virtual)) {
+                return err("0A000", "statistics creation on virtual generated columns is not supported".to_string());
+            }
+            if let X::Col(i) = x {
+                keys.push(i + 1);
+                continue;
+            }
+            // PostgreSQL has its doubts about a single expression only once there are several.
+            if is_multi && is_changing(&x) {
+                return err("42P17", "functions in statistics expression must be marked IMMUTABLE".to_string());
+            }
+            if is_multi && !catalog::can_sort(ty) {
+                return err("0A000", format!("expression cannot be used in multivariate statistics because its type {} has no default btree operator class", ty.name()));
+            }
+            let _ = text;
+            shown.push(db::storing(|| show_as(&x, Some(ty), &t.columns)));
+        }
+        if !is_multi && shown.len() == 1 && !kinds.is_empty() {
+            return err("0A000", "when building statistics on a single expression, statistics kinds may not be specified".to_string());
+        }
+        for kind in kinds {
+            if !matches!(kind.as_str(), "ndistinct" | "dependencies" | "mcv") {
+                return err("42601", format!("unrecognized statistics kind \"{kind}\""));
+            }
+        }
+        if !is_multi && shown.is_empty() {
+            return err("42P17", "extended statistics require at least 2 columns".to_string());
+        }
+        keys.sort();
+        if keys.windows(2).any(|w| w.first() == w.last()) {
+            return err("42701", "duplicate column name in statistics definition".to_string());
+        }
+        if shown.iter().enumerate().any(|(i, s)| shown.iter().take(i).any(|o| o == s)) {
+            return err("42701", "duplicate expression in statistics definition".to_string());
+        }
+        let has = |kind: &str| is_multi && (kinds.is_empty() || kinds.iter().any(|k| k == kind));
+        let mut letters: Vec<&str> = [("ndistinct", "d"), ("dependencies", "f"), ("mcv", "m")].iter().filter(|k| has(k.0)).map(|k| k.1).collect();
+        if !shown.is_empty() {
+            letters.push("e");
+        }
+        let mut parts = vec![("stxrelid", t.id.to_string()), ("stxkeys", joined(&keys)), ("stxkind", format!("{{{}}}", letters.join(",")))];
+        if !shown.is_empty() {
+            parts.push(("stxexprs", shown.join(", ")));
+            parts.push(("exprs", shown.join(&NEXT.to_string())));
+        }
+        self.add_thing(Sort::Statistics, schema, name, parts, Vec::new(), vec![t.id])?;
+        Ok(tag)
+    }
+
+    fn alter_statistics(&mut self, name: &Name, if_exists: bool, target: Option<i64>) -> Res<String> {
+        let tag = "ALTER STATISTICS".to_string();
+        self.check_writable(&tag)?;
+        let target = target.filter(|t| *t != -1);
+        if target.is_some_and(|t| t < 0) {
+            return err("22023", format!("statistics target {} is too low", target.unwrap_or(0)));
+        }
+        if target.is_some_and(|t| t > 10000) {
+            self.tell("WARNING", "22023", "lowering statistics target to 10000".to_string());
+        }
+        let old = match self.thing_of(Sort::Statistics, name) {
+            Err(e) if if_exists && e.code == "42704" => {
+                self.notice(format!("{}, skipping", e.msg));
+                return Ok(tag);
+            }
+            old => old?,
+        };
+        let mut new = Thing::clone(&old);
+        new.parts.retain(|p| p.0 != "stxstattarget");
+        new.parts.extend(target.map(|t| ("stxstattarget".to_string(), t.min(10000).to_string())));
+        self.store(Object::Thing(Arc::new(new)))?;
+        Ok(tag)
+    }
+
+    /// Has the things that name a table's columns by number go along when one is dropped.
+    pub fn forget_column(&mut self, table: u32, column: usize) -> Res<()> {
+        for o in self.db.all() {
+            let Object::Thing(t) = o else { continue };
+            let part = match t.sort {
+                Sort::Statistics if t.part("stxrelid") == table.to_string() => "stxkeys",
+                Sort::PublishedTable if t.part("prrelid") == table.to_string() && !t.part("prattrs").is_empty() => "prattrs",
+                _ => continue,
+            };
+            let keys = numbers(t.part(part));
+            if keys.contains(&column) {
+                self.remove(t.id)?;
+                continue;
+            }
+            let keys: Vec<usize> = keys.into_iter().map(|k| if k > column { k - 1 } else { k }).collect();
+            let mut new = Thing::clone(&t);
+            new.parts.iter_mut().filter(|p| p.0 == part).for_each(|p| p.1 = joined(&keys));
+            self.store(Object::Thing(Arc::new(new)))?;
+        }
+        Ok(())
+    }
+
+    // Publications.
+
+    /// What the options of a publication say, by their columns.
+    fn publication_options(&self, options: &Options) -> Res<Vec<(&'static str, String)>> {
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        for (i, (name, value)) in options.iter().enumerate() {
+            if options.iter().take(i).any(|o| o.0 == *name) {
+                return err("42601", "conflicting or redundant options".to_string());
+            }
+            let value = value.as_deref();
+            let yes = |is: bool| if is { "t" } else { "f" }.to_string();
+            match name.as_str() {
+                "publish" => {
+                    let Some(value) = value else { return err("42601", "publish requires a parameter".to_string()) };
+                    let words: Vec<String> = value.split(',').map(|w| w.trim().to_ascii_lowercase()).collect();
+                    if value.trim().is_empty() {
+                        out.extend([("pubinsert", yes(false)), ("pubupdate", yes(false)), ("pubdelete", yes(false)), ("pubtruncate", yes(false))]);
+                        continue;
+                    }
+                    if words.iter().any(|w| w.is_empty() || w.contains(' ')) {
+                        return err("42601", "invalid list syntax in parameter \"publish\"".to_string());
+                    }
+                    if let Some(bad) = words.iter().find(|w| !matches!(w.as_str(), "insert" | "update" | "delete" | "truncate")) {
+                        return err("42601", format!("unrecognized value for publication option \"publish\": \"{bad}\""));
+                    }
+                    for (column, word) in [("pubinsert", "insert"), ("pubupdate", "update"), ("pubdelete", "delete"), ("pubtruncate", "truncate")] {
+                        out.push((column, yes(words.iter().any(|w| w == word))));
+                    }
+                }
+                "publish_via_partition_root" => out.push(("pubviaroot", yes(crate::aggregate::truth(name, &crate::ast::DefArg::Text(value.unwrap_or("true").to_string()))?))),
+                "publish_generated_columns" => match value.unwrap_or("stored").to_ascii_lowercase().as_str() {
+                    "none" => out.push(("pubgencols", "n".to_string())),
+                    "stored" => out.push(("pubgencols", "s".to_string())),
+                    _ => {
+                        let msg = format!("invalid value for publication parameter \"{name}\": \"{}\"", value.unwrap_or(""));
+                        return err_detail("42601", msg, "Valid values are \"none\" and \"stored\".".to_string());
+                    }
+                },
+                _ => return err("42601", format!("unrecognized publication parameter: \"{name}\"")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The schemas and the tables that a publication's list means. A table's partitions and heirs come along unless `ONLY` it is meant.
+    fn published(&self, objects: &[Published]) -> Res<(Vec<u32>, Vec<(Arc<Table>, Option<Vec<String>>, Option<Expr>)>)> {
+        let mut schemas = Vec::new();
+        let mut tables: Vec<(Arc<Table>, Option<Vec<String>>, Option<Expr>)> = Vec::new();
+        for o in objects {
+            match o {
+                Published::Schema(name) => {
+                    let id = match name {
+                        Some(n) => match catalog::schema_oid(n) {
+                            Some(id) => id,
+                            None => return err("3F000", format!("schema \"{n}\" does not exist")),
+                        },
+                        None => match catalog::search_path().into_iter().find(|s| *s != catalog::PG_CATALOG) {
+                            Some(id) => id,
+                            None => return err("3F000", "no schema has been selected for CURRENT_SCHEMA".to_string()),
+                        },
+                    };
+                    if !schemas.contains(&id) {
+                        schemas.push(id);
+                    }
+                }
+                Published::Table(name, columns, filter) => {
+                    let refused = |name: &str, kind: &str| refuse_kind(format!("cannot add relation \"{name}\" to publication"), kind);
+                    let t = match self.db.relation(name)? {
+                        Relation::Table(t) => t,
+                        Relation::View(v) => return refused(&v.name, "views"),
+                        Relation::Sequence(s) => return refused(&s.name, "sequences"),
+                        Relation::System(s) => return refused(s.name, "system tables"),
+                    };
+                    let filter = filter.as_ref().map(|f| f.0.clone());
+                    if let Some(old) = tables.iter().find(|o| o.0.id == t.id) {
+                        if filter.is_some() || old.2.is_some() {
+                            return err("42710", format!("conflicting or redundant WHERE clauses for table \"{}\"", t.name));
+                        }
+                        if columns.is_some() || old.1.is_some() {
+                            return err("42710", format!("conflicting or redundant column lists for table \"{}\"", t.name));
+                        }
+                        continue;
+                    }
+                    let below = if name.only || t.kin.split.is_some() { Vec::new() } else { crate::family::below(self.db, &t) };
+                    tables.push((t, columns.clone(), filter.clone()));
+                    for child in below {
+                        if !tables.iter().any(|o| o.0.id == child.id) {
+                            tables.push((child, columns.clone(), filter.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((schemas, tables))
+    }
+
+    fn may_publish_schemas(&self) -> bool {
+        roles::is_superuser(&crate::settings::current().user)
+    }
+
+    fn create_publication(&mut self, name: &str, is_all: bool, objects: &[Published], options: &Options) -> Res<String> {
+        let tag = "CREATE PUBLICATION".to_string();
+        self.check_writable(&tag)?;
+        if !roles::may_database(self.user(), b'C') {
+            return err("42501", format!("permission denied for database {}", crate::settings::current().database));
+        }
+        if is_all && !self.may_publish_schemas() {
+            return err("42501", "must be superuser to create FOR ALL TABLES publication".to_string());
+        }
+        if self.db.thing_named(Sort::Publication, 0, name).is_some() {
+            return err("42710", format!("publication \"{name}\" already exists"));
+        }
+        let mut parts = vec![("puballtables", if is_all { "t" } else { "f" }.to_string())];
+        parts.extend(["pubinsert", "pubupdate", "pubdelete", "pubtruncate"].map(|c| (c, "t".to_string())));
+        parts.extend([("pubviaroot", "f".to_string()), ("pubgencols", "n".to_string())]);
+        for (column, value) in self.publication_options(options)? {
+            parts.retain(|p| p.0 != column);
+            parts.push((column, value));
+        }
+        let (schemas, tables) = self.published(objects)?;
+        if !schemas.is_empty() && !self.may_publish_schemas() {
+            return err("42501", "must be superuser to create FOR TABLES IN SCHEMA publication".to_string());
+        }
+        let id = self.add_thing(Sort::Publication, 0, name.to_string(), parts, Vec::new(), Vec::new())?;
+        self.publish_tables(id, &tables, !schemas.is_empty(), false)?;
+        self.publish_schemas(id, &schemas, false)?;
+        // shortcut: nothing is ever sent to subscribers. PostgreSQL doesn't either while this setting is as it is here.
+        if crate::settings::current().get("wal_level").as_deref() != Some("logical") {
+            let e = err_hint("55000", "\"wal_level\" is insufficient to publish logical changes".to_string(), "Set \"wal_level\" to \"logical\" before creating subscriptions.");
+            self.tell_all("WARNING", e);
+        }
+        Ok(tag)
+    }
+
+    fn publish_schemas(&mut self, id: u32, schemas: &[u32], is_quiet: bool) -> Res<()> {
+        let publication = self.db.thing(id).map_or(String::new(), |t| t.name.clone());
+        for schema in schemas {
+            let name = catalog::schema_name(*schema).unwrap_or_default();
+            let key = format!("{schema}/{id}");
+            if self.db.thing_named(Sort::PublishedSchema, 0, &key).is_some() {
+                if is_quiet {
+                    continue;
+                }
+                return err("42710", format!("schema \"{name}\" is already member of publication \"{publication}\""));
+            }
+            if name.starts_with("pg_temp") {
+                return err_detail("22023", format!("cannot add schema \"{name}\" to publication"), "Temporary schemas cannot be replicated.".to_string());
+            }
+            if *schema < FIRST_OID && *schema != catalog::PUBLIC {
+                return refuse_kind(format!("cannot add schema \"{name}\" to publication"), "system schemas");
+            }
+            self.add_thing(Sort::PublishedSchema, 0, key, vec![("pnpubid", id.to_string()), ("pnnspid", schema.to_string())], Vec::new(), vec![id, *schema])?;
+        }
+        Ok(())
+    }
+
+    fn publish_tables(&mut self, id: u32, tables: &[(Arc<Table>, Option<Vec<String>>, Option<Expr>)], has_schemas: bool, is_quiet: bool) -> Res<()> {
+        let Some(publication) = self.db.thing(id) else { return Ok(()) };
+        let by_root = publication.part("pubviaroot") == "t";
+        for (t, columns, filter) in tables {
+            let whole = format!("{}.{}", catalog::schema_name(t.schema).unwrap_or_default(), t.name);
+            if filter.is_some() && t.kin.split.is_some() && !by_root {
+                let msg = format!("cannot use publication WHERE clause for relation \"{}\"", t.name);
+                return err_detail("22023", msg, "WHERE clause cannot be used for a partitioned table when publish_via_partition_root is false.".to_string());
+            }
+            let shown = match filter {
+                Some(e) => Some(self.publication_filter(t, e)?),
+                None => None,
+            };
+            if columns.is_some() {
+                let msg = format!("cannot use column list for relation \"{whole}\" in publication \"{}\"", publication.name);
+                if has_schemas {
+                    return err_detail("22023", msg, "Column lists cannot be specified in publications containing FOR TABLES IN SCHEMA elements.".to_string());
+                }
+                if t.kin.split.is_some() && !by_root {
+                    return err_detail("22023", msg, "Column lists cannot be specified for partitioned tables when publish_via_partition_root is false.".to_string());
+                }
+            }
+            roles::check_owner(t.owner, "table", &t.name)?;
+            let key = format!("{}/{id}", t.id);
+            if self.db.thing_named(Sort::PublishedTable, 0, &key).is_some() {
+                if is_quiet {
+                    continue;
+                }
+                return err("42710", format!("relation \"{}\" is already member of publication \"{}\"", t.name, publication.name));
+            }
+            let msg = format!("cannot add relation \"{}\" to publication", t.name);
+            if t.view.is_some() {
+                return refuse_kind(msg, "materialized views");
+            }
+            if t.is_temporary {
+                return refuse_kind(msg, "temporary tables");
+            }
+            if t.is_unlogged {
+                return refuse_kind(msg, "unlogged tables");
+            }
+            let mut parts = vec![("prpubid", id.to_string()), ("prrelid", t.id.to_string())];
+            if let Some(columns) = columns {
+                let mut keys: Vec<usize> = Vec::new();
+                for name in columns {
+                    let Some(i) = t.columns.iter().position(|c| c.name == *name) else {
+                        if matches!(name.as_str(), "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax") {
+                            return err("42P10", format!("cannot use system column \"{name}\" in publication column list"));
+                        }
+                        return err("42703", format!("column \"{name}\" of relation \"{}\" does not exist", t.name));
+                    };
+                    if keys.contains(&(i + 1)) {
+                        return err("42710", format!("duplicate column \"{name}\" in publication column list"));
+                    }
+                    keys.push(i + 1);
+                }
+                keys.sort();
+                parts.push(("prattrs", joined(&keys)));
+            }
+            parts.extend(shown.map(|s| ("prqual", s)));
+            self.add_thing(Sort::PublishedTable, 0, key, parts, Vec::new(), vec![id, t.id])?;
+        }
+        Ok(())
+    }
+
+    /// Checks a condition of a published table, and gives it as it is shown.
+    fn publication_filter(&self, t: &Table, e: &Expr) -> Res<String> {
+        let named: Vec<(String, Ty)> = t.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+        let (x, ty) = self.db.bind_new(&t.name, &named, e, "publication WHERE expressions")?;
+        if ty != Ty::Bool && ty != Ty::Unknown {
+            return err("42804", format!("argument of PUBLICATION WHERE must be type boolean, not type {}", ty.name()));
+        }
+        let mut problem = if is_changing(&x) { "User-defined or built-in mutable functions are not allowed." } else { "" };
+        walk(&x, &mut |x| {
+            let found = match x {
+                X::Call(info, _) if info.proc >= FIRST_OID => {
+                    if catalog::operator_of(info.proc).is_some() { "User-defined operators are not allowed." } else { "User-defined or built-in mutable functions are not allowed." }
+                }
+                X::Sub(_, _, _) => "Only columns, constants, built-in operators, built-in data types, built-in collations, and immutable built-in functions are allowed.",
+                X::Col(i) if t.columns.get(*i).is_some_and(|c| c.ty.oid() >= FIRST_OID) => "User-defined types are not allowed.",
+                X::Col(i) if *i >= t.columns.len() => "System columns are not allowed.",
+                _ => return,
+            };
+            problem = found;
+        });
+        if !problem.is_empty() {
+            return err_detail("0A000", "invalid publication WHERE expression".to_string(), problem.to_string());
+        }
+        Ok(db::storing(|| show_as(&x, Some(Ty::Bool), &t.columns)))
+    }
+
+    fn alter_publication(&mut self, name: &str, how: u8, objects: &[Published], options: &Options) -> Res<String> {
+        let tag = "ALTER PUBLICATION".to_string();
+        self.check_writable(&tag)?;
+        let old = self.thing_of(Sort::Publication, &Name::plain(name))?;
+        let id = old.id;
+        let has = |sort: Sort| -> Vec<Arc<Thing>> {
+            let all = self.db.all().into_iter();
+            all.filter_map(|o| if let Object::Thing(t) = o { Some(t).filter(|t| t.sort == sort && t.with.contains(&id) || t.sort == sort && t.name.ends_with(&format!("/{id}"))) } else { None }).collect()
+        };
+        if how == b'o' {
+            let set = self.publication_options(options)?;
+            if set.iter().any(|s| s.0 == "pubviaroot" && s.1 == "f") {
+                for member in has(Sort::PublishedTable) {
+                    let Some(t) = self.db.table_by_id(member.part("prrelid").parse().unwrap_or(0)).filter(|t| t.kin.split.is_some()) else { continue };
+                    for (part, what) in [("prqual", "a WHERE clause"), ("prattrs", "a column list")] {
+                        if !member.part(part).is_empty() {
+                            let msg = format!("cannot set parameter \"publish_via_partition_root\" to false for publication \"{name}\"");
+                            let detail = format!("The publication contains {what} for partitioned table \"{}\", which is not allowed when \"publish_via_partition_root\" is false.", t.name);
+                            return err_detail("22023", msg, detail);
+                        }
+                    }
+                }
+            }
+            let mut new = Thing::clone(&old);
+            for (column, value) in set {
+                new.parts.iter_mut().filter(|p| p.0 == column).for_each(|p| p.1 = value.clone());
+            }
+            self.store(Object::Thing(Arc::new(new)))?;
+            return Ok(tag);
+        }
+        let (schemas, tables) = self.published(objects)?;
+        if how != b'd' && !schemas.is_empty() && !self.may_publish_schemas() {
+            return err("42501", "must be superuser to add or set schemas".to_string());
+        }
+        if old.part("puballtables") == "t" {
+            let what = if schemas.is_empty() { "Tables" } else { "Schemas" };
+            return err_detail("55000", format!("publication \"{name}\" is defined as FOR ALL TABLES"), format!("{what} cannot be added to or dropped from FOR ALL TABLES publications."));
+        }
+        let (old_tables, old_schemas) = (has(Sort::PublishedTable), has(Sort::PublishedSchema));
+        if how == b'd' {
+            for (t, columns, filter) in &tables {
+                if columns.is_some() {
+                    return err("42601", "column list must not be specified in ALTER PUBLICATION ... DROP".to_string());
+                }
+                let Some(member) = self.db.thing_named(Sort::PublishedTable, 0, &format!("{}/{id}", t.id)) else {
+                    return err("42704", format!("relation \"{}\" is not part of the publication", t.name));
+                };
+                if filter.is_some() {
+                    return err("42601", "cannot use a WHERE clause when removing a table from a publication".to_string());
+                }
+                self.remove(member)?;
+            }
+            for schema in &schemas {
+                let Some(member) = self.db.thing_named(Sort::PublishedSchema, 0, &format!("{schema}/{id}")) else {
+                    return err("42704", format!("tables from schema \"{}\" are not part of the publication", catalog::schema_name(*schema).unwrap_or_default()));
+                };
+                self.remove(member)?;
+            }
+            return Ok(tag);
+        }
+        if how == b's' {
+            for member in old_tables.iter().chain(&old_schemas) {
+                self.remove(member.id)?;
+            }
+        } else if !schemas.is_empty() && old_tables.iter().any(|t| !t.part("prattrs").is_empty()) {
+            return err_detail("22023", format!("cannot add schema to publication \"{name}\""), "Schemas cannot be added if any tables that specify a column list are already part of the publication.".to_string());
+        }
+        self.publish_tables(id, &tables, !schemas.is_empty() || how == b'a' && !old_schemas.is_empty(), false)?;
+        self.publish_schemas(id, &schemas, false)?;
+        Ok(tag)
+    }
+
+    // Privileges that new objects get.
+
+    fn alter_default_rights(&mut self, names: &[String], schemas: &[String], g: &Grant) -> Res<String> {
+        let tag = "ALTER DEFAULT PRIVILEGES".to_string();
+        self.check_writable(&tag)?;
+        if g.privileges.iter().any(|p| !p.1.is_empty()) {
+            return err("0LP01", "default privileges cannot be set for columns".to_string());
+        }
+        let me = self.user();
+        let mut whom = Vec::new();
+        for name in names {
+            let role = roles::needed(name)?.id;
+            if !roles::has_rights_of(me, role) {
+                return err("42501", "permission denied to change default privileges".to_string());
+            }
+            whom.push(role);
+        }
+        if whom.is_empty() {
+            whom.push(me);
+        }
+        let (letter, plural) = match g.kind {
+            Kind::Sequence => ("S", "SEQUENCES"),
+            Kind::Function | Kind::Procedure | Kind::Routine => ("f", "FUNCTIONS"),
+            Kind::Type => ("T", "TYPES"),
+            Kind::Schema => ("n", "SCHEMAS"),
+            _ => ("r", "TABLES"),
+        };
+        let mut places = Vec::new();
+        for name in schemas {
+            let Some(id) = catalog::schema_oid(name) else { return err("3F000", format!("schema \"{name}\" does not exist")) };
+            if letter == "n" {
+                return err("0LP01", format!("cannot use IN SCHEMA clause when using GRANT/REVOKE ON {plural}"));
+            }
+            places.push(id);
+        }
+        if places.is_empty() {
+            places.push(0);
+        }
+        for role in whom {
+            for schema in &places {
+                let name = format!("{role}/{schema}/{letter}");
+                let usual = if *schema == 0 { crate::grants::first_rights(letter, role) } else { Vec::new() };
+                let id = self.db.thing_named(Sort::DefaultRights, 0, &name);
+                let old = id.and_then(|id| self.db.thing(id));
+                let mut new = match &old {
+                    Some(t) => Thing::clone(t),
+                    None => Thing {
+                        id: self.db.new_oids(1),
+                        sort: Sort::DefaultRights,
+                        schema: 0,
+                        name,
+                        owner: role,
+                        parts: [("defaclrole", role.to_string()), ("defaclnamespace", schema.to_string()), ("defaclobjtype", letter.to_string())].into_iter().map(|p| (p.0.to_string(), p.1)).collect(),
+                        needs: Vec::new(),
+                        with: crate::things::users_only(vec![*schema]),
+                        rights: Some(usual.clone()),
+                    },
+                };
+                let rights = self.changed_rights(g, &Object::Thing(Arc::new(new.clone())))?.unwrap_or_default();
+                let sorted = |rights: &[Right]| {
+                    let mut out: Vec<(u32, u32, u8, bool)> = rights.iter().map(|r| (r.role, r.by, r.right, r.can_grant)).collect();
+                    out.sort();
+                    out
+                };
+                let is_usual = sorted(&rights) == sorted(&usual);
+                new.rights = Some(rights);
+                match (old, is_usual) {
+                    (Some(old), true) => self.remove(old.id)?,
+                    (Some(_), false) => self.store(Object::Thing(Arc::new(new)))?,
+                    (None, true) => {}
+                    (None, false) => self.add(Object::Thing(Arc::new(new)))?,
+                }
+            }
+        }
+        Ok(tag)
+    }
+
+    /// A new object with the privileges that its owner wants such objects to have.
+    pub fn with_default_rights(&self, o: Object) -> Object {
+        let letter = match &o {
+            Object::Table(_) | Object::View(_) => "r",
+            Object::Sequence(_) => "S",
+            Object::Function(_) => "f",
+            Object::Enum(_) | Object::Composite(_) | Object::Domain(_) | Object::Range(_) | Object::Base(_) => "T",
+            Object::Schema(_) => "n",
+            _ => return o,
+        };
+        if o.rights().is_some() || !crate::things::HAS_DEFAULTS.load(std::sync::atomic::Ordering::Relaxed) {
+            return o;
+        }
+        let Some((owner, _)) = o.owned() else { return o };
+        let get = |schema: u32| {
+            let id = self.db.thing_named(Sort::DefaultRights, 0, &format!("{owner}/{schema}/{letter}"))?;
+            self.db.thing(id).and_then(|t| t.rights.clone())
+        };
+        let (all, own) = (get(0), o.schema().and_then(|s| get(s)));
+        if all.is_none() && own.is_none() {
+            return o;
+        }
+        let mut rights = all.unwrap_or_else(|| crate::grants::first_rights(letter, owner));
+        for r in own.unwrap_or_default() {
+            match rights.iter_mut().find(|o| (o.role, o.by, o.right) == (r.role, r.by, r.right)) {
+                Some(old) => old.can_grant |= r.can_grant,
+                None => rights.push(r),
+            }
+        }
+        crate::grants::owned_by(&o, owner, Some(rights)).unwrap_or(o)
+    }
+
+    // Conversions and casts.
+
+    fn create_conversion(&mut self, name: &Name, is_default: bool, from: &str, to: &str, function: &Name) -> Res<String> {
+        let tag = "CREATE CONVERSION".to_string();
+        self.check_writable(&tag)?;
+        let schema = self.schema_to(name.schema.as_deref())?;
+        self.may_create(schema)?;
+        let Some(a) = encoding(from) else { return err("42704", format!("source encoding \"{from}\" does not exist")) };
+        let Some(b) = encoding(to) else { return err("42704", format!("destination encoding \"{to}\" does not exist")) };
+        if a == 0 || b == 0 {
+            return err("42P17", "encoding conversion to or from \"SQL_ASCII\" is not supported".to_string());
+        }
+        let tys = [23, 23, 2275, 2281, 23, 16].map(Ty::from_oid);
+        let f = classes::function(&function.clone().signed(&tys))?;
+        if f.ret != 23 {
+            return err("42P17", format!("encoding conversion function {} must return type integer", function.show()));
+        }
+        if self.db.thing_named(Sort::Conversion, schema, &name.name).is_some() {
+            return err("42710", format!("conversion \"{}\" already exists", name.name));
+        }
+        let parts = vec![("conforencoding", a.to_string()), ("contoencoding", b.to_string()), ("conproc", f.oid.to_string()), ("condefault", if is_default { "t" } else { "f" }.to_string())];
+        if is_default {
+            let is_same = |t: &Thing| t.sort == Sort::Conversion && t.schema == schema && t.part("condefault") == "t" && t.part("conforencoding") == a.to_string() && t.part("contoencoding") == b.to_string();
+            if self.db.all().iter().any(|o| matches!(o, Object::Thing(t) if is_same(t))) {
+                return err("42710", format!("default conversion for {} to {} already exists", at(&ENCODINGS, a), at(&ENCODINGS, b)));
+            }
+        }
+        self.add_thing(Sort::Conversion, schema, name.name.clone(), parts, vec![f.oid], Vec::new())?;
+        Ok(tag)
+    }
+
+    fn create_cast(&mut self, from: Ty, to: Ty, function: Option<&Name>, is_inout: bool, context: u8) -> Res<String> {
+        let tag = "CREATE CAST".to_string();
+        self.check_writable(&tag)?;
+        let bad = |msg: &str| err::<()>("42P17", msg.to_string());
+        let kind = |ty: Ty| catalog::type_row(ty.oid()).map_or(b'b', |t| t.kind);
+        for (ty, what) in [(from, "source"), (to, "target")] {
+            if kind(ty) == b'p' {
+                return err("42809", format!("{what} data type {} is a pseudo-type", ty.name()));
+            }
+        }
+        let owner = |ty: Ty| self.db.object(type_object(ty.oid())).and_then(|o| o.owned().map(|o| o.0)).unwrap_or(FIRST_ROLE);
+        if !roles::has_rights_of(self.user(), owner(from)) && !roles::has_rights_of(self.user(), owner(to)) {
+            return err("42501", format!("must be owner of type {} or type {}", from.name(), to.name()));
+        }
+        roles::check_type(from)?;
+        roles::check_type(to)?;
+        for (ty, what) in [(from, "source"), (to, "target")] {
+            if matches!(ty, Ty::Domain(_)) {
+                self.tell("WARNING", "42809", format!("cast will be ignored because the {what} data type is a domain"));
+                break;
+            }
+        }
+        let mut needs = vec![type_object(from.oid()), type_object(to.oid())];
+        let (mut method, mut id, mut count) = ("b", 0, 0);
+        if let Some(name) = function {
+            let f = classes::function(name)?;
+            if f.args.is_empty() || f.args.len() > 3 {
+                bad("cast function must take one to three arguments")?;
+            }
+            let fits = |a: u32, b: u32| a == b || catalog::is_same_form(a, b);
+            if !fits(from.oid(), *at(&f.args, 0)) {
+                bad("argument of cast function must match or be binary-coercible from source data type")?;
+            }
+            if f.args.get(1).is_some_and(|a| *a != 23) {
+                bad("second argument of cast function must be type integer")?;
+            }
+            if f.args.get(2).is_some_and(|a| *a != 16) {
+                bad("third argument of cast function must be type boolean")?;
+            }
+            if !fits(f.ret, to.oid()) {
+                bad("return data type of cast function must match or be binary-coercible to target data type")?;
+            }
+            if f.kind != b'f' {
+                bad("cast function must be a normal function")?;
+            }
+            if f.gives_set {
+                bad("cast function must not return a set")?;
+            }
+            needs.push(f.oid);
+            (method, id, count) = ("f", f.oid, f.args.len());
+        } else if is_inout {
+            method = "i";
+        } else {
+            if !roles::is_superuser(&crate::settings::current().user) {
+                return err("42501", "must be superuser to create a cast WITHOUT FUNCTION".to_string());
+            }
+            if from.size() != to.size() {
+                bad("source and target data types are not physically compatible")?;
+            }
+            for ty in [from, to] {
+                let what = match ty {
+                    Ty::Record(_) => "composite data types are not binary-compatible",
+                    Ty::Array(_) => "array data types are not binary-compatible",
+                    Ty::Range(_) | Ty::Multi(_) => "range data types are not binary-compatible",
+                    Ty::Enum(_) => "enum data types are not binary-compatible",
+                    Ty::Domain(_) => "domain data types must not be marked binary-compatible",
+                    _ => continue,
+                };
+                bad(what)?;
+            }
+            if from.form() != to.form() && !crate::ext::is_creating() {
+                return unsupported("a cast WITHOUT FUNCTION between types that are kept in different ways");
+            }
+        }
+        if from == to && count < 2 {
+            bad("source data type and target data type are the same")?;
+        }
+        let name = format!("{}/{}", from.oid(), to.oid());
+        if find(Sort::Cast, None, &name)?.is_some() {
+            return err("42710", format!("cast from type {} to type {} already exists", from.name(), to.name()));
+        }
+        let parts = vec![("castsource", from.oid().to_string()), ("casttarget", to.oid().to_string()), ("castfunc", id.to_string()), ("castcontext", (context as char).to_string()), ("castmethod", method.to_string())];
+        self.add_thing(Sort::Cast, 0, name, parts, needs, Vec::new())?;
+        Ok(tag)
+    }
+}
+
+/// What a user has said of a cast.
+#[derive(Clone, Copy)]
+pub struct UsersCast {
+    pub context: u8,
+    pub method: u8,
+    pub function: u32,
+}
+
+pub fn users_cast(from: u32, to: u32) -> Option<UsersCast> {
+    if !crate::things::HAS_CASTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let db = db::get()?;
+    let t = db.thing(db.thing_named(Sort::Cast, 0, &format!("{from}/{to}"))?)?;
+    let first = |part: &str| t.part(part).bytes().next().unwrap_or(0);
+    Some(UsersCast { context: first("castcontext"), method: first("castmethod"), function: t.part("castfunc").parse().unwrap_or(0) })
+}
+
+pub fn cast_name(id: u32) -> Option<String> {
+    let (from, to) = match db::get().and_then(|db| db.thing(id)) {
+        Some(t) => (t.part("castsource").parse().ok()?, t.part("casttarget").parse().ok()?),
+        None => {
+            let f = catalog::lines(crate::system::source(2605)).into_iter().find(|f| at(f, 0).parse() == Ok(id))?;
+            (at(&f, 1).parse().ok()?, at(&f, 2).parse().ok()?)
+        }
+    };
+    Some(format!("cast from {} to {}", format_type(from, -1), format_type(to, -1)))
+}
+
+pub fn default_rights_name(t: &Thing) -> Option<String> {
+    let role = roles::name_of(t.owner)?;
+    let what = match t.part("defaclobjtype") {
+        "r" => "relations",
+        "S" => "sequences",
+        "f" => "functions",
+        "T" => "types",
+        "n" => "schemas",
+        _ => "large objects",
+    };
+    let place = catalog::schema_name(t.part("defaclnamespace").parse().unwrap_or(0)).map_or(String::new(), |s| format!(" in schema {}", quote_name(&s)));
+    Some(format!("default privileges on new {what} belonging to role {}{place}", quote_name(&role)))
+}
+
+/// `CREATE STATISTICS` for an object, or only what stands after `ON`.
+pub fn statistics_definition(id: u32, columns_only: bool) -> Option<String> {
+    let db = db::get()?;
+    let t = db.thing(id).filter(|t| t.sort == Sort::Statistics)?;
+    let table = db.table_by_id(t.part("stxrelid").parse().ok()?)?;
+    let mut parts: Vec<String> = numbers(t.part("stxkeys")).iter().filter_map(|k| table.columns.get(k.checked_sub(1)?).map(|c| quote_name(&c.name))).collect();
+    parts.extend(expressions(&t).into_iter().map(|e| if is_call(&e) { e } else { format!("({})", bare(&e)) }));
+    if columns_only {
+        return Some(parts.join(", "));
+    }
+    let kind = t.part("stxkind");
+    let kinds: Vec<&str> = [("d", "ndistinct"), ("f", "dependencies"), ("m", "mcv")].iter().filter(|k| kind.contains(k.0)).map(|k| k.1).collect();
+    let kinds = if kinds.len() < 3 && parts.len() > 1 { format!(" ({})", kinds.join(", ")) } else { String::new() };
+    let name = format!("{}.{}", quote_name(&catalog::schema_name(t.schema)?), quote_name(&t.name));
+    Some(format!("CREATE STATISTICS {name}{kinds} ON {} FROM {}", parts.join(", "), catalog::reg_name(2205, table.id)))
+}
+
+fn expressions(t: &Thing) -> Vec<String> {
+    let all = t.part("exprs");
+    if all.is_empty() { Vec::new() } else { all.split(NEXT).map(|e| e.to_string()).collect() }
+}
+
+/// Without the brackets around the whole.
+fn bare(e: &str) -> &str {
+    let mut depth = 0;
+    let is_whole = e.starts_with('(') && e.char_indices().all(|(i, c)| {
+        depth += (c == '(') as i32 - (c == ')') as i32;
+        depth > 0 || i + 1 == e.len()
+    });
+    if is_whole { e.strip_prefix('(').and_then(|e| e.strip_suffix(')')).unwrap_or(e) } else { e }
+}
+
+fn is_call(e: &str) -> bool {
+    let name = e.split('(').next().unwrap_or("");
+    e.ends_with(')') && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"'))
+}
+
+pub fn statistics_expressions(id: u32) -> Val<'static> {
+    match db::get().and_then(|db| db.thing(id)).filter(|t| t.sort == Sort::Statistics) {
+        Some(t) if !t.part("exprs").is_empty() => List::array(Ty::Text, expressions(&t).iter().map(|e| Val::text(bare(e).to_string())).collect()),
+        _ => Val::Null,
+    }
+}
+
+/// The tables of some publications: each with the publication, the columns and the condition.
+pub fn publication_tables(names: &[String]) -> Res<Vec<Vec<Val<'static>>>> {
+    let db = db::the();
+    let mut out = Vec::new();
+    for name in names {
+        let id = needed(Sort::Publication, &Name::plain(name))?;
+        let Some(p) = db.thing(id) else { continue };
+        let by_root = p.part("pubviaroot") == "t";
+        let is_all = p.part("puballtables") == "t";
+        let mut found: Vec<Arc<Table>> = Vec::new();
+        for t in db.tables() {
+            if t.is_unlogged || t.is_temporary || t.view.is_some() {
+                continue;
+            }
+            let is_in = |t: &Table| is_all || db.thing_named(Sort::PublishedTable, 0, &format!("{}/{id}", t.id)).is_some() || db.thing_named(Sort::PublishedSchema, 0, &format!("{}/{id}", t.schema)).is_some();
+            let above = if t.kin.bound.is_some() { crate::family::above(db, &t) } else { Vec::new() };
+            let is_meant = if by_root { is_in(&t) && !above.iter().any(|a| is_in(a)) } else { t.kin.split.is_none() && (is_in(&t) || above.iter().any(|a| is_in(a))) };
+            if is_meant {
+                found.push(t);
+            }
+        }
+        for t in found {
+            let own = db.thing_named(Sort::PublishedTable, 0, &format!("{}/{id}", t.id)).and_then(|m| db.thing(m));
+            let has_schema = db.thing_named(Sort::PublishedSchema, 0, &format!("{}/{id}", t.schema)).is_some();
+            let own = own.filter(|_| !is_all && !has_schema);
+            let keys = own.as_ref().map_or(Vec::new(), |m| numbers(m.part("prattrs")));
+            let keys = if keys.is_empty() {
+                t.columns.iter().enumerate().filter(|(_, c)| !c.is_generated || p.part("pubgencols") == "s").map(|(i, _)| i + 1).collect()
+            } else {
+                keys
+            };
+            let keys = List::array(Ty::Int2, keys.into_iter().map(|k| Val::Int(len16(k) as i64)).collect());
+            let filter = own.filter(|m| !m.part("prqual").is_empty()).map_or(Val::Null, |m| Val::text(m.part("prqual").to_string()));
+            out.push(vec![Val::Int(id as i64), Val::Int(t.id as i64), keys, filter]);
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,1798 @@
+//! Decimals of any length, infinities and `NaN`, after PostgreSQL's numeric.c. Numbers of up to 38 digits are a `Dec`,
+//! which is much faster, and turn into the long form only when a result needs it.
+
+use crate::safe::{add_floats, at, divide_floats, low64, multiply_floats, part, put_at};
+use crate::types::{Dec, Res, Val, err, err_detail};
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+const BASE: i64 = 10_000;
+/// A quotient or root has at least so many digits.
+const LEAST_DIGITS: i64 = 16;
+/// The most digits after the point that a result may choose.
+const MOST_SCALE: i64 = 1000;
+/// The most digits after the point that a number can have, and the most groups before it.
+const LAST_SCALE: i64 = 16_383;
+const LAST_WEIGHT: i64 = 32_767;
+const LOG10_2: f64 = 0.301029995663981;
+const LOG10_E: f64 = 0.434294481903252;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Finite,
+    /// With its sign in `is_minus`.
+    Infinite,
+    Nan,
+}
+
+/// A number as groups of four digits. The first stands for its value times `10000^weight`.
+/// Neither the first nor the last group is 0, and 0 has none.
+#[derive(Clone, Debug, Drop)]
+pub struct Big {
+    kind: Kind,
+    is_minus: bool,
+    weight: i64,
+    /// How many digits after the point are shown.
+    scale: i64,
+    digits: Vec<i64>,
+}
+
+fn too_big<T>() -> Res<T> {
+    err("22003", "value overflows numeric format".to_string())
+}
+
+fn by_zero<T>() -> Res<T> {
+    err("22012", "division by zero".to_string())
+}
+
+fn power_error<T>(what: &str) -> Res<T> {
+    err("2201F", what.to_string())
+}
+
+/// The tens that a group is rounded to, by how many of its digits stay.
+fn unit(kept: i64) -> i64 {
+    [1, 1000, 100, 10].get(kept as usize).copied().unwrap_or(1)
+}
+
+impl Big {
+    fn special(kind: Kind, is_minus: bool) -> Big {
+        Big { kind, is_minus, weight: 0, scale: 0, digits: Vec::new() }
+    }
+
+    fn zero(scale: i64) -> Big {
+        Big { scale, ..Big::special(Kind::Finite, false) }
+    }
+
+    fn int(n: i128) -> Big {
+        let mut left = n.unsigned_abs();
+        let mut digits = Vec::new();
+        // Long divisions are slow, so few of them take many digits.
+        while left > u64::MAX as u128 {
+            let mut low = low64(left % 10_000_000_000_000_000);
+            left /= 10_000_000_000_000_000;
+            for _ in 0..4 {
+                digits.push((low % 10_000) as i64);
+                low /= 10_000;
+            }
+        }
+        let mut left = low64(left);
+        while left > 0 {
+            digits.push((left % 10_000) as i64);
+            left /= 10_000;
+        }
+        digits.reverse();
+        let mut out = Big { is_minus: n < 0, weight: digits.len() as i64 - 1, digits, ..Big::zero(0) };
+        out.strip();
+        out
+    }
+
+    fn dec(d: Dec) -> Big {
+        // The digits are padded so that the point falls between two groups.
+        let pad = (4 - d.scale % 4) % 4;
+        let groups = ((d.scale + pad) / 4) as i64;
+        let unit = 10i128.pow(pad);
+        let mut out = d.v.checked_mul(unit).map_or_else(|| Big::int(d.v).times(&Big::int(unit)), Big::int);
+        if !out.digits.is_empty() {
+            out.weight -= groups;
+        }
+        out.scale = d.scale as i64;
+        out
+    }
+
+    /// A power of ten.
+    fn ten(power: i64) -> Big {
+        let weight = power.div_euclid(4);
+        Big { weight, digits: vec![10i64.pow(power.rem_euclid(4) as u32)], ..Big::zero((-power).max(0)) }
+    }
+
+    fn strip(&mut self) {
+        let zeros = self.digits.iter().take_while(|d| **d == 0).count();
+        if zeros > 0 {
+            self.digits.drain(..zeros);
+            self.weight -= zeros as i64;
+        }
+        while self.digits.last() == Some(&0) {
+            self.digits.pop();
+        }
+        if self.digits.is_empty() {
+            self.weight = 0;
+            self.is_minus = false;
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.kind == Kind::Finite && self.digits.is_empty()
+    }
+
+    /// 1, 0 or -1.
+    fn sign(&self) -> i64 {
+        if self.is_zero() { 0 } else if self.is_minus { -1 } else { 1 }
+    }
+
+    /// The group with a weight.
+    fn group(&self, weight: i64) -> i64 {
+        usize::try_from(self.weight - weight).ok().and_then(|i| self.digits.get(i)).copied().unwrap_or(0)
+    }
+
+    /// The weight below the last group.
+    fn end(&self) -> i64 {
+        self.weight - self.digits.len() as i64
+    }
+
+    fn cmp_abs(&self, o: &Big) -> Ordering {
+        match (self.digits.is_empty(), o.digits.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => self.weight.cmp(&o.weight).then_with(|| self.digits.cmp(&o.digits)),
+        }
+    }
+
+    fn cmp(&self, o: &Big) -> Ordering {
+        let rank = |b: &Big| match b.kind {
+            Kind::Nan => 2,
+            Kind::Infinite => if b.is_minus { -1 } else { 1 },
+            Kind::Finite => 0,
+        };
+        rank(self).cmp(&rank(o)).then_with(|| match (self.sign(), o.sign()) {
+            _ if self.kind != Kind::Finite => Ordering::Equal,
+            (-1, -1) => o.cmp_abs(self),
+            (1, 1) => self.cmp_abs(o),
+            (a, b) => a.cmp(&b),
+        })
+    }
+
+    /// `|self| + |o|`, or `|self| - |o|` where the first is larger.
+    fn combine(&self, o: &Big, is_minus: bool, takes: bool) -> Big {
+        let top = self.weight.max(o.weight) + 1;
+        let (a, b) = (if self.digits.is_empty() { top } else { self.end() }, if o.digits.is_empty() { top } else { o.end() });
+        let low = a.min(b);
+        let mut digits = Vec::with_capacity((top - low).max(0) as usize);
+        let mut carry = 0;
+        for w in low + 1..=top {
+            let sum = self.group(w) + if takes { -o.group(w) } else { o.group(w) } + carry;
+            digits.push(sum.rem_euclid(BASE));
+            carry = sum.div_euclid(BASE);
+        }
+        digits.reverse();
+        let mut out = Big { is_minus, weight: top, digits, ..Big::zero(self.scale.max(o.scale)) };
+        out.strip();
+        out
+    }
+
+    fn plus(&self, o: &Big) -> Big {
+        if self.is_minus == o.is_minus {
+            return self.combine(o, self.is_minus, false);
+        }
+        match self.cmp_abs(o) {
+            Ordering::Equal => Big::zero(self.scale.max(o.scale)),
+            Ordering::Greater => self.combine(o, self.is_minus, true),
+            Ordering::Less => o.combine(self, o.is_minus, true),
+        }
+    }
+
+    fn negated(&self) -> Big {
+        let mut out = self.clone();
+        out.is_minus = !self.is_minus && !self.is_zero() && self.kind != Kind::Nan;
+        out
+    }
+
+    fn minus(&self, o: &Big) -> Big {
+        self.plus(&o.negated())
+    }
+
+    fn times(&self, o: &Big) -> Big {
+        self.times_to(o, self.scale + o.scale)
+    }
+
+    /// The product with a number of digits after the point.
+    fn times_to(&self, o: &Big, scale: i64) -> Big {
+        let mut out = Big::zero(scale);
+        if self.digits.is_empty() || o.digits.is_empty() {
+            return out;
+        }
+        out.weight = self.weight + o.weight + 1;
+        out.is_minus = self.is_minus != o.is_minus;
+        // Groups far below the last one that is wanted are left out, except for two that decide the rounding.
+        let most = out.weight + 1 + (scale + 3).div_euclid(4) + 2;
+        let whole = self.digits.len() + o.digits.len();
+        let count = if scale < self.scale + o.scale { whole.min(most.max(3) as usize) } else { whole };
+        // A group's sum has fewer than 2^17 products below 10^8.
+        let mut sums = vec![0i64; count];
+        if count == whole && self.digits.len().min(o.digits.len()) >= SHORT {
+            for (sum, n) in sums.iter_mut().skip(1).zip(product(&self.digits, &o.digits)) {
+                *sum = n;
+            }
+        } else {
+            for (i, a) in self.digits.iter().enumerate() {
+                for (sum, b) in sums.iter_mut().skip(i + 1).zip(&o.digits) {
+                    *sum += a * b;
+                }
+            }
+        }
+        let mut carry = 0;
+        for sum in sums.iter_mut().rev() {
+            let n = *sum + carry;
+            *sum = n % BASE;
+            carry = n / BASE;
+        }
+        out.digits = sums;
+        out.round(scale);
+        out
+    }
+
+    /// Rounds half away from zero to `scale` digits after the point.
+    fn round(&mut self, scale: i64) {
+        self.shorten(scale, true);
+    }
+
+    fn truncate(&mut self, scale: i64) {
+        self.shorten(scale, false);
+    }
+
+    fn shorten(&mut self, scale: i64, rounds: bool) {
+        self.scale = scale;
+        let kept = (self.weight + 1) * 4 + scale;
+        if kept < 0 {
+            self.digits.clear();
+        } else {
+            let groups = (kept as usize).div_ceil(4);
+            let unit = unit(kept % 4);
+            if groups <= self.digits.len() {
+                let next = self.digits.get(groups).copied().unwrap_or(0);
+                self.digits.truncate(groups);
+                let mut carry = 0;
+                if unit == 1 {
+                    carry = (rounds && next >= BASE / 2) as i64;
+                } else if let Some(last) = self.digits.last_mut() {
+                    let extra = *last % unit;
+                    *last -= extra;
+                    if rounds && extra >= unit / 2 {
+                        *last += unit;
+                        if *last >= BASE {
+                            *last -= BASE;
+                            carry = 1;
+                        }
+                    }
+                    if carry == 1 {
+                        // The last group is done, so the carry goes to the one before it.
+                        let done = self.digits.pop();
+                        self.carry(1);
+                        self.digits.extend(done);
+                        carry = 0;
+                    }
+                }
+                self.carry(carry);
+            }
+        }
+        self.strip();
+    }
+
+    /// Adds 1 to the last group.
+    fn carry(&mut self, carry: i64) {
+        if carry == 0 {
+            return;
+        }
+        for d in self.digits.iter_mut().rev() {
+            *d += 1;
+            if *d < BASE {
+                return;
+            }
+            *d = 0;
+        }
+        self.digits.insert(0, 1);
+        self.weight += 1;
+    }
+
+    /// The quotient with a number of digits after the point, by long division.
+    fn over(&self, o: &Big, scale: i64, rounds: bool) -> Res<Big> {
+        let Some(&first) = o.digits.first() else { return by_zero() };
+        let mut out = Big::zero(scale);
+        if self.digits.is_empty() {
+            return Ok(out);
+        }
+        out.weight = self.weight - o.weight;
+        out.is_minus = self.is_minus != o.is_minus;
+        let count = (out.weight + 1 + (scale + 3).div_euclid(4)).max(1) as usize + rounds as usize;
+        let n = o.digits.len();
+        // With a large first group, a quotient's group is guessed from the first two well enough.
+        let up = BASE / (first + 1);
+        let scaled = |digits: &[i64]| -> Vec<i64> {
+            let mut carry = 0;
+            let mut out: Vec<i64> = digits.iter().rev().map(|d| {
+                let n = d * up + carry;
+                carry = n / BASE;
+                n % BASE
+            }).collect();
+            out.push(carry);
+            out.reverse();
+            out
+        };
+        let mut rest = scaled(part(&self.digits, 0, self.digits.len().min(count + n)));
+        rest.resize((count + n + 1).max(rest.len()), 0);
+        let v = scaled(&o.digits);
+        let v = part(&v, 1, v.len());
+        let (v0, v1) = (*at(v, 0), v.get(1).copied().unwrap_or(0));
+        for j in 0..count {
+            let Some(rest) = rest.get_mut(j..=j + n) else { break };
+            let (r0, r1, r2) = (*at(rest, 0), *at(rest, 1), rest.get(2).copied().unwrap_or(0));
+            let two = r0 * BASE + r1;
+            let mut q = if r0 >= v0 { BASE - 1 } else { two / v0 };
+            let mut left = two - q * v0;
+            while left < BASE && q * v1 > left * BASE + r2 {
+                q -= 1;
+                left += v0;
+            }
+            if q > 0 {
+                let Some((head, tail)) = rest.split_first_mut() else { break };
+                let mut carry = 0;
+                for (x, y) in tail.iter_mut().zip(v).rev() {
+                    let n = *x - q * y + carry;
+                    *x = n.rem_euclid(BASE);
+                    carry = n.div_euclid(BASE);
+                }
+                *head += carry;
+                if *head < 0 {
+                    q -= 1;
+                    let mut carry = 0;
+                    for (x, y) in tail.iter_mut().zip(v).rev() {
+                        let n = *x + y + carry;
+                        *x = n % BASE;
+                        carry = n / BASE;
+                    }
+                    *head += carry;
+                }
+            }
+            out.digits.push(q);
+        }
+        out.shorten(scale, rounds);
+        Ok(out)
+    }
+
+    /// `self - trunc(self / o) * o`.
+    fn modulo(&self, o: &Big) -> Res<Big> {
+        let mut out = self.minus(&self.over(o, 0, false)?.times(o));
+        out.scale = self.scale.max(o.scale);
+        Ok(out)
+    }
+
+    /// The scale of a quotient, which gives at least 16 digits that count.
+    fn quotient_scale(&self, o: &Big) -> i64 {
+        let first = |b: &Big| b.digits.first().copied().unwrap_or(0);
+        let mut weight = self.weight - o.weight;
+        if first(self) <= first(o) {
+            weight -= 1;
+        }
+        (LEAST_DIGITS - weight * 4).max(self.scale).max(o.scale).clamp(0, MOST_SCALE)
+    }
+
+    fn floor(&self) -> Big {
+        let mut out = self.clone();
+        out.truncate(0);
+        if self.is_minus && self.cmp(&out).is_ne() { out.minus(&Big::int(1)) } else { out }
+    }
+
+    /// Whether there is nothing after the point.
+    fn is_whole(&self) -> bool {
+        self.kind == Kind::Infinite || self.kind == Kind::Finite && self.digits.len() as i64 <= self.weight + 1
+    }
+
+    fn is_odd(&self) -> bool {
+        self.is_whole() && self.group(0) % 2 == 1
+    }
+
+    fn to_i128(&self) -> Option<i128> {
+        if self.kind != Kind::Finite || self.weight > 10 {
+            return None;
+        }
+        let mut out = 0i128;
+        for w in (0..=self.weight).rev() {
+            out = out.checked_mul(BASE as i128)?.checked_add(self.group(w) as i128)?;
+        }
+        Some(if self.is_minus { -out } else { out })
+    }
+
+    /// The short form, if the number fits it.
+    fn to_dec(&self) -> Option<Dec> {
+        if self.kind != Kind::Finite || !(0..=38).contains(&self.scale) || self.weight > 10 {
+            return None;
+        }
+        let mut v = self.to_i128()?.unsigned_abs();
+        let mut left = self.scale;
+        let mut w = -1;
+        while left > 0 {
+            let used = left.min(4) as u32;
+            v = v.checked_mul(10u128.pow(used))?.checked_add((self.group(w) / 10i64.pow(4 - used)) as u128)?;
+            left -= 4;
+            w -= 1;
+        }
+        let v = i128::try_from(v).ok()?;
+        Some(Dec { v: if self.is_minus { -v } else { v }, scale: self.scale as u32 })
+    }
+
+    pub fn show(&self) -> String {
+        match (self.kind, self.is_minus) {
+            (Kind::Nan, _) => return "NaN".to_string(),
+            (Kind::Infinite, true) => return "-Infinity".to_string(),
+            (Kind::Infinite, _) => return "Infinity".to_string(),
+            _ => {}
+        }
+        let mut out = String::new();
+        if self.is_minus {
+            out.push('-');
+        }
+        if self.weight < 0 || self.digits.is_empty() {
+            out.push('0');
+        } else {
+            out.push_str(&self.group(self.weight).to_string());
+            for w in (0..self.weight).rev() {
+                out.push_str(&format!("{:04}", self.group(w)));
+            }
+        }
+        if self.scale > 0 {
+            out.push('.');
+            let end = out.len() + self.scale as usize;
+            let mut w = -1;
+            while out.len() < end {
+                out.push_str(&format!("{:04}", self.group(w)));
+                w -= 1;
+            }
+            out.truncate(end);
+        }
+        out
+    }
+
+    fn to_f64(&self) -> f64 {
+        self.show().parse().unwrap_or(f64::NAN)
+    }
+
+    /// The root rounded to `scale` digits after the point.
+    fn root(&self, scale: i64) -> Res<Big> {
+        if self.is_zero() {
+            return Ok(Big::zero(scale));
+        }
+        if self.is_minus {
+            return power_error("cannot take square root of a negative number");
+        }
+        let weight = self.weight.div_euclid(2);
+        // At least one digit more than wanted, by which to round.
+        let count = (weight + 1 + (scale + 4).div_euclid(4)).max(1);
+        let from = (self.weight + 1 + (count - weight - 1) * 2).max(1) as usize;
+        let mut digits = self.digits.clone();
+        digits.resize(from, 0);
+        let (mut out, _) = whole_root(&digits)?;
+        out.weight = weight;
+        out.round(scale);
+        Ok(out)
+    }
+
+    fn exp(&self, scale: i64) -> Res<Big> {
+        let mut value = self.to_f64();
+        if value.abs() >= 6000.0 {
+            return if value > 0.0 { too_big() } else { Ok(Big::zero(scale)) };
+        }
+        let weight = multiply_floats(value, LOG10_E) as i64;
+        // exp(x) = exp(x / 2^n)^(2^n), where the series is short for a small x.
+        let mut halves = 0;
+        while value.abs() > 0.01 {
+            halves += 1;
+            value = divide_floats(value, 2.0);
+        }
+        let mut x = self.clone();
+        if halves > 0 {
+            x = x.over(&Big::int(1 << halves), self.scale + halves, true)?;
+        }
+        let digits = (1 + weight + scale + multiply_floats(halves as f64, LOG10_2) as i64).max(0) + 8;
+        let near = digits - 1;
+        let mut out = Big::int(1).plus(&x);
+        let mut term = x.times_to(&x, near).over(&Big::int(2), near, true)?;
+        let mut n = 2;
+        while !term.digits.is_empty() {
+            out = out.plus(&term);
+            n += 1;
+            term = term.times_to(&x, near).over(&Big::int(n), near, true)?;
+        }
+        for _ in 0..halves {
+            out = out.times_to(&out, (digits - out.weight * 8).max(0));
+        }
+        out.round(scale);
+        Ok(out)
+    }
+
+    /// About how many digits before the point the logarithm has, less one.
+    fn ln_weight(&self) -> i64 {
+        if self.is_minus || self.digits.is_empty() {
+            return 0;
+        }
+        let first = *at(&self.digits, 0);
+        if self.cmp(&nine_tenths()).is_ge() && self.cmp(&eleven_tenths()).is_le() {
+            let x = self.minus(&Big::int(1));
+            return x.digits.first().map_or(0, |d| x.weight * 4 + (*d as f64).log10() as i64);
+        }
+        let (mut digits, mut weight) = (first, self.weight * 4);
+        if let Some(d) = self.digits.get(1) {
+            digits = digits * BASE + d;
+            weight -= 4;
+        }
+        add_floats((digits as f64).ln(), multiply_floats(weight as f64, 2.302585092994046)).abs().log10() as i64
+    }
+
+    fn ln(&self, scale: i64) -> Res<Big> {
+        match self.sign() {
+            0 => return err("2201E", "cannot take logarithm of zero".to_string()),
+            -1 => return err("2201E", "cannot take logarithm of a negative number".to_string()),
+            _ => {}
+        }
+        // Roots bring the number near 1, where the series is short.
+        let (mut x, mut factor, mut roots) = (self.clone(), Big::int(2), 0i64);
+        while x.cmp(&nine_tenths()).is_le() || x.cmp(&eleven_tenths()).is_ge() {
+            x = x.root(scale - x.weight * 4 / 2 + 8)?;
+            factor = factor.times(&Big::int(2));
+            roots += 1;
+        }
+        let near = scale + multiply_floats((roots + 1) as f64, LOG10_2) as i64 + 8;
+        // ln(z) = 2 (x + x^3 / 3 + x^5 / 5 + ...), where x = (z - 1) / (z + 1).
+        let one = Big::int(1);
+        let mut out = x.minus(&one).over(&x.plus(&one), near, true)?;
+        let mut power = out.clone();
+        let square = out.times_to(&out, near);
+        let mut n = 1;
+        loop {
+            n += 2;
+            power = power.times_to(&square, near);
+            let term = power.over(&Big::int(n), near, true)?;
+            if term.digits.is_empty() {
+                break;
+            }
+            out = out.plus(&term);
+            if term.weight < out.weight - near * 2 / 4 {
+                break;
+            }
+        }
+        Ok(out.times_to(&factor, scale))
+    }
+
+    fn log(&self, base: &Big) -> Res<Big> {
+        let (of_base, of_number) = (base.ln_weight(), self.ln_weight());
+        let weight = of_number - of_base;
+        let scale = (LEAST_DIGITS - weight).max(base.scale).max(self.scale).clamp(0, MOST_SCALE);
+        let below = base.ln((scale + weight - of_base + 8).max(0))?;
+        let above = self.ln((scale + weight - of_number + 8).max(0))?;
+        above.over(&below, scale, true)
+    }
+
+    fn power(&self, by: &Big) -> Res<Big> {
+        if let Some(n) = by.to_i128().filter(|_| by.is_whole()).and_then(|n| i32::try_from(n).ok()) {
+            return self.whole_power(n as i64, by.scale);
+        }
+        if self.is_zero() {
+            return Ok(Big::zero(LEAST_DIGITS));
+        }
+        let mut base = self.clone();
+        base.is_minus = false;
+        if self.is_minus && !by.is_whole() {
+            return power_error("a negative number raised to a non-integer power yields a complex result");
+        }
+        let weight = base.ln_weight();
+        let near = (8 - weight).max(0);
+        let value = base.ln(near)?.times_to(by, near).to_f64();
+        if value.abs() > 6020.0 {
+            return if value > 0.0 { too_big() } else { Ok(Big::zero(MOST_SCALE)) };
+        }
+        let value = multiply_floats(value, LOG10_E) as i64;
+        let scale = (LEAST_DIGITS - value).max(base.scale).max(by.scale).clamp(0, MOST_SCALE);
+        let near = ((scale + value).max(0) - weight + 8).max(0);
+        let mut out = base.ln(near)?.times_to(by, near).exp(scale)?;
+        out.is_minus = self.is_minus && by.is_odd() && !out.digits.is_empty();
+        Ok(out)
+    }
+
+    fn whole_power(&self, n: i64, by_scale: i64) -> Res<Big> {
+        // About how many digits the result has before the point.
+        let mut size = 0.0;
+        if let Some(first) = self.digits.first() {
+            let (mut f, mut p) = (*first as f64, self.weight * 4);
+            for d in self.digits.iter().skip(1).take(3) {
+                f = add_floats(multiply_floats(f, 10_000.0), *d as f64);
+                p -= 4;
+            }
+            size = multiply_floats(n as f64, add_floats(f.log10(), p as f64));
+        }
+        if size > ((LAST_WEIGHT + 1) * 4) as f64 {
+            return too_big();
+        }
+        if size + 1.0 < -(MOST_SCALE as f64) {
+            return Ok(Big::zero(MOST_SCALE));
+        }
+        let size = size as i64;
+        let scale = (LEAST_DIGITS - size).max(self.scale).max(by_scale).clamp(0, MOST_SCALE);
+        let one = Big::int(1);
+        match n {
+            0 => return Ok(Big { scale, ..one }),
+            1 => {
+                let mut out = self.clone();
+                out.round(scale);
+                return Ok(out);
+            }
+            -1 => return one.over(self, scale, true),
+            2 => return Ok(self.times_to(self, scale)),
+            _ => {}
+        }
+        if self.digits.is_empty() {
+            return if n < 0 { by_zero() } else { Ok(Big::zero(scale)) };
+        }
+        let digits = 1 + scale + size + (n.unsigned_abs() as f64).ln() as i64 + 8;
+        let mut left = n.unsigned_abs();
+        let mut square = self.clone();
+        let mut out = if left % 2 == 1 { self.clone() } else { one.clone() };
+        loop {
+            left /= 2;
+            if left == 0 {
+                break;
+            }
+            square = square.times_to(&square, (digits - square.weight * 8).min(square.scale * 2).max(0));
+            if left % 2 == 1 {
+                out = square.times_to(&out, (digits - (square.weight + out.weight) * 4).min(square.scale + out.scale).max(0));
+            }
+            if square.weight > LAST_WEIGHT || out.weight > LAST_WEIGHT {
+                return if n > 0 { too_big() } else { Ok(Big::zero(scale)) };
+            }
+        }
+        if n < 0 {
+            return one.over(&out, scale, true);
+        }
+        out.round(scale);
+        Ok(out)
+    }
+
+    fn gcd(&self, o: &Big) -> Res<Big> {
+        let (mut a, mut b) = (self.clone(), o.clone());
+        while !b.digits.is_empty() {
+            let rest = a.modulo(&b)?;
+            (a, b) = (b, rest);
+        }
+        a.is_minus = false;
+        a.scale = self.scale.max(o.scale);
+        Ok(a)
+    }
+
+    /// The fewest digits after the point that show the whole number.
+    fn least_scale(&self) -> i64 {
+        let Some(mut last) = self.digits.last().copied().filter(|d| *d > 0) else { return 0 };
+        let mut scale = (self.digits.len() as i64 - 1 - self.weight) * 4;
+        if scale <= 0 {
+            return 0;
+        }
+        while last % 10 == 0 {
+            scale -= 1;
+            last /= 10;
+        }
+        scale
+    }
+
+    /// Reads the text form. `Err(true)` is a number that is too large.
+    fn parse(text: &str) -> Result<Big, bool> {
+        let blank = |c: char| c == ' ' || ('\t'..='\r').contains(&c);
+        let s = text.trim_matches(blank);
+        let (is_minus, rest) = match s.as_bytes().first() {
+            Some(b'-') => (true, part(s.as_bytes(), 1, s.len())),
+            Some(b'+') => (false, part(s.as_bytes(), 1, s.len())),
+            _ => (false, s.as_bytes()),
+        };
+        if s.eq_ignore_ascii_case("nan") {
+            return Ok(Big::special(Kind::Nan, false));
+        }
+        if rest.eq_ignore_ascii_case(b"infinity") || rest.eq_ignore_ascii_case(b"inf") {
+            return Ok(Big::special(Kind::Infinite, is_minus));
+        }
+        let mut out = match (rest.first(), rest.get(1).map(|b| b.to_ascii_lowercase())) {
+            (Some(b'0'), Some(b'x')) => Big::parse_whole(part(rest, 2, rest.len()), 16)?,
+            (Some(b'0'), Some(b'o')) => Big::parse_whole(part(rest, 2, rest.len()), 8)?,
+            (Some(b'0'), Some(b'b')) => Big::parse_whole(part(rest, 2, rest.len()), 2)?,
+            _ => Big::parse_tens(rest)?,
+        };
+        out.is_minus = is_minus && !out.digits.is_empty();
+        if out.weight > LAST_WEIGHT || out.scale > LAST_SCALE { Err(true) } else { Ok(out) }
+    }
+
+    fn parse_whole(rest: &[u8], base: u32) -> Result<Big, bool> {
+        let mut out = Big::zero(0);
+        let mut last = b'_';
+        // An underscore may come first here, but only one at a time, and none at the end.
+        for (i, b) in rest.iter().enumerate() {
+            if *b == b'_' {
+                if i > 0 && last == b'_' {
+                    return Err(false);
+                }
+            } else {
+                let Some(d) = (*b as char).to_digit(base) else { return Err(false) };
+                out = out.times(&Big::int(base as i128)).plus(&Big::int(d as i128));
+                if out.weight > LAST_WEIGHT {
+                    return Err(true);
+                }
+            }
+            last = *b;
+        }
+        if last == b'_' { Err(false) } else { Ok(out) }
+    }
+
+    fn parse_tens(rest: &[u8]) -> Result<Big, bool> {
+        let mut digits = Vec::with_capacity(rest.len());
+        let (mut has_point, mut scale, mut i) = (false, 0i64, 0);
+        let is_digit = |i: usize| rest.get(i).is_some_and(|b| b.is_ascii_digit());
+        while let Some(b) = rest.get(i) {
+            match b {
+                b'0'..=b'9' => {
+                    digits.push((b - b'0') as i64);
+                    scale += has_point as i64;
+                }
+                b'.' if !has_point && rest.get(i + 1) != Some(&b'_') => has_point = true,
+                b'_' if i > 0 && is_digit(i + 1) && *at(rest, i - 1) != b'_' => {}
+                b'e' | b'E' if !digits.is_empty() => break,
+                _ => return Err(false),
+            }
+            i += 1;
+        }
+        if digits.is_empty() || rest.first() == Some(&b'.') && !is_digit(1) {
+            return Err(false);
+        }
+        let mut exponent = 0i64;
+        if i < rest.len() {
+            let sign = rest.get(i + 1).copied();
+            let from = i + 1 + matches!(sign, Some(b'+' | b'-')) as usize;
+            if !is_digit(from) {
+                return Err(false);
+            }
+            for j in from..rest.len() {
+                match *at(rest, j) {
+                    b @ b'0'..=b'9' => exponent = exponent * 10 + (b - b'0') as i64,
+                    b'_' if is_digit(j + 1) && *at(rest, j - 1) != b'_' => {}
+                    _ => return Err(false),
+                }
+                if exponent > 1_073_741_823 {
+                    return Err(true);
+                }
+            }
+            if sign == Some(b'-') {
+                exponent = -exponent;
+            }
+        }
+        // The first digit's power of ten, and the group that it is in.
+        let first = digits.len() as i64 - scale - 1 + exponent;
+        let weight = first.div_euclid(4);
+        let mut groups = vec![0i64; (weight * 4 + 3 - first) as usize];
+        groups.append(&mut digits);
+        let digits = groups.chunks(4).map(|c| (0..4).fold(0, |n, i| n * 10 + c.get(i).copied().unwrap_or(0))).collect();
+        let mut out = Big { weight, digits, ..Big::zero((scale - exponent).max(0)) };
+        out.strip();
+        Ok(out)
+    }
+
+    /// Bytes from which `unpack` makes the number again.
+    pub fn pack(&self) -> Vec<u8> {
+        let kind = match self.kind {
+            Kind::Finite => 0,
+            Kind::Infinite => 1,
+            Kind::Nan => 2,
+        };
+        let mut out = vec![kind, self.is_minus as u8];
+        out.extend_from_slice(&(self.weight as i32).to_le_bytes());
+        out.extend_from_slice(&(self.scale as i32).to_le_bytes());
+        out.extend(self.digits.iter().flat_map(|d| (*d as u16).to_le_bytes()));
+        out
+    }
+
+    pub fn unpack(b: &[u8]) -> Big {
+        let int = |from: usize| {
+            let mut four = [0; 4];
+            four.copy_from_slice(part(b, from, from + 4));
+            i32::from_le_bytes(four) as i64
+        };
+        let kind = match b.first() {
+            Some(1) => Kind::Infinite,
+            Some(2) => Kind::Nan,
+            _ => Kind::Finite,
+        };
+        let digits = part(b, 10, b.len()).chunks(2).map(|d| *at(d, 0) as i64 | (*at(d, 1) as i64) << 8).collect();
+        Big { kind, is_minus: b.get(1) == Some(&1), weight: int(2), scale: int(6), digits }
+    }
+
+    /// Appends bytes that sort as numbers do, among those of the short form too.
+    pub fn sort_key(&self, out: &mut Vec<u8>) {
+        if self.kind == Kind::Nan {
+            return out.push(4);
+        }
+        let whole = if self.kind == Kind::Finite { self.floor() } else { Big::zero(0) };
+        if let Some(int) = whole.to_i128().filter(|_| self.kind == Kind::Finite) {
+            let after = self.minus(&whole);
+            int_key(int, out);
+            let first = if after.digits.is_empty() { 0 } else { after.end() + 1 };
+            let pairs: Vec<u8> = (first..0).rev().flat_map(|w| [(after.group(w) / 100) as u8, (after.group(w) % 100) as u8]).collect();
+            return pairs_key(&pairs, out);
+        }
+        let from = out.len();
+        out.push(3);
+        let weight = if self.kind == Kind::Infinite { u32::MAX } else { self.weight as u32 };
+        out.extend_from_slice(&weight.to_be_bytes());
+        for d in &self.digits {
+            out.push(1);
+            out.extend_from_slice(&(*d as u16).to_be_bytes());
+        }
+        out.push(0);
+        if self.is_minus {
+            // What is further from zero comes first.
+            let turned: Vec<u8> = part(out, from, out.len()).iter().map(|b| !b).collect();
+            put_at(out, from, &turned);
+            put_at(out, from, &[1]);
+        }
+    }
+}
+
+/// Appends a whole number so that longer ones come later: how many bytes it has, and these.
+pub fn int_key(int: i128, out: &mut Vec<u8>) {
+    // The negative ones are turned around, from -1 on.
+    let (size, turn) = if int < 0 { (!int, 0xff) } else { (int, 0) };
+    let skipped = (size.leading_zeros() / 8) as usize;
+    let count = (16 - skipped) as u8;
+    out.extend_from_slice(&[2, (0x80 + count) ^ turn]);
+    out.extend(size.to_be_bytes().iter().skip(skipped).map(|b| b ^ turn));
+}
+
+/// Appends the pairs of digits after a point, without zeros at the end.
+pub fn pairs_key(pairs: &[u8], out: &mut Vec<u8>) {
+    let end = pairs.iter().rposition(|p| *p != 0).map_or(0, |i| i + 1);
+    out.extend(part(pairs, 0, end).iter().map(|p| p + 1));
+    out.push(0);
+}
+
+/// Numbers with fewer groups are multiplied group by group.
+const SHORT: usize = 48;
+
+/// The sums of the products of groups, by Karatsuba's method: three products of half the length give one of the whole.
+fn product(a: &[i64], b: &[i64]) -> Vec<i64> {
+    let (a, b) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let n = a.len();
+    let mut out = vec![0i64; (n + b.len()).max(1) - 1];
+    let mut add = |from: usize, sums: &[i64], sign: i64| {
+        for (o, s) in out.iter_mut().skip(from).zip(sums) {
+            *o += s * sign;
+        }
+    };
+    if n < SHORT {
+        for (i, x) in a.iter().enumerate() {
+            add(i, b, *x);
+        }
+        return out;
+    }
+    if b.len() > n {
+        for (i, b) in b.chunks(n).enumerate() {
+            add(i * n, &product(a, b), 1);
+        }
+        return out;
+    }
+    let half = n / 2;
+    let halves = |d: &[i64]| {
+        let (low, high) = (part(d, 0, half).to_vec(), part(d, half, n).to_vec());
+        let mut both = high.clone();
+        for (o, l) in both.iter_mut().zip(&low) {
+            *o += l;
+        }
+        (low, high, both)
+    };
+    let ((a0, a1, a2), (b0, b1, b2)) = (halves(a), halves(b));
+    let (low, high, middle) = (product(&a0, &b0), product(&a1, &b1), product(&a2, &b2));
+    add(0, &low, 1);
+    add(2 * half, &high, 1);
+    add(half, &middle, 1);
+    add(half, &low, -1);
+    add(half, &high, -1);
+    out
+}
+
+fn nine_tenths() -> Big {
+    Big { weight: -1, digits: vec![9000], ..Big::zero(1) }
+}
+
+fn eleven_tenths() -> Big {
+    Big { digits: vec![1, 1000], ..Big::zero(1) }
+}
+
+/// A whole number of the given groups.
+fn whole(digits: &[i64]) -> Big {
+    let mut out = Big { weight: digits.len() as i64 - 1, digits: digits.to_vec(), ..Big::zero(0) };
+    out.strip();
+    out
+}
+
+/// Moves a whole number up by some groups.
+fn moved(b: &Big, groups: usize) -> Big {
+    let mut out = b.clone();
+    if !out.digits.is_empty() {
+        out.weight += groups as i64;
+    }
+    out
+}
+
+/// The whole root of a whole number, and what is left over. This is Zimmermann's method, as in PostgreSQL:
+/// the root of the first half of the digits gives that of all by one division.
+fn whole_root(digits: &[i64]) -> Res<(Big, Big)> {
+    let n = digits.len();
+    if n <= 4 {
+        let value = digits.iter().fold(0i64, |n, d| n * BASE + d);
+        let mut root = (value as f64).sqrt() as i64;
+        while root * root > value {
+            root -= 1;
+        }
+        while (root + 1) * (root + 1) <= value {
+            root += 1;
+        }
+        return Ok((Big::int(root as i128), Big::int((value - root * root) as i128)));
+    }
+    let mut len = n / 4;
+    if len * 4 == n && *at(digits, 0) < BASE / 4 {
+        len -= 1;
+    }
+    let (root, left) = whole_root(part(digits, 0, n - 2 * len))?;
+    let above = moved(&left, len).plus(&whole(part(digits, n - 2 * len, n - len)));
+    let twice = root.plus(&root);
+    let q = above.over(&twice, 0, false)?;
+    let rest = above.minus(&q.times(&twice));
+    let mut root = moved(&root, len).plus(&q);
+    let mut left = moved(&rest, len).plus(&whole(part(digits, n - len, n))).minus(&q.times(&q));
+    if left.is_minus {
+        left = left.plus(&root);
+        root = root.minus(&Big::int(1));
+        left = left.plus(&root);
+    }
+    Ok((root, left))
+}
+
+/// Any value of the type `numeric`.
+#[derive(Clone, Debug, Drop)]
+pub enum Number {
+    Small(Dec),
+    Large(Arc<Big>),
+}
+
+use Number::{Large, Small};
+
+impl From<Dec> for Number {
+    fn from(d: Dec) -> Number {
+        Small(d)
+    }
+}
+
+impl From<i64> for Number {
+    fn from(n: i64) -> Number {
+        Small(Dec::int(n))
+    }
+}
+
+impl Number {
+    pub fn nan() -> Number {
+        Large(Arc::new(Big::special(Kind::Nan, false)))
+    }
+
+    pub fn infinite(is_minus: bool) -> Number {
+        Large(Arc::new(Big::special(Kind::Infinite, is_minus)))
+    }
+
+    /// The number that a value is, or 0 if it is another.
+    pub fn of(v: &Val) -> Number {
+        match v {
+            Val::Num(d) => Small(*d),
+            Val::Big(b) => Large(b.clone()),
+            Val::Int(i) => Number::from(*i),
+            _ => Number::from(0),
+        }
+    }
+
+    pub fn val(self) -> Val<'static> {
+        match self {
+            Small(d) => Val::Num(d),
+            Large(b) => Val::Big(b),
+        }
+    }
+
+    /// Each number has only one form: the short one if it fits.
+    fn done(b: Big) -> Res<Number> {
+        if let Some(d) = b.to_dec() {
+            return Ok(Small(d));
+        }
+        if b.weight > LAST_WEIGHT || b.scale > LAST_SCALE {
+            return too_big();
+        }
+        Ok(Large(Arc::new(b)))
+    }
+
+    fn big(&self) -> Big {
+        match self {
+            Small(d) => Big::dec(*d),
+            Large(b) => Big::clone(b),
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match self {
+            Small(_) => Kind::Finite,
+            Large(b) => b.kind,
+        }
+    }
+
+    pub fn is_nan(&self) -> bool {
+        self.kind() == Kind::Nan
+    }
+
+    pub fn is_infinite(&self) -> bool {
+        self.kind() == Kind::Infinite
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.kind() == Kind::Finite
+    }
+
+    /// 1, 0 or -1.
+    pub fn sign(&self) -> i64 {
+        match self {
+            Small(d) => d.v.signum() as i64,
+            Large(b) => b.sign(),
+        }
+    }
+
+    /// Reads the text form. `what` is the whole text, for the error.
+    pub fn read(text: &str, what: &str) -> Res<Number> {
+        if let Some(d) = Dec::parse(text) {
+            return Ok(Small(d));
+        }
+        match Big::parse(text) {
+            Ok(b) => Number::done(b),
+            Err(true) => too_big(),
+            Err(false) => err("22P02", format!("invalid input syntax for type numeric: \"{what}\"")),
+        }
+    }
+
+    /// A float, by its first digits.
+    pub fn float(f: f64, digits: usize) -> Res<Number> {
+        if f.is_nan() {
+            return Ok(Number::nan());
+        }
+        if f.is_infinite() {
+            return Ok(Number::infinite(f < 0.0));
+        }
+        let text = format!("{f:.0$e}", digits - 1);
+        let text = match text.split_once('e') {
+            // Zeros at the end are not a float's own digits.
+            Some((lead, e)) if lead.contains('.') => format!("{}e{e}", lead.trim_end_matches('0').trim_end_matches('.')),
+            _ => text,
+        };
+        Number::read(&text, &text)
+    }
+
+    pub fn show(&self) -> String {
+        match self {
+            Small(d) => d.show(),
+            Large(b) => b.show(),
+        }
+    }
+
+    pub fn to_f64(&self) -> f64 {
+        match self {
+            Small(d) => d.to_f64(),
+            Large(b) => b.to_f64(),
+        }
+    }
+
+    pub fn order(&self, o: &Number) -> Ordering {
+        match (self, o) {
+            (Small(a), Small(b)) => a.cmp(*b),
+            _ => self.big().cmp(&o.big()),
+        }
+    }
+
+    pub fn neg(&self) -> Number {
+        match self {
+            Small(Dec { v, scale }) if *v != i128::MIN => Small(Dec { v: -v, scale: *scale }),
+            _ => Large(Arc::new(self.big().negated())),
+        }
+    }
+
+    pub fn abs(&self) -> Number {
+        if self.sign() < 0 { self.neg() } else { self.clone() }
+    }
+
+    /// The short way if its result fits, and the long way otherwise.
+    fn either(&self, o: &Number, short: fn(Dec, Dec) -> Res<Dec>, long: impl FnOnce(&Big, &Big) -> Res<Big> + Drop) -> Res<Number> {
+        if let (Small(a), Small(b)) = (self, o) {
+            match short(*a, *b) {
+                Err(e) if e.code == "22003" => {}
+                Ok(d) if d.scale > 38 => {}
+                out => return out.map(Small),
+            }
+        }
+        if self.is_nan() || o.is_nan() {
+            return Ok(Number::nan());
+        }
+        Number::done(long(&self.big(), &o.big())?)
+    }
+
+    pub fn add(&self, o: &Number) -> Res<Number> {
+        self.either(o, Dec::add, |a, b| {
+            Ok(match (a.kind, b.kind) {
+                (Kind::Infinite, Kind::Infinite) if a.is_minus != b.is_minus => Big::special(Kind::Nan, false),
+                (Kind::Infinite, _) => a.clone(),
+                (_, Kind::Infinite) => b.clone(),
+                _ => a.plus(b),
+            })
+        })
+    }
+
+    pub fn sub(&self, o: &Number) -> Res<Number> {
+        if let (Small(a), Small(b)) = (self, o) {
+            if let Ok(d) = a.sub(*b) {
+                return Ok(Small(d));
+            }
+        }
+        self.add(&o.neg())
+    }
+
+    pub fn mul(&self, o: &Number) -> Res<Number> {
+        self.either(o, Dec::mul, |a, b| {
+            if a.kind == Kind::Infinite || b.kind == Kind::Infinite {
+                let sign = a.sign() * b.sign();
+                return Ok(Big::special(if sign == 0 { Kind::Nan } else { Kind::Infinite }, sign < 0));
+            }
+            let mut out = a.times(b);
+            out.round(out.scale.min(LAST_SCALE));
+            Ok(out)
+        })
+    }
+
+    /// What dividing gives if one of the two is infinite.
+    fn endless_quotient(a: &Big, b: &Big) -> Res<Option<Big>> {
+        Ok(match (a.kind, b.kind) {
+            (Kind::Infinite, Kind::Infinite) => Some(Big::special(Kind::Nan, false)),
+            (Kind::Infinite, _) if b.is_zero() => return by_zero(),
+            (Kind::Infinite, _) => Some(Big::special(Kind::Infinite, a.is_minus != b.is_minus)),
+            (_, Kind::Infinite) => Some(Big::zero(0)),
+            _ => None,
+        })
+    }
+
+    pub fn div(&self, o: &Number) -> Res<Number> {
+        self.either(o, Dec::div, |a, b| match Number::endless_quotient(a, b)? {
+            Some(out) => Ok(out),
+            None => a.over(b, a.quotient_scale(b), true),
+        })
+    }
+
+    /// The whole part of the quotient.
+    pub fn div_whole(&self, o: &Number) -> Res<Number> {
+        if self.is_nan() || o.is_nan() {
+            return Ok(Number::nan());
+        }
+        let (a, b) = (self.big(), o.big());
+        Number::done(match Number::endless_quotient(&a, &b)? {
+            Some(out) => out,
+            None => a.over(&b, 0, false)?,
+        })
+    }
+
+    pub fn rem(&self, o: &Number) -> Res<Number> {
+        self.either(o, Dec::rem, |a, b| {
+            if a.kind == Kind::Infinite {
+                return if b.is_zero() { by_zero() } else { Ok(Big::special(Kind::Nan, false)) };
+            }
+            if b.kind == Kind::Infinite { Ok(a.clone()) } else { a.modulo(b) }
+        })
+    }
+
+    /// Changes a finite number in its long form.
+    fn changed(&self, f: impl FnOnce(&mut Big) + Drop) -> Res<Number> {
+        if !self.is_finite() {
+            return Ok(self.clone());
+        }
+        let mut b = self.big();
+        f(&mut b);
+        Number::done(b)
+    }
+
+    /// Rounds to `n` digits after the point, or before it if `n` is negative.
+    pub fn round(&self, n: i64) -> Res<Number> {
+        if let Small(d) = self {
+            if let Ok(d) = d.round(n) {
+                if d.scale as i64 == n.max(0) {
+                    return Ok(Small(d));
+                }
+            }
+        }
+        self.changed(|b| {
+            b.round(n.clamp(-(LAST_WEIGHT + 1) * 4 - 1, LAST_SCALE));
+            b.scale = b.scale.max(0);
+        })
+    }
+
+    pub fn trunc(&self, n: i64) -> Res<Number> {
+        self.changed(|b| {
+            b.truncate(n.clamp(-(LAST_WEIGHT + 1) * 4, LAST_SCALE));
+            b.scale = b.scale.max(0);
+        })
+    }
+
+    pub fn floor(&self) -> Res<Number> {
+        if let Small(d) = self {
+            if let Ok(d) = d.floor() {
+                return Ok(Small(d));
+            }
+        }
+        self.changed(|b| *b = b.floor())
+    }
+
+    pub fn ceil(&self) -> Res<Number> {
+        Ok(self.neg().floor()?.neg())
+    }
+
+    /// Fits a number to a column's type, of `precision` digits with `scale` after the point.
+    pub fn fit(&self, precision: i64, scale: i64) -> Res<Number> {
+        let refuse = |detail: String| err_detail("22003", "numeric field overflow".to_string(), detail);
+        if self.is_infinite() {
+            return refuse(format!("A field with precision {precision}, scale {scale} cannot hold an infinite value."));
+        }
+        if self.is_nan() {
+            return Ok(self.clone());
+        }
+        let out = self.round(scale)?;
+        let most = precision - scale;
+        let is_too_long = match (&out, u32::try_from(most).ok().and_then(|m| 10i128.checked_pow(m))) {
+            (Small(d), Some(limit)) if d.scale == 0 => d.v.unsigned_abs() >= limit.unsigned_abs(),
+            _ => {
+                let b = out.big();
+                let len = b.digits.first().map_or(i64::MIN, |d| b.weight * 4 + d.to_string().len() as i64);
+                len > most
+            }
+        };
+        if is_too_long {
+            let limit = if most == 0 { "1".to_string() } else { format!("10^{most}") };
+            return refuse(format!("A field with precision {precision}, scale {scale} must round to an absolute value less than {limit}."));
+        }
+        Ok(out)
+    }
+
+    /// The nearest whole number.
+    pub fn to_int(&self) -> Option<i64> {
+        match self {
+            Small(d) => i64::try_from(d.rescale(0).ok()?.v).ok(),
+            Large(b) => {
+                let mut b = Big::clone(b);
+                if b.kind == Kind::Finite {
+                    b.round(0);
+                }
+                i64::try_from(b.to_i128()?).ok()
+            }
+        }
+    }
+
+    /// The text of the kind, for a number that isn't finite.
+    pub fn odd_name(&self) -> Option<&'static str> {
+        match self.kind() {
+            Kind::Finite => None,
+            Kind::Infinite => Some("infinity"),
+            Kind::Nan => Some("NaN"),
+        }
+    }
+
+    pub fn sqrt(&self) -> Res<Number> {
+        if !self.is_finite() && self.sign() >= 0 {
+            return Ok(self.clone());
+        }
+        if self.sign() < 0 {
+            return power_error("cannot take square root of a negative number");
+        }
+        let b = self.big();
+        let scale = (LEAST_DIGITS - (b.weight * 4 / 2 + 1)).max(b.scale).clamp(0, MOST_SCALE);
+        Number::done(b.root(scale)?)
+    }
+
+    pub fn exp(&self) -> Res<Number> {
+        if !self.is_finite() {
+            return Ok(if self.sign() < 0 { Number::from(0) } else { self.clone() });
+        }
+        let b = self.big();
+        let weight = multiply_floats(b.to_f64(), LOG10_E).clamp(-2000.0, 2000.0) as i64;
+        Number::done(b.exp((LEAST_DIGITS - weight).max(b.scale).clamp(0, MOST_SCALE))?)
+    }
+
+    pub fn ln(&self) -> Res<Number> {
+        if !self.is_finite() {
+            return if self.sign() < 0 { err("2201E", "cannot take logarithm of a negative number".to_string()) } else { Ok(self.clone()) };
+        }
+        let b = self.big();
+        Number::done(b.ln((LEAST_DIGITS - b.ln_weight()).max(b.scale).clamp(0, MOST_SCALE))?)
+    }
+
+    pub fn log(&self, base: &Number) -> Res<Number> {
+        if self.is_finite() && base.is_finite() {
+            return Number::done(self.big().log(&base.big())?);
+        }
+        if self.is_nan() || base.is_nan() {
+            return Ok(Number::nan());
+        }
+        if self.sign() < 0 || base.sign() < 0 {
+            return err("2201E", "cannot take logarithm of a negative number".to_string());
+        }
+        if self.sign() == 0 || base.sign() == 0 {
+            return err("2201E", "cannot take logarithm of zero".to_string());
+        }
+        Ok(match (base.is_infinite(), self.is_infinite()) {
+            (true, true) => Number::nan(),
+            (true, _) => Number::from(0),
+            _ => Number::infinite(false),
+        })
+    }
+
+    pub fn power(&self, by: &Number) -> Res<Number> {
+        let one = Number::from(1);
+        let is_one = |n: &Number| n.is_finite() && n.order(&one).is_eq();
+        if self.is_nan() {
+            return Ok(if by.is_finite() && by.sign() == 0 { one } else { Number::nan() });
+        }
+        if by.is_nan() {
+            return Ok(if is_one(self) { one } else { Number::nan() });
+        }
+        if self.sign() == 0 && by.sign() < 0 {
+            return power_error("zero raised to a negative power is undefined");
+        }
+        if self.is_finite() && by.is_finite() {
+            return Number::done(self.big().power(&by.big())?);
+        }
+        if self.sign() < 0 && !by.big().is_whole() {
+            return power_error("a negative number raised to a non-integer power yields a complex result");
+        }
+        if is_one(self) || by.sign() == 0 {
+            return Ok(one);
+        }
+        if self.sign() == 0 {
+            return Ok(Number::from(0));
+        }
+        if by.is_infinite() {
+            if is_one(&self.neg()) {
+                return Ok(one);
+            }
+            let is_growing = self.is_infinite() || self.abs().order(&one).is_gt();
+            return Ok(if is_growing == (by.sign() > 0) { Number::infinite(false) } else { Number::from(0) });
+        }
+        if by.sign() < 0 {
+            return Ok(Number::from(0));
+        }
+        Ok(Number::infinite(self.sign() < 0 && by.big().is_odd()))
+    }
+
+    pub fn gcd(&self, o: &Number) -> Res<Number> {
+        if !self.is_finite() || !o.is_finite() {
+            return Ok(Number::nan());
+        }
+        Number::done(self.big().gcd(&o.big())?)
+    }
+
+    pub fn lcm(&self, o: &Number) -> Res<Number> {
+        if !self.is_finite() || !o.is_finite() {
+            return Ok(Number::nan());
+        }
+        let (a, b) = (self.big(), o.big());
+        let mut out = Big::zero(0);
+        if !a.is_zero() && !b.is_zero() {
+            out = a.over(&a.gcd(&b)?, 0, false)?.times_to(&b, b.scale);
+            out.is_minus = false;
+        }
+        out.scale = a.scale.max(b.scale);
+        Number::done(out)
+    }
+
+    /// How many digits after the point it shows. None if it is not finite.
+    pub fn scale(&self) -> Option<i64> {
+        match self {
+            Small(d) => Some(d.scale as i64),
+            Large(b) => (b.kind == Kind::Finite).then_some(b.scale),
+        }
+    }
+
+    pub fn least_scale(&self) -> Option<i64> {
+        self.is_finite().then(|| self.big().least_scale())
+    }
+
+    /// The same number without the last zeros after its point.
+    pub fn trimmed(&self) -> Res<Number> {
+        self.changed(|b| b.scale = b.least_scale())
+    }
+
+    /// Appends bytes that sort as numbers do.
+    pub fn sort_key(&self, out: &mut Vec<u8>) {
+        self.big().sort_key(out);
+    }
+
+    /// The groups of four digits, the weight of the first, the sign's mark and the scale, as the binary form has them.
+    pub fn parts(&self) -> (Vec<i64>, i64, u16, i64) {
+        let b = self.big();
+        let mark = match (b.kind, b.is_minus) {
+            (Kind::Nan, _) => 0xC000,
+            (Kind::Infinite, true) => 0xF000,
+            (Kind::Infinite, _) => 0xD000,
+            (_, true) => 0x4000,
+            _ => 0,
+        };
+        (b.digits, b.weight, mark, b.scale)
+    }
+
+    pub fn from_parts(digits: Vec<i64>, weight: i64, mark: u16, scale: i64) -> Res<Number> {
+        let wrong = |what: &str| err("22P03", format!("invalid {what} in external \"numeric\" value"));
+        let is_minus = match mark {
+            0 => false,
+            0x4000 => true,
+            0xC000 => return Ok(Number::nan()),
+            0xD000 => return Ok(Number::infinite(false)),
+            0xF000 => return Ok(Number::infinite(true)),
+            _ => return wrong("sign"),
+        };
+        if !(0..=LAST_SCALE).contains(&scale) {
+            return wrong("scale");
+        }
+        if digits.iter().any(|d| !(0..BASE).contains(d)) {
+            return wrong("digit");
+        }
+        let mut b = Big { is_minus, weight, digits, ..Big::zero(scale) };
+        // Digits below the scale would never show.
+        b.truncate(scale);
+        Number::done(b)
+    }
+}
+
+impl crate::format::Amount for Number {
+    fn whole(&self) -> Option<i64> {
+        self.to_int()
+    }
+
+    fn science(&self, digits: usize) -> Res<Option<String>> {
+        if !self.is_finite() {
+            return Ok(None);
+        }
+        let b = self.big();
+        let exponent = b.digits.first().map_or(0, |d| b.weight * 4 + d.to_string().len() as i64 - 1);
+        let lead = b.over(&Big::ten(exponent), digits as i64, true)?;
+        Ok(Some(format!("{}e{}{:02}", lead.show(), if exponent < 0 { '-' } else { '+' }, exponent.abs())))
+    }
+
+    fn fixed(&self, tens: u32, digits: usize) -> Res<String> {
+        let up = if tens == 0 { self.clone() } else { self.mul(&Number::done(Big::ten(tens as i64))?)? };
+        Ok(up.round(digits as i64)?.show())
+    }
+}
+
+/// `n!`
+pub fn factorial(n: i64) -> Res<Number> {
+    if n < 0 {
+        return err("22003", "factorial of a negative number is undefined".to_string());
+    }
+    if n > 32_177 {
+        return too_big();
+    }
+    let mut out = Big::int(1);
+    for i in 2..=n {
+        out = out.times(&Big::int(i as i128));
+    }
+    Number::done(out)
+}
+
+/// A random number from `low` to `high`, with as many digits after the point as the longer of the two.
+/// It takes as many random bits as PostgreSQL does, so that a seed gives the same numbers.
+pub fn random_between(low: &Number, high: &Number) -> Res<Number> {
+    for (n, name) in [(low, "lower"), (high, "upper")] {
+        if let Some(what) = n.odd_name() {
+            return err("22023", format!("{name} bound cannot be {what}"));
+        }
+    }
+    let (a, b) = (low.big(), high.big());
+    let mut range = b.minus(&a);
+    if range.is_minus {
+        return err("22023", "lower bound must be less than or equal to upper bound".to_string());
+    }
+    let scale = a.scale.max(b.scale);
+    range.scale = scale;
+    if range.is_zero() {
+        return Number::done(Big { scale, ..a });
+    }
+    let count = (range.weight + 1 + (scale + 3) / 4).max(1) as usize;
+    // The last group has only this many different values.
+    let unit = 10i64.pow(((4 - scale % 4) % 4) as u32);
+    let first = count.min(4);
+    let limit = (0..first as i64).fold(0, |n, i| n * BASE + range.group(range.weight - i));
+    let random = crate::math::random_between;
+    loop {
+        let mut groups = Vec::with_capacity(count);
+        let mut put = |n: i64, len: u32| {
+            for i in (0..len).rev() {
+                groups.push(n / BASE.pow(i) % BASE);
+            }
+        };
+        put(if first == count && unit != 1 { random(0, limit / unit) * unit } else { random(0, limit) }, first as u32);
+        let whole = count - (unit != 1) as usize;
+        let mut i = first;
+        while i + 3 < whole {
+            // These come the other way around.
+            let n = random(0, BASE.pow(4) - 1);
+            (0..4).for_each(|k| put(n / BASE.pow(k) % BASE, 1));
+            i += 4;
+        }
+        while i < whole {
+            put(random(0, BASE - 1), 1);
+            i += 1;
+        }
+        if i < count {
+            put(random(0, BASE / unit - 1) * unit, 1);
+        }
+        let mut out = Big { weight: range.weight, digits: groups, ..Big::zero(scale) };
+        out.strip();
+        if out.cmp(&range).is_le() {
+            return Number::done(out.plus(&a));
+        }
+    }
+}
+
+/// Numbers of one scale: their sum, and that of their squares in 256 bits.
+#[derive(Clone, Copy, Drop)]
+struct Sums {
+    scale: u32,
+    sum: i128,
+    high: i128,
+    low: u128,
+}
+
+/// Collects exact sums for variances and deviations.
+#[derive(Default, Drop)]
+pub struct Spread {
+    n: i128,
+    is_odd: bool,
+    sums: Vec<Sums>,
+    /// The sum of those that are too long for that, and of their squares.
+    rest: Option<(Big, Big)>,
+}
+
+impl Spread {
+    pub fn add(&mut self, v: &Val) {
+        self.n += 1;
+        let d = match v {
+            Val::Int(i) => Dec { v: *i as i128, scale: 0 },
+            Val::Num(d) => *d,
+            v => {
+                let n = Number::of(v);
+                self.is_odd |= !n.is_finite();
+                return if self.is_odd { () } else { self.add_long(&n.big()) };
+            }
+        };
+        let size = d.v.unsigned_abs();
+        let place = self.sums.iter().position(|s| s.scale == d.scale).unwrap_or(self.sums.len());
+        if place == self.sums.len() {
+            self.sums.push(Sums { scale: d.scale, sum: 0, high: 0, low: 0 });
+        }
+        let s = crate::safe::at_mut(&mut self.sums, place);
+        let (Some(sum), true) = (s.sum.checked_add(d.v), size < 1 << 90) else { return self.add_long(&Big::dec(d)) };
+        s.sum = sum;
+        // The square of `a * 2^64 + b`.
+        let (a, b) = (size >> 64, size & u64::MAX as u128);
+        let middle = 2 * a * b;
+        s.add_square((a * a + (middle >> 64)).cast_signed(), b * b);
+        s.add_square(0, (middle & u64::MAX as u128) << 64);
+    }
+
+    fn add_long(&mut self, n: &Big) {
+        let (sum, squares) = self.rest.take().unwrap_or_else(|| (Big::zero(0), Big::zero(0)));
+        self.rest = Some((sum.plus(n), squares.plus(&n.times(n))));
+    }
+
+    /// Adds what another thread collected.
+    pub fn merge(&mut self, other: Spread) {
+        self.n += other.n;
+        self.is_odd |= other.is_odd;
+        for s in other.sums {
+            let own = self.sums.iter_mut().find(|own| own.scale == s.scale);
+            match own.and_then(|own| own.sum.checked_add(s.sum).map(|sum| (own, sum))) {
+                Some((own, sum)) => {
+                    own.sum = sum;
+                    own.add_square(s.high, s.low);
+                }
+                None => self.sums.push(s),
+            }
+        }
+        if let Some((sum, squares)) = other.rest {
+            self.rest = Some(match self.rest.take() {
+                Some((a, b)) => (a.plus(&sum), b.plus(&squares)),
+                None => (sum, squares),
+            });
+        }
+    }
+
+    /// The variance or deviation. What it computes on the way may be larger than any numeric.
+    pub fn result(&self, is_sample: bool, is_root: bool) -> Res<Option<Number>> {
+        if self.n < 1 + is_sample as i128 {
+            return Ok(None);
+        }
+        if self.is_odd {
+            return Ok(Some(Number::nan()));
+        }
+        let (mut sum, mut squares) = self.rest.clone().unwrap_or_else(|| (Big::zero(0), Big::zero(0)));
+        let step = Big::int(1 << 64);
+        for s in &self.sums {
+            sum = sum.plus(&Big::dec(Dec { v: s.sum, scale: s.scale }));
+            let high = Big::int(s.high).times(&step).plus(&Big::int((s.low >> 64).cast_signed()));
+            let all = high.times(&step).plus(&Big::int((s.low & u64::MAX as u128).cast_signed()));
+            squares = squares.plus(&all.times(&Big::ten(-2 * s.scale as i64)));
+        }
+        let n = Big::int(self.n);
+        let top = n.times(&squares).minus(&sum.times(&sum));
+        if top.sign() <= 0 {
+            return Ok(Some(Number::from(0)));
+        }
+        let below = n.times(&Big::int(self.n - is_sample as i128));
+        let scale = top.quotient_scale(&below);
+        let mut out = top.over(&below, scale, true)?;
+        if is_root {
+            out = out.root(scale)?;
+        }
+        Number::done(out).map(Some)
+    }
+}
+
+impl Sums {
+    fn add_square(&mut self, high: i128, low: u128) {
+        let (sum, is_over) = self.low.overflowing_add(low);
+        self.low = sum;
+        self.high += high + is_over as i128;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn num(s: &str) -> Number {
+        Number::read(s, s).unwrap()
+    }
+
+    #[test]
+    fn long_numbers() {
+        let a = num("123456789012345678901234567890123456789012345678901234567890.5");
+        assert_eq!(a.show(), "123456789012345678901234567890123456789012345678901234567890.5");
+        assert_eq!(a.add(&num("0.5")).unwrap().show(), "123456789012345678901234567890123456789012345678901234567891.0");
+        assert_eq!(a.sub(&a).unwrap().show(), "0.0");
+        let b = a.mul(&a).unwrap();
+        assert_eq!(b.div(&a).unwrap().trimmed().unwrap().show(), a.show());
+        assert!(b.rem(&a).unwrap().mul(&num("2")).unwrap().order(&a).is_eq());
+        assert_eq!(b.sqrt().unwrap().trimmed().unwrap().show(), a.show());
+        assert_eq!(num("1e40").show(), format!("1{}", "0".repeat(40)));
+        assert_eq!(num("-1e-40").show(), format!("-0.{}1", "0".repeat(39)));
+        assert_eq!(num("0x1_F").show(), "31");
+        assert_eq!(factorial(30).unwrap().show(), "265252859812191058636308480000000");
+        assert_eq!(num("9999999999999999999999999999999999999999.99").round(1).unwrap().show(), format!("1{}.0", "0".repeat(40)));
+        assert_eq!(num("99999999999999999999999999999999999999995").round(-1).unwrap().show(), format!("1{}", "0".repeat(41)));
+        for bad in ["", ".", "1e", "1__0", "_1", "1_", "1._5", "0x", "1.5.5", "e5", "- 1"] {
+            assert!(Number::read(bad, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn long_products() {
+        let mut n = 1i64;
+        let mut digits = |len: usize| -> Vec<i64> {
+            (0..len).map(|_| {
+                n = (n * 7919 + 13) % 1_000_003;
+                n % BASE
+            }).collect()
+        };
+        for (x, y) in [(48, 48), (100, 97), (301, 50), (260, 129)] {
+            let (a, b) = (digits(x), digits(y));
+            let mut plain = vec![0i64; x + y - 1];
+            for (i, p) in a.iter().enumerate() {
+                for (j, q) in b.iter().enumerate() {
+                    plain[i + j] += p * q;
+                }
+            }
+            assert_eq!(product(&a, &b), plain);
+        }
+    }
+
+    #[test]
+    fn functions() {
+        assert_eq!(num("2").sqrt().unwrap().show(), "1.414213562373095");
+        assert_eq!(num("1").exp().unwrap().show(), "2.7182818284590452");
+        assert_eq!(num("2").ln().unwrap().show(), "0.6931471805599453");
+        assert_eq!(num("1000").log(&num("10")).unwrap().show(), "3.0000000000000000");
+        assert_eq!(num("2").power(&num("0.5")).unwrap().show(), "1.4142135623730950");
+        assert_eq!(num("2").power(&num("-3")).unwrap().show(), "0.1250000000000000");
+        assert_eq!(num("2").power(&num("200")).unwrap().show(), "1606938044258990275541962092341162602522202993782792835301376");
+        assert_eq!(num("12").gcd(&num("18.0")).unwrap().show(), "6.0");
+        assert_eq!(num("-0.5").floor().unwrap().show(), "-1");
+        assert_eq!(num("-0.5").ceil().unwrap().show(), "0");
+        assert_eq!(num("2.5").to_int(), Some(3));
+        assert!(num("10").fit(3, 2).is_err());
+        assert_eq!(num("9.999").fit(3, 1).unwrap().show(), "10.0");
+        assert_eq!(num("1234").fit(3, -2).unwrap().show(), "1200");
+    }
+
+    #[test]
+    fn shown_digits() {
+        // What PostgreSQL gives.
+        for (got, wanted) in [
+            (num("9.0").power(&num("3")), "729.00000000000000"),
+            (num("2").power(&num("0.5")), "1.4142135623730950"),
+            (num("2").power(&num("-1")), "0.5000000000000000"),
+            (num("100").power(&num("2")), "10000.000000000000"),
+            (num("1.5").power(&num("10")), "57.665039062500000"),
+            (num("0.1").power(&num("3")), "0.0010000000000000000"),
+            (num("0.25").sqrt(), "0.50000000000000000"),
+            (num("2").sqrt(), "1.414213562373095"),
+            (num("123456.789").sqrt(), "351.3641828644462"),
+            (num("1.0").exp(), "2.7182818284590452"),
+            (num("-5.0").exp(), "0.006737946999085467"),
+            (num("10.0").exp(), "22026.465794806717"),
+            (num("10.0").ln(), "2.3025850929940457"),
+            (num("0.001").ln(), "-6.9077552789821371"),
+            (num("123456.0").ln(), "11.723640096265401"),
+            (num("64.0").log(&num("2.0")), "6.0000000000000000"),
+            (num("100.0").log(&num("10")), "2.0000000000000000"),
+            (num("0.01").log(&num("10")), "-2.0000000000000000"),
+            (num("1000000.0").log(&num("10")), "6.000000000000000"),
+            (num("3").log(&num("2")), "1.5849625007211562"),
+            (num("0.0").exp(), "1.0000000000000000"),
+            (num("0").power(&num("0")), "1.0000000000000000"),
+            (num("12345").power(&num("3")), "1881365963625.0000"),
+            (num("3").power(&num("30")), "205891132094649.00"),
+            (num("3").power(&num("0.1")), "1.1161231740339044"),
+            (num("0.0001").sqrt(), "0.01000000000000000"),
+            (num("10000000000").sqrt(), "100000.00000000000"),
+            (num("1.0").ln(), "0.0000000000000000"),
+            (num("1.05").ln(), "0.048790164169432003"),
+        ] {
+            assert_eq!(got.unwrap().show(), wanted);
+        }
+    }
+
+    #[test]
+    fn specials() {
+        let (inf, nan) = (num("Infinity"), num("nan"));
+        assert_eq!(inf.sub(&inf).unwrap().show(), "NaN");
+        assert_eq!(num("-inf").mul(&num("-2")).unwrap().show(), "Infinity");
+        assert_eq!(num("1").div(&inf).unwrap().show(), "0");
+        assert!(inf.div(&num("0")).is_err());
+        let all = ["-inf", "-1e50", "-1e49", "-12345678901234567890123456789012345678901234", "-12345678901234567890.5", "-257", "-256.000000000000000000001", "-256", "-255.5", "-255", "-1.5", "-1.49999999999999999999999999", "-1", "-0.5", "-0.00000000000000000000000000000000000000000001", "0", "0.00000000000000000000000000000000000001", "0.001", "0.0100001", "0.0999999999999999999", "0.1", "0.10000000000000000000000000000000000000000000001", "0.12345678901234567891", "0.123456789012345678911", "7", "255.99", "256", "65535.123456789", "12345678901234567890.5", "12345678901234567890.51", "1e39", "1e50", "inf", "nan"];
+        let numbers: Vec<Number> = all.iter().map(|s| num(s)).collect();
+        for (i, a) in numbers.iter().enumerate() {
+            for (j, b) in numbers.iter().enumerate() {
+                assert_eq!(a.order(b), i.cmp(&j), "{} {}", all[i], all[j]);
+                let (mut x, mut y) = (Vec::new(), Vec::new());
+                a.clone().val().sort_key(&mut x);
+                b.clone().val().sort_key(&mut y);
+                assert_eq!(x.cmp(&y), i.cmp(&j), "keys of {} {}", all[i], all[j]);
+            }
+            assert_eq!(Big::unpack(&a.big().pack()).show(), a.show());
+        }
+        assert_eq!(nan.order(&nan), Ordering::Equal);
+    }
+}

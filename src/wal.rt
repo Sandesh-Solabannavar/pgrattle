@@ -1,0 +1,255 @@
+//! The write-ahead log. Commits that wait together share one sync.
+
+use crate::safe::{at as item, len32, part, put_at, bug};
+use crate::types::{Res, err};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+pub const INSERT: u8 = 1;
+pub const UPDATE: u8 = 2;
+pub const DELETE: u8 = 3;
+pub const COMMIT: u8 = 4;
+/// An object of the catalog as it now is, and the end of one.
+pub const PUT: u8 = 5;
+pub const REMOVE: u8 = 6;
+/// A sequence's value.
+pub const SEQUENCE: u8 = 7;
+/// What pruning made of a page's slots.
+pub const PRUNE: u8 = 8;
+/// A version whose entries were left to be made, as it had to wait for another transaction, and are made from here on.
+pub const ENTER: u8 = 9;
+/// What a vacuum made of a page's slots, which no index leads to any more.
+pub const FREE: u8 = 10;
+
+#[derive(Drop)]
+struct Buffer {
+    bytes: Vec<u8>,
+    end: u64,
+}
+
+#[derive(Drop)]
+struct Output {
+    file: Arc<File>,
+    /// Swapped with the buffer, so that neither is allocated again.
+    spare: Vec<u8>,
+    is_broken: bool,
+}
+
+#[derive(Drop)]
+pub struct Wal {
+    buffer: Mutex<Buffer>,
+    output: Mutex<Output>,
+    synced: AtomicU64,
+    flusher: Arc<Flusher>,
+}
+
+/// Syncs in the background while a long transaction writes, so that its commit has little left to wait for.
+#[derive(Default, Drop)]
+struct Flusher {
+    is_busy: AtomicBool,
+    /// The system reports a lost write only once, so a sync here that fails has to fail the next commit.
+    has_failed: AtomicBool,
+}
+
+/// A 64-bit hash of a record, to find where a torn log ends.
+pub fn checksum(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        h = (h ^ u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 32;
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ h >> 29
+}
+
+const HEADER: usize = 12;
+
+impl Wal {
+    /// Goes on with a log that already has `end` bytes, counted from the first one that there ever was.
+    pub fn new(file: File, end: u64) -> Wal {
+        Wal {
+            buffer: Mutex::new(Buffer { bytes: Vec::new(), end }),
+            output: Mutex::new(Output { file: Arc::new(file), spare: Vec::new(), is_broken: false }),
+            synced: AtomicU64::new(end),
+            flusher: Arc::new(Flusher::default()),
+        }
+    }
+
+    /// Adds a record and gives the log's new end. `numbers` and `bytes` are its body.
+    #[unconfined]
+    pub fn append(&self, kind: u8, xid: u64, table: u32, numbers: &[u64], bytes: &[u8]) -> Res<u64> {
+        let (end, is_long) = {
+            let mut buffer = self.buffer.lock();
+            let start = buffer.bytes.len();
+            let b = &mut buffer.bytes;
+            b.extend_from_slice(&[0; HEADER]);
+            b.push(kind);
+            b.extend_from_slice(&xid.to_le_bytes());
+            b.extend_from_slice(&table.to_le_bytes());
+            for n in numbers {
+                b.extend_from_slice(&n.to_le_bytes());
+            }
+            b.extend_from_slice(bytes);
+            let size = len32(b.len() - start - HEADER);
+            let sum = checksum(part(b, start + HEADER, b.len()));
+            put_at(b, start, &size.to_le_bytes());
+            put_at(b, start + 4, &sum.to_le_bytes());
+            buffer.end += (size as usize + HEADER) as u64;
+            (buffer.end, buffer.bytes.len() > 4 << 20)
+        };
+        if is_long {
+            let mut output = self.output.lock();
+            self.write(&mut output, false)?;
+            self.flush(output.file.clone());
+        }
+        Ok(end)
+    }
+
+    #[unconfined]
+    fn flush(&self, file: Arc<File>) {
+        if self.flusher.is_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let flusher = self.flusher.clone();
+        let started = thread::Builder::new().spawn(move || {
+            if file.sync_data().is_err() {
+                flusher.has_failed.store(true, Ordering::Release);
+            }
+            flusher.is_busy.store(false, Ordering::Release);
+        });
+        if started.is_err() {
+            self.flusher.is_busy.store(false, Ordering::Release);
+        }
+    }
+
+    #[unconfined]
+    fn write(&self, output: &mut Output, sync: bool) -> Res<()> {
+        // After a failed write the file's end is unknown, so nothing later may be called durable.
+        if output.is_broken {
+            return err("58030", "the write-ahead log failed earlier; restart the server".to_string());
+        }
+        let mut bytes = std::mem::take(&mut output.spare);
+        let end = {
+            let mut buffer = self.buffer.lock();
+            std::mem::swap(&mut buffer.bytes, &mut bytes);
+            buffer.end
+        };
+        let mut result = put(&output.file, &bytes, sync);
+        // The flusher may have been told of an error that this sync then wasn't.
+        while sync && self.flusher.is_busy.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_micros(50));
+        }
+        if self.flusher.has_failed.load(Ordering::Acquire) {
+            result = Err(io::Error::other("an earlier sync failed"));
+        }
+        bytes.clear();
+        output.spare = bytes;
+        if let Err(e) = result {
+            output.is_broken = true;
+            return err("58030", format!("could not write to the write-ahead log: {e}"));
+        }
+        if sync {
+            self.synced.store(end, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Returns once the log is on disk up to `end`.
+    #[unconfined]
+    pub fn sync(&self, end: u64) -> Res<()> {
+        if self.synced.load(Ordering::Acquire) >= end {
+            return Ok(());
+        }
+        let mut output = self.output.lock();
+        // Whoever held the lock may have written this too.
+        if self.synced.load(Ordering::Acquire) >= end {
+            return Ok(());
+        }
+        self.write(&mut output, true)
+    }
+
+    pub fn end(&self) -> u64 {
+        self.buffer.lock().end
+    }
+
+    /// Goes on in a new file, and gives where the log is then. The old file has all that came before.
+    #[unconfined]
+    pub fn switch(&self, file: File) -> Res<u64> {
+        let mut output = self.output.lock();
+        loop {
+            self.write(&mut output, true)?;
+            let buffer = self.buffer.lock();
+            if buffer.bytes.is_empty() {
+                output.file = Arc::new(file);
+                return Ok(buffer.end);
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn put(mut file: &File, bytes: &[u8], sync: bool) -> io::Result<()> {
+    file.write_all(bytes)?;
+    if sync { file.sync_data() } else { Ok(()) }
+}
+
+#[derive(Drop)]
+pub struct Record<'a> {
+    pub kind: u8,
+    pub xid: u64,
+    pub table: u32,
+    pub body: &'a [u8],
+}
+
+pub fn u64_at(b: &[u8], at: usize) -> u64 {
+    match b.get(at..at + 8) {
+        Some(&[c0, c1, c2, c3, c4, c5, c6, c7]) => u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]),
+        _ => bug("a stored row or file is cut short"),
+    }
+}
+
+pub fn u32_at(b: &[u8], at: usize) -> u32 {
+    match b.get(at..at + 4) {
+        Some(&[c0, c1, c2, c3]) => u32::from_le_bytes([c0, c1, c2, c3]),
+        _ => bug("a stored row or file is cut short"),
+    }
+}
+
+/// Shows each record of a log file, and where the log is after it. `start` is where it was before the file, and the
+/// result is where it is after it. A torn or damaged record ends the log.
+#[unconfined]
+pub fn replay(path: &str, start: u64, f: &mut dyn FnMut(&Record, u64) -> Res<()>) -> io::Result<Res<u64>> {
+    let file = File::open(path)?;
+    let mut left = file.metadata()?.len();
+    let mut file = BufReader::with_capacity(1 << 20, file);
+    let mut end = start;
+    let mut bytes = Vec::new();
+    while left >= (HEADER + 13) as u64 {
+        let mut head = [0u8; HEADER];
+        file.read_exact(&mut head)?;
+        left -= HEADER as u64;
+        let size = u32_at(&head, 0) as usize;
+        if size < 13 || size as u64 > left {
+            break;
+        }
+        bytes.resize(size, 0);
+        file.read_exact(&mut bytes)?;
+        left -= size as u64;
+        if checksum(&bytes) != u64_at(&head, 4) {
+            break;
+        }
+        end += (size + HEADER) as u64;
+        let record = Record { kind: *item(&bytes, 0), xid: u64_at(&bytes, 1), table: u32_at(&bytes, 9), body: part(&bytes, 13, size) };
+        if let Err(e) = f(&record, end) {
+            return Ok(Err(e));
+        }
+    }
+    Ok(Ok(end))
+}

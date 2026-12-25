@@ -1,0 +1,1215 @@
+//! PostgreSQL's wire protocol, version 3.
+
+use crate::catalog;
+use crate::ast::{CopyOptions, Stmt};
+use crate::auth::{self, Scram, Secret};
+use crate::binary::{read_binary, read_text, show_binary};
+use crate::copy::{BINARY_HEAD, Feed, put_binary, put_header, put_line};
+use crate::db::Role;
+use crate::eval::Row;
+use crate::hba::{self, Method, Visitor};
+use crate::math::secret_bytes;
+use crate::peers::{self, Peer};
+use crate::safe::{at, len16, len32, low32, part, put_at};
+use crate::session::{Compiled, Kept, Output, Prepared, Session, client_gone, is_planned};
+use crate::shapes::{self, Shape};
+use crate::settings::{self, Settings};
+use crate::sql;
+use crate::tls::{self, Identity, Tls};
+use crate::types::{PgErr, Res, Ty, Val, err, show};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Shutdown, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// Above any real message, and low enough that a stray client can't use up the memory.
+const MAX_MESSAGE: usize = 1 << 28;
+/// What a client may send before it has said who it is.
+const MAX_GREETING: usize = 10_000;
+/// How much of a result is gathered before it is sent.
+const FULL_BUFFER: usize = 1 << 20;
+
+/// The settings that a client is told of when they change.
+const REPORTED: [&str; 15] = [
+    "application_name",
+    "client_encoding",
+    "DateStyle",
+    "default_transaction_read_only",
+    "in_hot_standby",
+    "integer_datetimes",
+    "IntervalStyle",
+    "is_superuser",
+    "scram_iterations",
+    "search_path",
+    "server_encoding",
+    "server_version",
+    "session_authorization",
+    "standard_conforming_strings",
+    "TimeZone",
+];
+
+/// A statement with its parameters, which may have been read in part.
+#[derive(Drop)]
+struct Portal {
+    name: String,
+    prepared: Prepared,
+    params: Vec<Val<'static>>,
+    formats: Vec<u16>,
+    /// The rows that the client hasn't asked for yet, and the statement's tag.
+    rest: Option<(std::vec::IntoIter<Vec<Val<'static>>>, String)>,
+}
+
+/// What a client's messages come through.
+#[derive(Drop)]
+enum Link {
+    Plain(TcpStream),
+    Secure(Box<Tls>),
+}
+
+impl Read for Link {
+    #[unconfined]
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Link::Plain(stream) => stream.read(out),
+            Link::Secure(tls) => tls.read(out),
+        }
+    }
+}
+
+/// The connection, apart from the session, so that one can be used while the other is.
+#[derive(Drop)]
+struct Wire {
+    input: BufReader<Link>,
+    /// For what goes out without TLS, and to set or end the connection.
+    output: TcpStream,
+    out: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct Client {
+    wire: Wire,
+    session: Session,
+    portals: HashMap<String, Portal>,
+    /// The settings that the client knows, and their reported values.
+    told: Arc<Settings>,
+    values: Vec<String>,
+}
+
+fn protocol<T>(msg: &str) -> Res<T> {
+    err("08P01", msg.to_string())
+}
+
+/// Reads the parts of a message, each of which may be missing if the client is broken.
+#[derive(Drop)]
+struct Body<'a>(&'a [u8]);
+
+impl<'a> Body<'a> {
+    fn bytes(&mut self, n: usize) -> Res<&'a [u8]> {
+        if n > self.0.len() {
+            return protocol("insufficient data left in message");
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u16(&mut self) -> Res<u16> {
+        let b = self.bytes(2)?;
+        Ok((*at(b, 0) as u16) << 8 | *at(b, 1) as u16)
+    }
+
+    fn i32(&mut self) -> Res<i32> {
+        match self.bytes(4)? {
+            &[a, b, c, d] => Ok(i32::from_be_bytes([a, b, c, d])),
+            _ => protocol("insufficient data left in message"),
+        }
+    }
+
+    fn text(&mut self) -> Res<String> {
+        let Some(end) = self.0.iter().position(|&b| b == 0) else { return protocol("invalid string in message") };
+        let text = self.bytes(end)?;
+        self.bytes(1)?;
+        match std::str::from_utf8(text) {
+            Ok(t) => Ok(t.to_string()),
+            Err(_) => err("22021", "invalid byte sequence for encoding \"UTF8\"".to_string()),
+        }
+    }
+}
+
+fn message(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
+    out.push(kind);
+    out.extend_from_slice(&(len32(body.len()) + 4).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+/// Starts a message whose length isn't known yet. `finish` fills that in.
+fn start(out: &mut Vec<u8>, kind: u8) -> usize {
+    out.push(kind);
+    out.extend_from_slice(&[0; 4]);
+    out.len() - 4
+}
+
+fn finish(out: &mut Vec<u8>, at: usize) {
+    let size = len32(out.len() - at);
+    put_at(out, at, &size.to_be_bytes());
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+/// Sends an error, with its place in the statement if that is known.
+fn put_error(out: &mut Vec<u8>, severity: &str, e: &PgErr, text: Option<&str>) {
+    put_report(out, b'E', severity, e, text);
+}
+
+/// An error or a notice.
+fn put_report(out: &mut Vec<u8>, kind: u8, severity: &str, e: &PgErr, text: Option<&str>) {
+    let at = start(out, kind);
+    let place = match text {
+        Some(text) if e.at > 0 => (text.char_indices().take_while(|c| c.0 + 1 < e.at).count() + 1).to_string(),
+        _ => String::new(),
+    };
+    let (detail, hint) = (e.detail.as_deref().unwrap_or(""), e.hint.as_deref().unwrap_or(""));
+    let (mut query, mut query_place, mut context) = ("", String::new(), String::new());
+    if let Some(inner) = &e.inner {
+        query = inner.query.as_str();
+        if inner.at > 0 {
+            query_place = (query.char_indices().take_while(|c| c.0 + 1 < inner.at).count() + 1).to_string();
+        }
+        context = inner.context.join("\n");
+    }
+    let fields = [
+        (b'S', severity),
+        (b'V', severity),
+        (b'C', e.code),
+        (b'M', e.msg.as_str()),
+        (b'D', detail),
+        (b'H', hint),
+        (b'P', place.as_str()),
+        (b'p', query_place.as_str()),
+        (b'q', query),
+        (b'W', context.as_str()),
+    ];
+    for (field, text) in fields {
+        if !text.is_empty() {
+            out.push(field);
+            put_text(out, text);
+        }
+    }
+    for (field, text) in [b's', b't', b'c', b'n'].into_iter().zip(e.about.iter().flat_map(|a| a.iter())) {
+        if !text.is_empty() {
+            out.push(field);
+            put_text(out, text);
+        }
+    }
+    out.push(0);
+    finish(out, at);
+}
+
+fn put_columns(out: &mut Vec<u8>, names: &[String], tys: &[Ty], formats: &[u16]) {
+    let at = start(out, b'T');
+    out.extend_from_slice(&len16(names.len()).to_be_bytes());
+    for (i, (name, ty)) in names.iter().zip(tys).enumerate() {
+        // A literal whose type nothing decides is text for a client.
+        let ty = if *ty == Ty::Unknown { Ty::Text } else { ty.base() };
+        put_text(out, name);
+        out.extend_from_slice(&[0; 6]);
+        out.extend_from_slice(&ty.oid().to_be_bytes());
+        out.extend_from_slice(&ty.size().to_be_bytes());
+        out.extend_from_slice(&ty.typmod().to_be_bytes());
+        out.extend_from_slice(&format_of(formats, i).to_be_bytes());
+    }
+    finish(out, at);
+}
+
+/// One format stands for all columns, and none for text.
+fn format_of(formats: &[u16], i: usize) -> u16 {
+    match formats {
+        [] => 0,
+        [one] => *one,
+        many => many.get(i).copied().unwrap_or(0),
+    }
+}
+
+fn put_row(out: &mut Vec<u8>, row: &Row, tys: &[Ty], formats: &[u16]) -> Res<()> {
+    let at = start(out, b'D');
+    out.extend_from_slice(&len16(tys.len()).to_be_bytes());
+    for (i, ty) in tys.iter().enumerate() {
+        let v = row.get(i);
+        if v.is_null() {
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+            continue;
+        }
+        let from = out.len();
+        out.extend_from_slice(&[0; 4]);
+        if format_of(formats, i) == 0 {
+            show(&v, *ty, out);
+        } else {
+            show_binary(&v, *ty, out)?;
+        }
+        let size = len32(out.len() - from - 4);
+        put_at(out, from, &size.to_be_bytes());
+    }
+    finish(out, at);
+    Ok(())
+}
+
+fn complete(out: &mut Vec<u8>, tag: &str) {
+    let at = start(out, b'C');
+    put_text(out, tag);
+    finish(out, at);
+}
+
+/// Sends the rows of a statement as they come.
+#[derive(Drop)]
+struct Rows<'a> {
+    wire: &'a mut Wire,
+    tys: &'a [Ty],
+    formats: &'a [u16],
+    /// Lines of `COPY TO`, if that is what the rows are for.
+    copy: Option<&'a CopyOptions>,
+    /// Where the rows begin, unless some were sent already.
+    begin: usize,
+    can_send: bool,
+    has_head: bool,
+}
+
+impl Output for Rows<'_> {
+    fn row(&mut self, row: &Row) -> Res<bool> {
+        let out = &mut self.wire.out;
+        match self.copy {
+            Some(options) => {
+                let at = start(out, b'd');
+                if options.is_binary {
+                    // The head goes with the first row.
+                    if !std::mem::replace(&mut self.has_head, true) {
+                        out.extend_from_slice(BINARY_HEAD);
+                    }
+                    put_binary(out, row, self.tys)?;
+                } else {
+                    let from = out.len() - 5;
+                    if let Err(e) = put_line(out, row, self.tys, options) {
+                        out.truncate(from);
+                        return Err(e);
+                    }
+                }
+                finish(out, at);
+            }
+            None => put_row(out, row, self.tys, self.formats)?,
+        }
+        if self.can_send && out.len() > FULL_BUFFER {
+            if let Err(e) = self.wire.flush() {
+                return client_gone(e);
+            }
+        }
+        Ok(true)
+    }
+
+    fn restart(&mut self) {
+        self.wire.out.truncate(self.begin);
+        self.has_head = false;
+    }
+}
+
+impl Wire {
+    #[unconfined]
+    fn flush(&mut self) -> io::Result<()> {
+        match self.input.get_mut() {
+            Link::Plain(_) => self.output.write_all(&self.out)?,
+            Link::Secure(tls) => tls.send(&self.out)?,
+        }
+        self.out.clear();
+        // A huge row shouldn't keep its memory.
+        if self.out.capacity() > 4 * FULL_BUFFER {
+            self.out = Vec::new();
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn read_body(&mut self, most: usize) -> io::Result<Vec<u8>> {
+        let mut size = [0; 4];
+        self.input.read_exact(&mut size)?;
+        let size = u32::from_be_bytes(size) as usize;
+        if size < 4 || size > most {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid message length"));
+        }
+        let mut body = vec![0; size - 4];
+        self.input.read_exact(&mut body)?;
+        Ok(body)
+    }
+
+    #[unconfined]
+    fn read_message(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        let mut kind = [0; 1];
+        self.input.read_exact(&mut kind)?;
+        Ok((*at(&kind, 0), self.read_body(MAX_MESSAGE)?))
+    }
+
+    fn fatal(&mut self, code: &'static str, msg: String) -> io::Result<()> {
+        put_error(&mut self.out, "FATAL", &PgErr { code, msg, detail: None, hint: None, at: 0, about: None, inner: None }, None);
+        self.flush()?;
+        if let Link::Secure(tls) = self.input.get_mut() {
+            tls.close();
+        }
+        Ok(())
+    }
+
+    /// Starts TLS on the connection.
+    #[unconfined]
+    fn secure(&mut self, is_direct: bool, me: &Identity) -> io::Result<()> {
+        let raw = self.input.buffer().to_vec();
+        let tls = Tls::accept(self.output.try_clone()?, raw, is_direct, me)?;
+        self.input = BufReader::with_capacity(1 << 16, Link::Secure(Box::new(tls)));
+        Ok(())
+    }
+
+    /// Asks the client for a proof of who it is.
+    fn ask(&mut self, how: u32, more: &[u8]) -> io::Result<Vec<u8>> {
+        self.tell(how, more);
+        self.flush()?;
+        let mut kind = [0; 1];
+        self.input.read_exact(&mut kind)?;
+        if kind != *b"p" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "no password message"));
+        }
+        self.read_body(MAX_GREETING)
+    }
+
+    fn tell(&mut self, how: u32, more: &[u8]) {
+        let mut body = how.to_be_bytes().to_vec();
+        body.extend_from_slice(more);
+        message(&mut self.out, b'R', &body);
+    }
+
+    fn start_copy(&mut self, kind: u8, width: usize, is_binary: bool) {
+        let at = start(&mut self.out, kind);
+        self.out.push(is_binary as u8);
+        self.out.extend_from_slice(&len16(width).to_be_bytes());
+        for _ in 0..width {
+            self.out.extend_from_slice(&[0, is_binary as u8]);
+        }
+        finish(&mut self.out, at);
+    }
+}
+
+impl Feed for Wire {
+    fn start(&mut self, width: usize, is_binary: bool) -> Res<()> {
+        self.start_copy(b'G', width, is_binary);
+        match self.flush() {
+            Err(e) => client_gone(e),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn next(&mut self) -> Res<Option<Vec<u8>>> {
+        loop {
+            let (kind, body) = match self.read_message() {
+                Ok(m) => m,
+                Err(e) => return client_gone(e),
+            };
+            match kind {
+                b'd' => return Ok(Some(body)),
+                b'c' => return Ok(None),
+                b'f' => return err("57014", format!("COPY from stdin failed: {}", Body(&body).text().unwrap_or_default())),
+                b'H' | b'S' => {}
+                _ => return protocol("unexpected message during COPY from stdin"),
+            }
+        }
+    }
+}
+
+/// Serves one client until it leaves.
+#[unconfined]
+pub fn serve(stream: TcpStream, number: usize) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let from = stream.peer_addr()?;
+    let address = from.to_string();
+    let input = BufReader::with_capacity(1 << 16, Link::Plain(stream.try_clone()?));
+    let stopper = stream.try_clone()?;
+    let mut wire = Wire { input, output: stream, out: Vec::new() };
+    if !peers::arrive(number, stopper.try_clone()?) {
+        return Ok(());
+    }
+    let greeted = greet(&mut wire, from.ip());
+    peers::arrived(number);
+    let Some((role, settings, asked)) = greeted? else { return Ok(()) };
+    let secret = secret_bytes(4).iter().fold(0, |n, b| n << 8 | *b as u32);
+    let pid = low32(number as u64);
+    let peer = Arc::new(Peer::new(pid, secret, &settings.login, &settings.database, &address, matches!(wire.input.get_ref(), Link::Secure(_)), Some(stopper)));
+    if let Err(e) = peers::join(peer.clone(), usize::try_from(role.limit).ok().filter(|_| !role.is_super), role.is_super) {
+        return wire.fatal(e.code, e.msg);
+    }
+    settings::enter(Arc::new(settings));
+    catalog::distrust();
+    settings::set_now(crate::session::now());
+    wire.tell(0, &[]);
+    // What was set for the role was allowed when that was done.
+    for (name, value) in &role.settings {
+        if let Err(e) = crate::session::apply(name, Some(value), false) {
+            eprintln!("WARNING: {}, in the settings of role {}", e.msg, role.name);
+        }
+    }
+    for (name, value) in asked {
+        let is_for_start = catalog::setting(&name).is_some_and(|s| s.context == "backend");
+        let result = if is_for_start { Ok(()) } else { crate::session::may_set(&name) }.and_then(|()| crate::session::apply(&name, Some(&value), false));
+        if let Err(e) = result {
+            peers::leave(&peer);
+            return wire.fatal(e.code, e.msg);
+        }
+    }
+    settings::change(&mut |s| s.begin());
+    let told = settings::current();
+    let mut client = Client { wire, session: Session::new(peer, number), portals: HashMap::new(), told, values: Vec::new() };
+    client.report();
+    let mut key = pid.to_be_bytes().to_vec();
+    key.extend_from_slice(&secret.to_be_bytes());
+    message(&mut client.wire.out, b'K', &key);
+    client.session.end_statement();
+    client.ready();
+    let result = client.run();
+    if client.session.peer.stop.load(Ordering::Relaxed) == 2 {
+        let _ = client.wire.fatal("57P01", "terminating connection due to administrator command".to_string());
+        let _ = client.wire.output.shutdown(Shutdown::Both);
+    }
+    client.session.close();
+    result
+}
+
+/// Answers the client's first messages. Gives its role, its session's settings, and those that it asks for, or None if it
+/// wants no session or may have none.
+#[unconfined]
+fn greet(wire: &mut Wire, from: IpAddr) -> io::Result<Option<(Arc<Role>, Settings, Vec<(String, String)>)>> {
+    let me = tls::identity();
+    // A client may begin with TLS at once.
+    if wire.input.fill_buf()?.first() == Some(&22) {
+        let Some(me) = &me else { return Ok(None) };
+        wire.secure(true, me)?;
+    }
+    let body = loop {
+        let body = wire.read_body(MAX_GREETING)?;
+        let mut b = Body(&body);
+        match b.i32().unwrap_or(0) {
+            // A request for TLS.
+            80_877_103 => match (&me, wire.input.get_ref()) {
+                (Some(me), Link::Plain(_)) => {
+                    // Whatever came before TLS could be from someone in between, and must not pass for the client's.
+                    if !wire.input.buffer().is_empty() {
+                        wire.fatal("08P01", "received unencrypted data after SSL request".to_string())?;
+                        return Ok(None);
+                    }
+                    wire.output.write_all(b"S")?;
+                    wire.secure(false, me)?;
+                }
+                (None, _) => wire.output.write_all(b"N")?,
+                _ => return Ok(None),
+            },
+            // A request for GSSAPI.
+            80_877_104 => {
+                wire.out.push(b'N');
+                wire.flush()?;
+            }
+            // A request to cancel another session's statement.
+            80_877_102 => {
+                if let (Ok(pid), Ok(secret)) = (b.i32(), b.i32()) {
+                    let is_known = peers::all().iter().any(|p| p.pid == pid.cast_unsigned() && p.secret == secret.cast_unsigned());
+                    if is_known {
+                        peers::stop(pid.cast_unsigned(), 1);
+                    }
+                }
+                return Ok(None);
+            }
+            version if version >> 16 == 3 => break body,
+            _ => return Ok(None),
+        }
+    };
+    let mut b = Body(part(&body, 4, body.len()));
+    let (mut user, mut database, mut asked) = (String::new(), String::new(), Vec::new());
+    while let (Ok(name), Ok(value)) = (b.text(), b.text()) {
+        match name.as_str() {
+            "" => break,
+            "user" => user = value,
+            "database" => database = value,
+            "replication" if matches!(value.as_str(), "off" | "false" | "no" | "0") => {}
+            "replication" => {
+                wire.fatal("0A000", "replication is not supported".to_string())?;
+                return Ok(None);
+            }
+            "options" => asked.extend(read_options(&value)),
+            // Extensions of the protocol, which may be left out.
+            name if name.starts_with("_pq_.") => {}
+            _ => asked.push((name, value)),
+        }
+    }
+    if user.is_empty() {
+        wire.fatal("28000", "no PostgreSQL user name specified in startup packet".to_string())?;
+        return Ok(None);
+    }
+    if database.is_empty() {
+        database = user.clone();
+    }
+    let role = crate::db::the().role_named(&user);
+    let has_tls = matches!(wire.input.get_ref(), Link::Secure(_));
+    let refusal = match admit(wire, &Visitor { user: &user, database: &database, from, has_tls }, role.as_deref())? {
+        Err(e) => e,
+        Ok(()) => match role {
+            Some(role) if role.can_login && !crate::roles::may_database(role.id, b'c') => ("42501", format!("permission denied for database \"{database}\"")),
+            Some(role) if role.can_login => return Ok(Some((role, Settings::new(&user, &database), asked))),
+            Some(_) => ("28000", format!("role \"{user}\" is not permitted to log in")),
+            None => ("28000", format!("role \"{user}\" does not exist")),
+        },
+    };
+    wire.fatal(refusal.0, refusal.1)?;
+    Ok(None)
+}
+
+type Refusal = (&'static str, String);
+
+/// Lets a client in or not, as the rules say. A role that doesn't exist looks like a wrong password.
+#[unconfined]
+fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Result<(), Refusal>> {
+    let is_member = |group: &str| match (role, crate::roles::oid_of(group)) {
+        (Some(role), Some(group)) => crate::roles::is_linked(role.id, group),
+        _ => false,
+    };
+    let found = match hba::find(&hba::text(), who, &is_member) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("LOG: {e}");
+            return Ok(Err(("F0000", "could not load pg_hba.conf".to_string())));
+        }
+    };
+    let (user, database, from) = (who.user, who.database, who.from.to_canonical());
+    let place = format!("host \"{from}\", user \"{user}\", database \"{database}\", {}", if who.has_tls { "SSL encryption" } else { "no encryption" });
+    let kept = role.filter(|r| !has_expired(r)).and_then(|r| r.password.as_deref());
+    let is_md5 = kept.is_some_and(|k| k.starts_with("md5"));
+    let is_right = match found {
+        None => return Ok(Err(("28000", format!("no pg_hba.conf entry for {place}")))),
+        Some(Method::Reject) => return Ok(Err(("28000", format!("pg_hba.conf rejects connection for {place}")))),
+        Some(Method::Trust) => true,
+        Some(Method::Password) => {
+            let answer = wire.ask(3, &[])?;
+            // With no password it takes as long, and fails.
+            match (kept, Body(&answer).text()) {
+                (Some(kept), Ok(given)) => auth::is_password(kept, user, &given),
+                _ => false,
+            }
+        }
+        Some(Method::Md5) if is_md5 => {
+            let salt = secret_bytes(4);
+            let answer = wire.ask(5, &salt)?;
+            auth::is_md5(kept.unwrap_or(""), &salt, &Body(&answer).text().unwrap_or_default())
+        }
+        Some(Method::Md5 | Method::Scram) => prove(wire, kept.and_then(auth::read_secret))?,
+    };
+    if is_right {
+        return Ok(Ok(()));
+    }
+    eprintln!("LOG: password authentication failed for {place}");
+    Ok(Err(("28P01", format!("password authentication failed for user \"{user}\""))))
+}
+
+fn has_expired(role: &Role) -> bool {
+    let Some(until) = &role.valid_until else { return false };
+    match read_text(until.as_bytes(), Ty::Timestamptz(7)) {
+        Ok(Val::Time(until)) => until < crate::session::now(),
+        // Better to turn someone away than to let them in for good.
+        _ => true,
+    }
+}
+
+/// SCRAM-SHA-256. A client with TLS may tie it to the server's certificate.
+fn prove(wire: &mut Wire, secret: Option<Secret>) -> io::Result<bool> {
+    let binding = match wire.input.get_ref() {
+        Link::Secure(tls) => tls.binding.clone(),
+        Link::Plain(_) => None,
+    };
+    let offer: &[u8] = if binding.is_some() { b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0" } else { b"SCRAM-SHA-256\0\0" };
+    let answer = wire.ask(10, offer)?;
+    let mut body = Body(&answer);
+    let is_bound = match body.text().as_deref() {
+        Ok("SCRAM-SHA-256") => false,
+        Ok("SCRAM-SHA-256-PLUS") if binding.is_some() => true,
+        _ => return Ok(false),
+    };
+    let (Ok(_), Ok(first)) = (body.i32(), std::str::from_utf8(body.0)) else { return Ok(false) };
+    let Some(exchange) = Scram::begin(first, secret, binding.as_deref(), is_bound) else { return Ok(false) };
+    let answer = wire.ask(11, exchange.first.as_bytes())?;
+    let proof = std::str::from_utf8(&answer).ok().and_then(|last| exchange.finish(last));
+    if let Some(proof) = &proof {
+        wire.tell(12, proof.as_bytes());
+    }
+    Ok(proof.is_some())
+}
+
+/// Reads settings such as `-c geqo=off --statement-timeout=5s`. A space in a value has a backslash.
+fn read_options(text: &str) -> Vec<(String, String)> {
+    let mut words = vec![String::new()];
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let Some(word) = words.last_mut() else { break };
+        match c {
+            '\\' => word.extend(chars.next()),
+            ' ' => words.push(String::new()),
+            c => word.push(c),
+        }
+    }
+    let mut out = Vec::new();
+    for word in words {
+        let word = word.strip_prefix("-c").or_else(|| word.strip_prefix("--")).unwrap_or(&word);
+        if let Some((name, value)) = word.split_once('=') {
+            out.push((name.replace('-', "_"), value.to_string()));
+        }
+    }
+    out
+}
+
+impl Client {
+    /// Tells the client of settings that it doesn't have yet.
+    fn report(&mut self) {
+        let now = settings::current();
+        if !self.values.is_empty() && Arc::ptr_eq(&now, &self.told) {
+            return;
+        }
+        for (i, name) in REPORTED.iter().enumerate() {
+            let value = now.get(name).unwrap_or_default();
+            if self.values.get(i) == Some(&value) {
+                continue;
+            }
+            let at = start(&mut self.wire.out, b'S');
+            put_text(&mut self.wire.out, name);
+            put_text(&mut self.wire.out, &value);
+            finish(&mut self.wire.out, at);
+            if i < self.values.len() {
+                *crate::safe::at_mut(&mut self.values, i) = value;
+            } else {
+                self.values.push(value);
+            }
+        }
+        self.told = now;
+    }
+
+    /// Sends what the statement had to say besides its result.
+    fn tell(&mut self) {
+        if self.session.notices.is_empty() {
+            return;
+        }
+        for (severity, e) in std::mem::take(&mut self.session.notices) {
+            put_report(&mut self.wire.out, b'N', severity, &e, None);
+        }
+    }
+
+    fn put_notifications(&mut self) {
+        let all = std::mem::take(&mut *self.session.peer.inbox.lock());
+        for (pid, channel, text) in all {
+            let at = start(&mut self.wire.out, b'A');
+            self.wire.out.extend_from_slice(&pid.to_be_bytes());
+            put_text(&mut self.wire.out, &channel);
+            put_text(&mut self.wire.out, &text);
+            finish(&mut self.wire.out, at);
+        }
+    }
+
+    fn ready(&mut self) {
+        let status = self.session.status();
+        if status == b'I' {
+            self.portals.clear();
+            self.put_notifications();
+        }
+        self.report();
+        message(&mut self.wire.out, b'Z', &[status]);
+    }
+
+    fn error(&mut self, e: &PgErr, text: Option<&str>) {
+        self.session.fail();
+        self.tell();
+        put_error(&mut self.wire.out, "ERROR", e, text);
+    }
+
+    /// Waits for the client, and sends notifications that come meanwhile.
+    #[unconfined]
+    fn wait(&mut self) -> io::Result<()> {
+        if !self.wire.out.is_empty() {
+            self.wire.flush()?;
+        }
+        if self.session.peer.channels.lock().is_empty() {
+            return Ok(());
+        }
+        // shortcut: it looks for notifications ten times a second.
+        self.wire.output.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let result = loop {
+            if self.session.status() == b'I' {
+                self.put_notifications();
+                if !self.wire.out.is_empty() {
+                    self.wire.flush()?;
+                }
+            }
+            match self.wire.input.fill_buf() {
+                Ok(_) => break Ok(()),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.wire.output.set_read_timeout(None)?;
+        result
+    }
+
+    #[unconfined]
+    fn run(&mut self) -> io::Result<()> {
+        // After an error, an extended query's messages are skipped up to the next Sync.
+        let mut is_skipping = false;
+        loop {
+            // A pipeline's answers are sent once the client has nothing more to say.
+            if self.wire.input.buffer().is_empty() {
+                self.wait()?;
+            }
+            let (kind, body) = self.wire.read_message()?;
+            let mut text = None;
+            let result = match kind {
+                b'X' => return Ok(()),
+                b'S' => {
+                    is_skipping = false;
+                    if let Err(e) = self.session.end_implicit() {
+                        self.error(&e, None);
+                    }
+                    self.tell();
+                    self.session.end_statement();
+                    self.ready();
+                    continue;
+                }
+                b'Q' => {
+                    is_skipping = false;
+                    match Body(&body).text() {
+                        Ok(text) => {
+                            if let Err(e) = self.query(&text) {
+                                self.error(&e, Some(&text));
+                            }
+                        }
+                        Err(e) => self.error(&e, None),
+                    }
+                    self.session.is_many = false;
+                    self.session.end_statement();
+                    self.ready();
+                    continue;
+                }
+                b'F' => {
+                    is_skipping = false;
+                    if let Err(e) = self.on_call(&body) {
+                        self.error(&e, None);
+                    }
+                    self.session.end_statement();
+                    self.ready();
+                    continue;
+                }
+                b'H' => {
+                    self.wire.flush()?;
+                    continue;
+                }
+                _ if is_skipping => continue,
+                b'P' => self.on_parse(&body, &mut text),
+                b'B' => self.on_bind(&body),
+                b'D' => self.on_describe(&body),
+                b'E' => self.on_execute(&body),
+                b'C' => self.on_close(&body),
+                // What is left of a failed COPY.
+                b'd' | b'c' | b'f' => continue,
+                _ => protocol("invalid frontend message type"),
+            };
+            if let Err(e) = result {
+                self.error(&e, text.as_deref());
+                is_skipping = true;
+            }
+            if self.session.peer.stop.load(Ordering::Relaxed) == 2 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn query(&mut self, text: &str) -> Res<()> {
+        self.session.begin_statement(text);
+        let shape = shapes::shape(text);
+        let known = match &shape {
+            Some(shape) => shapes::recall(&mut self.session, shape)?,
+            None => None,
+        };
+        if let (Some(plan), Some(shape)) = (known, &shape) {
+            self.show_plan(&plan, shape.values.clone(), true, &[]).map_err(|mut e| {
+                e.at = shape.place(e.at);
+                e
+            })?;
+        } else {
+            let stmts = sql::parse_sent(text)?;
+            if stmts.is_empty() {
+                message(&mut self.wire.out, b'I', &[]);
+            }
+            self.session.is_many = stmts.len() > 1;
+            for stmt in stmts {
+                self.session.check(&stmt)?;
+                self.simple(&stmt, shape.as_ref())?;
+            }
+        }
+        if let Err(e) = self.session.end_implicit() {
+            // The last statement isn't complete then, though its rows are sent.
+            let out = &mut self.wire.out;
+            let is_tag = |p: &usize| {
+                let len = out.len().saturating_sub(*p + 1);
+                out.get(*p) == Some(&b'C') && out.get(*p + 1..*p + 5).is_some_and(|b| b == (len as u32).to_be_bytes())
+            };
+            if let Some(p) = (0..out.len()).rev().take(100).find(is_tag) {
+                out.truncate(p);
+            }
+            return Err(e);
+        }
+        self.tell();
+        Ok(())
+    }
+
+    fn simple(&mut self, stmt: &Stmt, shape: Option<&Shape>) -> Res<()> {
+        if let Stmt::Execute { name, args } = stmt {
+            return self.execute_named(name, args, true, &[]);
+        }
+        if !is_planned(stmt) {
+            return self.utility(stmt, true, &[]);
+        }
+        let plan = self.session.fresh_plan(stmt, &[], None)?;
+        if !plan.params.is_empty() {
+            return err("42P02", "there is no parameter $1".to_string());
+        }
+        if let Some(shape) = shape {
+            shapes::learn(&mut self.session, shape, &plan);
+        }
+        self.show_plan(&plan, Vec::new(), true, &[])
+    }
+
+    /// Runs a plan and sends what it gives, after its columns if the client doesn't know them yet.
+    fn show_plan(&mut self, plan: &Compiled, params: Vec<Val<'static>>, describe: bool, formats: &[u16]) -> Res<()> {
+        if describe && plan.has_rows {
+            put_columns(&mut self.wire.out, &plan.names, &plan.tys, formats);
+        }
+        let begin = self.wire.out.len();
+        let mut rows = Rows { wire: &mut self.wire, tys: &plan.tys, formats, copy: None, begin, can_send: plan.is_open(), has_head: false };
+        let tag = self.session.run(plan, params, &mut rows)?;
+        self.tell();
+        complete(&mut self.wire.out, &tag);
+        Ok(())
+    }
+
+    fn execute_named(&mut self, name: &str, args: &[crate::ast::Expr], describe: bool, formats: &[u16]) -> Res<()> {
+        let prepared = self.session.prepared(name)?;
+        let Some(stmt) = &prepared.stmt else {
+            message(&mut self.wire.out, b'I', &[]);
+            return Ok(());
+        };
+        if !is_planned(stmt) {
+            return self.utility(stmt, describe, formats);
+        }
+        let plan = self.session.fresh_plan(stmt, &prepared.declared, prepared.plan.clone())?;
+        self.session.keep_plan(name, &plan);
+        let params = self.session.arguments(name, args, &plan.params)?;
+        self.show_plan(&plan, params, describe, formats)
+    }
+
+    fn utility(&mut self, stmt: &Stmt, describe: bool, formats: &[u16]) -> Res<()> {
+        match stmt {
+            Stmt::CopyIn { table, columns, options, filter } => {
+                let count = match self.session.copy_file(stmt)? {
+                    Some(count) => count,
+                    None => self.session.copy_in(table, columns, options, filter.as_ref(), &mut self.wire)?,
+                };
+                self.tell();
+                complete(&mut self.wire.out, &format!("COPY {count}"));
+                return Ok(());
+            }
+            Stmt::CopyOut { table, columns, query, options } => {
+                if let Some(count) = self.session.copy_file(stmt)? {
+                    self.tell();
+                    complete(&mut self.wire.out, &format!("COPY {count}"));
+                    return Ok(());
+                }
+                let plan = self.session.copy_plan(table.as_ref(), columns, query.as_deref())?;
+                let options = &options.for_columns(&plan.names)?;
+                self.wire.start_copy(b'H', plan.tys.len(), options.is_binary);
+                if options.header {
+                    let at = start(&mut self.wire.out, b'd');
+                    put_header(&mut self.wire.out, &plan.names, options);
+                    finish(&mut self.wire.out, at);
+                }
+                let begin = self.wire.out.len();
+                let mut rows = Rows { wire: &mut self.wire, tys: &plan.tys, formats: &[], copy: Some(options), begin, can_send: plan.is_open(), has_head: false };
+                let tag = self.session.run(&plan, Vec::new(), &mut rows)?;
+                let has_head = rows.has_head;
+                if options.is_binary {
+                    let end: &[u8] = if has_head { &[] } else { BINARY_HEAD };
+                    message(&mut self.wire.out, b'd', &[end, &[255, 255]].concat());
+                }
+                message(&mut self.wire.out, b'c', &[]);
+                self.tell();
+                complete(&mut self.wire.out, &format!("COPY {}", tag.rsplit(' ').next().unwrap_or("0")));
+                return Ok(());
+            }
+            _ => {}
+        }
+        let formats = match stmt {
+            Stmt::Fetch { name, .. } if self.session.cursor(name).is_ok_and(|c| c.how.is_binary) => &[1],
+            _ => formats,
+        };
+        let (tag, answer) = self.session.utility(stmt)?;
+        if describe && !answer.names.is_empty() {
+            put_columns(&mut self.wire.out, &answer.names, &answer.tys, formats);
+        }
+        for row in &answer.rows {
+            put_row(&mut self.wire.out, &Row::Vals(row), &answer.tys, formats)?;
+        }
+        self.tell();
+        complete(&mut self.wire.out, &tag);
+        Ok(())
+    }
+
+    // The extended protocol.
+
+    fn on_parse(&mut self, body: &[u8], place: &mut Option<String>) -> Res<()> {
+        let mut body = Body(body);
+        let (name, text) = (body.text()?, body.text()?);
+        let mut declared = Vec::new();
+        for _ in 0..body.u16()? {
+            declared.push(Ty::from_oid(body.i32()?.cast_unsigned()));
+        }
+        *place = Some(text.clone());
+        self.session.begin_statement(&text);
+        let mut stmts = sql::parse_sent(&text)?;
+        if stmts.len() > 1 {
+            return err("42601", "cannot insert multiple commands into a prepared statement".to_string());
+        }
+        self.session.prepare(&name, stmts.pop(), &text, declared, false)?;
+        message(&mut self.wire.out, b'1', &[]);
+        *place = None;
+        Ok(())
+    }
+
+    /// Calls a function by its number, as clients do for large objects.
+    fn on_call(&mut self, body: &[u8]) -> Res<()> {
+        let mut body = Body(body);
+        let id = body.i32()?.cast_unsigned();
+        let Some(proc) = crate::catalog::proc(id).filter(|p| p.kind == b'f' && !p.gives_set) else {
+            return err("42883", format!("function with OID {id} does not exist"));
+        };
+        self.session.begin_statement("<FASTPATH>");
+        let mut formats = Vec::new();
+        for _ in 0..body.u16()? {
+            formats.push(body.u16()?);
+        }
+        let count = body.u16()? as usize;
+        if count != proc.args.len() {
+            return err("08P01", format!("function call message contains {count} arguments but function requires {}", proc.args.len()));
+        }
+        let tys: Vec<Ty> = proc.args.iter().map(|a| Ty::from_oid(*a)).collect();
+        let mut params = Vec::new();
+        for (i, ty) in tys.iter().enumerate() {
+            let size = body.i32()?;
+            params.push(if size < 0 {
+                Val::Null
+            } else {
+                let bytes = body.bytes(size as usize)?;
+                if format_of(&formats, i) == 0 { read_text(bytes, *ty)? } else { read_binary(bytes, *ty)? }
+            });
+        }
+        let format = body.u16()?;
+        let schema = crate::catalog::schema_name(proc.schema).unwrap_or_default();
+        let holes: Vec<String> = (1..=count).map(|i| format!("${i}")).collect();
+        let stmts = sql::parse(&format!("select {}.{}({})", crate::catalog::quote_name(&schema), crate::catalog::quote_name(proc.name), holes.join(", ")))?;
+        let mut kept = crate::session::Kept::default();
+        for stmt in &stmts {
+            self.session.check(stmt)?;
+            let plan = self.session.fresh_plan(stmt, &tys, None)?;
+            self.session.run(&plan, params.clone(), &mut kept)?;
+        }
+        self.session.end_implicit()?;
+        self.tell();
+        let mut value = (-1i32).to_be_bytes().to_vec();
+        if let Some(v) = kept.0.first().and_then(|r| r.first()).filter(|v| !v.is_null()) {
+            let ty = Ty::from_oid(proc.ret);
+            if format == 0 {
+                show(v, ty, &mut value);
+            } else {
+                show_binary(v, ty, &mut value)?;
+            }
+            let size = len32(value.len() - 4);
+            put_at(&mut value, 0, &size.to_be_bytes());
+        }
+        message(&mut self.wire.out, b'V', &value);
+        Ok(())
+    }
+
+    fn on_bind(&mut self, body: &[u8]) -> Res<()> {
+        let mut body = Body(body);
+        let (portal, name) = (body.text()?, body.text()?);
+        let prepared = self.session.prepared(&name)?;
+        if let Some(stmt) = &prepared.stmt {
+            self.session.check(stmt)?;
+        }
+        let tys: &[Ty] = prepared.plan.as_ref().map_or(&[], |p| &p.params);
+        let mut formats = Vec::new();
+        for _ in 0..body.u16()? {
+            formats.push(body.u16()?);
+        }
+        let count = body.u16()? as usize;
+        if count != tys.len() {
+            let needs = tys.len();
+            return err("08P01", format!("bind message supplies {count} parameters, but prepared statement \"{name}\" requires {needs}"));
+        }
+        let mut params = Vec::new();
+        for (i, ty) in tys.iter().enumerate() {
+            let size = body.i32()?;
+            params.push(if size < 0 {
+                Val::Null
+            } else {
+                let bytes = body.bytes(size as usize)?;
+                if format_of(&formats, i) == 0 { read_text(bytes, *ty)? } else { read_binary(bytes, *ty)? }
+            });
+        }
+        let mut formats = Vec::new();
+        for _ in 0..body.u16()? {
+            formats.push(body.u16()?);
+        }
+        self.portals.insert(portal, Portal { name, prepared, params, formats, rest: None });
+        message(&mut self.wire.out, b'2', &[]);
+        Ok(())
+    }
+
+    fn on_describe(&mut self, body: &[u8]) -> Res<()> {
+        let mut body = Body(body);
+        let kind = *at(body.bytes(1)?, 0);
+        let name = body.text()?;
+        let (prepared, formats) = if kind == b'P' {
+            match self.portals.get(&name) {
+                Some(p) => (p.prepared.clone(), p.formats.clone()),
+                // A cursor that a statement declared is one too.
+                None => match self.session.cursor(&name) {
+                    Ok(c) => {
+                        put_columns(&mut self.wire.out, &c.names, &c.tys, &[]);
+                        return Ok(());
+                    }
+                    Err(_) => return err("34000", format!("portal \"{name}\" does not exist")),
+                },
+            }
+        } else {
+            (self.session.prepared(&name)?, Vec::new())
+        };
+        let out = &mut self.wire.out;
+        if kind == b'S' {
+            let at = start(out, b't');
+            let params: &[Ty] = prepared.plan.as_ref().map_or(&[], |p| &p.params);
+            out.extend_from_slice(&len16(params.len()).to_be_bytes());
+            for ty in params {
+                out.extend_from_slice(&ty.oid().to_be_bytes());
+            }
+            finish(out, at);
+        }
+        match (&prepared.plan, &prepared.stmt) {
+            (Some(plan), _) if plan.has_rows => put_columns(out, &plan.names, &plan.tys, &formats),
+            (None, Some(stmt)) => {
+                let (names, tys) = self.session.describe(stmt)?;
+                if names.is_empty() { message(out, b'n', &[]) } else { put_columns(out, &names, &tys, &formats) }
+            }
+            _ => message(out, b'n', &[]),
+        }
+        Ok(())
+    }
+
+    fn on_execute(&mut self, body: &[u8]) -> Res<()> {
+        let mut body = Body(body);
+        let name = body.text()?;
+        let most = usize::try_from(body.i32()?).unwrap_or(0);
+        // It is taken out for the run, so that the session can be borrowed beside it.
+        let Some(mut portal) = self.portals.remove(&name) else {
+            return err("34000", format!("portal \"{name}\" does not exist"));
+        };
+        self.execute(&mut portal, most)?;
+        self.portals.insert(name, portal);
+        Ok(())
+    }
+
+    fn execute(&mut self, portal: &mut Portal, most: usize) -> Res<()> {
+        let prepared = &mut portal.prepared;
+        let Some(stmt) = prepared.stmt.clone() else {
+            message(&mut self.wire.out, b'I', &[]);
+            return Ok(());
+        };
+        self.session.check(&stmt)?;
+        self.session.begin_statement(&prepared.text);
+        if let Stmt::Execute { name, args } = &*stmt {
+            return self.execute_named(name, args, false, &portal.formats);
+        }
+        if !is_planned(&stmt) {
+            return self.utility(&stmt, false, &portal.formats);
+        }
+        if portal.rest.is_none() {
+            let plan = self.session.fresh_plan(&stmt, &prepared.declared, prepared.plan.clone())?;
+            if !prepared.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &plan)) {
+                self.session.keep_plan(&portal.name, &plan);
+                prepared.plan = Some(plan.clone());
+            }
+            let params = std::mem::take(&mut portal.params);
+            if most == 0 || !plan.has_rows {
+                return self.show_plan(&plan, params, false, &portal.formats);
+            }
+            // shortcut: all rows are kept until the client has asked for them, where PostgreSQL stops the statement.
+            let mut kept = Kept::default();
+            let tag = self.session.run(&plan, params, &mut kept)?;
+            portal.rest = Some((kept.0.into_iter(), tag));
+        }
+        let (Some((rows, tag)), Some(plan)) = (&mut portal.rest, &prepared.plan) else { return Ok(()) };
+        let mut count = 0;
+        while most == 0 || count < most {
+            let Some(row) = rows.next() else {
+                self.tell();
+                // The last part's tag has its own number of rows.
+                let tag = if tag.starts_with("SELECT") { format!("SELECT {count}") } else { tag.clone() };
+                complete(&mut self.wire.out, &tag);
+                return Ok(());
+            };
+            put_row(&mut self.wire.out, &Row::Vals(&row), &plan.tys, &portal.formats)?;
+            count += 1;
+        }
+        message(&mut self.wire.out, b's', &[]);
+        Ok(())
+    }
+
+    fn on_close(&mut self, body: &[u8]) -> Res<()> {
+        let mut body = Body(body);
+        let kind = *at(body.bytes(1)?, 0);
+        let name = body.text()?;
+        if kind == b'S' {
+            self.session.forget(&name);
+        } else {
+            self.portals.remove(&name);
+        }
+        message(&mut self.wire.out, b'3', &[]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options() {
+        let read = read_options("-c geqo=off --statement-timeout=5s -csearch_path=a\\ b");
+        let found: Vec<(&str, &str)> = read.iter().map(|o| (o.0.as_str(), o.1.as_str())).collect();
+        assert_eq!(found, [("geqo", "off"), ("statement_timeout", "5s"), ("search_path", "a b")]);
+    }
+
+    #[test]
+    fn places() {
+        let mut out = Vec::new();
+        let e = PgErr { code: "42703", msg: "m".to_string(), detail: None, hint: None, at: 5, about: None, inner: None };
+        put_error(&mut out, "ERROR", &e, Some("é, x"));
+        // The fifth byte is the fourth character.
+        assert!(out.ends_with(b"P4\0\0"));
+    }
+}

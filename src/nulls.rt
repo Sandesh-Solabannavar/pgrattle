@@ -1,0 +1,441 @@
+//! The constraints that keep nulls out of columns, as PostgreSQL 18 has them, and what `ALTER CONSTRAINT` does.
+
+use crate::ast::{Constraint, ConstraintChange, Rule};
+use crate::db::Db;
+use crate::ddl::{free_name, has_constraint};
+use crate::eval::Ctx;
+use crate::heap::{Column, NotNull, Table};
+use crate::modify::check_foreign;
+use crate::plan::SYSTEM_COLUMNS;
+use crate::row;
+use crate::safe::{at, at_mut};
+use crate::session::Session;
+use crate::types::{Res, about, err, err_detail, err_hint};
+use std::sync::Arc;
+
+const STATE: &str = "55000";
+const TABLE: &str = "42P16";
+const HINT_ONLY: &str = "Do not specify the ONLY keyword.";
+const HINT_INHERIT: &str = "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.";
+const HINT_VALIDATE: &str = "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.";
+
+/// How many of a table's parents keep nulls out of a column for it too.
+pub fn above(db: &Db, t: &Table, column: &str) -> usize {
+    let has = |p: &Table| p.columns.iter().any(|c| c.name == column && c.not_null && !c.rule.no_inherit);
+    t.kin.parents.iter().filter(|p| db.table_by_id(**p).is_some_and(|p| has(&p))).count()
+}
+
+/// Gives a name to each such constraint that has none yet.
+pub fn finish(t: &mut Table) {
+    for i in 0..t.columns.len() {
+        let c = at(&t.columns, i);
+        if !c.not_null {
+            at_mut(&mut t.columns, i).rule = NotNull::default();
+        } else if c.rule.name.is_empty() {
+            let name = free_name(&t.name, &c.name, "not_null", &|n| has_constraint(t, n));
+            at_mut(&mut t.columns, i).rule.name = name;
+        }
+    }
+}
+
+/// The column that a constraint with some name keeps nulls out of.
+pub fn column_of(t: &Table, name: &str) -> Option<usize> {
+    t.columns.iter().position(|c| c.not_null && c.rule.name == name)
+}
+
+/// Fails if a column's constraint won't do for a primary key.
+fn check_for_key(t: &Table, column: usize) -> Res<()> {
+    let c = at(&t.columns, column);
+    let (mark, hint) = match (c.rule.no_inherit, c.rule.is_invalid) {
+        (true, _) => ("NO INHERIT", HINT_INHERIT),
+        (_, true) => ("NOT VALID", HINT_VALIDATE),
+        _ => return Ok(()),
+    };
+    let detail = format!("The constraint \"{}\" on column \"{}\" of table \"{}\", marked {mark}, is incompatible with a primary key.", c.rule.name, c.name, t.name);
+    let failed = err_hint(STATE, format!("cannot create primary key on column \"{}\"", c.name), hint);
+    failed.map_err(|mut e| {
+        e.detail = Some(detail);
+        e
+    })
+}
+
+impl Session {
+    /// Fails if a table has a null in a column.
+    fn check_no_nulls(&mut self, t: &Table, column: usize) -> Res<()> {
+        let own = self.writer().own;
+        let name = &at(&t.columns, column).name;
+        t.heap.each_live(&self.db.storage.txns, &own, &mut |_, bytes| {
+            if row::column(&t.tys, bytes, column).is_null() {
+                return about(err("23502", format!("column \"{name}\" of relation \"{}\" contains null values", t.name)), t, name, "");
+            }
+            Ok(())
+        })
+    }
+
+    /// Keeps nulls out of a column of a primary key.
+    pub fn require_values(&mut self, t: &mut Table, column: usize, is_new: bool) -> Res<()> {
+        if at(&t.columns, column).not_null {
+            return check_for_key(t, column);
+        }
+        if !is_new {
+            self.check_no_nulls(t, column)?;
+        }
+        let c = at_mut(&mut t.columns, column);
+        c.not_null = true;
+        c.rule = NotNull { is_local: true, ..NotNull::default() };
+        Ok(())
+    }
+
+    /// Takes the constraints of a new table's definition.
+    pub fn new_nulls(&mut self, t: &mut Table, constraints: &[&Constraint]) -> Res<()> {
+        // Those that `LIKE` brought are there already.
+        let brought = |c: &Column| c.not_null && c.rule.is_local && !c.rule.name.is_empty();
+        let mut seen: Vec<(usize, bool, Option<String>)> =
+            t.columns.iter().enumerate().filter(|c| brought(c.1)).map(|(i, c)| (i, c.rule.no_inherit, Some(c.rule.name.clone()))).collect();
+        for c in constraints {
+            let Rule::NotNull(column) = &c.rule else { continue };
+            if t.kin.split.is_some() && c.no_inherit {
+                return err("0A000", "not-null constraints on partitioned tables cannot be NO INHERIT".to_string());
+            }
+            let Some(i) = t.columns.iter().position(|o| o.name == *column) else { return self.no_column(t, column) };
+            let conflict = || err("42601", format!("conflicting NO INHERIT declaration for not-null constraint on column \"{column}\""));
+            if let Some((_, no_inherit, name)) = seen.iter_mut().find(|s| s.0 == i) {
+                if *no_inherit != c.no_inherit {
+                    return conflict();
+                }
+                match (&name, &c.name) {
+                    (Some(a), Some(b)) if a != b => return err("42601", format!("conflicting not-null constraint names \"{a}\" and \"{b}\"")),
+                    (None, Some(b)) => {
+                        at_mut(&mut t.columns, i).rule.name = b.clone();
+                        *name = Some(b.clone());
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if c.no_inherit && above(self.db, t, column) > 0 {
+                let msg = format!("cannot define not-null constraint with NO INHERIT on column \"{column}\"");
+                return err_detail("42804", msg, "The column has an inherited not-null constraint.".to_string());
+            }
+            if let Some(name) = c.name.as_ref().filter(|n| has_constraint(t, n)) {
+                return err("42710", format!("constraint \"{name}\" for relation \"{}\" already exists", t.name));
+            }
+            if c.no_inherit && constraints.iter().any(|k| matches!(&k.rule, Rule::Unique { columns, is_primary: true, .. } if columns.contains(column))) {
+                return conflict();
+            }
+            let o = at_mut(&mut t.columns, i);
+            o.not_null = true;
+            o.rule = NotNull { name: c.name.clone().unwrap_or_default(), no_inherit: c.no_inherit, is_local: true, is_invalid: false };
+            seen.push((i, c.no_inherit, c.name.clone()));
+        }
+        Ok(())
+    }
+
+    fn no_column<T>(&self, t: &Table, column: &str) -> Res<T> {
+        if SYSTEM_COLUMNS.iter().any(|s| s.0 == column) {
+            return err("0A000", format!("cannot add not-null constraint on system column \"{column}\""));
+        }
+        err("42703", format!("column \"{column}\" of relation \"{}\" does not exist", t.name))
+    }
+
+    /// `SET NOT NULL`, and what a parent passes on, with the name that its constraint has there.
+    pub fn set_not_null(&mut self, t: &Arc<Table>, column: &str, passed: Option<&str>, recurse: bool) -> Res<()> {
+        if SYSTEM_COLUMNS.iter().any(|s| s.0 == column) {
+            return err("0A000", format!("cannot alter system column \"{column}\""));
+        }
+        let i = t.find_column(column)?;
+        let old = at(&t.columns, i);
+        let mut new = Table::clone(t);
+        if old.not_null {
+            if old.rule.no_inherit && recurse {
+                return err("0A000", format!("cannot change NO INHERIT status of NOT NULL constraint \"{}\" on relation \"{}\"", old.rule.name, t.name));
+            }
+            if passed.is_none() && !old.rule.is_local {
+                at_mut(&mut new.columns, i).rule.is_local = true;
+                self.store_table(new)?;
+            } else if passed.is_none() && old.rule.is_invalid {
+                return self.validate_nulls(t, i, recurse);
+            }
+            return Ok(());
+        }
+        let children = self.db.children(t.id);
+        let mut no_inherit = false;
+        if !recurse && !children.is_empty() {
+            if t.kin.split.is_some() {
+                return err_hint(TABLE, "constraint must be added to child tables too".to_string(), HINT_ONLY);
+            }
+            no_inherit = true;
+        }
+        self.check_no_nulls(t, i)?;
+        let c = at_mut(&mut new.columns, i);
+        c.not_null = true;
+        c.rule = NotNull { name: passed.filter(|n| !has_constraint(t, n)).unwrap_or("").to_string(), no_inherit, is_local: passed.is_none(), is_invalid: false };
+        let now = self.store_table(new)?;
+        if recurse {
+            let name = at(&now.columns, i).rule.name.clone();
+            for child in children {
+                self.lock_child(&child)?;
+                if let Some(child) = self.db.table_by_id(child.id) {
+                    self.set_not_null(&child, column, Some(&name), true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `ADD NOT NULL`.
+    pub fn add_not_null(&mut self, t: &Arc<Table>, c: &Constraint, column: &str, only: bool, is_passed: bool) -> Res<()> {
+        let Some(i) = t.columns.iter().position(|o| o.name == *column) else { return self.no_column(t, column) };
+        if t.kin.split.is_some() && c.no_inherit {
+            return err("0A000", "not-null constraints on partitioned tables cannot be NO INHERIT".to_string());
+        }
+        let old = at(&t.columns, i);
+        let mut new = Table::clone(t);
+        let mut name = c.name.clone();
+        if old.not_null {
+            let rule = &old.rule;
+            if rule.no_inherit != c.no_inherit {
+                return err_hint(STATE, format!("cannot change NO INHERIT status of NOT NULL constraint \"{}\" on relation \"{}\"", rule.name, t.name), HINT_INHERIT);
+            }
+            if rule.is_invalid && !c.not_valid {
+                return err_hint(STATE, format!("incompatible NOT VALID constraint \"{}\" on relation \"{}\"", rule.name, t.name), HINT_VALIDATE);
+            }
+            if let Some(name) = name.as_ref().filter(|n| !is_passed && **n != rule.name) {
+                let detail = format!("A not-null constraint named \"{}\" already exists for this column.", rule.name);
+                return err_detail(STATE, format!("cannot create not-null constraint \"{name}\" on column \"{column}\" of table \"{}\"", t.name), detail);
+            }
+            if !is_passed && !rule.is_local {
+                at_mut(&mut new.columns, i).rule.is_local = true;
+                self.store_table(new)?;
+            }
+            return Ok(());
+        }
+        if let Some(given) = name.clone().filter(|n| has_constraint(t, n)) {
+            if !is_passed {
+                return err("42710", format!("constraint \"{given}\" for relation \"{}\" already exists", t.name));
+            }
+            name = None;
+        }
+        if !c.not_valid {
+            self.check_no_nulls(t, i)?;
+        }
+        let o = at_mut(&mut new.columns, i);
+        o.not_null = true;
+        o.rule = NotNull { name: name.unwrap_or_default(), no_inherit: c.no_inherit, is_local: !is_passed, is_invalid: c.not_valid };
+        let now = self.store_table(new)?;
+        let children = self.db.children(t.id);
+        if c.no_inherit || children.is_empty() {
+            return Ok(());
+        }
+        if only {
+            return err(TABLE, "constraint must be added to child tables too".to_string());
+        }
+        let passed = Constraint { name: Some(at(&now.columns, i).rule.name.clone()), ..c.clone() };
+        for child in children {
+            self.lock_child(&child)?;
+            if let Some(child) = self.db.table_by_id(child.id) {
+                self.add_not_null(&child, &passed, column, false, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sees to it that a primary key's columns, in the children too, take no nulls.
+    pub fn prepare_key(&mut self, t: &Arc<Table>, columns: &[String], only: bool) -> Res<()> {
+        for name in columns {
+            let Some(now) = self.db.table_by_id(t.id) else { return Ok(()) };
+            let Some(i) = now.columns.iter().position(|c| c.name == *name) else { continue };
+            if at(&now.columns, i).not_null {
+                check_for_key(&now, i)?;
+                continue;
+            }
+            if only {
+                for child in self.db.children(t.id) {
+                    let Some(k) = child.columns.iter().position(|c| c.name == *name) else { continue };
+                    if !at(&child.columns, k).not_null {
+                        return err("XX000", format!("column \"{name}\" of table \"{}\" is not marked NOT NULL", child.name));
+                    }
+                    check_for_key(&child, k)?;
+                }
+            }
+            let rule = Constraint { name: None, rule: Rule::NotNull(name.clone()), is_deferrable: false, is_deferred: false, not_valid: false, enforced: None, no_inherit: false };
+            self.add_not_null(&now, &rule, name, false, false)?;
+        }
+        Ok(())
+    }
+
+    /// Lets nulls into a column.
+    pub fn drop_not_null(&mut self, t: &Arc<Table>, i: usize, only: bool, is_passed: bool) -> Res<()> {
+        let c = at(&t.columns, i);
+        let name = &c.name;
+        if !is_passed && above(self.db, t, name) > 0 {
+            return err(TABLE, format!("cannot drop inherited constraint \"{}\" of relation \"{}\"", c.rule.name, t.name));
+        }
+        if t.indexes.iter().any(|x| x.is_primary && x.columns().contains(&i)) {
+            return err(TABLE, format!("column \"{name}\" is in a primary key"));
+        }
+        if t.replica.0 == b'i' && t.indexes.iter().any(|x| x.id == t.replica.1 && x.columns().contains(&i)) {
+            return err(TABLE, format!("column \"{name}\" is in index used as replica identity"));
+        }
+        if c.identity.is_some() {
+            return err("42601", format!("column \"{name}\" of relation \"{}\" is an identity column", t.name));
+        }
+        let children = if c.rule.no_inherit { Vec::new() } else { self.db.children(t.id) };
+        for child in children {
+            let Some(k) = child.columns.iter().position(|o| o.name == *name && o.not_null) else { continue };
+            if above(self.db, &child, name) != 1 {
+                continue;
+            }
+            self.lock_child(&child)?;
+            if only {
+                let mut new = Table::clone(&child);
+                at_mut(&mut new.columns, k).rule.is_local = true;
+                self.store_table(new)?;
+            } else if !at(&child.columns, k).rule.is_local {
+                self.drop_not_null(&child, k, false, true)?;
+            }
+        }
+        let mut new = Table::clone(t);
+        at_mut(&mut new.columns, i).not_null = false;
+        // An index of plain numbers has no place for nulls.
+        self.fresh_indexes(&mut new)?;
+        self.store_table(new)?;
+        Ok(())
+    }
+
+    /// Checks the rows of a table, and of those that have its constraint, for nulls that were there before it.
+    pub fn validate_nulls(&mut self, t: &Arc<Table>, i: usize, recurse: bool) -> Res<()> {
+        let c = at(&t.columns, i);
+        if c.rule.is_invalid {
+            self.check_no_nulls(t, i)?;
+            if !c.rule.no_inherit {
+                for child in self.db.children(t.id) {
+                    let Some(k) = child.columns.iter().position(|o| o.name == c.name && o.not_null) else { continue };
+                    if !recurse {
+                        return err(TABLE, "constraint must be validated on child tables too".to_string());
+                    }
+                    self.lock_child(&child)?;
+                    self.validate_nulls(&child, k, true)?;
+                }
+            }
+            let mut new = Table::clone(t);
+            at_mut(&mut new.columns, i).rule.is_invalid = false;
+            self.store_table(new)?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_not_null(&mut self, t: &Arc<Table>, from: &str, to: &str, only: bool, is_passed: bool) -> Res<()> {
+        let Some(i) = column_of(t, from) else { return err("42704", format!("constraint \"{from}\" for table \"{}\" does not exist", t.name)) };
+        let c = at(&t.columns, i);
+        let children = if c.rule.no_inherit { Vec::new() } else { self.db.children(t.id) };
+        if only && !children.is_empty() {
+            return err(TABLE, format!("inherited constraint \"{from}\" must be renamed in child tables too"));
+        }
+        for child in &children {
+            self.lock_child(child)?;
+            self.rename_not_null(child, from, to, false, true)?;
+        }
+        if above(self.db, t, &c.name) > is_passed as usize {
+            return err(TABLE, format!("cannot rename inherited constraint \"{from}\""));
+        }
+        if has_constraint(t, to) {
+            return err("42710", format!("constraint \"{to}\" for relation \"{}\" already exists", t.name));
+        }
+        let mut new = Table::clone(t);
+        at_mut(&mut new.columns, i).rule.name = to.to_string();
+        self.store_table(new)?;
+        Ok(())
+    }
+
+    /// `ALTER CONSTRAINT`.
+    pub fn alter_constraint(&mut self, t: &Arc<Table>, name: &str, change: &ConstraintChange, only: bool) -> Res<()> {
+        let bad = |msg: String| err("42809", msg);
+        if t.kin.split.is_some() && only {
+            return err_hint(TABLE, "constraint must be altered in child tables too".to_string(), HINT_ONLY);
+        }
+        let (foreign, column) = (t.foreigns.iter().find(|f| f.name == name).cloned(), column_of(t, name));
+        if !has_constraint(t, name) {
+            return err("42704", format!("constraint \"{name}\" of relation \"{}\" does not exist", t.name));
+        }
+        if change.deferrable.is_some() && foreign.is_none() {
+            return bad(format!("constraint \"{name}\" of relation \"{}\" is not a foreign key constraint", t.name));
+        }
+        if change.enforced.is_some() && foreign.is_none() {
+            return bad(format!("cannot alter enforceability of constraint \"{name}\" of relation \"{}\"", t.name));
+        }
+        if let Some(no_inherit) = change.no_inherit {
+            let Some(i) = column else { return bad(format!("constraint \"{name}\" of relation \"{}\" is not a not-null constraint", t.name)) };
+            if no_inherit && t.kin.split.is_some() {
+                return err("0A000", format!("not-null constraint \"{name}\" on partitioned table \"{}\" cannot be NO INHERIT", t.name));
+            }
+            let c = at(&t.columns, i);
+            if no_inherit && above(self.db, t, &c.name) > 0 {
+                return err(STATE, format!("cannot alter inherited constraint \"{name}\" on relation \"{}\"", t.name));
+            }
+            if c.rule.no_inherit == no_inherit {
+                return Ok(());
+            }
+            let mut new = Table::clone(t);
+            at_mut(&mut new.columns, i).rule.no_inherit = no_inherit;
+            self.store_table(new)?;
+            for child in self.db.children(t.id) {
+                self.lock_child(&child)?;
+                if !no_inherit {
+                    self.set_not_null(&child, &c.name, Some(name), true)?;
+                } else if let Some(k) = child.columns.iter().position(|o| o.name == c.name) {
+                    let mut new = Table::clone(&child);
+                    at_mut(&mut new.columns, k).rule.is_local = true;
+                    self.store_table(new)?;
+                }
+            }
+        }
+        let Some(f) = foreign else { return Ok(()) };
+        if f.parent != 0 {
+            let (mut top, mut parent) = ((name.to_string(), t.name.clone()), f.parent);
+            for above in crate::family::above(self.db, t) {
+                if let Some(o) = above.foreigns.iter().find(|o| o.id == parent) {
+                    top = (o.name.clone(), above.name.clone());
+                    parent = o.parent;
+                }
+            }
+            let detail = format!("Constraint \"{name}\" is derived from constraint \"{}\" of relation \"{}\".", top.0, top.1);
+            let failed = err_hint(STATE, format!("cannot alter constraint \"{name}\" on relation \"{}\"", t.name), "You may alter the constraint it derives from instead.");
+            return failed.map_err(|mut e| {
+                e.detail = Some(detail);
+                e
+            });
+        }
+        self.change_foreign(t, f.id, change)
+    }
+
+    fn change_foreign(&mut self, t: &Arc<Table>, id: u32, change: &ConstraintChange) -> Res<()> {
+        self.lock(t, true)?;
+        let mut new = Table::clone(t);
+        let mut wanted = None;
+        if let Some(f) = new.foreigns.iter_mut().find(|f| f.id == id) {
+            if let Some((is_deferrable, is_deferred)) = change.deferrable {
+                f.is_deferrable = is_deferrable;
+                f.is_deferred = is_deferred;
+            }
+            if let Some(is_enforced) = change.enforced {
+                if is_enforced && !f.is_enforced {
+                    wanted = Some(f.clone());
+                }
+                f.is_enforced = is_enforced;
+                f.is_valid = is_enforced;
+            }
+        }
+        if let Some(f) = wanted.filter(|_| t.kin.split.is_none()) {
+            let env = self.env();
+            check_foreign(self.db, &Ctx { env: &env, vars: &[] }, t, &f)?;
+        }
+        self.store_table(new)?;
+        for child in self.db.children(t.id) {
+            if let Some(f) = child.foreigns.iter().find(|f| f.parent == id) {
+                self.change_foreign(&child, f.id, change)?;
+            }
+        }
+        Ok(())
+    }
+}

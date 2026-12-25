@@ -1,0 +1,888 @@
+//! Evaluates expressions over one row.
+
+use crate::numeric::Number;
+use crate::ast::Op;
+use crate::exec::Exec;
+use crate::expr::{Part, Pick, SubKind, SubPlan, X};
+use crate::heap::{Table, Writer};
+use crate::row;
+use crate::safe::{add_floats, at, divide_floats, multiply_floats, part};
+use crate::settings::{self, Settings};
+use crate::txn::Snapshot;
+use crate::types::{Dec, List, Res, Ty, Val, cast, check_int, err, out_of_range};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as Memory};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+/// An input row: values, or a stored row whose columns are read as they are needed.
+#[derive(Clone, Copy)]
+pub enum Row<'a> {
+    Vals(&'a [Val<'a>]),
+    Stored(&'a [Ty], &'a [u8]),
+}
+
+impl<'a> Row<'a> {
+    #[inline]
+    pub fn get(&self, i: usize) -> Val<'a> {
+        match self {
+            Row::Vals(v) => borrow(at(v, i)),
+            Row::Stored(tys, bytes) => row::column(tys, bytes, i),
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        match self {
+            Row::Vals(v) => v.len(),
+            Row::Stored(tys, _) => tys.len(),
+        }
+    }
+
+    pub fn owned(&self) -> Vec<Val<'static>> {
+        (0..self.width()).map(|i| self.get(i).owned()).collect()
+    }
+}
+
+pub const NO_ROW: Row<'static> = Row::Vals(&[]);
+
+pub fn borrow<'a>(v: &'a Val<'a>) -> Val<'a> {
+    match v {
+        Val::Null => Val::Null,
+        Val::Bool(b) => Val::Bool(*b),
+        Val::Int(i) => Val::Int(*i),
+        Val::Float(f) => Val::Float(*f),
+        Val::Num(d) => Val::Num(*d),
+        Val::Big(b) => Val::Big(b.clone()),
+        Val::Text(t) => {
+            let t: &str = t;
+            Val::Text(Cow::Borrowed(t))
+        }
+        Val::Fold(t) => Val::Fold(Cow::Borrowed(t)),
+        Val::Date(d) => Val::Date(*d),
+        Val::Time(t) => Val::Time(*t),
+        Val::Interval(v) => Val::Interval(*v),
+        Val::Bytes(b) => {
+            let b: &[u8] = b;
+            Val::Bytes(Cow::Borrowed(b))
+        }
+        Val::List(l) => Val::List(l.clone()),
+    }
+}
+
+/// How a function is called: what it is given and what it gives.
+pub type F = for<'i, 'c, 'v, 'a> fn(&'i CallInfo, &'c Ctx<'a>, &'v [Val<'a>]) -> Res<Val<'static>>;
+
+#[derive(Drop)]
+pub struct CallInfo {
+    pub name: &'static str,
+    pub proc: u32,
+    pub f: F,
+    pub args: Vec<Ty>,
+    pub ret: Ty,
+    pub is_strict: bool,
+    pub is_volatile: bool,
+    /// Whether the last argument is an array of arguments, given with `VARIADIC`.
+    pub is_spread: bool,
+}
+
+/// Two expressions are the same if they show the same, so this leaves out where the function is.
+impl std::fmt::Debug for CallInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}#{}{:?}{:?}", self.name, self.proc, self.args, self.ret)
+    }
+}
+
+/// What a subquery gave.
+#[derive(Drop)]
+pub enum Sub {
+    Value(Val<'static>),
+    /// The keys of its values, and whether a null was among them.
+    Set(HashSet<Vec<u8>>, bool),
+    Exists(bool),
+    Rows(Vec<Vec<Val<'static>>>, Option<Keys>),
+}
+
+/// The keys of the rows that have no null, for a test of whether all fields are equal, and which rows have one.
+#[derive(Drop)]
+pub struct Keys {
+    pub whole: HashSet<Vec<u8>>,
+    pub others: Vec<usize>,
+}
+
+/// An array's items, to look some up.
+#[derive(Drop)]
+pub struct Items {
+    keys: HashSet<Vec<u8>>,
+    has_null: bool,
+    /// As long as this is here, no other array is where it is.
+    list: Arc<List>,
+}
+
+fn items_of(list: &Arc<List>, env: &Env) -> Arc<Items> {
+    let mut lists = env.lists.lock();
+    let place = Arc::as_ptr(list).addr();
+    if let Some(known) = lists.get(&place) {
+        return known.clone();
+    }
+    if lists.len() > 64 {
+        lists.clear();
+    }
+    let mut keys = HashSet::with_capacity(list.vals.len());
+    for v in list.vals.iter().filter(|v| !v.is_null()) {
+        let mut key = Vec::new();
+        v.sort_key(&mut key);
+        keys.insert(key);
+    }
+    let items = Arc::new(Items { keys, has_null: list.vals.iter().any(|v| v.is_null()), list: list.clone() });
+    lists.insert(place, items.clone());
+    items
+}
+
+/// The key of a row, unless a field is null.
+pub fn row_key(row: &[Val]) -> Option<Vec<u8>> {
+    let mut key = Vec::new();
+    for v in row {
+        if v.is_null() {
+            return None;
+        }
+        v.sort_key(&mut key);
+    }
+    Some(key)
+}
+
+pub type Rows = Arc<Vec<Vec<Val<'static>>>>;
+
+/// What a part of a statement has given so far.
+#[derive(Default, Drop)]
+pub struct Cell {
+    /// If it needs nothing from the rows around it.
+    pub once: OnceLock<Sub>,
+    /// By the values that it was run with.
+    pub kept: Mutex<HashMap<Vec<u8>, Arc<Sub>>>,
+    pub rows: Mutex<HashMap<Vec<u8>, Rows>>,
+    /// How often an `EXISTS` was asked, and all the keys that it has. None if those are too many.
+    pub asked: AtomicUsize,
+    pub known: OnceLock<Option<HashSet<Vec<u8>>>>,
+    /// What the last step of a recursive query gave.
+    pub work: RwLock<Rows>,
+}
+
+#[derive(Default, Drop)]
+pub struct Keyed {
+    /// How often it has been asked.
+    pub runs: AtomicU64,
+    pub rows: OnceLock<HashMap<Vec<u8>, Vec<crate::heap::Tid>>>,
+}
+
+/// A check or an action of a foreign key, which waits for the statement's end or the transaction's.
+#[derive(Clone, Drop)]
+pub enum Later {
+    /// A new row of the referring table needs a row with these values.
+    Needs { table: u32, foreign: u32, values: Vec<Val<'static>> },
+    /// Another row may have a new row's key in an index that is checked later.
+    Unique { table: u32, index: u32, row: Vec<u8> },
+    /// A row that others may refer to is gone, or has other values now.
+    Gone { target: Arc<Table>, old: Vec<Val<'static>>, new: Option<Vec<Val<'static>>> },
+    /// A trigger that comes after its event.
+    Fire(Box<crate::modify::Event>),
+}
+
+/// What is the same for a whole statement.
+#[derive(Drop)]
+pub struct Env {
+    pub params: Vec<Val<'static>>,
+    pub snap: Snapshot,
+    pub settings: Arc<Settings>,
+    /// When the transaction and the statement began.
+    pub began: i64,
+    pub now: i64,
+    pub seed: AtomicU64,
+    pub cells: Vec<Cell>,
+    /// The hash tables of scans that look for one key after another, by where the scan is in the plan.
+    pub keyed: Mutex<HashMap<usize, Arc<Keyed>>>,
+    /// What long arrays have, by where those are.
+    pub lists: Mutex<HashMap<usize, Arc<Items>>>,
+    pub writer: Option<Writer>,
+    pub later: Mutex<Vec<Later>>,
+    /// How many rows the last change was for.
+    pub changed: AtomicU64,
+    /// For `EXPLAIN ANALYZE`.
+    pub probe: Option<Arc<crate::explain::Probe>>,
+    /// Text for the client, from what the statement does.
+    pub notices: Mutex<Vec<(&'static str, String)>>,
+    /// What the transaction reads, if it is serializable.
+    pub reads: Option<crate::serial::Shared>,
+}
+
+impl Env {
+    /// Lets another thread work for this statement.
+    pub fn enter(&self, peer: &Arc<crate::peers::Peer>) {
+        settings::enter(self.settings.clone());
+        settings::set_now(self.began);
+        crate::peers::adopt(peer.clone());
+    }
+
+    pub fn new(params: Vec<Val<'static>>, snap: Snapshot, now: i64, cells: usize, writer: Option<Writer>) -> Env {
+        let mut all = Vec::with_capacity(cells);
+        for _ in 0..cells {
+            all.push(Cell::default());
+        }
+        let seed = now.cast_unsigned().wrapping_mul(0x2545_f491_4f6c_dd1d);
+        Env {
+            params,
+            snap,
+            settings: settings::current(),
+            began: settings::now(),
+            now,
+            seed: AtomicU64::new(seed),
+            cells: all,
+            probe: None,
+            keyed: Mutex::new(HashMap::new()),
+            lists: Mutex::new(HashMap::new()),
+            writer,
+            later: Mutex::new(Vec::new()),
+            changed: AtomicU64::new(0),
+            notices: Mutex::new(Vec::new()),
+            reads: crate::serial::reads(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Ctx<'a> {
+    pub env: &'a Env,
+    /// What the plan gets from the rows of the queries around it.
+    pub vars: &'a [Val<'static>],
+}
+
+static PLAIN: OnceLock<Env> = OnceLock::new();
+
+impl Ctx<'static> {
+    /// For expressions that read nothing but their row.
+    pub fn plain() -> Ctx<'static> {
+        let env = PLAIN.get_or_init(|| Env::new(Vec::new(), Snapshot::default(), 0, 0, None));
+        Ctx { env, vars: &[] }
+    }
+}
+
+pub fn holds(op: Op, order: Ordering) -> bool {
+    match op {
+        Op::Eq => order == Ordering::Equal,
+        Op::Ne => order != Ordering::Equal,
+        Op::Lt => order == Ordering::Less,
+        Op::Le => order != Ordering::Greater,
+        Op::Gt => order == Ordering::Greater,
+        _ => order != Ordering::Less,
+    }
+}
+
+/// Whether a condition is true, where null counts as false.
+#[inline]
+pub fn is_true<'a>(x: &'a X, row: &Row<'a>, c: &Ctx<'a>) -> Res<bool> {
+    Ok(matches!(eval(x, row, c)?, Val::Bool(true)))
+}
+
+/// Fails if two rows can't be compared.
+pub fn check_rows(a: &List, b: &List, op: Option<Op>) -> Res<()> {
+    if !a.dims.is_empty() || !b.dims.is_empty() || a.tys.len() < 2 && b.tys.len() < 2 {
+        return Ok(());
+    }
+    for (i, (x, y)) in a.tys.iter().zip(&b.tys).enumerate() {
+        if x.plain() != y.plain() && *x != Ty::Unknown && *y != Ty::Unknown {
+            return err("42804", format!("cannot compare dissimilar column types {} and {} at record column {}", x.name(), y.name(), i + 1));
+        }
+        if let (Some(op), false) = (op, crate::catalog::can_sort(*x)) {
+            let what = if matches!(op, Op::Eq | Op::Ne) { "an equality operator" } else { "a comparison function" };
+            return err("42883", format!("could not identify {what} for type {}", x.name()));
+        }
+    }
+    if a.tys.len() != b.tys.len() {
+        return err("42804", "cannot compare record types with different numbers of columns".to_string());
+    }
+    Ok(())
+}
+
+pub fn eval<'a>(x: &'a X, row: &Row<'a>, c: &Ctx<'a>) -> Res<Val<'a>> {
+    Ok(match x {
+        X::Col(i) => row.get(*i),
+        X::Const(v) => borrow(v),
+        X::Param(n) => match c.env.params.get(*n) {
+            Some(v) => borrow(v),
+            None => return err("42P02", format!("there is no parameter ${}", n + 1)),
+        },
+        X::Var(n) => borrow(at(c.vars, *n)),
+        X::Cmp(op, a, b) => {
+            let (a, b) = (eval(a, row, c)?, eval(b, row, c)?);
+            if a.is_null() || b.is_null() {
+                return Ok(Val::Null);
+            }
+            if let (Val::List(a), Val::List(b)) = (&a, &b) {
+                check_rows(a, b, Some(*op))?;
+            }
+            Val::Bool(holds(*op, a.order(&b)))
+        }
+        X::And(list) => {
+            let mut has_null = false;
+            for x in list {
+                match eval(x, row, c)? {
+                    Val::Bool(false) => return Ok(Val::Bool(false)),
+                    Val::Null => has_null = true,
+                    _ => {}
+                }
+            }
+            if has_null { Val::Null } else { Val::Bool(true) }
+        }
+        X::Or(list) => {
+            let mut has_null = false;
+            for x in list {
+                match eval(x, row, c)? {
+                    Val::Bool(true) => return Ok(Val::Bool(true)),
+                    Val::Null => has_null = true,
+                    _ => {}
+                }
+            }
+            if has_null { Val::Null } else { Val::Bool(false) }
+        }
+        X::Not(a) => match eval(a, row, c)? {
+            Val::Bool(b) => Val::Bool(!b),
+            _ => Val::Null,
+        },
+        X::IsNull(a, not) => match eval(a, row, c)? {
+            // A row is null if all its fields are, and not null if none is.
+            Val::List(l) if l.dims.is_empty() && !l.vals.is_empty() && l.tys.len() == l.vals.len() && is_row(a) => {
+                Val::Bool(l.vals.iter().all(|v| v.is_null() != *not))
+            }
+            v => Val::Bool(v.is_null() != *not),
+        },
+        X::Arith(op, ty, a, b) => arith(*op, *ty, eval(a, row, c)?, eval(b, row, c)?)?,
+        X::Neg(ty, a) => match eval(a, row, c)? {
+            Val::Int(i) => match i.checked_neg() {
+                Some(i) => check_int(i, *ty)?,
+                None => return out_of_range(*ty),
+            },
+            Val::Float(f) => Val::Float(-f),
+            v @ (Val::Num(_) | Val::Big(_)) => Number::of(&v).neg().val(),
+            v => v,
+        },
+        X::Cast(a, from, to, explicit) => cast(eval(a, row, c)?, *from, *to, *explicit)?,
+        X::In(a, list, not) => {
+            let a = eval(a, row, c)?;
+            if a.is_null() {
+                return Ok(Val::Null);
+            }
+            let mut has_null = false;
+            for x in list {
+                let v = eval(x, row, c)?;
+                if v.is_null() {
+                    has_null = true;
+                } else if a.order(&v) == Ordering::Equal {
+                    return Ok(Val::Bool(!not));
+                }
+            }
+            if has_null { Val::Null } else { Val::Bool(*not) }
+        }
+        X::Like(a, b, not, fold) => match (eval(a, row, c)?, eval(b, row, c)?) {
+            (Val::Text(s), Val::Text(p)) => {
+                let is_match = if *fold {
+                    like(crate::funcs::lower(&s).as_bytes(), crate::funcs::lower(&p).as_bytes())
+                } else {
+                    like(s.as_bytes(), p.as_bytes())
+                };
+                Val::Bool(is_match != *not)
+            }
+            _ => Val::Null,
+        },
+        x => return eval_rare(x, row, c),
+    })
+}
+
+/// The larger kinds, apart from `eval` so that the common ones need little of the stack.
+#[inline(never)]
+fn eval_rare<'a>(x: &'a X, row: &Row<'a>, c: &Ctx<'a>) -> Res<Val<'a>> {
+    Ok(match x {
+        X::IsBool(a, value, not) => {
+            let is_it = match (eval(a, row, c)?, value) {
+                (Val::Bool(a), Some(b)) => a == *b,
+                (Val::Null, None) => true,
+                _ => false,
+            };
+            Val::Bool(is_it != *not)
+        }
+        X::IsDistinct(a, b, not) => {
+            let (a, b) = (eval(a, row, c)?, eval(b, row, c)?);
+            Val::Bool((a.order(&b) != Ordering::Equal) != *not)
+        }
+        X::AnyOf(a, list, test, is_all) => {
+            let left = eval(a, row, c)?;
+            // Whether it is the same array for many rows.
+            let is_fixed = match &**list {
+                X::Const(_) | X::Param(_) => true,
+                X::Sub(plan, args, _) => plan.is_steady && args.is_empty(),
+                _ => false,
+            };
+            let Val::List(list) = eval(list, row, c)? else { return Ok(Val::Null) };
+            let mut has_null = false;
+            if let X::Cmp(op, x, y) = &**test {
+                if matches!((&**x, &**y), (X::Col(0), X::Col(1))) && !matches!(left, Val::List(_)) {
+                    if left.is_null() {
+                        return Ok(if list.vals.is_empty() { Val::Bool(*is_all) } else { Val::Null });
+                    }
+                    if is_fixed && list.vals.len() >= crate::expr::LONG && *op == (if *is_all { Op::Ne } else { Op::Eq }) {
+                        let items = items_of(&list, c.env);
+                        let mut key = Vec::new();
+                        left.sort_key(&mut key);
+                        return Ok(match items.keys.contains(&key) {
+                            true => Val::Bool(!is_all),
+                            false if items.has_null => Val::Null,
+                            false => Val::Bool(*is_all),
+                        });
+                    }
+                    for v in &list.vals {
+                        if v.is_null() {
+                            has_null = true;
+                        } else if holds(*op, left.order(v)) != *is_all {
+                            return Ok(Val::Bool(!is_all));
+                        }
+                    }
+                    return Ok(if has_null { Val::Null } else { Val::Bool(*is_all) });
+                }
+            }
+            let mut pair = vec![left.owned(), Val::Null];
+            for v in &list.vals {
+                if let Some(slot) = pair.last_mut() {
+                    *slot = v.clone();
+                }
+                match test_of(test, &pair, c)? {
+                    Some(true) if !is_all => return Ok(Val::Bool(true)),
+                    Some(false) if *is_all => return Ok(Val::Bool(false)),
+                    None => has_null = true,
+                    _ => {}
+                }
+            }
+            if has_null { Val::Null } else { Val::Bool(*is_all) }
+        }
+        X::Case(arms, other) => {
+            for (test, value) in arms {
+                if is_true(test, row, c)? {
+                    return eval(value, row, c);
+                }
+            }
+            match other {
+                Some(x) => eval(x, row, c)?,
+                None => Val::Null,
+            }
+        }
+        X::Pick(pick, args) => {
+            let mut best = Val::Null;
+            for x in args {
+                let v = eval(x, row, c)?;
+                if v.is_null() {
+                    continue;
+                }
+                if *pick == Pick::Coalesce {
+                    return Ok(v);
+                }
+                if best.is_null() || (v.order(&best) == Ordering::Greater) == (*pick == Pick::Greatest) {
+                    best = v;
+                }
+            }
+            best
+        }
+        X::Call(info, args) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for x in args {
+                let v = eval(x, row, c)?;
+                if info.is_strict && v.is_null() {
+                    return Ok(Val::Null);
+                }
+                vals.push(v);
+            }
+            (info.f)(info, c, &vals)?
+        }
+        X::Json(run, args) => crate::sqljson::run(run, args, row, c)?,
+        X::Array(ty, items, is_nested) => {
+            let mut vals = Vec::with_capacity(items.len());
+            for x in items {
+                vals.push(eval(x, row, c)?.owned());
+            }
+            if *is_nested { nest(vals)? } else { List::array(*ty, vals) }
+        }
+        X::Row(tys, items) => {
+            let mut vals = Vec::with_capacity(items.len());
+            for x in items {
+                vals.push(eval(x, row, c)?.owned());
+            }
+            List::row(tys.clone(), vals)
+        }
+        X::Index(a, parts) => {
+            let Val::List(list) = eval(a, row, c)? else { return Ok(Val::Null) };
+            index(&list, parts, row, c)?
+        }
+        X::Field(a, n) => match eval(a, row, c)? {
+            Val::List(list) => list.vals.get(*n).map_or(Val::Null, |v| v.clone()),
+            _ => Val::Null,
+        },
+        X::Sub(plan, args, left) => {
+            let left = match left {
+                Some(x) => Some(eval(x, row, c)?),
+                None => None,
+            };
+            let mut vars = Vec::with_capacity(args.len());
+            for x in args {
+                vars.push(eval(x, row, c)?.owned());
+            }
+            return subquery(plan, vars, left, c);
+        }
+        _ => return err("XX000", "an aggregate was left in a plan".to_string()),
+    })
+}
+
+/// Whether an expression's value is a row, and not an empty array.
+fn is_row(x: &X) -> bool {
+    match x {
+        X::Row(_, _) => true,
+        X::Call(info, _) => matches!(info.ret, Ty::Record(_)),
+        X::Cast(_, _, ty, _) => matches!(ty, Ty::Record(_)),
+        X::Array(_, _, _) => false,
+        _ => true,
+    }
+}
+
+/// Evaluates a test over a row of its own.
+fn test_of(test: &X, row: &[Val<'static>], c: &Ctx) -> Res<Option<bool>> {
+    // The test and the row live shorter than the statement, so the statement's parts are lent for as short.
+    let c = Ctx { env: c.env, vars: c.vars };
+    match eval(test, &Row::Vals(row), &c)? {
+        Val::Bool(b) => Ok(Some(b)),
+        _ => Ok(None),
+    }
+}
+
+/// Makes one array of several that have the same shape.
+pub fn nest(items: Vec<Val<'static>>) -> Res<Val<'static>> {
+    let mut dims: Option<Vec<(i64, i64)>> = None;
+    let mut vals = Vec::new();
+    let mut elem = Ty::Text;
+    let count = items.len() as i64;
+    for item in items {
+        let Val::List(l) = item else { return err("2202E", "multidimensional arrays must have sub-arrays with matching dimensions".to_string()) };
+        if dims.as_ref().is_some_and(|d| *d != l.dims) {
+            return err("2202E", "multidimensional arrays must have array expressions with matching dimensions".to_string());
+        }
+        elem = l.elem();
+        dims = Some(l.dims.clone());
+        vals.extend(l.vals.iter().cloned());
+    }
+    let inner = dims.unwrap_or_default();
+    if inner.is_empty() {
+        return Ok(List::array(elem, Vec::new()));
+    }
+    let mut dims = vec![(count, 1)];
+    dims.extend(inner);
+    Ok(Val::List(Arc::new(List { tys: vec![elem], dims, vals })))
+}
+
+fn index<'a>(list: &List, parts: &'a [Part], row: &Row<'a>, c: &Ctx<'a>) -> Res<Val<'a>> {
+    let is_slice = parts.iter().any(|p| matches!(p, Part::Slice(_, _)));
+    let int = |x: &'a X| -> Res<Option<i64>> {
+        match eval(x, row, c)? {
+            Val::Int(i) => Ok(Some(i)),
+            _ => Ok(None),
+        }
+    };
+    if list.dims.is_empty() && !list.vals.is_empty() {
+        // No array is like this. It is a point, a box or a segment.
+        return match parts {
+            [Part::One(x)] => Ok(int(x)?.map_or(Val::Null, |i| crate::geo::part_of(list, i))),
+            _ if is_slice => err("0A000", "slices of fixed-length arrays not implemented".to_string()),
+            _ => err("2202E", "wrong number of array subscripts".to_string()),
+        };
+    }
+    if !is_slice {
+        if parts.len() != list.dims.len() {
+            return Ok(Val::Null);
+        }
+        let mut place = 0i64;
+        for (part, (len, low)) in parts.iter().zip(&list.dims) {
+            let Part::One(x) = part else { continue };
+            let Some(i) = int(x)? else { return Ok(Val::Null) };
+            let i = i.wrapping_sub(*low);
+            if i < 0 || i >= *len {
+                return Ok(Val::Null);
+            }
+            place = place * len + i;
+        }
+        return Ok(list.vals.get(place as usize).map_or(Val::Null, |v| v.clone()));
+    }
+    let empty = || List::array(list.elem(), Vec::new());
+    if parts.len() > list.dims.len() {
+        return Ok(empty());
+    }
+    let mut spans = Vec::new();
+    for (i, (len, first)) in list.dims.iter().enumerate() {
+        let (mut low, mut high) = (*first, first + len - 1);
+        if let Some(Part::Slice(a, b)) = parts.get(i) {
+            if let Some(x) = a {
+                let Some(n) = int(x)? else { return Ok(Val::Null) };
+                low = low.max(n);
+            }
+            if let Some(x) = b {
+                let Some(n) = int(x)? else { return Ok(Val::Null) };
+                high = high.min(n);
+            }
+        }
+        if low > high {
+            return Ok(empty());
+        }
+        spans.push((low - first, high - first));
+    }
+    let mut vals = Vec::new();
+    for (n, v) in list.vals.iter().enumerate() {
+        let mut rest = n as i64;
+        let mut is_in = true;
+        for ((len, _), (low, high)) in list.dims.iter().zip(&spans).rev() {
+            let i = rest % len;
+            rest /= len;
+            is_in &= i >= *low && i <= *high;
+        }
+        if is_in {
+            vals.push(v.clone());
+        }
+    }
+    let dims = spans.iter().map(|(low, high)| (high - low + 1, 1)).collect();
+    Ok(Val::List(Arc::new(List { tys: list.tys.clone(), dims, vals })))
+}
+
+/// How many results of one subquery are kept, before it starts anew.
+const KEPT: usize = 10_000;
+
+fn subquery<'a>(plan: &'a SubPlan, vars: Vec<Val<'static>>, left: Option<Val<'a>>, c: &Ctx<'a>) -> Res<Val<'a>> {
+    let run = |vars: &[Val<'static>]| {
+        let inner = Ctx { env: c.env, vars };
+        Exec::new(&inner).sub(&plan.query, &plan.kind)
+    };
+    let Some(cell) = c.env.cells.get(plan.id) else { return err("XX000", "a subquery has no place for its result".to_string()) };
+    if let Some(lookup) = &plan.lookup {
+        // Once it is asked often enough, reading the whole table is less work than one search after another.
+        let asked = cell.asked.fetch_add(1, Memory::Relaxed);
+        if asked > 64 && (cell.known.get().is_some() || asked * 16 > lookup.table.heap.row_count()) {
+            let inner = Ctx { env: c.env, vars: &vars };
+            let known = match cell.known.get() {
+                Some(known) => known,
+                None => {
+                    let known = Exec::new(&inner).keys(&lookup.plan)?;
+                    cell.known.get_or_init(|| known)
+                }
+            };
+            if let Some(known) = known {
+                let mut row = Vec::with_capacity(lookup.keys.len());
+                for x in &lookup.keys {
+                    row.push(eval(x, &NO_ROW, &inner)?);
+                }
+                return Ok(Val::Bool(row_key(&row).is_some_and(|key| known.contains(&key))));
+            }
+        }
+    }
+    if plan.is_steady && vars.is_empty() {
+        let sub = match cell.once.get() {
+            Some(sub) => sub,
+            None => {
+                let sub = run(&vars)?;
+                cell.once.get_or_init(|| sub)
+            }
+        };
+        // This result lasts as long as the statement, so it needn't be copied.
+        if let Sub::Value(v) = sub {
+            return Ok(borrow(v));
+        }
+        return answer(plan, sub, left, c);
+    }
+    if !plan.is_steady {
+        return answer(plan, &run(&vars)?, left, c);
+    }
+    let mut key = Vec::new();
+    for v in &vars {
+        v.pack(&mut key);
+    }
+    let known = cell.kept.lock().get(&key).cloned();
+    let sub = match known {
+        Some(sub) => sub,
+        None => {
+            let sub = Arc::new(run(&vars)?);
+            let mut kept = cell.kept.lock();
+            if kept.len() >= KEPT {
+                kept.clear();
+            }
+            kept.insert(key, sub.clone());
+            sub
+        }
+    };
+    answer(plan, &sub, left, c)
+}
+
+fn answer(plan: &SubPlan, sub: &Sub, left: Option<Val>, c: &Ctx) -> Res<Val<'static>> {
+    Ok(match (sub, &plan.kind) {
+        (Sub::Value(v), _) => v.clone(),
+        (Sub::Exists(b), _) => Val::Bool(*b),
+        (Sub::Set(set, has_null), SubKind::Set(not)) => {
+            if set.is_empty() && !has_null {
+                return Ok(Val::Bool(*not));
+            }
+            let Some(left) = left.filter(|v| !v.is_null()) else { return Ok(Val::Null) };
+            let mut key = Vec::new();
+            left.sort_key(&mut key);
+            if set.contains(&key) {
+                Val::Bool(!not)
+            } else if *has_null {
+                Val::Null
+            } else {
+                Val::Bool(*not)
+            }
+        }
+        (Sub::Rows(rows, keys), SubKind::Any(test, is_all)) => {
+            let Some(Val::List(left)) = left else { return Ok(Val::Null) };
+            let mut has_null = false;
+            let mut both = left.vals.clone();
+            let mut some = None;
+            if let (Some(keys), Some(key)) = (keys, row_key(&left.vals)) {
+                if keys.whole.contains(&key) {
+                    return Ok(Val::Bool(!is_all));
+                }
+                some = Some(&keys.others);
+            }
+            for i in 0..some.map_or(rows.len(), |s| s.len()) {
+                let row = at(rows, some.map_or(i, |s| *at(s, i)));
+                both.truncate(left.vals.len());
+                both.extend(row.iter().cloned());
+                match test_of(test, &both, c)? {
+                    Some(true) if !is_all => return Ok(Val::Bool(true)),
+                    Some(false) if *is_all => return Ok(Val::Bool(false)),
+                    None => has_null = true,
+                    _ => {}
+                }
+            }
+            if has_null { Val::Null } else { Val::Bool(*is_all) }
+        }
+        _ => return err("XX000", "a subquery gave something else than it should".to_string()),
+    })
+}
+
+pub fn by_zero<T>() -> Res<T> {
+    err("22012", "division by zero".to_string())
+}
+
+pub fn arith<'a>(op: Op, ty: Ty, a: Val<'a>, b: Val<'a>) -> Res<Val<'a>> {
+    Ok(match (a, b) {
+        (Val::Null, _) | (_, Val::Null) => Val::Null,
+        (Val::Int(a), Val::Int(b)) => {
+            let n = match op {
+                Op::Add => a.checked_add(b),
+                Op::Sub => a.checked_sub(b),
+                Op::Mul => a.checked_mul(b),
+                _ if b == 0 => return by_zero(),
+                Op::Div => a.checked_div(b),
+                _ => Some(a.checked_rem(b).unwrap_or(0)),
+            };
+            match n {
+                Some(n) => check_int(n, ty)?,
+                None => return out_of_range(ty),
+            }
+        }
+        (Val::Float(a), Val::Float(b)) => {
+            let f = match op {
+                Op::Add => add_floats(a, b),
+                Op::Sub => add_floats(a, -b),
+                Op::Mul => multiply_floats(a, b),
+                _ if b == 0.0 && !a.is_nan() => return by_zero(),
+                _ => divide_floats(a, b),
+            };
+            if f.is_infinite() && a.is_finite() && b.is_finite() {
+                return err("22003", "value out of range: overflow".to_string());
+            }
+            if f == 0.0 && (op == Op::Mul && a != 0.0 && b != 0.0 || op == Op::Div && a != 0.0 && b.is_finite()) {
+                return err("22003", "value out of range: underflow".to_string());
+            }
+            Val::Float(f)
+        }
+        (a @ (Val::Num(_) | Val::Big(_)), b @ (Val::Num(_) | Val::Big(_))) => {
+            let (a, b) = (Number::of(&a), Number::of(&b));
+            let n = match op {
+                Op::Add => a.add(&b)?,
+                Op::Sub => a.sub(&b)?,
+                Op::Mul => a.mul(&b)?,
+                Op::Div => a.div(&b)?,
+                _ => a.rem(&b)?,
+            };
+            n.val()
+        }
+        (Val::Text(a), Val::Text(b)) => Val::text(format!("{a}{b}")),
+        _ => return err("XX000", "arithmetic on values of two types".to_string()),
+    })
+}
+
+/// Matches a `LIKE` pattern, going back only to the last `%`.
+pub fn like(s: &[u8], p: &[u8]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    let mut back: Option<(usize, usize)> = None;
+    while i < s.len() {
+        if j < p.len() && p[j] == b'%' {
+            back = Some((i, j + 1));
+            j += 1;
+            continue;
+        }
+        if j < p.len() && p[j] == b'_' {
+            i += 1;
+            while i < s.len() && s[i] & 0xc0 == 0x80 {
+                i += 1;
+            }
+            j += 1;
+            continue;
+        }
+        let quoted = j + 1 < p.len() && p[j] == b'\\';
+        let at = j + quoted as usize;
+        if at < p.len() && p[at] == s[i] {
+            i += 1;
+            j = at + 1;
+            continue;
+        }
+        let Some((start, after)) = back else { return false };
+        i = start + 1;
+        j = after;
+        // Goes on where the text after the `%` may start.
+        if let Some(&first) = p.get(after) {
+            if !matches!(first, b'%' | b'_' | b'\\') {
+                match part(s, i, s.len()).iter().position(|b| *b == first) {
+                    Some(n) => i += n,
+                    None => return false,
+                }
+            }
+        }
+        back = Some((i, after));
+    }
+    part(p, j, p.len()).iter().all(|&b| b == b'%')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns() {
+        for (s, p, hit) in [
+            ("abc", "a%", true),
+            ("abc", "%c", true),
+            ("abc", "_b_", true),
+            ("abc", "b%", false),
+            ("aXbXc", "%X%c", true),
+            ("", "%", true),
+            ("", "_", false),
+            ("é", "_", true),
+            ("50%", "50\\%", true),
+            ("50x", "50\\%", false),
+            ("mississippi", "%iss%ip%i", true),
+        ] {
+            assert_eq!(like(s.as_bytes(), p.as_bytes()), hit, "{s} {p}");
+        }
+    }
+}

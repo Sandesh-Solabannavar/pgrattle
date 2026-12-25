@@ -1,0 +1,831 @@
+//! A session's settings, such as `search_path` and `TimeZone`. Each session has a thread, which holds them.
+
+use crate::catalog;
+use crate::datetime::{DAY, FOREVER, NEVER, civil, day_of, month_days, show_offset};
+use crate::safe::{at, multiply_floats, part, text_part};
+use crate::txn::Level;
+use crate::types::{Res, err, err_detail, err_hint};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::num::casts::FloatCast;
+use std::sync::Arc;
+
+/// How dates are shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DateForm {
+    Iso,
+    Sql,
+    Postgres,
+    German,
+}
+
+/// Which part of a date comes first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DateOrder {
+    Year,
+    Day,
+    Month,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Dates {
+    pub form: DateForm,
+    pub order: DateOrder,
+}
+
+const ISO: Dates = Dates { form: DateForm::Iso, order: DateOrder::Month };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intervals {
+    Postgres,
+    Verbose,
+    Sql,
+    Iso,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Settings {
+    /// What was set, by the names as the catalog has them.
+    values: HashMap<String, String>,
+    pub zone: Arc<Zone>,
+    pub dates: Dates,
+    pub intervals: Intervals,
+    pub path: Arc<Vec<String>>,
+    /// What every statement asks for: the longest that one may take in microseconds or 0, and how transactions start.
+    pub timeout: i64,
+    /// How long a statement waits for a lock, in the same unit.
+    pub lock_timeout: i64,
+    pub level: Level,
+    pub is_read_only: bool,
+    /// Whether the current one is.
+    pub is_locked: bool,
+    /// Off makes a statement fail if policies would hide rows from it.
+    pub row_security: bool,
+    /// Whether only triggers for replicas fire, and no foreign key is checked.
+    pub is_replica: bool,
+    pub app: String,
+    /// The role that connected.
+    pub origin: String,
+    /// The role that the session has, which `SET SESSION AUTHORIZATION` changes.
+    pub login: String,
+    /// The role that it acts as.
+    pub user: String,
+    /// What it runs in that keeps it from becoming another role, or nothing.
+    pub bounds: &'static str,
+    pub database: String,
+    /// The schema of the session's temporary tables, or 0.
+    pub temporary: u32,
+    /// What `SET CONSTRAINTS` said in this transaction: the constraints, or 0 for all, and whether they wait for its end.
+    pub deferral: Arc<Vec<(u32, bool)>>,
+    /// What `RESET` goes back to.
+    start: Option<Arc<Settings>>,
+}
+
+thread_local! {
+    /// The transaction's start.
+    static NOW: Cell<i64> = const { Cell::new(0) };
+    /// The current settings', since every date that is shown asks.
+    static FORMS: Cell<(Dates, Intervals)> = const { Cell::new((ISO, Intervals::Postgres)) };
+    /// `extra_float_digits`, which every float that is shown asks for.
+    static EXTRA_DIGITS: Cell<i64> = const { Cell::new(1) };
+    /// Whether `bytea_output` is `escape`.
+    static ESCAPES: Cell<bool> = const { Cell::new(false) };
+    static CURRENT: RefCell<Arc<Settings>> = RefCell::new(Arc::new(Settings::new("postgres", "postgres")));
+}
+
+pub fn shows_escaped() -> bool {
+    ESCAPES.with(|e| e.get())
+}
+
+pub fn current() -> Arc<Settings> {
+    CURRENT.with(|s| s.borrow().clone())
+}
+
+/// Lets the thread act as another role that it can't leave by itself. Gives what to go back to. One that is gone has no rights.
+pub fn act_as(role: u32, bounds: &'static str) -> (String, &'static str) {
+    let now = current();
+    let name = crate::roles::name_of(role).unwrap_or_default();
+    change(&mut |s| (s.user, s.bounds) = (name.clone(), bounds));
+    (now.user.clone(), now.bounds)
+}
+
+pub fn set_now(t: i64) {
+    NOW.with(|n| n.set(t));
+}
+
+pub fn now() -> i64 {
+    NOW.with(|n| n.get())
+}
+
+/// Makes this thread act with these settings.
+pub fn enter(new: Arc<Settings>) {
+    if CURRENT.with(|s| Arc::ptr_eq(&s.borrow(), &new)) {
+        return; // Each statement enters its settings, and mostly nothing changed.
+    }
+    FORMS.with(|f| f.set((new.dates, new.intervals)));
+    EXTRA_DIGITS.with(|d| d.set(new.values.get("extra_float_digits").and_then(|v| v.parse().ok()).unwrap_or(1)));
+    crate::sql::ESCAPES.with(|e| e.set(new.values.get("standard_conforming_strings").is_some_and(|v| matches!(v.as_str(), "off"))));
+    ESCAPES.with(|e| e.set(new.values.get("bytea_output").is_some_and(|v| v.eq_ignore_ascii_case("escape"))));
+    let _old = CURRENT.with(|s| s.replace(new));
+}
+
+/// The same at the end of a transaction. A setting of one's own that was only set there is empty from then on.
+pub fn go_back(to: &Arc<Settings>) {
+    let now = current();
+    let new: Vec<&String> = now.values.keys().filter(|name| name.contains('.') && !to.values.contains_key(name.as_str())).collect();
+    if new.is_empty() {
+        return enter(to.clone());
+    }
+    let mut to = Settings::clone(to);
+    new.into_iter().for_each(|name| drop(to.values.insert(name.clone(), String::new())));
+    enter(Arc::new(to));
+}
+
+/// Changes this thread's settings.
+pub fn change(f: &mut dyn FnMut(&mut Settings)) {
+    let mut new = Settings::clone(&current());
+    f(&mut new);
+    enter(Arc::new(new));
+}
+
+/// Runs something for which dates and intervals show in their standard form.
+pub fn in_iso<T: Drop>(f: impl FnOnce() -> T + Drop) -> T {
+    let old = forms();
+    FORMS.with(|c| c.set((ISO, Intervals::Postgres)));
+    let out = f();
+    FORMS.with(|c| c.set(old));
+    out
+}
+
+#[inline]
+pub fn extra_digits() -> i64 {
+    EXTRA_DIGITS.with(|d| d.get())
+}
+
+#[inline]
+pub fn forms() -> (Dates, Intervals) {
+    FORMS.with(|f| f.get())
+}
+
+/// Reads a `DateStyle` such as `SQL, DMY`, in which each part may be missing.
+fn read_dates(value: &str, now: Dates) -> Option<Dates> {
+    let mut out = now;
+    let mut has_order = false;
+    for word in value.split([',', ' ']).filter(|w| !w.is_empty()) {
+        match word.to_ascii_lowercase().as_str() {
+            "iso" => out.form = DateForm::Iso,
+            "sql" => out.form = DateForm::Sql,
+            "postgres" => out.form = DateForm::Postgres,
+            "german" => {
+                out.form = DateForm::German;
+                if !has_order {
+                    out.order = DateOrder::Day;
+                }
+            }
+            "ymd" => (out.order, has_order) = (DateOrder::Year, true),
+            "dmy" | "euro" | "european" => (out.order, has_order) = (DateOrder::Day, true),
+            "mdy" | "us" | "noneuro" | "noneuropean" => (out.order, has_order) = (DateOrder::Month, true),
+            "default" => out = ISO,
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn show_dates(d: Dates) -> String {
+    let form = match d.form {
+        DateForm::Iso => "ISO",
+        DateForm::Sql => "SQL",
+        DateForm::Postgres => "Postgres",
+        DateForm::German => "German",
+    };
+    let order = match d.order {
+        DateOrder::Year => "YMD",
+        DateOrder::Day => "DMY",
+        DateOrder::Month => "MDY",
+    };
+    format!("{form}, {order}")
+}
+
+fn default_path() -> Arc<Vec<String>> {
+    Arc::new(vec!["$user".to_string(), "public".to_string()])
+}
+
+impl Settings {
+    pub fn new(user: &str, database: &str) -> Settings {
+        Settings {
+            values: HashMap::new(),
+            zone: Arc::new(Zone::fixed(0, "UTC")),
+            dates: ISO,
+            intervals: Intervals::Postgres,
+            path: default_path(),
+            timeout: 0,
+            lock_timeout: 0,
+            level: Level::Committed,
+            is_read_only: false,
+            is_locked: false,
+            row_security: true,
+            is_replica: false,
+            app: String::new(),
+            origin: user.to_string(),
+            login: user.to_string(),
+            user: user.to_string(),
+            database: database.to_string(),
+            temporary: 0,
+            deferral: Arc::default(),
+            start: None,
+            bounds: "",
+        }
+    }
+
+    /// Makes what is set now, by the client's first message, what `RESET` goes back to.
+    pub fn begin(&mut self) {
+        self.start = Some(Arc::new(self.clone()));
+    }
+
+    /// A setting's value. None if there is no such setting.
+    pub fn get(&self, name: &str) -> Option<String> {
+        let Some(known) = catalog::setting(name) else {
+            return self.values.get(name.to_ascii_lowercase().as_str()).cloned();
+        };
+        if let Some(value) = self.values.get(known.name) {
+            return Some(value.clone());
+        }
+        Some(match known.name {
+            "server_version" => crate::SERVER_VERSION.to_string(),
+            "server_version_num" => "180000".to_string(),
+            "is_superuser" => (if crate::roles::is_superuser(&self.user) { "on" } else { "off" }).to_string(),
+            "session_authorization" => self.login.clone(),
+            "TimeZone" | "log_timezone" => "UTC".to_string(),
+            "lc_messages" | "lc_monetary" | "lc_numeric" | "lc_time" => "C".to_string(),
+            "client_encoding" => "UTF8".to_string(),
+            "ssl" => (if crate::tls::identity().is_some() { "on" } else { "off" }).to_string(),
+            _ => match known.value.parse::<f64>() {
+                Ok(n) if known.unit != "\\N" => show_amount(n, known.unit),
+                _ => known.value.to_string(),
+            },
+        })
+    }
+
+    /// Sets a value, or its default.
+    pub fn set(&mut self, name: &str, value: Option<&str>) -> Res<()> {
+        self.set_value(name, value)?;
+        let limit = |name: &str| self.values.get(name).and_then(|v| in_unit(v, "ms").parse::<i64>().ok()).unwrap_or(0).max(0).saturating_mul(1000);
+        (self.timeout, self.lock_timeout) = (limit("statement_timeout"), limit("lock_timeout"));
+        self.level = self.values.get("default_transaction_isolation").and_then(|v| Level::named(v)).unwrap_or(Level::Committed);
+        self.is_read_only = self.values.get("default_transaction_read_only").is_some_and(|v| v == "on");
+        self.is_locked = self.values.get("transaction_read_only").map_or(self.is_read_only, |v| v == "on");
+        self.row_security = self.values.get("row_security").is_none_or(|v| v == "on");
+        self.is_replica = self.values.get("session_replication_role").is_some_and(|v| v == "replica");
+        self.app = self.values.get("application_name").cloned().unwrap_or_default();
+        Ok(())
+    }
+
+    fn set_value(&mut self, name: &str, value: Option<&str>) -> Res<()> {
+        let Some(known) = catalog::setting(name) else {
+            if !name.contains('.') {
+                return err("42704", format!("unrecognized configuration parameter \"{name}\""));
+            }
+            let is_word = |part: &str| part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()) && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii());
+            if !name.split('.').all(is_word) {
+                let detail = "Custom parameter names must be two or more simple identifiers separated by dots.";
+                return err_detail("42602", format!("invalid configuration parameter name \"{name}\""), detail.to_string());
+            }
+            let name = name.to_ascii_lowercase();
+            if name.strip_prefix("plpgsql.").is_some_and(|n| !matches!(n, "variable_conflict" | "extra_errors" | "extra_warnings" | "check_asserts" | "print_strict_params")) {
+                return err_detail("42602", format!("invalid configuration parameter name \"{name}\""), "\"plpgsql\" is a reserved prefix.".to_string());
+            }
+            match value {
+                Some(v) => self.values.insert(name, v.to_string()),
+                None if self.values.contains_key(name.as_str()) => self.values.insert(name, String::new()),
+                None => None,
+            };
+            return Ok(());
+        };
+        let name = known.name;
+        match known.context {
+            "internal" => return err("55P02", format!("parameter \"{name}\" cannot be changed")),
+            "postmaster" => return err("55P02", format!("parameter \"{name}\" cannot be changed without restarting the server")),
+            "sighup" => return err("55P02", format!("parameter \"{name}\" cannot be changed now")),
+            _ => {}
+        }
+        let bad = |value: &str| err("22023", format!("invalid value for parameter \"{name}\": \"{value}\""));
+        let start = self.start.clone();
+        let value = value.or_else(|| start.as_ref().and_then(|s| s.values.get(name)).map(|v| v.as_str()));
+        let Some(value) = value else {
+            self.values.remove(name);
+            match name {
+                "TimeZone" => self.zone = Arc::new(Zone::fixed(0, "UTC")),
+                "search_path" => self.path = default_path(),
+                "DateStyle" => self.dates = ISO,
+                "IntervalStyle" => self.intervals = Intervals::Postgres,
+                "role" => self.user = self.login.clone(),
+                "session_authorization" => {
+                    (self.login, self.user) = (self.origin.clone(), self.origin.clone());
+                    self.values.remove("role");
+                }
+                _ => {}
+            }
+            return Ok(());
+        };
+        let value = match known.kind {
+            "bool" => {
+                let word = value.to_ascii_lowercase();
+                match word.as_str() {
+                    "on" | "true" | "yes" | "1" | "t" | "y" => "on".to_string(),
+                    "off" | "false" | "no" | "0" | "f" | "n" => "off".to_string(),
+                    _ => return err("22023", format!("parameter \"{name}\" requires a Boolean value")),
+                }
+            }
+            "enum" => {
+                let word = value.to_ascii_lowercase();
+                let choices: Vec<&str> = known.choices.trim_matches(['{', '}']).split(',').map(|c| c.trim_matches('"')).collect();
+                let is_flag = choices.contains(&"on") && matches!(word.as_str(), "true" | "false" | "yes" | "no" | "1" | "0");
+                if !choices.contains(&word.as_str()) && !is_flag {
+                    let hint = format!("Available values: {}.", choices.join(", "));
+                    return err_hint("22023", format!("invalid value for parameter \"{name}\": \"{value}\""), &hint);
+                }
+                word
+            }
+            "integer" | "real" => match read_amount(value, known.unit) {
+                Some(n) if name.starts_with("pg_trgm.") && !(0.0..=1.0).contains(&n) => {
+                    return err("22023", format!("{n} is outside the valid range for parameter \"{name}\" (0 .. 1)"));
+                }
+                Some(n) => show_amount(n, known.unit),
+                None => return bad(value),
+            },
+            _ => value.to_string(),
+        };
+        match name {
+            "TimeZone" => match zone_named(&value) {
+                Some(zone) => {
+                    self.values.insert(name.to_string(), zone.name.clone());
+                    self.zone = zone;
+                    return Ok(());
+                }
+                None => return bad(&value),
+            },
+            "search_path" => self.path = Arc::new(split_path(&value)),
+            "client_encoding" if !matches!(value.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase().as_str(), "utf8" | "unicode" | "sqlascii") => {
+                return err("0A000", format!("the client encoding {value} is not supported"));
+            }
+            "session_authorization" => {
+                (self.login, self.user) = (value.clone(), value.clone());
+                self.values.remove("role");
+            }
+            "role" => self.user = if value == "none" { self.login.clone() } else { value.clone() },
+            "DateStyle" => {
+                let Some(dates) = read_dates(&value, self.dates) else { return bad(&value) };
+                self.dates = dates;
+                self.values.insert(name.to_string(), show_dates(dates));
+                return Ok(());
+            }
+            "IntervalStyle" => {
+                self.intervals = match value.as_str() {
+                    "postgres_verbose" => Intervals::Verbose,
+                    "sql_standard" => Intervals::Sql,
+                    "iso_8601" => Intervals::Iso,
+                    _ => Intervals::Postgres,
+                }
+            }
+            _ => {}
+        }
+        self.values.insert(name.to_string(), value);
+        Ok(())
+    }
+
+    /// What a setting was given, if it was.
+    pub fn given(&self, name: &str) -> Option<&String> {
+        let known = catalog::setting(name).map(|s| s.name);
+        match known {
+            Some(name) => self.values.get(name),
+            None => self.values.get(name.to_ascii_lowercase().as_str()),
+        }
+    }
+
+    pub fn is_later(&self, id: u32, is_deferrable: bool, is_deferred: bool) -> bool {
+        if !is_deferrable {
+            return false;
+        }
+        self.deferral.iter().rev().find(|d| d.0 == id || d.0 == 0).map_or(is_deferred, |d| d.1)
+    }
+
+    pub fn reset_all(&mut self) {
+        let start = self.start.clone();
+        let mut new = start.as_ref().map_or_else(|| Settings::new(&self.origin, &self.database), |s| (**s).clone());
+        (new.temporary, new.start) = (self.temporary, start);
+        // Who it is stays.
+        (new.login, new.user, new.bounds) = (self.login.clone(), self.user.clone(), self.bounds);
+        for name in ["role", "session_authorization"] {
+            match self.values.get(name) {
+                Some(value) => new.values.insert(name.to_string(), value.clone()),
+                None => new.values.remove(name),
+            };
+        }
+        *self = new;
+    }
+}
+
+/// Splits a `search_path` such as `"$user", public`.
+fn split_path(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in value.split(',') {
+        let word = word.trim();
+        match word.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
+            Some(quoted) => out.push(quoted.replace("\"\"", "\"")),
+            None if word.is_empty() => {}
+            None => out.push(word.to_ascii_lowercase()),
+        }
+    }
+    out
+}
+
+fn unit_size(unit: &str) -> f64 {
+    match unit {
+        "B" => 1.0,
+        "kB" => 1024.0,
+        "8kB" => 8192.0,
+        "MB" => 1048576.0,
+        "GB" => 1073741824.0,
+        "TB" => 1099511627776.0,
+        "us" => 0.001,
+        "ms" => 1.0,
+        "s" => 1000.0,
+        "min" => 60000.0,
+        "h" => 3600000.0,
+        "d" => 86400000.0,
+        _ => 0.0,
+    }
+}
+
+/// Reads a number with a unit, such as `64MB`, in a setting's own unit.
+fn read_amount(value: &str, unit: &str) -> Option<f64> {
+    let value = value.trim();
+    let cut = value.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(value.len());
+    let number: f64 = text_part(value, 0, cut).trim().parse().ok()?;
+    let given = text_part(value, cut, value.len()).trim();
+    if given.is_empty() {
+        return Some(number);
+    }
+    let (from, to) = (unit_size(given), unit_size(unit));
+    if from == 0.0 || to == 0.0 || given.ends_with('B') != unit.ends_with('B') {
+        return None;
+    }
+    Some((number * from / to).round_ties_even())
+}
+
+/// Shows a number in the largest unit that it is a whole number of.
+fn show_amount(n: f64, unit: &str) -> String {
+    let size = unit_size(unit);
+    if size == 0.0 || n <= 0.0 {
+        return format!("{n}");
+    }
+    let units: &[&str] = if unit.ends_with('B') { &["TB", "GB", "MB", "kB", "B"] } else { &["d", "h", "min", "s", "ms", "us"] };
+    for name in units {
+        let amount = n * size / unit_size(name);
+        if amount >= 1.0 && amount.fract() == 0.0 {
+            return format!("{amount}{name}");
+        }
+    }
+    format!("{n}{unit}")
+}
+
+/// A shown amount as a bare number of the setting's unit, as `pg_settings` has it.
+pub fn in_unit(value: &str, unit: &str) -> String {
+    if unit == "\\N" {
+        return value.to_string();
+    }
+    read_amount(value, unit).map_or(value.to_string(), |n| format!("{n}"))
+}
+
+/// The names of the zones that the system's database has.
+#[unconfined]
+pub fn zone_names() -> Vec<String> {
+    let text = std::fs::read_to_string("/usr/share/zoneinfo/tzdata.zi").unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split(' ');
+        let name = match words.next() {
+            Some("Z") => words.next(),
+            Some("L") => words.nth(1),
+            _ => None,
+        };
+        out.extend(name.map(|n| n.to_string()));
+    }
+    out.sort();
+    out
+}
+
+/// A place's time zone: from when each offset from UTC held, in seconds since 2000-01-01.
+#[derive(Clone, Debug, Drop)]
+pub struct Zone {
+    pub name: String,
+    first: (i64, String),
+    changes: Vec<(i64, i64, String)>,
+    /// What holds after the last change, if clocks go on changing.
+    rule: Option<Rule>,
+}
+
+#[derive(Clone, Debug, Drop)]
+struct Rule {
+    standard: (i64, String),
+    summer: (i64, String),
+    start: (i64, i64, i64, i64),
+    end: (i64, i64, i64, i64),
+}
+
+impl Zone {
+    pub fn fixed(offset: i64, name: &str) -> Zone {
+        Zone { name: name.to_string(), first: (offset, name.to_string()), changes: Vec::new(), rule: None }
+    }
+
+    /// The offset at a moment, in seconds, and what it is called.
+    pub fn at(&self, t: i64) -> (i64, String) {
+        let s = t.div_euclid(1_000_000);
+        let n = self.changes.partition_point(|c| c.0 <= s);
+        if n == self.changes.len() {
+            if let Some(rule) = &self.rule {
+                let (y, _, _) = civil(s.div_euclid(86_400));
+                let start = rule_time(y, rule.start) - rule.standard.0;
+                let end = rule_time(y, rule.end) - rule.summer.0;
+                let is_summer = if start < end { s >= start && s < end } else { !(s >= end && s < start) };
+                return if is_summer { rule.summer.clone() } else { rule.standard.clone() };
+            }
+        }
+        match n.checked_sub(1).and_then(|i| self.changes.get(i)) {
+            Some((_, offset, name)) => (*offset, name.clone()),
+            None => self.first.clone(),
+        }
+    }
+
+    /// Whether clocks are ahead of the usual, by the offsets of that year.
+    pub fn is_summer(&self, t: i64) -> bool {
+        let half = 182 * DAY;
+        let now = self.at(t).0;
+        now > self.at(t.saturating_sub(half)).0 || now > self.at(t.saturating_add(half)).0
+    }
+
+    pub fn is_fixed(&self) -> bool {
+        self.changes.is_empty() && self.rule.is_none()
+    }
+
+    /// Every offset that a short name such as `EST` has had here.
+    pub fn meanings(&self, short: &str) -> Vec<i64> {
+        let mut out = Vec::new();
+        let last = self.rule.iter().flat_map(|r| [&r.standard, &r.summer]).map(|r| (r.0, &r.1));
+        for (offset, name) in [(self.first.0, &self.first.1)].into_iter().chain(self.changes.iter().map(|c| (c.1, &c.2))).chain(last) {
+            if name == short && !out.contains(&offset) {
+                out.push(offset);
+            }
+        }
+        out
+    }
+
+    /// What a short name last meant before a local time, or else first after it.
+    pub fn meaning_at(&self, short: &str, local: i64) -> i64 {
+        let offset = self.offset_of_local(local);
+        let s = local.div_euclid(1_000_000) - offset;
+        let n = self.changes.partition_point(|c| c.0 <= s);
+        if let Some(rule) = self.rule.as_ref().filter(|_| n == self.changes.len()) {
+            if let Some(r) = [&rule.standard, &rule.summer].into_iter().find(|r| r.1 == short) {
+                return r.0;
+            }
+        }
+        let is_it = |c: &&(i64, i64, String)| c.2 == short;
+        let (before, after) = (self.changes.iter().take(n), self.changes.iter().skip(n));
+        if let Some(c) = before.rev().find(is_it) {
+            return c.1;
+        }
+        if self.first.1 == short {
+            return self.first.0;
+        }
+        let mut after = after;
+        after.find(is_it).map_or(offset, |c| c.1)
+    }
+
+    /// The offset at a local time. Of two that fit, it is the one after the change.
+    pub fn offset_of_local(&self, local: i64) -> i64 {
+        let after = self.at(local.saturating_add(DAY)).0;
+        if self.at(local.saturating_sub(after * 1_000_000)).0 == after {
+            return after;
+        }
+        // In the hour that a change skips, the old offset holds on.
+        self.at(local.saturating_sub(DAY)).0
+    }
+}
+
+/// When a rule such as the last Sunday of March at 2:00 falls, in local seconds.
+fn rule_time(y: i64, (month, week, weekday, seconds): (i64, i64, i64, i64)) -> i64 {
+    let first = day_of(y, month, 1);
+    let mut day = first + (weekday - (first + 6)).rem_euclid(7) + (week - 1) * 7;
+    while day >= first + month_days(y, month) {
+        day -= 7;
+    }
+    day * 86_400 + seconds
+}
+
+#[unconfined]
+/// A zone that is always the same time to the east, named as POSIX has it, with the offset to the west after it.
+pub fn zone_at(offset: i64) -> Zone {
+    let back = if offset == 0 { "-00".to_string() } else { show_offset(-offset) };
+    let shown = show_offset(offset);
+    Zone { first: (offset, shown.clone()), ..Zone::fixed(offset, &format!("<{shown}>{back}")) }
+}
+
+/// Finds a zone by an offset, or by its name in the system's database.
+pub fn zone_named(name: &str) -> Option<Arc<Zone>> {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "utc" | "gmt" | "z" | "zulu" | "etc/utc" | "default" | "local") {
+        let shown = match lower.as_str() {
+            "gmt" => "GMT",
+            "etc/utc" => "Etc/UTC",
+            _ => "UTC",
+        };
+        return Some(Arc::new(Zone::fixed(0, shown)));
+    }
+    // A number is hours to the east. Anything longer has the form of POSIX, where an offset is to the west.
+    if let Some(hours) = lower.parse::<f64>().ok().filter(|h| h.abs() < 168.0) {
+        return Some(Arc::new(zone_at(multiply_floats(hours, 3600.0).cast())));
+    }
+    if !lower.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b)) {
+        return posix_zone(name).map(Arc::new);
+    }
+    let mut shown = name.to_string();
+    let mut file = File::open(format!("/usr/share/zoneinfo/{name}"));
+    if file.is_err() {
+        // Names have capitals after each `/` and `_`.
+        let mut capital = true;
+        shown = lower.chars().map(|c| {
+            let c = if capital { c.to_ascii_uppercase() } else { c };
+            capital = matches!(c, '/' | '_' | '-');
+            c
+        }).collect();
+        file = File::open(format!("/usr/share/zoneinfo/{shown}"));
+    }
+    let mut bytes = Vec::new();
+    if file.is_err() {
+        return posix_zone(name).map(Arc::new);
+    }
+    file.ok()?.read_to_end(&mut bytes).ok()?;
+    read_zone(&bytes, &shown).map(Arc::new)
+}
+
+/// A zone that its name describes, such as `XYZ+5` or `PST8PDT,M3.2.0,M11.1.0`. Without the days on which
+/// clocks change, they are those of the United States.
+fn posix_zone(name: &str) -> Option<Zone> {
+    let (standard, rest) = rule_zone(name, None)?;
+    if rest.is_empty() {
+        return Some(Zone { name: name.to_string(), first: standard, changes: Vec::new(), rule: None });
+    }
+    let whole = if name.contains(',') { name.to_string() } else { format!("{name},M3.2.0,M11.1.0") };
+    let rule = read_rule(&whole).filter(|r| !r.summer.1.is_empty())?;
+    Some(Zone { name: name.to_string(), first: standard, changes: Vec::new(), rule: Some(rule) })
+}
+
+fn big(b: &[u8], from: usize, size: usize) -> Option<i64> {
+    let bytes = b.get(from..from + size)?;
+    let mut out = if *at(bytes, 0) & 0x80 != 0 { -1i64 } else { 0 };
+    for byte in bytes {
+        out = out << 8 | *byte as i64;
+    }
+    Some(out)
+}
+
+/// Reads a compiled zone file, whose second part has 64-bit times.
+fn read_zone(b: &[u8], name: &str) -> Option<Zone> {
+    if b.get(0..4)? != b"TZif" || *b.get(4)? < b'2' {
+        return None;
+    }
+    let mut from = 0;
+    let mut counts = [0usize; 6];
+    for is_second in [false, true] {
+        for (i, count) in counts.iter_mut().enumerate() {
+            *count = big(b, from + 20 + i * 4, 4)?.unsigned_abs() as usize;
+        }
+        from += 44;
+        let [utc, std, leap, times, types, chars] = counts;
+        if !is_second {
+            from += times * 5 + types * 6 + chars + leap * 8 + std + utc;
+        }
+    }
+    let [utc, std, leap, times, types, chars] = counts;
+    let kinds = from + times * 9;
+    let names = kinds + types * 6;
+    let kind = |i: usize| -> Option<(i64, String)> {
+        let start = names + *b.get(kinds + i * 6 + 5)? as usize;
+        let end = start + b.get(start..names + chars)?.iter().position(|b| *b == 0)?;
+        Some((big(b, kinds + i * 6, 4)?, String::from_utf8_lossy(part(b, start, end)).to_string()))
+    };
+    let mut changes = Vec::new();
+    for i in 0..times {
+        let (offset, name) = kind(*b.get(from + times * 8 + i)? as usize)?;
+        changes.push((big(b, from + i * 8, 8)? - 946_684_800, offset, name));
+    }
+    let tail = names + chars + leap * 12 + std + utc;
+    let footer = String::from_utf8_lossy(b.get(tail..)?).trim().to_string();
+    let rule = read_rule(&footer);
+    let first = kind(0)?;
+    // A zone without summer time may still have ended on a new offset, which its last change has.
+    Some(Zone { name: name.to_string(), first, changes, rule })
+}
+
+/// Reads a rule such as `CET-1CEST,M3.5.0,M10.5.0/3`.
+fn read_rule(s: &str) -> Option<Rule> {
+    let mut fields = s.split(',');
+    let names = fields.next()?;
+    let (standard, rest) = rule_zone(names, None)?;
+    let (summer, _) = rule_zone(rest, Some(standard.0 + 3600))?;
+    let mut when = || -> Option<(i64, i64, i64, i64)> {
+        let (day, clock) = {
+            let field = fields.next()?;
+            field.split_once('/').unwrap_or((field, "2"))
+        };
+        let mut numbers = day.strip_prefix('M')?.split('.');
+        let mut next = || numbers.next()?.parse::<i64>().ok();
+        let (month, week, weekday) = (next()?, next()?, next()?);
+        Some((month, week, weekday, clock_seconds(clock)?))
+    };
+    let (start, end) = (when()?, when()?);
+    Some(Rule { standard, summer, start, end })
+}
+
+fn clock_seconds(s: &str) -> Option<i64> {
+    let (sign, digits) = match s.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut total = 0;
+    let mut unit = 3600;
+    for part in digits.split(':') {
+        total += part.parse::<i64>().ok()? * unit;
+        unit /= 60;
+    }
+    Some(sign * total)
+}
+
+fn rule_zone(s: &str, default: Option<i64>) -> Option<((i64, String), &str)> {
+    let end = if s.starts_with('<') { s.find('>')? + 1 } else { s.find(|c: char| c.is_ascii_digit() || matches!(c, ',' | '+' | '-')).unwrap_or(s.len()) };
+    let name = text_part(s, 0, end).trim_matches(['<', '>']).to_string();
+    let rest = text_part(s, end, s.len());
+    let stop = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | ':'))).unwrap_or(rest.len());
+    let offset = if stop == 0 { default? } else { -clock_seconds(text_part(rest, 0, stop))? };
+    Some(((offset, name), text_part(rest, stop, rest.len())))
+}
+
+/// This session's offset from UTC at a moment, in seconds.
+/// The zone's short name at a time, such as `PST`.
+pub fn zone_name_at(t: i64) -> String {
+    current().zone.at(t).1
+}
+
+pub fn offset_at(t: i64) -> i64 {
+    current().zone.at(t).0
+}
+
+pub fn to_local(t: i64) -> i64 {
+    if t == FOREVER || t == NEVER { t } else { t.saturating_add(offset_at(t) * 1_000_000) }
+}
+
+pub fn to_utc(local: i64) -> i64 {
+    if local == FOREVER || local == NEVER { local } else { local.saturating_sub(current().zone.offset_of_local(local) * 1_000_000) }
+}
+
+/// The transaction's start, by the session's clock.
+pub fn local_now() -> i64 {
+    to_local(NOW.with(|n| n.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moment::read_moment;
+
+    #[test]
+    fn zones() {
+        let t = |s: &str| {
+            let m = read_moment(s, 0).unwrap();
+            m.day * DAY + m.us
+        };
+        let zone = zone_named("europe/berlin").unwrap();
+        assert_eq!(zone.name, "Europe/Berlin");
+        for (moment, hours) in [("2024-01-15", 1), ("2024-07-15", 2), ("2024-03-31 00:59", 1), ("2024-03-31 01:00", 2), ("2050-07-01", 2), ("2050-12-01", 1)] {
+            assert_eq!(zone.at(t(moment)).0, hours * 3600, "{moment}");
+        }
+        assert_eq!(zone.offset_of_local(t("2024-07-15 12:00")), 7200);
+        assert_eq!(zone.offset_of_local(t("2024-01-15 12:00")), 3600);
+        assert_eq!(zone.offset_of_local(t("2024-10-27 02:30")), 3600);
+        assert_eq!(zone.offset_of_local(t("2024-03-31 02:30")), 3600);
+        assert_eq!(zone_named("+05:30").unwrap().at(0).0, -19_800);
+        assert!(zone_named("Nowhere/Land").is_none());
+    }
+
+    #[test]
+    fn amounts() {
+        assert_eq!(read_amount("64MB", "kB").map(|n| show_amount(n, "kB")), Some("64MB".to_string()));
+        assert_eq!(read_amount("1500", "ms").map(|n| show_amount(n, "ms")), Some("1500ms".to_string()));
+        assert_eq!(read_amount("5min", "ms").map(|n| show_amount(n, "ms")), Some("5min".to_string()));
+        assert!(read_amount("5min", "kB").is_none());
+    }
+}

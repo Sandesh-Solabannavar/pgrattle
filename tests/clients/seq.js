@@ -1,0 +1,25 @@
+const {Sequelize,DataTypes,Op}=require('sequelize'); const {Client,Pool}=require('pg'); const knex=require('knex');
+const step=async(n,f)=>{try{const r=await f();console.log('ok  ',n,r===undefined?'':JSON.stringify(r).slice(0,300))}catch(e){console.log('FAIL',n,String(e).slice(0,300),String(e.stack).split('\n')[1])}};
+(async()=>{
+ const s=new Sequelize('postgres://postgres@127.0.0.1/postgres',{logging:false});
+ const U=s.define('User',{name:{type:DataTypes.STRING,allowNull:false,unique:true},role:DataTypes.ENUM('admin','user'),tags:DataTypes.ARRAY(DataTypes.STRING),data:DataTypes.JSONB,uid:{type:DataTypes.UUID,defaultValue:DataTypes.UUIDV4},bal:DataTypes.DECIMAL(10,2),d:DataTypes.DATEONLY},{indexes:[{fields:['role','name']},{fields:['data'],using:'gin'}]});
+ const P=s.define('Post',{title:DataTypes.TEXT}); U.hasMany(P); P.belongsTo(U);
+ await step('sync',()=>s.sync()); await step('sync alter',()=>s.sync({alter:true})); 
+ await step('create',async()=>{const u=await U.create({name:'a',role:'admin',tags:['x'],data:{k:1},bal:'1.50',d:'2020-01-02',Posts:[{title:'t1'},{title:'t2'}]},{include:P});return u.id});
+ await step('find',async()=>{const r=await U.findAll({include:P,where:{data:{k:1},tags:{[Op.contains]:['x']},name:{[Op.iLike]:'A%'}}});return r.map(x=>x.toJSON())});
+ await step('findOrCreate',async()=>(await U.findOrCreate({where:{name:'b'},defaults:{role:'user'}}))[1]);
+ await step('upsert',async()=>(await U.upsert({name:'a',role:'user'}))[0].id);
+ await step('findAndCountAll',async()=>(await U.findAndCountAll({limit:1,offset:0,include:P,order:[['id','DESC']]})).count);
+ await step('unique error',async()=>{try{await U.create({name:'a'})}catch(e){return [e.name,e.fields]}});
+ await step('describe',async()=>Object.keys(await s.getQueryInterface().describeTable('Users'))); await step('showIndex',async()=>(await s.getQueryInterface().showIndex('Users')).map(i=>[i.name,i.fields.length]));
+ await step('fk refs',async()=>(await s.getQueryInterface().getForeignKeyReferencesForTable('Posts')).length); await step('add column',()=>s.getQueryInterface().addColumn('Users','z',{type:DataTypes.INTEGER,defaultValue:3})); await step('change enum',()=>s.getQueryInterface().changeColumn('Users','z',{type:DataTypes.BIGINT,allowNull:false}));
+ await step('transaction',()=>s.transaction(async t=>{await U.update({bal:5},{where:{},transaction:t});return U.sum('bal',{transaction:t})}));
+ await step('drop',()=>s.drop()); await s.close();
+ const c=new Client({host:'127.0.0.1',user:'postgres',database:'postgres'}); await c.connect();
+ await step('pg types',async()=>(await c.query("select 1::int8 a, 1.5::numeric b, now() c, '{1,2}'::int[] d, '{\"a\":1}'::json e, true f, '\\x01'::bytea g, null h, interval '1 day 2 hours' i, $1::text j",['é'])).rows[0]);
+ await step('pg named',async()=>{for(let i=0;i<3;i++)await c.query({name:'q',text:'select $1::int+1 x',values:[i]});return 1}); await c.end();
+ const k=knex({client:'pg',connection:{host:'127.0.0.1',user:'postgres',database:'postgres'}});
+ await step('knex schema',()=>k.schema.createTable('kt',t=>{t.increments('id');t.string('n').notNullable().unique();t.jsonb('j').defaultTo('{}');t.timestamps(true,true);t.enu('e',['x','y']);t.specificType('arr','text[]');t.uuid('u').defaultTo(k.fn.uuid());t.decimal('dd',8,3);t.index(['n','e'])}));
+ await step('knex insert',()=>k('kt').insert([{n:'a',e:'x'},{n:'b',e:'y'}]).onConflict('n').merge().returning('*')); await step('knex columnInfo',async()=>(await k('kt').columnInfo()).n); await step('knex hasTable',()=>k.schema.hasTable('kt'));
+ await step('knex alter',()=>k.schema.alterTable('kt',t=>{t.renameColumn('n','m');t.string('e',100).nullable().alter();t.foreign('id').references('kt.id');t.dropTimestamps()})); await step('knex query',()=>k('kt').select('m',k.raw('row_number() over (order by m) r')).whereIn('m',['a','b']).orderByRaw('m desc').with('w',k.raw('select 1'))); await k.destroy();
+})();

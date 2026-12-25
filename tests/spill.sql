@@ -1,0 +1,20 @@
+-- Statements whose rows don't fit in the memory that `-m 16` gives. Their results have to be the same as with more.
+create table a(id int primary key, k int, s text, f float8);
+create table b(id int, k int, s text);
+insert into a select g, (g * 7919) % 50021, 'row ' || (g * 31) % 9973, g / 7.0 from generate_series(1, 200000) g;
+insert into b select g, case when g % 11 = 0 then null else (g::bigint * 104729) % 60013 end, repeat('b', g % 40) from generate_series(1, 150000) g;
+select count(*), sum(h) from (select hashtext(string_agg(s || id, ',')) h from (select * from a order by s desc, f, id) x group by id / 1000) y;
+select md5(string_agg(id::text, ',')) from (select id from a order by s desc, k nulls first, id desc) x;
+select md5(string_agg(coalesce(k::text, '-') || s, ',')) from (select k, s from b order by k desc nulls last, s, id) x;
+select count(*), sum(c), sum(m::bigint), sum(length(x)) from (select s || k t, count(*) c, max(id) m, min(s) x from a group by 1) q;
+select count(*), sum(c), sum(z) from (select id % 150000 g, count(*) c, sum(k) z from a group by 1) q;
+select count(*), sum(c), sum(z) from (select k, s, count(*) c, sum(length(s)) z from b group by k, s) q;
+select count(*), sum(length(s)) from (select distinct s, k from a) q;
+select count(*), sum(a.id::bigint), sum(length(b.s)) from a join b on a.k = b.k;
+select count(*), sum(a.id::bigint), sum(b.id::bigint), count(b.id) from a left join b on a.k = b.k and b.id % 2 = 0;
+select count(*), sum(a.id::bigint), sum(b.id::bigint), count(a.id), count(b.id) from a full join b on a.k = b.k;
+select count(*), sum(x.id::bigint) from a x join a y on x.s || x.k = y.s || y.k;
+select count(*) from (select a.s || b.s t, count(*) from a join b on a.id = b.id group by 1) q;
+create index on a(s, k); create index on b(k);
+select count(*), min(id), max(id) from a where s = 'row 77';
+select md5(string_agg(s, ',' order by s, id)) from a where s between 'row 5' and 'row 51';

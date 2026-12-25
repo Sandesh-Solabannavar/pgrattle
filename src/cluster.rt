@@ -1,0 +1,365 @@
+//! Tables that are written anew: `CLUSTER` and `VACUUM FULL`. Also what `ALTER TABLE` says of a table's indexes, for
+//! those and for replication.
+
+use crate::ast::{Kind, Name};
+use crate::catalog;
+use crate::db::{Db, Object};
+use crate::heap::{Index, NONE, Table, page_of, slot_of};
+use crate::modify::UPDATE;
+use crate::roles;
+use crate::safe::at;
+use crate::session::Session;
+use crate::things::{Sort, Thing};
+use crate::tree::Key;
+use crate::types::{Res, err, err_detail, err_hint};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+fn check_clusterable(t: &Table, i: &Index) -> Res<()> {
+    if i.method != "btree" && i.method != "gist" {
+        return err("0A000", format!("cannot cluster on index \"{}\" because access method does not support clustering", i.name));
+    }
+    if i.filter.is_some() {
+        return err("0A000", format!("cannot cluster on partial index \"{}\"", i.name));
+    }
+    let _ = t;
+    Ok(())
+}
+
+impl Session {
+    /// An index of a table by its name.
+    fn index_of(&self, t: &Table, name: &str) -> Res<Arc<Index>> {
+        if let Some(i) = t.indexes.iter().find(|i| i.name == name) {
+            return Ok(i.clone());
+        }
+        if self.db.is_taken(t.schema, name) {
+            return err("42809", format!("\"{name}\" is not an index for table \"{}\"", t.name));
+        }
+        err("42704", format!("index \"{name}\" for table \"{}\" does not exist", t.name))
+    }
+
+    /// `CLUSTER` a table by an index, or by the one that it was by last, or all tables that ever were.
+    pub fn cluster(&mut self, table: Option<&Name>, index: Option<&str>) -> Res<()> {
+        self.check_writable("CLUSTER")?;
+        let Some(name) = table else {
+            self.outside("CLUSTER")?;
+            for t in self.db.tables() {
+                let Some(i) = t.indexes.iter().find(|i| i.id == t.clustered) else { continue };
+                if roles::check(t.id, b'm', 0).is_err() {
+                    self.warning("01000", &format!("permission denied to cluster \"{}\", skipping it", t.name));
+                    continue;
+                }
+                self.lock(&t, true)?;
+                if let Some(t) = self.db.table_by_id(t.id) {
+                    self.write_again(&t, Some(i.id))?;
+                }
+                self.end(true)?;
+            }
+            return Ok(());
+        };
+        let id = self.db.table(name)?.id;
+        roles::check(id, b'm', 0)?;
+        let t = self.lock_named(name, true)?;
+        let index = match index {
+            Some(index) => self.index_of(&t, index)?,
+            None => match t.indexes.iter().find(|i| i.id == t.clustered) {
+                Some(i) => i.clone(),
+                None => return err("42704", format!("there is no previously clustered index for table \"{}\"", t.name)),
+            },
+        };
+        check_clusterable(&t, &index)?;
+        if t.kin.split.is_none() {
+            return self.write_again(&t, Some(index.id));
+        }
+        self.outside("CLUSTER")?;
+        let mut parents = vec![index.id];
+        for part in crate::family::below(self.db, &t) {
+            let Some(i) = part.indexes.iter().find(|i| parents.contains(&i.parent)) else { continue };
+            parents.push(i.id);
+            if part.kin.split.is_some() {
+                continue;
+            }
+            if roles::check(part.id, b'm', 0).is_err() {
+                self.warning("01000", &format!("permission denied to cluster \"{}\", skipping it", part.name));
+                continue;
+            }
+            self.lock(&part, true)?;
+            self.write_again(&part, Some(i.id))?;
+        }
+        Ok(())
+    }
+
+    /// Fails if a table hasn't the columns that statistics are to be made of.
+    pub fn check_analyzed(&self, name: &Name, columns: &[String]) -> Res<()> {
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let t = self.db.table(name)?;
+        for (i, column) in columns.iter().enumerate() {
+            if !t.columns.iter().any(|c| c.name == *column) {
+                return err("42703", format!("column \"{column}\" of relation \"{}\" does not exist", t.name));
+            }
+            if columns.iter().take(i).any(|c| c == column) {
+                return err("42701", format!("column \"{column}\" of relation \"{}\" appears more than once", t.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// `REINDEX`, which builds trees again without what deleted rows left behind in them.
+    pub fn reindex(&mut self, kind: Kind, name: Option<&Name>, is_concurrent: bool) -> Res<()> {
+        self.check_writable("REINDEX")?;
+        let shown = name.map_or("", |n| &n.name);
+        let mut found: Vec<(Arc<Table>, Option<u32>)> = Vec::new();
+        if is_concurrent {
+            self.outside("REINDEX CONCURRENTLY")?;
+        }
+        match kind {
+            Kind::Index | Kind::Table => {
+                let Some(name) = name else { return Ok(()) };
+                let Some(id) = self.db.relation_oid(name.schema.as_deref(), &name.name).or_else(|| catalog::reg_named(2205, &name.show()).ok()) else {
+                    catalog::check_schema(name.schema.as_deref())?;
+                    return err("42P01", format!("relation \"{}\" does not exist", name.show()));
+                };
+                if id < crate::db::FIRST_OID {
+                    if is_concurrent {
+                        return err("0A000", "cannot reindex system catalogs concurrently".to_string());
+                    }
+                    if !roles::is_superuser(&crate::settings::current().user) {
+                        return err("42501", format!("permission denied for {} {shown}", if kind == Kind::Index { "index" } else { "table" }));
+                    }
+                    return Ok(());
+                }
+                let index = self.db.index_by_id(id);
+                let (table, one) = match (kind, index, self.db.table_by_id(id)) {
+                    (Kind::Index, Some((t, i)), _) => (t, Some(i.id)),
+                    (Kind::Index, None, _) => return err("42809", format!("\"{shown}\" is not an index")),
+                    (_, None, Some(t)) => (t, None),
+                    _ => return err("42809", format!("\"{shown}\" is not a table or materialized view")),
+                };
+                if roles::check(table.id, b'm', 0).is_err() {
+                    return err("42501", format!("permission denied for {} {shown}", if kind == Kind::Index { "index" } else { "table" }));
+                }
+                if table.kin.split.is_some() {
+                    self.outside(if kind == Kind::Index { "REINDEX INDEX" } else { "REINDEX TABLE" })?;
+                    let mut parents: Vec<u32> = one.into_iter().collect();
+                    for part in crate::family::below(self.db, &table) {
+                        let child = part.indexes.iter().find(|i| parents.contains(&i.parent)).map(|i| i.id);
+                        parents.extend(child);
+                        if part.kin.split.is_none() && (one.is_none() || child.is_some()) {
+                            found.push((part, child));
+                        }
+                    }
+                } else {
+                    if one.is_none() && table.indexes.is_empty() {
+                        self.notice(format!("table \"{shown}\" has no indexes to reindex"));
+                    }
+                    found.push((table, one));
+                }
+            }
+            _ => {
+                let is_schema = kind == Kind::Schema;
+                let schema = catalog::schema_oid(shown);
+                if is_schema && schema.is_none() {
+                    return err("3F000", format!("schema \"{shown}\" does not exist"));
+                }
+                if !is_schema && name.is_some_and(|n| n.name != crate::settings::current().database) {
+                    return err("0A000", "can only reindex the currently open database".to_string());
+                }
+                // Whoever may maintain everything may do this too.
+                if !roles::has_rights_of(roles::current(), 6337) {
+                    match schema.filter(|_| is_schema).and_then(|id| self.db.object(id)) {
+                        Some(o) => self.check_owns(&o)?,
+                        None if is_schema => return err("42501", format!("must be owner of schema {shown}")),
+                        None => self.check_owns(&crate::db::Object::Database(self.db.database()))?,
+                    }
+                }
+                self.outside(if is_schema { "REINDEX SCHEMA" } else { "REINDEX DATABASE" })?;
+                found = self.db.tables().into_iter().filter(|t| (!is_schema || Some(t.schema) == schema) && !t.indexes.is_empty() && t.kin.split.is_none()).map(|t| (t, None)).collect();
+            }
+        }
+        let is_one = found.len() == 1;
+        for (table, index) in found {
+            if self.db.table_by_id(table.id).is_none() || table.is_temporary && table.schema != crate::settings::current().temporary {
+                continue;
+            }
+            self.lock(&table, true)?;
+            if let Some(now) = self.db.table_by_id(table.id) {
+                let mut t = Table::clone(&now);
+                let (same, mut own): (Vec<_>, Vec<_>) = std::mem::take(&mut t.indexes).into_iter().partition(|i| index.is_some_and(|id| i.id != id));
+                std::mem::swap(&mut t.indexes, &mut own);
+                self.fresh_indexes(&mut t)?;
+                t.indexes = now.indexes.iter().filter_map(|i| t.indexes.iter().chain(&same).find(|n| n.id == i.id).cloned()).collect();
+                self.store_table(t)?;
+            }
+            if !is_one {
+                self.end(true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a table's rows into a new place, in the order of an index if one is given. The table is locked.
+    pub fn write_again(&mut self, old: &Arc<Table>, index: Option<u32>) -> Res<()> {
+        if old.view.as_ref().is_some_and(|v| !v.1) || old.kin.split.is_some() {
+            return Ok(());
+        }
+        let writer = self.writer();
+        let storage = &self.db.storage;
+        let mut t = Table::clone(old);
+        t.heap = self.db.new_heap(old.heap.is_logged);
+        let mut bare = t.clone();
+        bare.indexes.clear();
+        bare.checks.clear();
+        // An index of another kind has no order that could be followed.
+        let by = old.indexes.iter().find(|i| Some(i.id) == index).filter(|i| i.is_btree);
+        self.lend(|| {
+            let Some(i) = by else {
+                return old.heap.each_live(&storage.txns, &writer.own, &mut |_, bytes| bare.insert(storage, &writer, bytes).map(|_| ()));
+            };
+            // The rows that are live now, each at the version that is, and not where its chain starts.
+            let mut sorted = crate::ddl::copy_index(i);
+            sorted.tree = self.db.new_tree(false);
+            sorted.is_unique = false;
+            old.build(&sorted, &storage.txns, &writer.own)?;
+            let mut places = Vec::new();
+            let (from, to) = if sorted.tree.is_int() { (Key::Int(i64::MIN), Key::Int(i64::MAX)) } else { (Key::Bytes(Vec::new()), Key::Bytes(vec![0xff])) };
+            sorted.tree.search(&(from, 0), &(to, NONE), &mut places);
+            // shortcut: a tree keeps all columns ascending, so an index with both directions gives the order of its first.
+            if i.shown.first().is_some_and(|k| k.desc) {
+                places.reverse();
+            }
+            for place in places {
+                let page = old.heap.page(page_of(place));
+                let bytes = page.read().live(page_of(place), slot_of(place), &storage.txns, &writer.own).map(|b| b.to_vec());
+                if let Some(bytes) = bytes {
+                    bare.insert(storage, &writer, &bytes)?;
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(index) = index {
+            t.clustered = index;
+        }
+        self.fresh_indexes(&mut t)?;
+        self.store_table(t)?;
+        Ok(())
+    }
+
+    /// `ALTER TABLE … CLUSTER ON`, or `SET WITHOUT CLUSTER`.
+    pub fn mark_clustered(&mut self, old: &Arc<Table>, index: Option<&str>) -> Res<()> {
+        let mut t = Table::clone(old);
+        t.clustered = match index {
+            Some(name) => {
+                let i = self.index_of(old, name)?;
+                check_clusterable(old, &i)?;
+                i.id
+            }
+            None => 0,
+        };
+        if t.kin.split.is_some() {
+            return err("0A000", "cannot mark index clustered in partitioned table".to_string());
+        }
+        self.store_table(t).map(|_| ())
+    }
+
+    /// `ALTER TABLE … REPLICA IDENTITY`: `d`, `n`, `f`, or `i` with an index.
+    pub fn identify(&mut self, old: &Arc<Table>, how: u8, index: Option<&str>) -> Res<()> {
+        let mut t = Table::clone(old);
+        t.replica = (how, 0);
+        if let Some(name) = index {
+            let i = self.index_of(old, name)?;
+            let bad = |code, what: &str| err::<()>(code, format!("cannot use {what} index \"{name}\" as replica identity"));
+            if !i.is_unique && !i.is_temporal {
+                bad("42809", "non-unique")?;
+            }
+            if i.is_deferrable {
+                bad("0A000", "non-immediate")?;
+            }
+            if i.keys.iter().any(|k| !matches!(k, crate::expr::X::Col(_))) {
+                bad("0A000", "expression")?;
+            }
+            if i.filter.is_some() {
+                bad("0A000", "partial")?;
+            }
+            for c in i.columns().into_iter().take(i.keys.len()) {
+                let c = at(&old.columns, c);
+                if !c.not_null {
+                    return err("42809", format!("index \"{name}\" cannot be used as replica identity because column \"{}\" is nullable", c.name));
+                }
+            }
+            t.replica.1 = i.id;
+        }
+        self.store_table(t).map(|_| ())
+    }
+}
+
+/// The columns by which a subscriber would know a row again: none if there are none, and all if the whole row is taken.
+fn identity(t: &Table) -> Option<Vec<usize>> {
+    let of = |i: &Arc<Index>| i.columns().into_iter().take(i.keys.len()).collect::<Vec<usize>>();
+    match t.replica.0 {
+        b'f' => Some((0..t.columns.len()).collect()),
+        b'i' => t.indexes.iter().find(|i| i.id == t.replica.1).map(of),
+        b'n' => None,
+        _ => t.indexes.iter().find(|i| i.is_primary && !i.is_deferrable).map(of),
+    }
+}
+
+/// Fails if a table is published in a way that subscribers couldn't follow such a change.
+pub fn check_published(db: &Db, t: &Table, event: u8) -> Res<()> {
+    if !crate::things::HAS_PUBLICATIONS.load(Ordering::Relaxed) || t.is_temporary || t.is_unlogged || t.kin.split.is_some() {
+        return Ok(());
+    }
+    let is_update = event & UPDATE != 0;
+    let above = if t.kin.bound.is_some() { crate::family::above(db, t) } else { Vec::new() };
+    let id = identity(t);
+    let member = |p: &Thing, t: &Table| db.thing_named(Sort::PublishedTable, 0, &format!("{}/{}", t.id, p.id)).and_then(|m| db.thing(m));
+    let refuse = |what: &str| err_detail::<()>("42P10", format!("cannot {} table \"{}\"", if is_update { "update" } else { "delete from" }, t.name), what.to_string());
+    let mut is_published = false;
+    for o in db.all() {
+        let Object::Thing(p) = o else { continue };
+        if p.sort != Sort::Publication || p.part(if is_update { "pubupdate" } else { "pubdelete" }) != "t" {
+            continue;
+        }
+        let is_by_schema = |t: &Table| db.thing_named(Sort::PublishedSchema, 0, &format!("{}/{}", t.schema, p.id)).is_some();
+        let is_all = p.part("puballtables") == "t" || is_by_schema(t) || above.iter().any(|a| is_by_schema(a));
+        let by_root = p.part("pubviaroot") == "t";
+        // The topmost of its parents that is published counts, if changes are published as that one's.
+        let of_parent = above.iter().filter_map(|a| member(&p, a).map(|m| (m, a.clone()))).last();
+        let own = member(&p, t);
+        let entry = if by_root && of_parent.is_some() { of_parent.clone() } else { own.clone().map(|m| (m, Arc::new(Table::clone(t)))) };
+        if !is_all && own.is_none() && of_parent.is_none() {
+            continue;
+        }
+        is_published = true;
+        let place = |name: &str| t.columns.iter().position(|c| c.name == name);
+        let is_known = |c: Option<usize>| c.is_some_and(|c| id.as_ref().is_some_and(|id| id.contains(&c)));
+        if let Some((m, of)) = entry.filter(|_| !is_all) {
+            let names: Vec<(String, crate::types::Ty)> = of.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+            if !m.part("prqual").is_empty() {
+                let mut used = Vec::new();
+                crate::expr::columns_of(&db.bind_over(&of.name, &names, m.part("prqual"))?.0, &mut used);
+                if used.iter().any(|c| !is_known(place(&at(&of.columns, *c).name))) {
+                    refuse("Column used in the publication WHERE expression is not part of the replica identity.")?;
+                }
+            }
+            let listed: Vec<usize> = m.part("prattrs").split_whitespace().filter_map(|n| n.parse::<usize>().ok()).filter_map(|n| place(&of.columns.get(n.checked_sub(1)?)?.name)).collect();
+            if !listed.is_empty() {
+                if t.replica.0 == b'f' || id.iter().flatten().any(|c| !listed.contains(c)) {
+                    refuse("Column list used by the publication does not cover the replica identity.")?;
+                }
+                continue;
+            }
+        }
+        let has_hidden = id.iter().flatten().filter_map(|c| t.columns.get(*c)).any(|c| c.is_virtual || c.is_generated && p.part("pubgencols") != "s");
+        if has_hidden {
+            refuse("Replica identity must not contain unpublished generated columns.")?;
+        }
+    }
+    if !is_published || id.is_some() {
+        return Ok(());
+    }
+    let (doing, does, to) = if is_update { ("update", "updates", "updating the table") } else { ("delete from", "deletes", "deleting from the table") };
+    let msg = format!("cannot {doing} table \"{}\" because it does not have a replica identity and publishes {does}", t.name);
+    err_hint("55000", msg, &format!("To enable {to}, set REPLICA IDENTITY using ALTER TABLE."))
+}

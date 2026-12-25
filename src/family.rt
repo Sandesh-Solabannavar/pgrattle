@@ -1,0 +1,1084 @@
+//! Tables that go together: parents and their children, and tables split into partitions.
+
+use crate::numeric::Number;
+use crate::ast::Op;
+use crate::db::{Db, storing};
+use crate::catalog::quote_text;
+use crate::deparse::show_as;
+use crate::eval::{Ctx, Row, eval};
+use crate::expr::{X, columns_of, is_constant, is_same, rewrite, split};
+use crate::heap::Table;
+use crate::info::hash_bytes;
+use crate::safe::{at, len32, low32};
+use crate::types::{Res, Ty, Val, about, err, err_detail, show_string};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// How a table goes with others.
+#[derive(Clone, Default, Debug, Drop)]
+pub struct Kin {
+    /// The tables that it inherits from, in the order in which they were named.
+    pub parents: Vec<u32>,
+    /// How its rows are split among its partitions. It has none itself then.
+    pub split: Option<Arc<Split>>,
+    /// Which rows it has, if it is a partition of its only parent.
+    pub bound: Option<Arc<Bound>>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct SplitKey {
+    pub text: String,
+    pub ty: Ty,
+    pub collation: Option<String>,
+    pub class: Option<String>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Split {
+    /// `l` for a list, `r` for ranges, `h` for a hash.
+    pub strategy: u8,
+    pub shown: Vec<SplitKey>,
+    /// The same keys over the table's columns.
+    pub keys: Vec<X>,
+}
+
+/// One end of a range, for one key.
+#[derive(Clone, Debug, Drop)]
+pub enum End {
+    Low,
+    At(Val<'static>),
+    High,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub enum Bound {
+    Default,
+    List(Vec<Val<'static>>),
+    /// From the first on, and up to the second.
+    Range(Vec<End>, Vec<End>),
+    /// A modulus and a remainder.
+    Hash(u64, u64),
+}
+
+/// The order of two ends that are both the first or both the last of a range, and the key that decides it.
+pub fn order_ends(a: &[End], b: &[End]) -> (Ordering, usize) {
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        let order = match (a, b) {
+            (End::Low, End::Low) | (End::High, End::High) => return (Ordering::Equal, i),
+            (End::Low, _) | (_, End::High) => Ordering::Less,
+            (End::High, _) | (_, End::Low) => Ordering::Greater,
+            (End::At(a), End::At(b)) => a.order(b),
+        };
+        if order != Ordering::Equal {
+            return (order, i);
+        }
+    }
+    (Ordering::Equal, a.len().saturating_sub(1))
+}
+
+/// Where a row's keys are next to an end of a range.
+fn order_values(values: &[Val], end: &[End]) -> Ordering {
+    for (v, end) in values.iter().zip(end) {
+        let order = match end {
+            End::Low => Ordering::Greater,
+            End::High => Ordering::Less,
+            End::At(e) => v.order(e),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Whether a column is a part of what tells partitions apart.
+pub fn uses(split: &Split, column: usize) -> bool {
+    let mut found = Vec::new();
+    split.keys.iter().for_each(|x| crate::expr::columns_of(x, &mut found));
+    found.contains(&column)
+}
+
+impl Split {
+    pub fn is_hash(&self) -> bool {
+        self.strategy == b'h'
+    }
+
+    pub fn word(&self) -> &'static str {
+        match self.strategy {
+            b'l' => "list",
+            b'r' => "range",
+            _ => "hash",
+        }
+    }
+
+    pub fn values(&self, row: &[Val<'static>], c: &Ctx) -> Res<Vec<Val<'static>>> {
+        let mut out = Vec::with_capacity(self.keys.len());
+        for x in &self.keys {
+            out.push(eval(x, &Row::Vals(row), c)?.owned());
+        }
+        Ok(out)
+    }
+
+    /// PostgreSQL's hash of a row's keys, so that both put it into the same partition.
+    pub fn hash(&self, values: &[Val]) -> u64 {
+        let mut all = 0u64;
+        for (v, key) in values.iter().zip(&self.shown) {
+            if !v.is_null() {
+                let part = hash_value(v, key.ty);
+                all ^= part.wrapping_add(0x49a0_f4dd_15e5_a8e3).wrapping_add(all << 54).wrapping_add(all >> 7);
+            }
+        }
+        all
+    }
+
+    /// The keys as `pg_get_partkeydef` gives them.
+    pub fn show(&self) -> String {
+        let keys: Vec<String> = self.shown.iter().zip(&self.keys).map(|(key, x)| {
+            let is_plain = matches!(x, X::Col(_)) || matches!(x, X::Call(_, _)) && key.text.ends_with(')') && !key.text.starts_with('(');
+            let mut out = if is_plain { key.text.clone() } else { format!("({})", key.text) };
+            if let Some(name) = &key.collation {
+                out.push_str(&format!(" COLLATE {name}"));
+            }
+            if let Some(name) = &key.class {
+                out.push_str(&format!(" {name}"));
+            }
+            out
+        }).collect();
+        format!("{} ({})", self.word().to_ascii_uppercase(), keys.join(", "))
+    }
+
+    /// Whether any of its keys reads a column.
+    pub fn uses(&self, column: usize) -> bool {
+        let mut used = Vec::new();
+        self.keys.iter().for_each(|x| columns_of(x, &mut used));
+        used.contains(&column)
+    }
+}
+
+const SEED: u64 = 0x7A5B_2236_7996_DCFD;
+
+fn hash_value(v: &Val, ty: Ty) -> u64 {
+    let four = |n: u32| hash_bytes(&n.to_le_bytes(), SEED);
+    let eight = |n: i64| {
+        let high = low32(n.cast_unsigned() >> 32);
+        four(low32(n.cast_unsigned()) ^ if n >= 0 { high } else { !high })
+    };
+    match v {
+        Val::Int(n) if ty == Ty::Int8 => eight(*n),
+        Val::Int(n) => four(low32(n.cast_unsigned())),
+        Val::Date(n) => four(low32(n.cast_unsigned())),
+        Val::Time(n) => eight(*n),
+        Val::Bool(b) => four(*b as u32),
+        Val::Float(f) if *f == 0.0 => SEED,
+        Val::Float(f) => hash_bytes(&f.to_le_bytes(), SEED),
+        Val::Text(t) => hash_bytes(t.as_bytes(), SEED),
+        Val::Fold(t) => hash_bytes(crate::bases::folded(t).as_bytes(), SEED),
+        Val::Bytes(b) => hash_bytes(b, SEED),
+        Val::Num(_) | Val::Big(_) => {
+            let n = Number::of(v);
+            let (digits, weight, _, _) = n.parts();
+            if !n.is_finite() {
+                return SEED;
+            }
+            if digits.is_empty() {
+                return SEED.wrapping_sub(1);
+            }
+            let bytes: Vec<u8> = digits.iter().flat_map(|d| (*d as i16).to_le_bytes()).collect();
+            hash_bytes(&bytes, SEED) ^ weight.cast_unsigned()
+        }
+        v => {
+            let mut bytes = Vec::new();
+            v.pack(&mut bytes);
+            hash_bytes(&bytes, SEED)
+        }
+    }
+}
+
+/// A value as `pg_get_expr` writes it in a bound.
+fn show_value(v: &Val, ty: Ty) -> String {
+    match v {
+        Val::Null => "NULL".to_string(),
+        Val::Bool(b) => b.to_string(),
+        Val::Int(n) if ty.plain() == Ty::Int4 && *n >= 0 => n.to_string(),
+        v => quote_text(&show_string(v, ty)),
+    }
+}
+
+pub fn show_ends(ends: &[End], keys: &[SplitKey]) -> String {
+    let list: Vec<String> = ends.iter().zip(keys).map(|(end, key)| match end {
+        End::Low => "MINVALUE".to_string(),
+        End::High => "MAXVALUE".to_string(),
+        End::At(v) => show_value(v, key.ty),
+    }).collect();
+    format!("({})", list.join(", "))
+}
+
+impl Bound {
+    pub fn show(&self, split: &Split) -> String {
+        crate::settings::in_iso(|| match self {
+            Bound::Default => "DEFAULT".to_string(),
+            Bound::List(list) => {
+                let ty = split.shown.first().map_or(Ty::Text, |k| k.ty);
+                format!("FOR VALUES IN ({})", list.iter().map(|v| show_value(v, ty)).collect::<Vec<_>>().join(", "))
+            }
+            Bound::Range(low, high) => format!("FOR VALUES FROM {} TO {}", show_ends(low, &split.shown), show_ends(high, &split.shown)),
+            Bound::Hash(modulus, remainder) => format!("FOR VALUES WITH (modulus {modulus}, remainder {remainder})"),
+        })
+    }
+
+    /// Whether a row with some keys is in it. A default partition can't tell by itself.
+    pub fn holds(&self, split: &Split, values: &[Val]) -> bool {
+        match self {
+            Bound::Default => false,
+            Bound::List(list) => values.first().is_some_and(|v| list.iter().any(|l| l.order(v) == Ordering::Equal)),
+            Bound::Range(low, high) => {
+                !values.iter().any(|v| v.is_null()) && order_values(values, low) != Ordering::Less && order_values(values, high) == Ordering::Less
+            }
+            Bound::Hash(modulus, remainder) => split.hash(values).checked_rem(*modulus) == Some(*remainder),
+        }
+    }
+
+    /// What a row has to meet to be in it, over the parent's columns. None if every row does.
+    pub fn condition(&self, split: &Split, others: &[Arc<Table>]) -> Option<X> {
+        let not_null = |x: &X| X::IsNull(Box::new(x.clone()), true);
+        let cmp = |op: Op, x: &X, v: &Val<'static>| X::Cmp(op, Box::new(x.clone()), Box::new(X::Const(v.clone())));
+        let all = |mut list: Vec<X>| if list.len() == 1 { list.pop() } else if list.is_empty() { None } else { Some(X::And(list)) };
+        match self {
+            Bound::Default if split.strategy == b'l' => {
+                let mut values: Vec<Val<'static>> = Vec::new();
+                for t in others {
+                    if let Some(Bound::List(list)) = t.kin.bound.as_deref() {
+                        values.extend(list.iter().cloned());
+                    }
+                }
+                values.sort_by(|a, b| b.is_null().cmp(&a.is_null()).then(a.order(b)));
+                Bound::List(values).condition(split, &[]).filter(|_| !others.is_empty()).map(|x| X::Not(Box::new(x)))
+            }
+            Bound::Default => {
+                let tests = split.keys.len();
+                let mut ways: Vec<X> = others.iter().filter_map(|t| {
+                    // The tests for nulls are for all of them.
+                    match t.kin.bound.as_ref()?.condition(split, &[]) {
+                        Some(X::And(mut list)) if list.len() > tests => all(list.split_off(tests)),
+                        _ => Some(X::Const(Val::Bool(true))),
+                    }
+                }).collect();
+                let way = if ways.len() > 1 { X::Or(ways) } else { ways.pop()? };
+                Some(X::Not(Box::new(X::And(split.keys.iter().map(not_null).chain([way]).collect()))))
+            }
+            Bound::List(list) => {
+                let x = split.keys.first()?;
+                let values: Vec<X> = list.iter().filter(|v| !v.is_null()).map(|v| X::Const(v.clone())).collect();
+                let has_null = values.len() < list.len();
+                let test = match values.as_slice() {
+                    [] => return Some(X::IsNull(Box::new(x.clone()), false)),
+                    [X::Const(v)] => cmp(Op::Eq, x, v),
+                    _ => X::In(Box::new(x.clone()), values, false),
+                };
+                Some(if has_null { X::Or(vec![X::IsNull(Box::new(x.clone()), false), test]) } else { X::And(vec![not_null(x), test]) })
+            }
+            Bound::Range(low, high) => {
+                let mut out: Vec<X> = split.keys.iter().map(not_null).collect();
+                // Keys whose ends are the same have one value.
+                let mut first = 0;
+                while let (Some(End::At(a)), Some(End::At(b)), Some(x)) = (low.get(first), high.get(first), split.keys.get(first)) {
+                    if a.order(b) != Ordering::Equal || first + 1 == split.keys.len() {
+                        break;
+                    }
+                    out.push(cmp(Op::Eq, x, a));
+                    first += 1;
+                }
+                for (ends, op, last_op) in [(low, Op::Gt, Op::Ge), (high, Op::Lt, Op::Lt)] {
+                    let mut ways = Vec::new();
+                    let mut same: Vec<X> = Vec::new();
+                    for i in first..ends.len() {
+                        let x = at(&split.keys, i);
+                        let is_last = i + 1 == ends.len() || !matches!(ends.get(i + 1), Some(End::At(_)));
+                        let End::At(v) = at::<End>(ends, i) else { break };
+                        // Without an end for the next key, all of its values go with this one or none.
+                        let op = match ends.get(i + 1) {
+                            None => last_op,
+                            Some(End::Low) => if op == Op::Gt { Op::Ge } else { Op::Lt },
+                            Some(End::High) => if op == Op::Gt { Op::Gt } else { Op::Le },
+                            _ => op,
+                        };
+                        let mut way = same.clone();
+                        way.push(cmp(op, x, v));
+                        ways.extend(all(way));
+                        same.push(cmp(Op::Eq, x, v));
+                        if is_last {
+                            break;
+                        }
+                    }
+                    match ways.len() {
+                        0 => {}
+                        1 => out.extend(ways),
+                        _ => out.push(X::Or(ways)),
+                    }
+                }
+                all(out)
+            }
+            Bound::Hash(..) => None,
+        }
+    }
+}
+
+/// Finds the partition for a row's keys.
+#[derive(Clone, Debug, Drop)]
+struct Router {
+    /// By a list's value.
+    values: HashMap<Vec<u8>, usize>,
+    /// The ends of ranges in their order, with their partitions.
+    ranges: Vec<(Vec<End>, Vec<End>, usize)>,
+    hashes: Vec<(u64, u64, usize)>,
+    default: Option<usize>,
+}
+
+impl Router {
+    fn of(parts: &[Arc<Table>]) -> Router {
+        let mut out = Router { values: HashMap::new(), ranges: Vec::new(), hashes: Vec::new(), default: None };
+        for (i, t) in parts.iter().enumerate() {
+            match t.kin.bound.as_deref() {
+                Some(Bound::Default) => out.default = Some(i),
+                Some(Bound::List(list)) => {
+                    for v in list {
+                        let mut key = Vec::new();
+                        v.sort_key(&mut key);
+                        out.values.insert(key, i);
+                    }
+                }
+                Some(Bound::Range(low, high)) => out.ranges.push((low.clone(), high.clone(), i)),
+                Some(Bound::Hash(modulus, remainder)) => out.hashes.push((*modulus, *remainder, i)),
+                None => {}
+            }
+        }
+        out.ranges.sort_by(|a, b| order_ends(&a.0, &b.0).0);
+        out
+    }
+
+    fn find(&self, split: &Split, values: &[Val]) -> Option<usize> {
+        let found = match split.strategy {
+            b'l' => {
+                let mut key = Vec::new();
+                values.first()?.sort_key(&mut key);
+                self.values.get(&key).copied()
+            }
+            b'r' => {
+                let i = self.ranges.partition_point(|r| order_values(values, &r.0) != Ordering::Less);
+                let found = i.checked_sub(1).and_then(|i| self.ranges.get(i)).filter(|r| order_values(values, &r.1) == Ordering::Less);
+                found.filter(|_| !values.iter().any(|v| v.is_null())).map(|r| r.2)
+            }
+            _ => {
+                let hash = split.hash(values);
+                self.hashes.iter().find(|h| hash.checked_rem(h.0) == Some(h.1)).map(|h| h.2)
+            }
+        };
+        found.or(self.default)
+    }
+}
+
+/// A table of a family, as a statement on its root sees it.
+#[derive(Clone, Debug, Drop)]
+pub struct Member {
+    pub table: Arc<Table>,
+    /// Where each of the root's columns is in this one, if that isn't the same place.
+    pub map: Option<Vec<usize>>,
+    /// Its place in the list of members, and its partitions'.
+    parts: Vec<usize>,
+    router: Option<Router>,
+}
+
+/// A table and all below it.
+#[derive(Clone, Debug, Drop)]
+pub struct Family {
+    /// The root is the first.
+    pub members: Vec<Member>,
+    places: HashMap<u32, usize>,
+}
+
+/// Where the columns of one table are in another, by their names.
+fn map_of(root: &Table, member: &Table) -> Res<Option<Vec<usize>>> {
+    let mut out = Vec::with_capacity(root.columns.len());
+    for c in &root.columns {
+        match member.columns.iter().position(|m| m.name == c.name) {
+            Some(i) => out.push(i),
+            None => return err("XX000", format!("table \"{}\" has no column \"{}\"", member.name, c.name)),
+        }
+    }
+    let is_same = member.columns.len() == root.columns.len() && out.iter().enumerate().all(|(i, c)| i == *c);
+    Ok(if is_same { None } else { Some(out) })
+}
+
+/// A table's children as PostgreSQL goes through them: partitions by their bounds, and others by their age.
+pub fn children(db: &Db, table: &Table) -> Vec<Arc<Table>> {
+    let mut out = db.children(table.id);
+    if table.kin.split.is_some() {
+        out.sort_by(|a, b| match (a.kin.bound.as_deref(), b.kin.bound.as_deref()) {
+            (Some(Bound::Default), _) => Ordering::Greater,
+            (_, Some(Bound::Default)) => Ordering::Less,
+            (Some(Bound::Range(a, _)), Some(Bound::Range(b, _))) => order_ends(a, b).0,
+            (Some(Bound::Hash(a, c)), Some(Bound::Hash(b, d))) => (a, c).cmp(&(b, d)),
+            (Some(Bound::List(a)), Some(Bound::List(b))) => {
+                let least = |list: &[Val<'static>]| list.iter().cloned().reduce(|a, b| if b.order(&a) == Ordering::Less { b } else { a }).unwrap_or(Val::Null);
+                least(a).order(&least(b))
+            }
+            _ => Ordering::Equal,
+        });
+    }
+    out
+}
+
+/// All tables below one, those nearer to it first. One that is reached twice counts once.
+pub fn below(db: &Db, table: &Table) -> Vec<Arc<Table>> {
+    let mut out = children(db, table);
+    let mut i = 0;
+    while let Some(t) = out.get(i).cloned() {
+        for child in children(db, &t) {
+            if !out.iter().any(|o| o.id == child.id) {
+                out.push(child);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// All tables above one.
+pub fn above(db: &Db, table: &Table) -> Vec<Arc<Table>> {
+    let mut out: Vec<Arc<Table>> = table.kin.parents.iter().filter_map(|p| db.table_by_id(*p)).collect();
+    let mut i = 0;
+    while let Some(t) = out.get(i).cloned() {
+        for parent in t.kin.parents.iter().filter_map(|p| db.table_by_id(*p)) {
+            if !out.iter().any(|o| o.id == parent.id) {
+                out.push(parent);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+impl Family {
+    /// None for a table that is alone.
+    pub fn of(db: &Db, root: &Arc<Table>, only: bool) -> Res<Option<Family>> {
+        if root.kin.split.is_none() && (only || db.children(root.id).is_empty()) {
+            return Ok(None);
+        }
+        let mut out = Family { members: Vec::new(), places: HashMap::new() };
+        out.add(db, root, root, only)?;
+        Ok(Some(out))
+    }
+
+    fn add(&mut self, db: &Db, root: &Table, t: &Arc<Table>, only: bool) -> Res<usize> {
+        let place = self.members.len();
+        self.places.insert(t.id, place);
+        self.members.push(Member { table: t.clone(), map: map_of(root, t)?, parts: Vec::new(), router: None });
+        let mut parts = Vec::new();
+        let list = if only { Vec::new() } else { children(db, t) };
+        for child in &list {
+            // One with two parents of the same family is there once.
+            if !self.places.contains_key(&child.id) {
+                parts.push(self.add(db, root, child, only)?);
+            }
+        }
+        let m = crate::safe::at_mut(&mut self.members, place);
+        if t.kin.split.is_some() {
+            m.router = Some(Router::of(&list));
+        }
+        m.parts = parts;
+        Ok(place)
+    }
+
+    pub fn member(&self, table: u32) -> Res<&Member> {
+        match self.places.get(&table) {
+            Some(i) => Ok(at(&self.members, *i)),
+            None => err("XX000", "a row is of a table outside of the family".to_string()),
+        }
+    }
+
+    /// Finds the partition that a row of the root goes into.
+    pub fn route(&self, row: &[Val<'static>], c: &Ctx) -> Res<&Member> {
+        let mut m = at(&self.members, 0);
+        while let (Some(split), Some(router)) = (&m.table.kin.split, &m.router) {
+            let own = m.of_root(row);
+            let values = split.values(&own, c)?;
+            match router.find(split, &values) {
+                Some(i) => m = at(&self.members, *at(&m.parts, i)),
+                None => {
+                    let msg = format!("no partition of relation \"{}\" found for row", m.table.name);
+                    let detail = show_key(&m.table, split, &values).map(|key| format!("Partition key of the failing row contains {key}."));
+                    let e = match detail {
+                        Some(detail) => err_detail("23514", msg, detail),
+                        None => err("23514", msg),
+                    };
+                    return about(e, &m.table, "", "");
+                }
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// The keys of a row in an error's detail, if the current role may see them.
+fn show_key(table: &Table, split: &Split, values: &[Val]) -> Option<String> {
+    let mut used = Vec::new();
+    split.keys.iter().for_each(|x| columns_of(x, &mut used));
+    if !crate::roles::may_see(table, &used) {
+        return None;
+    }
+    let names: Vec<String> = split.shown.iter().map(|k| k.text.clone()).collect();
+    let shown: Vec<String> = values.iter().zip(&split.shown).map(|(v, k)| if v.is_null() { "null".to_string() } else { show_string(v, k.ty) }).collect();
+    Some(format!("({}) = ({})", names.join(", "), shown.join(", ")))
+}
+
+impl Member {
+    /// A row of the root as this table has it. Columns that the root lacks are null.
+    pub fn of_root(&self, row: &[Val<'static>]) -> Vec<Val<'static>> {
+        match &self.map {
+            None => row.to_vec(),
+            Some(map) => {
+                let mut out = vec![Val::Null; self.table.columns.len()];
+                for (v, i) in row.iter().zip(map) {
+                    *crate::safe::at_mut(&mut out, *i) = v.clone();
+                }
+                out
+            }
+        }
+    }
+
+    /// A row of this table as the root has it.
+    pub fn to_root<'v>(&self, row: Vec<Val<'v>>) -> Vec<Val<'v>> {
+        match &self.map {
+            None => row,
+            Some(map) => map.iter().map(|i| at(&row, *i).clone()).collect(),
+        }
+    }
+
+    pub fn column(&self, of_root: usize) -> usize {
+        self.map.as_ref().map_or(of_root, |m| *at(m, of_root))
+    }
+}
+
+/// A table's row as one of its ancestors has it.
+pub fn as_parent(parent: &Table, table: &Table, row: &[Val<'static>]) -> Res<Vec<Val<'static>>> {
+    Ok(match map_of(parent, table)? {
+        Some(map) => map.iter().map(|i| at(row, *i).clone()).collect(),
+        None => row.to_vec(),
+    })
+}
+
+/// Whether a row may be in a table that is a partition, whatever its ancestors are.
+pub fn fits(db: &Db, table: &Table, row: &[Val<'static>], c: &Ctx) -> Res<bool> {
+    let Some(bound) = table.kin.bound.as_deref() else { return Ok(true) };
+    let Some(parent) = table.kin.parents.first().and_then(|p| db.table_by_id(*p)) else { return Ok(true) };
+    let Some(split) = &parent.kin.split else { return Ok(true) };
+    let row = as_parent(&parent, table, row)?;
+    let values = split.values(&row, c)?;
+    let is_in = match bound {
+        Bound::Default => !db.children(parent.id).iter().any(|t| t.id != table.id && t.kin.bound.as_ref().is_some_and(|b| b.holds(split, &values))),
+        bound => bound.holds(split, &values),
+    };
+    Ok(is_in && fits(db, &parent, &row, c)?)
+}
+
+/// The conditions for a partition's rows over its own columns, with those of its ancestors.
+pub fn constraint(db: &Db, table: &Table) -> Res<Option<X>> {
+    let mut all: Vec<X> = Vec::new();
+    let mut t = table.kin.bound.as_ref().map(|_| table.clone());
+    while let Some(now) = t.take() {
+        let Some(parent) = now.kin.parents.first().and_then(|p| db.table_by_id(*p)) else { break };
+        let (Some(bound), Some(split)) = (&now.kin.bound, &parent.kin.split) else { break };
+        let others: Vec<Arc<Table>> = children(db, &parent).into_iter().filter(|o| o.id != now.id).collect();
+        if let Some(x) = bound.condition(split, &others) {
+            let map = map_of(&parent, table)?;
+            let mut own = Vec::new();
+            crate::expr::split(moved(&x, map.as_deref())?, &mut own);
+            own.append(&mut all);
+            all = own;
+        }
+        t = Some(Table::clone(&parent));
+    }
+    Ok(crate::expr::all_of(all))
+}
+
+/// That constraint as SQL.
+pub fn show_constraint(db: &Db, table: &Table) -> Res<Option<String>> {
+    if let (Some(Bound::Hash(modulus, remainder)), Some(parent)) = (table.kin.bound.as_deref(), table.kin.parents.first().and_then(|p| db.table_by_id(*p))) {
+        let keys: Vec<String> = parent.kin.split.iter().flat_map(|s| s.shown.iter().map(|k| k.text.clone())).collect();
+        return Ok(Some(format!("satisfies_hash_partition('{}'::oid, {modulus}, {remainder}, {})", parent.id, keys.join(", "))));
+    }
+    Ok(constraint(db, table)?.map(|x| storing(|| show_as(&x, Some(Ty::Bool), &table.columns))))
+}
+
+/// An expression over a table's columns as one over a member's.
+pub fn moved(x: &X, map: Option<&[usize]>) -> Res<X> {
+    let Some(map) = map else { return Ok(x.clone()) };
+    rewrite(x, &mut |x| match x {
+        X::Col(c) => Ok(map.get(*c).map(|c| X::Col(*c))),
+        _ => Ok(None),
+    })
+}
+
+/// What has to be true, whatever a row has, for a partition to have rows that meet a condition. None if that isn't known.
+fn may_meet(split: &Split, bound: &Bound, others: &[Arc<Table>], x: &X) -> Option<X> {
+    let constant = |b: bool| X::Const(Val::Bool(b));
+    let is_key = |x: &X, i: usize| split.keys.get(i).is_some_and(|k| is_same(k, x));
+    match x {
+        X::Or(list) => {
+            let mut out = Vec::new();
+            for x in list {
+                out.push(may_meet(split, bound, others, x)?);
+            }
+            Some(X::Or(out))
+        }
+        X::And(list) => {
+            let out: Vec<X> = list.iter().filter_map(|x| may_meet(split, bound, others, x)).collect();
+            if out.is_empty() { None } else { Some(X::And(out)) }
+        }
+        X::In(a, list, false) if is_key(a, 0) => {
+            let mut out = Vec::new();
+            for v in list {
+                out.push(may_meet(split, bound, others, &X::Cmp(Op::Eq, a.clone(), Box::new(v.clone())))?);
+            }
+            Some(X::Or(out))
+        }
+        X::IsNull(a, false) if is_key(a, 0) => match bound {
+            Bound::List(list) => Some(constant(list.iter().any(|v| v.is_null()))),
+            Bound::Range(..) => Some(constant(false)),
+            // Nulls are in the default partition if no other one is for them.
+            Bound::Default => Some(constant(!others.iter().any(|t| matches!(t.kin.bound.as_deref(), Some(Bound::List(list)) if list.iter().any(|v| v.is_null()))))),
+            Bound::Hash(..) => None,
+        },
+        X::Col(c) if is_key(&X::Col(*c), 0) => may_meet(split, bound, others, &X::Cmp(Op::Eq, Box::new(X::Col(*c)), Box::new(constant(true)))),
+        X::Not(a) if is_key(a, 0) => may_meet(split, bound, others, &X::Cmp(Op::Eq, a.clone(), Box::new(constant(false)))),
+        X::Cmp(op, a, b) => {
+            let (op, a, b) = match op {
+                _ if is_constant(b) => (*op, a, b),
+                Op::Lt => (Op::Gt, b, a),
+                Op::Le => (Op::Ge, b, a),
+                Op::Gt => (Op::Lt, b, a),
+                Op::Ge => (Op::Le, b, a),
+                op => (*op, b, a),
+            };
+            if !is_constant(b) || !is_key(a, 0) {
+                return None;
+            }
+            let test = |op: Op, v: &Val<'static>| X::Cmp(op, b.clone(), Box::new(X::Const(v.clone())));
+            match bound {
+                // Rows with a value that another partition has aren't here.
+                Bound::Default if op == Op::Eq => {
+                    let mut out = Vec::new();
+                    for t in others {
+                        let holds = match t.kin.bound.as_deref()? {
+                            Bound::Range(..) if split.keys.len() > 1 => return None,
+                            bound => may_meet(split, bound, &[], &X::Cmp(Op::Eq, a.clone(), b.clone()))?,
+                        };
+                        out.push(holds);
+                    }
+                    if out.is_empty() { None } else { Some(X::Not(Box::new(X::Or(out)))) }
+                }
+                Bound::Default => None,
+                Bound::List(list) => {
+                    // The value is on the left side now.
+                    let turned = match op {
+                        Op::Lt => Op::Gt,
+                        Op::Le => Op::Ge,
+                        Op::Gt => Op::Lt,
+                        Op::Ge => Op::Le,
+                        op => op,
+                    };
+                    Some(X::Or(list.iter().filter(|v| !v.is_null()).map(|v| test(turned, v)).chain([constant(false)]).collect()))
+                }
+                Bound::Range(low, high) => {
+                    let is_only = split.keys.len() == 1;
+                    let mut out = Vec::new();
+                    if let (Some(End::At(v)), Op::Eq | Op::Lt | Op::Le) = (low.first(), op) {
+                        out.push(test(if op == Op::Lt && is_only { Op::Gt } else { Op::Ge }, v));
+                    }
+                    if let (Some(End::At(v)), Op::Eq | Op::Gt | Op::Ge) = (high.first(), op) {
+                        out.push(test(if is_only { Op::Lt } else { Op::Le }, v));
+                    }
+                    if out.is_empty() { None } else { Some(X::And(out)) }
+                }
+                Bound::Hash(modulus, remainder) => match (op, &**b, split.keys.len()) {
+                    (Op::Eq, X::Const(v), 1) => Some(constant(!v.is_null() && split.hash(std::slice::from_ref(v)).checked_rem(*modulus) == Some(*remainder))),
+                    _ => None,
+                },
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Where a key's value is among the constants of a statement and its table: at one of them if odd, or between two.
+/// The last is for null.
+type Place = usize;
+const NULL: Place = usize::MAX;
+
+/// What is known of a condition for a row. `None` is for null.
+#[derive(Clone, Copy, PartialEq)]
+enum Truth {
+    Is(Option<bool>),
+    Any,
+}
+
+/// The constants that tell apart the values of a partitioned table's keys.
+#[derive(Drop)]
+struct Marks<'a> {
+    split: &'a Split,
+    values: Vec<Vec<Val<'static>>>,
+}
+
+fn trimmed(v: &Val<'static>, ty: Ty) -> Val<'static> {
+    match v {
+        Val::Text(t) if matches!(ty.base(), Ty::Char(_)) => Val::text(t.trim_end_matches(' ').to_string()),
+        v => v.clone(),
+    }
+}
+
+impl Marks<'_> {
+    fn key(&self, x: &X) -> Option<usize> {
+        self.split.keys.iter().position(|k| is_same(k, x))
+    }
+
+    fn add(&mut self, key: usize, v: &Val<'static>) {
+        if !v.is_null() {
+            let v = trimmed(v, at(&self.split.shown, key).ty);
+            crate::safe::at_mut(&mut self.values, key).push(v);
+        }
+    }
+
+    /// Notes a condition's constants. Tells whether it says anything about a key.
+    fn note(&mut self, x: &X) -> bool {
+        match x {
+            X::And(list) | X::Or(list) => {
+                let mut found = false;
+                list.iter().for_each(|x| found |= self.note(x));
+                found
+            }
+            X::Not(x) => self.note(x),
+            X::Cmp(_, a, b) => match (self.key(a), &**b, self.key(b), &**a) {
+                (Some(k), X::Const(v), _, _) | (_, _, Some(k), X::Const(v)) => {
+                    self.add(k, v);
+                    true
+                }
+                _ => false,
+            },
+            X::In(a, list, _) => {
+                let Some(k) = self.key(a) else { return false };
+                list.iter().for_each(|x| if let X::Const(v) = x { self.add(k, v) });
+                true
+            }
+            X::AnyOf(a, list, _, _) => {
+                let (Some(k), X::Const(v)) = (self.key(a), &**list) else { return false };
+                if let Val::List(l) = v {
+                    l.vals.iter().for_each(|v| self.add(k, v));
+                }
+                true
+            }
+            X::IsNull(a, _) | X::IsBool(a, _, _) => self.key(a).is_some(),
+            x => self.key(x).is_some(),
+        }
+    }
+
+    fn place(&self, key: usize, v: &Val<'static>) -> Option<Place> {
+        let v = trimmed(v, at(&self.split.shown, key).ty);
+        let list = at(&self.values, key);
+        list.binary_search_by(|x| x.order(&v)).ok().map(|i| i * 2 + 1)
+    }
+
+    /// The places that a key's value can be at.
+    fn places(&self, key: usize) -> Vec<Place> {
+        let list = at(&self.values, key);
+        let ty = at(&self.split.shown, key).ty.base();
+        let mut out = Vec::new();
+        for i in 0..=list.len() {
+            let is_empty = match (i.checked_sub(1).and_then(|i| list.get(i)), list.get(i)) {
+                _ if ty == Ty::Bool => true,
+                (Some(Val::Int(a)), Some(Val::Int(b))) if ty.is_int() => a.checked_add(1) == Some(*b),
+                _ => false,
+            };
+            if !is_empty {
+                out.push(i * 2);
+            }
+            if i < list.len() {
+                out.push(i * 2 + 1);
+            }
+        }
+        out.push(NULL);
+        out
+    }
+
+    fn compare(&self, op: Op, key: usize, v: &Val<'static>, is_turned: bool, row: &[Place]) -> Truth {
+        let place = *at(row, key);
+        if v.is_null() || place == NULL {
+            return Truth::Is(None);
+        }
+        let Some(other) = self.place(key, v) else { return Truth::Any };
+        let order = if is_turned { other.cmp(&place) } else { place.cmp(&other) };
+        Truth::Is(Some(match op {
+            Op::Eq => order == Ordering::Equal,
+            Op::Ne => order != Ordering::Equal,
+            Op::Lt => order == Ordering::Less,
+            Op::Le => order != Ordering::Greater,
+            Op::Gt => order == Ordering::Greater,
+            Op::Ge => order != Ordering::Less,
+            _ => return Truth::Any,
+        }))
+    }
+
+    /// Whether any, or else all, of some conditions hold.
+    fn join(&self, is_any: bool, all: impl Iterator<Item = Truth> + Drop) -> Truth {
+        let mut out = Truth::Is(Some(!is_any));
+        for t in all {
+            match t {
+                Truth::Is(Some(b)) if b == is_any => return t,
+                Truth::Any => out = Truth::Any,
+                Truth::Is(None) if out != Truth::Any => out = t,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn holds(&self, x: &X, row: &[Place]) -> Truth {
+        let is_value = |key: usize, wanted: bool| match (*at(row, key), self.place(key, &Val::Bool(wanted))) {
+            (NULL, _) => None,
+            (place, other) => Some(Some(place) == other),
+        };
+        match x {
+            X::Const(Val::Bool(b)) => Truth::Is(Some(*b)),
+            X::Const(Val::Null) => Truth::Is(None),
+            X::And(list) => self.join(false, list.iter().map(|x| self.holds(x, row))),
+            X::Or(list) => self.join(true, list.iter().map(|x| self.holds(x, row))),
+            X::Not(x) => match self.holds(x, row) {
+                Truth::Is(b) => Truth::Is(b.map(|b| !b)),
+                t => t,
+            },
+            X::Cmp(op, a, b) => match (self.key(a), &**b, self.key(b), &**a) {
+                (Some(k), X::Const(v), _, _) => self.compare(*op, k, v, false, row),
+                (_, _, Some(k), X::Const(v)) => self.compare(*op, k, v, true, row),
+                _ => Truth::Any,
+            },
+            X::In(a, list, not) => {
+                let Some(k) = self.key(a) else { return Truth::Any };
+                let op = if *not { Op::Ne } else { Op::Eq };
+                self.join(!not, list.iter().map(|x| if let X::Const(v) = x { self.compare(op, k, v, false, row) } else { Truth::Any }))
+            }
+            X::AnyOf(a, list, test, is_all) => match (self.key(a), &**list, &**test) {
+                (Some(k), X::Const(Val::List(l)), X::Cmp(op, left, right)) if matches!((&**left, &**right), (X::Col(0), X::Col(1))) => {
+                    self.join(!is_all, l.vals.iter().map(|v| self.compare(*op, k, v, false, row)))
+                }
+                (Some(_), X::Const(Val::Null), _) => Truth::Is(None),
+                _ => Truth::Any,
+            },
+            X::IsNull(a, not) => self.key(a).map_or(Truth::Any, |k| Truth::Is(Some((*at(row, k) == NULL) != *not))),
+            X::IsBool(a, wanted, not) => {
+                let Some(k) = self.key(a) else { return Truth::Any };
+                let is = match wanted {
+                    Some(b) => is_value(k, *b) == Some(true),
+                    None => *at(row, k) == NULL,
+                };
+                Truth::Is(Some(is != *not))
+            }
+            x => self.key(x).map_or(Truth::Any, |k| Truth::Is(is_value(k, true))),
+        }
+    }
+
+    /// Whether a partition other than the default one has the rows at some places.
+    fn is_in(&self, bound: &Bound, row: &[Place]) -> bool {
+        let is_at = |key: usize, v: &Val<'static>| self.place(key, v);
+        match bound {
+            Bound::Default => false,
+            Bound::List(list) => list.iter().any(|v| if v.is_null() { row.first() == Some(&NULL) } else { is_at(0, v).as_ref() == row.first() }),
+            Bound::Range(low, high) => {
+                let order = |ends: &[End]| {
+                    for (i, (place, end)) in row.iter().zip(ends).enumerate() {
+                        let order = match end {
+                            End::Low => Ordering::Greater,
+                            End::High => Ordering::Less,
+                            End::At(v) => is_at(i, v).map_or(Ordering::Equal, |p| place.cmp(&p)),
+                        };
+                        if order != Ordering::Equal {
+                            return order;
+                        }
+                    }
+                    Ordering::Equal
+                };
+                !row.contains(&NULL) && order(low) != Ordering::Less && order(high) == Ordering::Less
+            }
+            Bound::Hash(modulus, remainder) => {
+                let mut values = Vec::new();
+                for (i, place) in row.iter().enumerate() {
+                    values.push(match place {
+                        &NULL => Val::Null,
+                        p if p % 2 == 1 => at(at(&self.values, i), p / 2).clone(),
+                        _ => return true,
+                    });
+                }
+                self.split.hash(&values).checked_rem(*modulus) == Some(*remainder)
+            }
+        }
+    }
+}
+
+/// Which partitions can have rows that meet conditions with constants. None if that tells nothing.
+fn meeting(split: &Split, parts: &[Arc<Table>], conditions: &[X], own: &Option<X>) -> Option<Vec<bool>> {
+    let mut marks = Marks { split, values: split.keys.iter().map(|_| Vec::new()).collect() };
+    let mut is_told = false;
+    conditions.iter().for_each(|x| is_told |= marks.note(x));
+    if !is_told {
+        return None;
+    }
+    own.iter().for_each(|x| {
+        marks.note(x);
+    });
+    for (i, key) in split.shown.iter().enumerate() {
+        if key.ty.base() == Ty::Bool {
+            [true, false].iter().for_each(|b| marks.add(i, &Val::Bool(*b)));
+        }
+    }
+    for part in parts {
+        match part.kin.bound.as_deref() {
+            Some(Bound::List(list)) => list.iter().for_each(|v| marks.add(0, v)),
+            Some(Bound::Range(low, high)) => {
+                for ends in [low, high] {
+                    ends.iter().enumerate().for_each(|(i, e)| if let End::At(v) = e { marks.add(i, v) });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut count = 1usize;
+    let mut places = Vec::new();
+    for (i, list) in marks.values.iter_mut().enumerate() {
+        // Constants of another type are in no order with these.
+        let kind = list.last().map(std::mem::discriminant);
+        if list.iter().any(|v| Some(std::mem::discriminant(v)) != kind) {
+            return None;
+        }
+        list.sort_by(|a, b| a.order(b));
+        list.dedup_by(|a, b| a.order(b) == Ordering::Equal);
+        count = count.saturating_mul(list.len() * 2 + 2);
+        places.push(i);
+    }
+    if count > 20_000 {
+        return None;
+    }
+    let places: Vec<Vec<Place>> = places.into_iter().map(|i| marks.places(i)).collect();
+    let mut keep = vec![false; parts.len()];
+    let default = parts.iter().position(|p| matches!(p.kin.bound.as_deref(), Some(Bound::Default)));
+    let mut turn = vec![0usize; places.len()];
+    loop {
+        let row: Vec<Place> = turn.iter().zip(&places).map(|(t, p)| *at(p, *t)).collect();
+        let may = |x: &X| matches!(marks.holds(x, &row), Truth::Is(Some(true)) | Truth::Any);
+        if conditions.iter().chain(own).all(may) {
+            let mut is_found = false;
+            for (part, keep) in parts.iter().zip(&mut keep) {
+                if part.kin.bound.as_ref().is_some_and(|b| marks.is_in(b, &row)) {
+                    (*keep, is_found) = (true, true);
+                }
+            }
+            if let (false, Some(i)) = (is_found, default) {
+                *crate::safe::at_mut(&mut keep, i) = true;
+            }
+        }
+        // The next combination.
+        let mut i = turn.len();
+        loop {
+            let Some(last) = i.checked_sub(1) else { return Some(keep) };
+            i = last;
+            let t = crate::safe::at_mut(&mut turn, i);
+            *t += 1;
+            if *t < at(&places, i).len() {
+                break;
+            }
+            *t = 0;
+        }
+    }
+}
+
+/// A table whose rows a query reads, the conditions on them over its own columns, and what has to be true for it to
+/// have any.
+#[derive(Drop)]
+pub struct Read {
+    pub table: Arc<Table>,
+    pub map: Option<Vec<usize>>,
+    pub conditions: Vec<X>,
+    pub gate: Option<X>,
+}
+
+/// Finds the tables of a family that can have rows for some conditions, which are over the root's columns.
+pub fn reads(db: &Db, root: &Arc<Table>, conditions: &[X]) -> Res<Vec<Read>> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    read_below(db, root, root, conditions, &[], &mut seen, &mut out)?;
+    if root.kin.split.is_none() {
+        // Children of children come after all children.
+        let order: Vec<u32> = [root.id].into_iter().chain(below(db, root).iter().map(|t| t.id)).collect();
+        out.sort_by_key(|r| order.iter().position(|id| *id == r.table.id));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_below(db: &Db, root: &Table, t: &Arc<Table>, conditions: &[X], gates: &[X], seen: &mut Vec<u32>, out: &mut Vec<Read>) -> Res<()> {
+    if seen.contains(&t.id) {
+        return Ok(());
+    }
+    seen.push(t.id);
+    let map = map_of(root, t)?;
+    let mut own = Vec::with_capacity(conditions.len());
+    let width = root.columns.len();
+    for x in conditions {
+        // The system's columns come after the table's own.
+        own.push(rewrite(x, &mut |x| match x {
+            X::Col(c) if *c >= width => Ok(Some(X::Col(c - width + t.columns.len()))),
+            X::Col(c) => Ok(map.as_ref().map(|m| X::Col(*at(m, *c)))),
+            _ => Ok(None),
+        })?);
+    }
+    let parts = children(db, t);
+    if let Some(split) = &t.kin.split {
+        let limits = if t.kin.bound.is_some() && !own.is_empty() { constraint(db, t)? } else { None };
+        let keep = meeting(split, &parts, &own, &limits);
+        for (i, part) in parts.iter().enumerate() {
+            if keep.as_ref().is_some_and(|k| !*at(k, i)) {
+                continue;
+            }
+            let mut gates = gates.to_vec();
+            let mut is_out = false;
+            if let Some(bound) = &part.kin.bound {
+                let others: Vec<Arc<Table>> = if matches!(**bound, Bound::Default) { parts.iter().filter(|p| p.id != part.id).cloned().collect() } else { Vec::new() };
+                for x in &own {
+                    let Some(gate) = may_meet(split, bound, &others, x) else { continue };
+                    let mut is_known = true;
+                    crate::expr::walk(&gate, &mut |x| is_known &= !matches!(x, X::Param(_) | X::Var(_) | X::Call(_, _) | X::Sub(_, _, _)));
+                    if is_known {
+                        // A value that fails here would have failed in the partition too, so that is left to the query.
+                        is_out |= matches!(eval(&gate, &Row::Vals(&[]), &Ctx::plain()), Ok(v) if !matches!(v, Val::Bool(true)));
+                    } else {
+                        gates.push(gate);
+                    }
+                }
+            }
+            if !is_out {
+                read_below(db, root, part, conditions, &gates, seen, out)?;
+            }
+        }
+        return Ok(());
+    }
+    let mut split_up = Vec::new();
+    own.into_iter().for_each(|x| split(x, &mut split_up));
+    out.push(Read { table: t.clone(), map, conditions: split_up, gate: crate::expr::all_of(gates.to_vec()) });
+    for part in &parts {
+        read_below(db, root, part, conditions, gates, seen, out)?;
+    }
+    Ok(())
+}
+
+/// The first oid that a key's column has in catalogs, or 0 for an expression.
+pub fn key_numbers(split: &Split) -> Vec<u32> {
+    split.keys.iter().map(|x| if let X::Col(c) = x { len32(*c) + 1 } else { 0 }).collect()
+}

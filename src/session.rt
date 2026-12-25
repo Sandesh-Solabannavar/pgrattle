@@ -1,0 +1,1905 @@
+//! One client's transactions and statements.
+
+use crate::catalog;
+use crate::ast::{ExplainOptions, Expr, From, Holding, Item, Kind, Name, Select, Stmt};
+use crate::db::{self, Db, Undo};
+use crate::eval::{Ctx, Env, Later, NO_ROW, Row, eval};
+use crate::exec::{AGAIN, Exec};
+use crate::heap::{Heap, Table, Tid, Writer};
+use crate::info;
+use crate::locals::{Locals, Place};
+use crate::modify;
+use crate::peers::{self, Peer};
+use crate::plan::{Binder, Plan, Query};
+use crate::explain::{Explainer, Probe, clock, since};
+use crate::roles::{self, Use};
+use crate::safe::{at, at_mut};
+use crate::settings::{self, Settings};
+use crate::txn::{Level, Own, Snapshot};
+use crate::types::{placed, List, PgErr, Res, Ty, Val, err, unsupported, err_detail, err_hint};
+use crate::wal;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A statement that is ready to run.
+#[derive(Drop)]
+pub struct Compiled {
+    version: u64,
+    /// What the names in it were found by.
+    path: Arc<Vec<String>>,
+    /// Whose rights decided which schemas its names lead to.
+    user: String,
+    row_security: bool,
+    tables: Vec<Arc<Table>>,
+    /// The rights that it needs.
+    uses: Vec<Use>,
+    pub query: Query,
+    cells: usize,
+    pub effects: Vec<(usize, Arc<Query>, String)>,
+    /// How many relations it names, and how long it took to plan, for `EXPLAIN`.
+    ranges: usize,
+    planned: u64,
+    pub verb: &'static str,
+    /// Whether it changes or locks rows, and whether it locks any.
+    pub writes: bool,
+    pub locks_rows: bool,
+    explained: Option<ExplainOptions>,
+    pub params: Vec<Ty>,
+    /// The variables of a function that the parameters stand for.
+    pub used: Vec<Place>,
+    /// Whether it gives rows, which may have no columns.
+    pub has_rows: bool,
+    pub names: Vec<String>,
+    pub tys: Vec<Ty>,
+}
+
+/// Where a statement's rows go.
+pub trait Output {
+    /// False if no more are needed.
+    fn row(&mut self, row: &Row) -> Res<bool>;
+    /// Forgets the rows so far, since the statement starts again.
+    fn restart(&mut self);
+}
+
+/// Rows that are kept.
+#[derive(Default, Drop)]
+pub struct Kept(pub Vec<Vec<Val<'static>>>);
+
+/// The first few rows, for a statement that changes nothing by giving the others.
+#[derive(Default, Drop)]
+pub struct First(pub Vec<Vec<Val<'static>>>, pub usize);
+
+impl Output for First {
+    fn row(&mut self, row: &Row) -> Res<bool> {
+        if self.0.len() < self.1 {
+            self.0.push(row.owned());
+        }
+        Ok(self.0.len() < self.1)
+    }
+
+    fn restart(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Output for Kept {
+    fn row(&mut self, row: &Row) -> Res<bool> {
+        self.0.push(row.owned());
+        Ok(true)
+    }
+
+    fn restart(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// What a statement without a plan gives.
+#[derive(Default, Drop)]
+pub struct Answer {
+    pub names: Vec<String>,
+    pub tys: Vec<Ty>,
+    pub rows: Vec<Vec<Val<'static>>>,
+}
+
+#[derive(Drop)]
+pub struct Txn {
+    /// 0 until it first writes. Savepoints put earlier ids among the others.
+    own: Own,
+    snap: Option<Snapshot>,
+    level: Level,
+    is_read_only: bool,
+    pub undo: Vec<Undo>,
+    locks: Vec<(Arc<Table>, bool)>,
+    held: Arc<Mutex<Vec<(Arc<Heap>, Tid)>>>,
+    /// Checks that wait for its end.
+    pub later: Vec<Later>,
+    saves: Vec<Save>,
+    /// What to go back to if it fails.
+    settings: Arc<Settings>,
+}
+
+/// A point that a transaction can go back to.
+#[derive(Drop)]
+struct Save {
+    name: String,
+    others: usize,
+    undo: usize,
+    later: usize,
+    settings: Arc<Settings>,
+}
+
+/// A prepared statement, which `PREPARE` and the protocol share.
+#[derive(Clone, Drop)]
+pub struct Prepared {
+    /// None for an empty query.
+    pub stmt: Option<Arc<Stmt>>,
+    pub text: Arc<str>,
+    pub declared: Vec<Ty>,
+    pub plan: Option<Arc<Compiled>>,
+    pub from_sql: bool,
+    made: i64,
+}
+
+/// Tables by oid, and which of their rows.
+pub type Places = Vec<(u32, u64)>;
+
+#[derive(Drop)]
+pub struct Cursor {
+    pub names: Vec<String>,
+    pub tys: Vec<Ty>,
+    pub rows: Vec<Vec<Val<'static>>>,
+    /// The tables and places that each row is from, if the query is as simple as `WHERE CURRENT OF` needs.
+    pub places: Vec<Places>,
+    /// The row that it is at, from 1. 0 is before the first, and one more than there are is after the last.
+    pub at: usize,
+    pub how: Holding,
+    /// The statement that opened it, and when.
+    pub text: String,
+    pub made: i64,
+    /// How many savepoints there were when it was opened. It ends with a later rollback to one of them. None if its transaction is done.
+    pub level: Option<usize>,
+}
+
+/// How a cursor moves.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Motion {
+    /// So many rows, or all if there is no number. It goes back if that is below 0.
+    By(i64),
+    Rest,
+    BackToStart,
+    To(i64),
+    Relative(i64),
+}
+
+thread_local! {
+    /// Where each cursor is, for `WHERE CURRENT OF`.
+    static PLACES: RefCell<HashMap<String, Places>> = RefCell::new(HashMap::new());
+}
+
+/// Cuts off the places that rows have after their own columns.
+pub fn take_places(rows: &mut [Vec<Val<'static>>], width: usize) -> Vec<Places> {
+    let number = |v: Option<&Val>| if let Some(Val::Int(n)) = v { Some(*n as u64) } else { None };
+    let mut out = Vec::new();
+    for row in rows {
+        if row.len() == width {
+            return Vec::new();
+        }
+        let rest = row.split_off(width);
+        out.push(rest.chunks(2).filter_map(|c| Some((number(c.first())? as u32, number(c.get(1))?))).collect());
+    }
+    out
+}
+
+pub fn note_place(name: &str, places: Option<&Places>) {
+    PLACES.with(|p| p.borrow_mut().insert(name.to_string(), places.cloned().unwrap_or_default()));
+}
+
+pub fn forget_place(name: &str) {
+    PLACES.with(|p| p.borrow_mut().remove(name));
+}
+
+/// Whether a row is the one that a cursor is at.
+pub fn current_of(_: &crate::eval::CallInfo, _: &Ctx, args: &[Val]) -> Res<Val<'static>> {
+    let [Val::Text(name), Val::Int(table), Val::Int(row)] = args else { return Ok(Val::Null) };
+    let problem = PLACES.with(|p| match p.borrow().get(&**name) {
+        None => Err(("34000", format!("cursor \"{name}\" does not exist"))),
+        Some(places) if places.is_empty() => Err(("24000", format!("cursor \"{name}\" is not positioned on a row"))),
+        Some(places) if !places.iter().any(|p| p.0 as i64 == *table) => Err(("24000", String::new())),
+        Some(places) => Ok(places.contains(&(*table as u32, *row as u64))),
+    });
+    match problem {
+        Ok(is_it) => Ok(Val::Bool(is_it)),
+        // Another partition's row may be the one.
+        Err((_, msg)) if msg.is_empty() => {
+            let family = |id: u32| db::the().table_by_id(id).map_or(id, |t| crate::family::above(db::the(), &t).last().map_or(id, |t| t.id));
+            let is_kin = PLACES.with(|p| p.borrow().get(&**name).is_some_and(|all| all.iter().any(|p| family(p.0) == family(*table as u32))));
+            if is_kin {
+                return Ok(Val::Bool(false));
+            }
+            let shown = db::the().table_by_id(*table as u32).map_or(String::new(), |t| t.name.clone());
+            err("24000", format!("cursor \"{name}\" is not a simply updatable scan of table \"{shown}\""))
+        }
+        Err((code, msg)) => err(code, msg),
+    }
+}
+
+impl Cursor {
+    /// The places of the row that it is at.
+    pub fn place(&self) -> Option<&Places> {
+        self.places.get(self.at.checked_sub(1)?)
+    }
+
+    fn row_at(&self, at: usize) -> Option<Vec<Val<'static>>> {
+        at.checked_sub(1).and_then(|i| self.rows.get(i)).cloned()
+    }
+
+    /// Moves it, and gives the rows that it comes by.
+    pub fn go(&mut self, how: Motion) -> Res<Vec<Vec<Val<'static>>>> {
+        let after = self.rows.len() + 1;
+        let is_back = match how {
+            Motion::By(0) | Motion::Relative(0) => (1..after).contains(&self.at),
+            Motion::By(n) | Motion::Relative(n) => n < 0,
+            Motion::Rest => false,
+            Motion::BackToStart => true,
+            // PostgreSQL starts again for the first half.
+            Motion::To(n) => n < 0 || self.at > 0 && (n <= 1 || n <= self.at as i64),
+        };
+        if is_back && self.how.scrolls == Some(false) {
+            return err_hint("55000", "cursor can only scan forward".to_string(), "Declare it with SCROLL option to enable backward scan.");
+        }
+        Ok(self.moved(how))
+    }
+
+    fn moved(&mut self, how: Motion) -> Vec<Vec<Val<'static>>> {
+        let after = self.rows.len() + 1;
+        let clamp = |to: i64| usize::try_from(to.max(0)).unwrap_or(0).min(after);
+        match how {
+            Motion::By(0) => self.row_at(self.at).into_iter().collect(),
+            Motion::By(_) | Motion::Rest | Motion::BackToStart => {
+                let to = match how {
+                    Motion::By(n) => clamp((self.at as i64).saturating_add(n)),
+                    Motion::Rest => after,
+                    _ => 0,
+                };
+                let mut out = Vec::new();
+                while self.at != to {
+                    if to > self.at { self.at += 1 } else { self.at -= 1 }
+                    out.extend(self.row_at(self.at));
+                }
+                out
+            }
+            Motion::To(n) => {
+                self.at = clamp(if n < 0 { (after as i64).saturating_add(n) } else { n });
+                self.row_at(self.at).into_iter().collect()
+            }
+            Motion::Relative(n) => {
+                self.at = clamp((self.at as i64).saturating_add(n));
+                self.row_at(self.at).into_iter().collect()
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Session {
+    pub db: &'static Db,
+    pub peer: Arc<Peer>,
+    /// The tables that the running statements use, each within the one before.
+    busy: Vec<u32>,
+    /// What is being done to tables, if they must not be in use for it.
+    pub doing: &'static str,
+    txn: Option<Txn>,
+    /// Whether the client began the transaction itself.
+    is_explicit: bool,
+    /// Whether the client sent several statements at once, which are one transaction.
+    pub is_many: bool,
+    has_failed: bool,
+    horizon: Arc<AtomicU64>,
+    stripe: usize,
+    pub statements: HashMap<String, Prepared>,
+    pub shapes: crate::shapes::Shapes,
+    cursors: HashMap<String, Cursor>,
+    /// Whether the transaction has opened a cursor, which keeps the places of its rows.
+    has_places: bool,
+    /// The large objects that the transaction has open, by their descriptors.
+    pub open_larges: Vec<Option<crate::large::Open>>,
+    /// For the client: a severity, and what there is to say.
+    pub notices: Vec<(&'static str, Box<PgErr>)>,
+    /// When the current statement came.
+    pub began: i64,
+    /// Whether a role was a superuser in a version of the catalog.
+    superuser: (u64, String, bool),
+    /// How many functions are running, one inside of another.
+    pub depth: usize,
+    /// Whether the functions are part of a statement or a transaction that they can't end.
+    pub is_atomic: bool,
+    /// The newest of this transaction's ids that a statement which is still running may see.
+    seen: u64,
+    /// What the statements of a function that isn't volatile see: the same as the statement that calls it.
+    pub fixed: Option<Snapshot>,
+    /// What counts for the `EXPLAIN ANALYZE` that runs next.
+    probe: Option<Arc<Probe>>,
+}
+
+/// What functions leave for their session.
+#[derive(Default, Drop)]
+struct Notes {
+    /// Settings that `LOCAL` changed, and what they were.
+    locals: Vec<(String, Option<String>)>,
+    notifications: Vec<(String, String)>,
+    /// What `pg_prepared_statements` shows.
+    prepared: Vec<Vec<Val<'static>>>,
+    /// And `pg_cursors`.
+    cursors: Vec<Vec<Val<'static>>>,
+}
+
+thread_local! {
+    static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
+    /// The session, while it runs a statement that may call functions which need it.
+    static LENT: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
+/// Gives a function the session of the statement that calls it.
+pub fn borrow<T: Drop>(f: impl FnOnce(&mut Session) -> Res<T> + Drop) -> Res<T> {
+    let Some(mut s) = LENT.with(|l| l.borrow_mut().take()) else {
+        return unsupported("calling this function here");
+    };
+    let out = f(&mut s);
+    LENT.with(|l| *l.borrow_mut() = Some(s));
+    out
+}
+
+thread_local! {
+    /// What functions had to tell the client, until their statement has ended.
+    static TOLD: RefCell<Vec<(&'static str, Res<()>)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn tell(severity: &'static str, code: &'static str, text: String) {
+    tell_all(severity, err(code, text));
+}
+
+pub fn tell_all(severity: &'static str, what: Res<()>) {
+    TOLD.with(|t| t.borrow_mut().push((severity, what)));
+}
+
+/// Has statements ready to lend their session, for a function that runs a query.
+pub fn needs_session() {
+    db::the().has_routines.store(true, Ordering::Release);
+}
+
+/// Runs a query for the function that has its text.
+pub fn query(text: &str) -> Res<(Vec<Ty>, Vec<Vec<Val<'static>>>)> {
+    let stmts = crate::sql::parse(text)?;
+    match stmts.as_slice() {
+        [Stmt::Select(q)] => borrow(|s| s.query(q)).map(|found| (found.1, found.2)),
+        _ => err("42601", format!("cannot run this as a query: {text}")),
+    }
+}
+
+/// The ids of the transaction of a session that is lent. Functions may have added some since the statement began.
+pub fn own_now() -> Option<Own> {
+    LENT.with(|l| l.borrow().as_ref().and_then(|s| s.txn.as_ref()).map(|t| t.own.clone()))
+}
+
+#[unconfined]
+pub fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64);
+    since - 946_684_800_000_000
+}
+
+/// Changes a setting, for the session or for its transaction.
+pub fn set(name: &str, value: Option<&str>, is_local: bool) -> Res<()> {
+    if matches!(name, "role" | "session_authorization") {
+        let bounds = settings::current().bounds;
+        if bounds != "" {
+            return err("42501", format!("cannot set parameter \"{name}\" within {bounds}"));
+        }
+        may_become(name, value)?;
+    }
+    may_set(name)?;
+    apply(name, value, is_local)
+}
+
+/// The same for what is known to be allowed.
+pub fn apply(name: &str, value: Option<&str>, is_local: bool) -> Res<()> {
+    let before = settings::current().given(name).cloned();
+    let mut result = Ok(());
+    settings::change(&mut |s| result = s.set(name, value));
+    result?;
+    NOTES.with(|n| {
+        let mut n = n.borrow_mut();
+        if !is_local {
+            n.locals.retain(|l| l.0 != name);
+        } else if !n.locals.iter().any(|l| l.0 == name) {
+            n.locals.push((name.to_string(), before));
+        }
+    });
+    Ok(())
+}
+
+/// Fails unless a session may change a setting.
+pub fn may_set(name: &str) -> Res<()> {
+    let Some(known) = catalog::setting(name) else { return Ok(()) };
+    let name = known.name;
+    match known.context {
+        "internal" => err("55P02", format!("parameter \"{name}\" cannot be changed")),
+        "postmaster" => err("55P02", format!("parameter \"{name}\" cannot be changed without restarting the server")),
+        "sighup" => err("55P02", format!("parameter \"{name}\" cannot be changed now")),
+        "backend" | "superuser-backend" => err("55P02", format!("parameter \"{name}\" cannot be set after connection start")),
+        "superuser" if !roles::is_superuser(&settings::current().user) => err("42501", format!("permission denied to set parameter \"{name}\"")),
+        _ => Ok(()),
+    }
+}
+
+fn may_become(setting: &str, value: Option<&str>) -> Res<()> {
+    let Some(name) = value else { return Ok(()) };
+    if name == "none" && setting == "role" {
+        return Ok(());
+    }
+    let role = roles::needed(name)?;
+    let now = settings::current();
+    let is_fine = if setting == "role" {
+        roles::can_be(roles::oid_of(&now.login).unwrap_or(0), role.id)
+    } else {
+        roles::is_superuser(&now.origin) || now.origin == name
+    };
+    if is_fine {
+        return Ok(());
+    }
+    err("42501", format!("permission denied to set {} \"{name}\"", if setting == "role" { "role" } else { "session authorization" }))
+}
+
+pub fn note_notify(channel: &str, text: &str) {
+    let new = (channel.to_string(), text.to_string());
+    NOTES.with(|n| {
+        let mut n = n.borrow_mut();
+        // Two that are the same count once.
+        if !n.notifications.contains(&new) {
+            n.notifications.push(new);
+        }
+    });
+}
+
+pub fn cursor_rows() -> Vec<Vec<Val<'static>>> {
+    NOTES.with(|n| n.borrow().cursors.clone())
+}
+
+pub fn prepared_rows() -> Vec<Vec<Val<'static>>> {
+    NOTES.with(|n| n.borrow().prepared.clone())
+}
+
+fn is_same_path(a: &Arc<Vec<String>>, b: &Arc<Vec<String>>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
+pub fn is_planned(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Change(_) | Stmt::Merge(_) | Stmt::Explain(_, _))
+}
+
+fn has_plan(plan: &Plan, test: &dyn Fn(&Plan) -> bool) -> bool {
+    let mut found = test(plan);
+    plan.each_input(&mut |p| found = found || has_plan(p, test));
+    found
+}
+
+impl Compiled {
+    /// Whether its result is as large as its tables, rather than a few lines.
+    pub fn is_open(&self) -> bool {
+        self.explained.is_none() && !self.locks_rows
+    }
+}
+
+impl Session {
+    pub fn new(peer: Arc<Peer>, stripe: usize) -> Session {
+        let db = db::the();
+        let horizon = db.storage.txns.register();
+        let (statements, cursors) = (HashMap::new(), HashMap::new());
+        Session { db, peer, busy: Vec::new(), doing: "", txn: None, is_explicit: false, is_many: false, has_failed: false, horizon, stripe, statements, cursors, has_places: false, notices: Vec::new(), began: 0, superuser: (0, String::new(), false), depth: 0, is_atomic: false, seen: 0, fixed: None, probe: None, shapes: Default::default(), open_larges: Vec::new() }
+    }
+
+    /// Runs something with the rights of an object's owner, which it can't get out of: whoever works on the object may be able to do more.
+    pub fn as_owner<T: Drop>(&mut self, owner: u32, f: impl FnOnce(&mut Session) -> T + Drop) -> T {
+        let (user, bounds) = settings::act_as(owner, "security-restricted operation");
+        let out = f(self);
+        settings::change(&mut |s| (s.user, s.bounds) = (user.clone(), bounds));
+        out
+    }
+
+    /// Runs something that may call functions, which can borrow the session meanwhile.
+    pub fn lend<T: Drop>(&mut self, f: impl FnOnce() -> T + Drop) -> T {
+        if !self.db.has_routines.load(Ordering::Acquire) {
+            return f();
+        }
+        let blank = Session {
+            db: self.db,
+            peer: self.peer.clone(),
+            busy: Vec::new(),
+            doing: "",
+            txn: None,
+            is_explicit: false,
+            is_many: false,
+            has_failed: false,
+            horizon: self.horizon.clone(),
+            stripe: self.stripe,
+            statements: HashMap::new(),
+            cursors: HashMap::new(),
+            has_places: false,
+            notices: Vec::new(),
+            began: 0,
+            superuser: (0, String::new(), false),
+            depth: 0,
+            is_atomic: true,
+            probe: None,
+            seen: 0,
+            fixed: None,
+            shapes: Default::default(),
+            open_larges: Vec::new(),
+        };
+        let own = std::mem::replace(self, blank);
+        LENT.with(|l| *l.borrow_mut() = Some(own));
+        let out = f();
+        if let Some(own) = LENT.with(|l| l.borrow_mut().take()) {
+            *self = own;
+        }
+        out
+    }
+
+    /// The transaction's state, as the protocol shows it.
+    pub fn status(&self) -> u8 {
+        if self.has_failed {
+            b'E'
+        } else if self.is_explicit {
+            b'T'
+        } else {
+            b'I'
+        }
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.is_explicit
+    }
+
+    fn pass_told(&mut self) {
+        for (severity, what) in TOLD.with(|t| std::mem::take(&mut *t.borrow_mut())) {
+            self.tell_all(severity, what);
+        }
+    }
+
+    pub fn notice(&mut self, text: String) {
+        self.tell("NOTICE", "00000", text);
+    }
+
+    pub fn warning(&mut self, code: &'static str, text: &str) {
+        self.tell("WARNING", code, text.to_string());
+    }
+
+    pub fn tell(&mut self, severity: &'static str, code: &'static str, text: String) {
+        self.tell_all(severity, err(code, text));
+    }
+
+    /// Tells the client what an error would say, if it wants to know of such.
+    pub fn tell_all(&mut self, severity: &'static str, what: Res<()>) {
+        let rank = |s: &str| match s {
+            "ERROR" | "FATAL" | "PANIC" => 9,
+            "WARNING" => 8,
+            "NOTICE" => 7,
+            "LOG" => 6,
+            "DEBUG" => 5,
+            // Those for `INFO` always go.
+            "INFO" => 10,
+            _ => 4,
+        };
+        let least = settings::current().get("client_min_messages").unwrap_or_default().to_ascii_uppercase();
+        if let (Err(e), true) = (what, rank(severity) >= rank(&least)) {
+            self.notices.push((if severity == "DEBUG" { "DEBUG1" } else { severity }, e));
+        }
+    }
+
+    pub fn txn(&mut self) -> &mut Txn {
+        let began = self.began;
+        self.txn.get_or_insert_with(|| {
+            settings::set_now(if began == 0 { now() } else { began });
+            let settings = settings::current();
+            let (level, is_read_only) = (settings.level, settings.is_read_only);
+            crate::serial::begin(level == Level::Serializable);
+            Txn {
+                own: Own::default(),
+                snap: None,
+                level,
+                is_read_only,
+                undo: Vec::new(),
+                locks: Vec::new(),
+                held: Arc::default(),
+                later: Vec::new(),
+                saves: Vec::new(),
+                settings,
+            }
+        })
+    }
+
+    /// The transaction's id, which it gets when it first writes.
+    pub fn xid(&mut self) -> u64 {
+        let db = self.db;
+        let seen = self.seen;
+        let own = &mut self.txn().own;
+        if own.xid != 0 && own.xid <= seen {
+            // A statement around this one mustn't see what this one changes, so that gets another id.
+            // shortcut: each statement's snapshot copies all of them, which is slow for a transaction with over 10,000.
+            let xid = std::mem::take(&mut own.xid);
+            own.others.push(xid);
+        }
+        if own.xid == 0 {
+            let first = own.others.first().copied().unwrap_or(0);
+            own.xid = db.storage.txns.begin(first);
+            let xid = own.xid;
+            if first == 0 {
+                self.peer.xid.store(xid, Ordering::Relaxed);
+            }
+            return xid;
+        }
+        own.xid
+    }
+
+    pub fn writer(&mut self) -> Writer {
+        self.xid();
+        let stripe = self.stripe;
+        let txn = self.txn();
+        Writer { own: txn.own.clone(), is_repeatable: txn.level >= Level::Repeatable, stripe, held: txn.held.clone() }
+    }
+
+    /// An environment for expressions and scans that are part of a statement without a plan.
+    pub fn env(&mut self) -> Env {
+        let writer = self.writer();
+        let snap = self.db.storage.txns.snapshot(writer.own.clone(), &self.horizon);
+        Env::new(Vec::new(), snap, now(), 0, Some(writer))
+    }
+
+    pub fn check_writable(&mut self, what: &str) -> Res<()> {
+        if self.txn().is_read_only { err("25006", format!("cannot execute {what} in a read-only transaction")) } else { Ok(()) }
+    }
+
+    pub fn lock(&mut self, table: &Arc<Table>, exclusive: bool) -> Res<()> {
+        if exclusive && !self.doing.is_empty() {
+            self.check_free(table)?;
+        }
+        self.lock_or_fail(table, exclusive, true)
+    }
+
+    fn lock_or_fail(&mut self, table: &Arc<Table>, exclusive: bool, waits: bool) -> Res<()> {
+        let locks = &mut self.txn().locks;
+        let held = locks.iter().position(|(t, _)| Arc::ptr_eq(&t.guard, &table.guard));
+        if let Some(i) = held {
+            if exclusive && !at(locks, i).1 {
+                table.lock(true, true, waits)?;
+                at_mut(locks, i).1 = true;
+            }
+            return Ok(());
+        }
+        table.lock(exclusive, false, waits)?;
+        locks.push((table.clone(), exclusive));
+        Ok(())
+    }
+
+    /// Locks a table that a statement leads to without changing it.
+    pub fn lock_beside(&mut self, name: &Name) -> Res<Arc<Table>> {
+        let doing = std::mem::take(&mut self.doing);
+        let table = self.lock_named(name, true);
+        self.doing = doing;
+        table
+    }
+
+    /// Fails if a statement around this one uses a table, or if something still has to be checked or done for its rows.
+    fn check_free(&mut self, t: &Table) -> Res<()> {
+        let refuse = |doing: &str, why: &str| err("55006", format!("cannot {doing} \"{}\" because it {why}", t.name));
+        if self.busy.contains(&t.id) {
+            return refuse(self.doing, "is being used by active queries in this session");
+        }
+        if self.txn.as_ref().is_none_or(|t| t.later.is_empty()) {
+            return Ok(());
+        }
+        let mut left = Vec::new();
+        for later in self.txn().later.clone() {
+            let is_of = match &later {
+                // Whether a key is there twice can be told now.
+                Later::Unique { table, index, row } if *table == t.id => {
+                    let own = self.writer().own;
+                    if let Some(i) = t.indexes.iter().find(|i| i.id == *index) {
+                        if i.is_doubled(&self.db.storage, t, &own, row)?.is_some() {
+                            return refuse(self.doing, "has pending trigger events");
+                        }
+                    }
+                    continue;
+                }
+                Later::Unique { .. } => false,
+                Later::Needs { table, .. } => *table == t.id,
+                Later::Gone { target, .. } => target.id == t.id,
+                Later::Fire(event) => event.table.id == t.id,
+            };
+            if is_of {
+                return refuse(self.doing, "has pending trigger events");
+            }
+            left.push(later);
+        }
+        self.txn().later = left;
+        Ok(())
+    }
+
+    /// Finds a table and locks it, even if another takes its name meanwhile.
+    pub fn lock_named(&mut self, name: &Name, exclusive: bool) -> Res<Arc<Table>> {
+        loop {
+            let table = self.db.table(name)?;
+            self.lock(&table, exclusive)?;
+            // Whoever had the lock may have changed the table.
+            match self.db.table_by_id(table.id) {
+                Some(now) if now.name == table.name && now.schema == table.schema => return Ok(now),
+                _ => {}
+            }
+        }
+    }
+
+    /// Does a `LOCK` of a table with its children, or of a view with all that it reads. The strengths are PostgreSQL's from
+    /// 1 to 8.
+    /// shortcut: a table has only two kinds of locks, so all from `SHARE UPDATE EXCLUSIVE` on keep readers out too.
+    fn lock_relation(&mut self, name: &Name, strength: u8, waits: bool) -> Res<()> {
+        let mut found: Vec<(u32, u32)> = Vec::new();
+        match placed(self.db.relation(name), name.at)? {
+            crate::db::Relation::View(v) => {
+                let mut b = Binder::new(self.db, Vec::new());
+                b.skips_policies = true;
+                b.uses(v.id, b'r');
+                b.inside(&v.text, Some(&v), &mut |b, s| b.select(s))?;
+                found.extend(b.uses.iter().filter(|u| u.right == b'r').map(|u| (u.id, u.role)));
+            }
+            _ => found.push((self.db.table(name)?.id, 0)),
+        }
+        for (id, role) in found {
+            let Some(o @ (crate::db::Object::Table(_) | crate::db::Object::View(_))) = self.db.object(id) else { continue };
+            let own: &[u8] = if strength > 3 { b"wdDm" } else if strength > 1 { b"wdDma" } else { b"wdDmar" };
+            if !own.iter().any(|r| roles::check(id, *r, role).is_ok()) {
+                roles::check(id, b'w', role)?;
+            }
+            let crate::db::Object::Table(t) = o else {
+                self.peer.tables.lock().push((id, strength));
+                continue;
+            };
+            let below = if name.only { Vec::new() } else { crate::family::below(self.db, &t) };
+            for t in std::iter::once(&t).chain(&below) {
+                self.lock_or_fail(t, strength > 3, waits)?;
+                self.peer.tables.lock().push((t.id, strength));
+            }
+        }
+        Ok(())
+    }
+
+    // Transactions.
+
+    /// Marks a point to go back to.
+    pub fn mark(&mut self, name: &str) -> usize {
+        let txn = self.txn();
+        if txn.own.xid != 0 {
+            let xid = std::mem::take(&mut txn.own.xid);
+            txn.own.others.push(xid);
+        }
+        let save = Save { name: name.to_string(), others: txn.own.others.len(), undo: txn.undo.len(), later: txn.later.len(), settings: settings::current() };
+        txn.saves.push(save);
+        txn.saves.len() - 1
+    }
+
+    /// Forgets a point, and keeps all since.
+    pub fn unmark(&mut self, place: usize) {
+        self.txn().saves.truncate(place);
+        self.cursors.values_mut().for_each(|c| c.level = c.level.map(|l| l.min(place)));
+    }
+
+    /// Takes back all since a point, which stays.
+    pub fn go_back(&mut self, place: usize) {
+        let db = self.db;
+        let Some(txn) = &mut self.txn else { return };
+        txn.saves.truncate(place + 1);
+        if !self.cursors.is_empty() {
+            self.cursors.retain(|_, c| c.level.is_none_or(|l| l <= place));
+            self.show_cursors();
+        }
+        let Some(txn) = &mut self.txn else { return };
+        let Some(save) = txn.saves.last() else { return };
+        let mut dead = txn.own.others.split_off(save.others.min(txn.own.others.len()));
+        dead.extend([std::mem::take(&mut txn.own.xid)].iter().filter(|x| **x != 0));
+        for (id, old) in txn.undo.split_off(save.undo).into_iter().rev() {
+            let _ = db.put(id, old, 0);
+        }
+        for xid in dead {
+            db.settle(&Own::one(xid));
+            db.storage.txns.abort(xid);
+        }
+        txn.later.truncate(save.later);
+        settings::go_back(&save.settings);
+    }
+
+    /// Ends the transaction. A commit fails if a check that waited for it does.
+    #[unconfined]
+    pub fn end(&mut self, is_commit: bool) -> Res<()> {
+        let later = match &mut self.txn {
+            Some(txn) if is_commit => std::mem::take(&mut txn.later),
+            Some(_) => Vec::new(),
+            None => return Ok(()),
+        };
+        if !later.is_empty() {
+            let env = self.env();
+            *env.later.lock() = later;
+            let db = self.db;
+            if let Err(e) = self.lend(|| modify::settle(db, &env, true)) {
+                self.end(false)?;
+                return Err(e);
+            }
+        }
+        if is_commit && settings::current().temporary != 0 {
+            if let Err(e) = self.clear_temporary() {
+                self.end(false)?;
+                return Err(e);
+            }
+        }
+        // One that has changed nothing is as if it had run when it began.
+        let turn = match &self.txn {
+            Some(txn) if is_commit && txn.level == Level::Serializable && (txn.own.xid != 0 || !txn.own.others.is_empty()) => {
+                match crate::serial::check(&self.db.storage.txns, &txn.own) {
+                    Ok(turn) => turn,
+                    Err(e) => {
+                        self.end(false)?;
+                        return Err(e);
+                    }
+                }
+            }
+            _ => None,
+        };
+        let Some(txn) = self.txn.take() else { return Ok(()) };
+        crate::serial::begin(false);
+        let storage = &self.db.storage;
+        let mut own = txn.own;
+        if own.xid == 0 {
+            own.xid = own.others.pop().unwrap_or(0);
+        }
+        if own.xid != 0 {
+            if is_commit {
+                let gate = storage.gate.read();
+                let logged = storage.wal.append(wal::COMMIT, own.xid, 0, &own.others, &[]);
+                if let Ok(end) = &logged {
+                    storage.txns.commit(&own, *end);
+                }
+                if !txn.undo.is_empty() {
+                    self.db.settle(&own);
+                }
+                drop(gate);
+                drop(turn);
+                let logged = logged.and_then(|end| {
+                    storage.wal.sync(end)?;
+                    storage.txns.make_visible(end);
+                    Ok(())
+                });
+                if let Err(e) = logged {
+                    // The log may or may not hold the commit, so only recovery can tell what happened.
+                    eprintln!("PANIC: {}", e.msg);
+                    std::process::exit(2);
+                }
+            } else {
+                if !txn.undo.is_empty() {
+                    for (id, old) in txn.undo.into_iter().rev() {
+                        let _ = self.db.put(id, old, 0);
+                    }
+                    self.db.settle(&own);
+                }
+                for xid in own.others.iter().chain(std::iter::once(&own.xid)) {
+                    storage.txns.abort(*xid);
+                }
+            }
+            for (heap, place) in txn.held.lock().drain(..) {
+                heap.release(place, &own);
+            }
+        }
+        self.horizon.store(0, Ordering::Release);
+        self.has_places = false;
+        for (table, exclusive) in txn.locks {
+            table.unlock(exclusive);
+        }
+        self.peer.tables.lock().clear();
+        self.open_larges.clear();
+        peers::unlock_all(self.peer.pid, true);
+        let notes = NOTES.with(|n| {
+            let mut n = n.borrow_mut();
+            (std::mem::take(&mut n.locals), std::mem::take(&mut n.notifications))
+        });
+        if is_commit {
+            for (name, old) in notes.0 {
+                settings::change(&mut |s| {
+                    let _ = s.set(&name, old.as_deref());
+                });
+            }
+            for (channel, text) in notes.1 {
+                peers::notify(&channel, &text);
+            }
+        } else {
+            settings::go_back(&txn.settings);
+        }
+        if !settings::current().deferral.is_empty() {
+            settings::change(&mut |s| s.deferral = Arc::default());
+        }
+        if !self.cursors.is_empty() {
+            self.cursors.retain(|_, c| c.how.is_held && (is_commit || c.level.is_none()));
+            self.cursors.values_mut().for_each(|c| c.level = None);
+            self.show_cursors();
+            let left = &self.cursors;
+            PLACES.with(|p| p.borrow_mut().retain(|name, _| left.contains_key(name)));
+        }
+        Ok(())
+    }
+
+    /// Ends a transaction that the client didn't begin.
+    pub fn end_implicit(&mut self) -> Res<()> {
+        if self.is_explicit { Ok(()) } else { self.end(true) }
+    }
+
+    pub fn fail(&mut self) {
+        // One that is already failed has nothing more to undo.
+        if self.is_explicit && self.txn.as_ref().is_some_and(|t| !t.saves.is_empty()) {
+            // `ROLLBACK TO` can still save it.
+            self.has_failed = true;
+            return;
+        }
+        let _ = self.end(false);
+        self.has_failed = self.is_explicit;
+    }
+
+    pub fn close(&mut self) {
+        let _ = self.end(false);
+        self.drop_temporary();
+        self.db.storage.txns.unregister(&self.horizon);
+        peers::leave(&self.peer);
+    }
+
+    /// In a failed transaction, only its end is allowed.
+    pub fn check(&self, stmt: &Stmt) -> Res<()> {
+        if self.has_failed && !matches!(stmt, Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::RollbackTo(_) | Stmt::PrepareTransaction) {
+            let msg = "current transaction is aborted, commands ignored until end of transaction block";
+            return err("25P02", msg.to_string());
+        }
+        Ok(())
+    }
+
+    /// Notes what the session does, and how long it may.
+    pub fn begin_statement(&mut self, text: &str) {
+        let now = now();
+        let settings = settings::current();
+        self.began = now;
+        self.peer.deadline.store(if settings.timeout > 0 { now + settings.timeout } else { 0 }, Ordering::Relaxed);
+        let mut doing = self.peer.doing.lock();
+        doing.state = "active";
+        doing.query.clear();
+        doing.query.push_str(text);
+        doing.query_start = now;
+        doing.state_change = now;
+        if doing.xact_start == 0 {
+            doing.xact_start = now;
+        }
+        if doing.app != settings.app {
+            doing.app = settings.app.clone();
+        }
+    }
+
+    pub fn end_statement(&mut self) {
+        self.pass_told();
+        self.peer.deadline.store(0, Ordering::Relaxed);
+        let mut doing = self.peer.doing.lock();
+        doing.state = match self.status() {
+            b'E' => "idle in transaction (aborted)",
+            b'T' => "idle in transaction",
+            _ => "idle",
+        };
+        if self.txn.is_none() {
+            doing.xact_start = 0;
+        }
+    }
+
+    // Statements with a plan.
+
+    pub fn compile(&self, stmt: &Stmt, params: &[Ty]) -> Res<Compiled> {
+        self.compile_in(stmt, params, None)
+    }
+
+    /// Plans a cursor's query. If it is simple enough, its rows have their places after their columns.
+    pub fn compile_cursor(&self, stmt: &Stmt, locals: &dyn Fn() -> Option<Locals>) -> Res<Compiled> {
+        fn tables(list: &[From], out: &mut Vec<String>) -> bool {
+            list.iter().all(|f| match f {
+                From::Table(name, alias) => {
+                    out.push(alias.name.clone().unwrap_or(name.name.clone()));
+                    true
+                }
+                From::Join { left, right, alias, .. } => alias.name.is_none() && tables(std::slice::from_ref(&**left), out) && tables(std::slice::from_ref(&**right), out),
+                _ => true,
+            })
+        }
+        let mut names = Vec::new();
+        if let Stmt::Select(s) = stmt {
+            if s.set.is_none() && s.values.is_empty() && s.distinct.is_none() && s.groups.is_empty() && tables(&s.from, &mut names) && !names.is_empty() {
+                let mut more = s.clone();
+                for name in names {
+                    for column in ["tableoid", ""] {
+                        more.items.push(Item::Expr(Expr::Col(vec![name.clone(), column.to_string()], 0), None));
+                    }
+                }
+                let added = more.items.len() - s.items.len();
+                if let Ok(mut plan) = self.compile_in(&Stmt::Select(more), &[], locals()) {
+                    let width = plan.names.len() - added;
+                    plan.names.truncate(width);
+                    plan.tys.truncate(width);
+                    return Ok(plan);
+                }
+            }
+        }
+        self.compile_in(stmt, &[], locals())
+    }
+
+    /// Plans a statement that may use the variables of a function.
+    pub fn compile_in(&self, stmt: &Stmt, params: &[Ty], locals: Option<Locals>) -> Res<Compiled> {
+        self.compile_given(stmt, params, locals, Vec::new())
+    }
+
+    fn compile_given(&self, stmt: &Stmt, params: &[Ty], locals: Option<Locals>, given: Vec<(Expr, Ty)>) -> Res<Compiled> {
+        let start = clock();
+        // Read first, so that a change made meanwhile makes the plan stale.
+        let version = self.db.version.load(Ordering::Acquire);
+        let mut b = Binder::new(self.db, params.to_vec());
+        b.locals = locals;
+        b.given = given;
+        b.folds = true;
+        let (inner, explained) = match stmt {
+            Stmt::Explain(inner, options) => (&**inner, Some(options.clone())),
+            stmt => (stmt, None),
+        };
+        let (query, verb) = match inner {
+            Stmt::Select(s) => (b.select(s)?.known(), "SELECT"),
+            Stmt::Insert(_) => (b.modify(inner)?, "INSERT"),
+            Stmt::Merge(_) => (b.modify(inner)?, "MERGE"),
+            Stmt::Change(c) => (b.modify(inner)?, if c.sets.is_some() { "UPDATE" } else { "DELETE" }),
+            Stmt::Execute { name, args } if explained.is_some() => {
+                let prepared = self.prepared(name)?;
+                let Some(stmt) = &prepared.stmt else { return unsupported("EXPLAIN of nothing") };
+                let tys = prepared.plan.as_ref().map_or(&prepared.declared, |p| &p.params);
+                if args.len() != tys.len() {
+                    let detail = format!("Expected {} parameters but got {}.", tys.len(), args.len());
+                    return crate::types::err_detail("42601", format!("wrong number of parameters for prepared statement \"{name}\""), detail);
+                }
+                return self.compile_given(&Stmt::Explain(Box::new(Stmt::clone(stmt)), explained.unwrap_or_default()), &[], None, args.iter().cloned().zip(tys.iter().copied()).collect());
+            }
+            Stmt::Declare { query, .. } if explained.is_some() => (b.select(query)?.known(), "SELECT"),
+            Stmt::CreateView { query, is_materialized: true, .. } if explained.is_some() => (b.select(query)?.known(), "SELECT"),
+            Stmt::CreateTable(c) if c.source.is_some() && explained.is_some() => match &c.source {
+                Some((s, _)) => (b.select(s)?.known(), "SELECT"),
+                None => return unsupported("EXPLAIN of this statement"),
+            },
+            _ => return unsupported("EXPLAIN of this statement"),
+        };
+        for ty in &mut b.params {
+            if *ty == Ty::Unknown {
+                *ty = Ty::Text;
+            }
+        }
+        let is_lock = |p: &Plan| matches!(p, Plan::Lock { .. });
+        let locks_rows = has_plan(&query.plan, &is_lock) || b.effects.iter().any(|e| has_plan(&e.1.plan, &is_lock));
+        let writes = locks_rows || verb != "SELECT" || !b.effects.is_empty();
+        let (mut names, mut tys) = (query.names.clone(), query.tys.clone());
+        if explained.is_some() {
+            let is_json = explained.as_ref().is_some_and(|o| o.format == "json");
+            (names, tys) = (vec!["QUERY PLAN".to_string()], vec![if is_json { Ty::Json } else { Ty::Text }]);
+        }
+        Ok(Compiled {
+            version,
+            path: settings::current().path.clone(),
+            user: settings::current().user.clone(),
+            row_security: settings::current().row_security,
+            tables: b.tables,
+            uses: b.uses,
+            query,
+            cells: b.cells,
+            effects: b.effects,
+            ranges: b.ranges,
+            planned: since(start),
+            verb,
+            writes,
+            locks_rows,
+            explained,
+            params: b.params,
+            used: b.locals.map_or(Vec::new(), |l| l.used),
+            has_rows: verb == "SELECT" || !tys.is_empty(),
+            names,
+            tys,
+        })
+    }
+
+    /// Locks a plan's tables. False if the catalog has changed since it was made.
+    pub fn lock_plan(&mut self, plan: &Compiled) -> Res<bool> {
+        let now = settings::current();
+        if self.db.version.load(Ordering::Acquire) != plan.version || !is_same_path(&now.path, &plan.path) || now.user != plan.user || now.row_security != plan.row_security {
+            return Ok(false);
+        }
+        for table in &plan.tables {
+            self.lock(table, false)?;
+        }
+        Ok(self.db.version.load(Ordering::Acquire) == plan.version)
+    }
+
+    /// Locks a plan's tables, and makes the plan again for as long as it is out of date.
+    pub fn fresh_plan(&mut self, stmt: &Stmt, declared: &[Ty], kept: Option<Arc<Compiled>>) -> Res<Arc<Compiled>> {
+        // The transaction starts here, so that its time is known.
+        self.txn();
+        let mut plan = match &kept {
+            Some(plan) => plan.clone(),
+            None => Arc::new(self.compile(stmt, declared)?),
+        };
+        while !self.lock_plan(&plan)? {
+            plan = Arc::new(self.compile(stmt, declared)?);
+        }
+        // Its client has been told what to expect.
+        if kept.is_some_and(|k| k.tys != plan.tys || k.names != plan.names) {
+            return err("0A000", "cached plan must not change result type".to_string());
+        }
+        Ok(plan)
+    }
+
+    /// Whether the current role is a superuser, which is looked up once for each state of the catalog.
+    fn is_superuser(&mut self) -> bool {
+        let settings = settings::current();
+        let version = self.db.version.load(Ordering::Acquire);
+        if self.superuser.0 != version || self.superuser.1 != settings.user {
+            self.superuser = (version, settings.user.clone(), roles::is_superuser(&settings.user));
+        }
+        self.superuser.2
+    }
+
+    /// Runs a plan whose tables are locked. Gives the command's tag.
+    pub fn run(&mut self, plan: &Compiled, params: Vec<Val<'static>>, out: &mut dyn Output) -> Res<String> {
+        let is_superuser = self.is_superuser();
+        for u in &plan.uses {
+            if u.role != 0 || !is_superuser {
+                roles::check_use(u)?;
+            }
+        }
+        if plan.writes && self.txn().is_read_only {
+            // Temporary tables may still be changed.
+            let changes = |u: &&Use| matches!(u.right, b'a' | b'w' | b'd') && !self.db.object(u.id).is_some_and(|o| self.db.is_temporary(&o));
+            if plan.uses.iter().any(|u| changes(&u)) {
+                self.check_writable(if plan.locks_rows && plan.verb == "SELECT" { "SELECT FOR UPDATE" } else { plan.verb })?;
+            }
+        }
+        if let Some(options) = &plan.explained {
+            return self.explain(plan, options, params, out);
+        }
+        self.run_plain(plan, params, out)
+    }
+
+    fn run_plain(&mut self, plan: &Compiled, params: Vec<Val<'static>>, out: &mut dyn Output) -> Res<String> {
+        if let Some(t) = plan.tables.iter().find(|t| t.view.as_ref().is_some_and(|v| !v.1)) {
+            return err_hint("55000", format!("materialized view \"{}\" has not been populated", t.name), "Use the REFRESH MATERIALIZED VIEW command.");
+        }
+        if !plan.locks_rows {
+            return self.run_once(plan, params, out);
+        }
+        // Another transaction may change a row before this one can lock it, and then all starts again.
+        loop {
+            let place = self.mark("");
+            match self.run_once(plan, params.clone(), out) {
+                Err(e) if e.code == AGAIN => {
+                    self.go_back(place);
+                    out.restart();
+                }
+                result => {
+                    self.unmark(place);
+                    return result;
+                }
+            }
+        }
+    }
+
+    fn run_once(&mut self, plan: &Compiled, params: Vec<Val<'static>>, out: &mut dyn Output) -> Res<String> {
+        let db = self.db;
+        if plan.writes {
+            PLACES.with(|p| {
+                for (table, row) in p.borrow_mut().values_mut().flatten() {
+                    if let Some(t) = db.table_by_id(*table) {
+                        *row = t.heap.latest(&db.storage.txns, *row);
+                    }
+                }
+            });
+        }
+        let writer = if plan.writes { Some(self.writer()) } else { None };
+        let (snap, is_kept) = self.snapshot();
+        let mut env = Env::new(params, snap, if self.began == 0 { now() } else { self.began }, plan.cells, writer);
+        env.probe = self.probe.take();
+        let mut count = 0;
+        let mut work = || -> Res<u64> {
+            let c = Ctx { env: &env, vars: &[] };
+            let exec = Exec::new(&c);
+            exec.run(&plan.query.plan, &mut |row| {
+                count += 1;
+                out.row(row)
+            })?;
+            let changed = env.changed.load(Ordering::Relaxed);
+            for (id, query, _) in &plan.effects {
+                exec.kept(*id, query, Vec::new())?;
+            }
+            Ok(changed)
+        };
+        let has_routines = db.has_routines.load(Ordering::Acquire);
+        let changed = if has_routines {
+            let (before, busy) = (self.seen, self.busy.len());
+            self.seen = before.max(env.snap.own.newest());
+            self.busy.extend(plan.tables.iter().map(|t| t.id));
+            let changed = self.lend(work);
+            self.busy.truncate(busy);
+            self.seen = before;
+            changed?
+        } else {
+            work()?
+        };
+        if plan.writes {
+            if has_routines {
+                // Functions may have given the transaction more ids.
+                env.writer = Some(self.writer());
+            }
+            let busy = self.busy.len();
+            self.busy.extend(plan.tables.iter().map(|t| t.id));
+            let waiting = self.lend(|| modify::settle(db, &env, false));
+            self.busy.truncate(busy);
+            self.txn().later.extend(waiting?);
+        }
+        for (severity, text) in std::mem::take(&mut *env.notices.lock()) {
+            self.tell(severity, "00000", text);
+        }
+        self.pass_told();
+        self.unsee(is_kept);
+        Ok(match plan.verb {
+            "SELECT" => format!("SELECT {count}"),
+            "INSERT" => format!("INSERT 0 {changed}"),
+            verb => format!("{verb} {changed}"),
+        })
+    }
+
+    /// What a statement that starts now sees, and whether something still needs that when it ends.
+    pub fn snapshot(&mut self) -> (Snapshot, bool) {
+        if let Some(snap) = &self.fixed {
+            return (snap.clone(), true);
+        }
+        let db = self.db;
+        // Inside of another statement, that one's horizon is older, and has to stay.
+        let is_inside = self.horizon.load(Ordering::Acquire) != 0;
+        let horizon = if is_inside { Arc::new(AtomicU64::new(0)) } else { self.horizon.clone() };
+        let txn = self.txn();
+        let own = txn.own.clone();
+        let is_repeatable = txn.level >= Level::Repeatable;
+        let snap = match &txn.snap {
+            Some(snap) if is_repeatable => {
+                let mut snap = snap.clone();
+                snap.own = own;
+                snap
+            }
+            _ => db.storage.txns.snapshot(own, &horizon),
+        };
+        if is_repeatable {
+            txn.snap = Some(snap.clone());
+        }
+        (snap, is_inside || is_repeatable)
+    }
+
+    /// Ends what `snapshot` began, if nothing else needs it.
+    pub fn unsee(&mut self, is_kept: bool) {
+        if !is_kept && !self.has_places {
+            self.horizon.store(0, Ordering::Release);
+        }
+    }
+
+    fn explain(&mut self, plan: &Compiled, options: &ExplainOptions, params: Vec<Val<'static>>, out: &mut dyn Output) -> Res<String> {
+        let probe = if options.analyze { Some(Arc::new(Probe::default())) } else { None };
+        let mut times = Vec::new();
+        if options.summary {
+            times.push(("Planning Time", plan.planned as f64 / 1e6));
+        }
+        if options.analyze {
+            let start = clock();
+            self.probe = probe.clone();
+            let result = self.run_plain(plan, params, &mut Kept::default());
+            self.probe = None;
+            result?;
+            if options.summary {
+                times.push(("Execution Time", since(start) as f64 / 1e6));
+            }
+        }
+        let lines = db::planning(|| Explainer::new(options, plan.ranges, probe).explain(&plan.query.plan, &plan.effects, &times));
+        for line in lines {
+            out.row(&Row::Vals(&[Val::text(line)]))?;
+        }
+        Ok("EXPLAIN".to_string())
+    }
+
+    /// Runs a query that is part of another statement.
+    pub fn query(&mut self, s: &Select) -> Res<(Vec<String>, Vec<Ty>, Vec<Vec<Val<'static>>>)> {
+        let plan = self.fresh_plan(&Stmt::Select(Box::new(s.clone())), &[], None)?;
+        let mut kept = Kept::default();
+        self.run(&plan, Vec::new(), &mut kept)?;
+        Ok((plan.names.clone(), plan.tys.clone(), kept.0))
+    }
+
+    // Prepared statements.
+
+    pub fn prepared(&self, name: &str) -> Res<Prepared> {
+        match self.statements.get(name) {
+            Some(p) => Ok(p.clone()),
+            None => err("26000", format!("prepared statement \"{name}\" does not exist")),
+        }
+    }
+
+    pub fn prepare(&mut self, name: &str, stmt: Option<Stmt>, text: &str, declared: Vec<Ty>, from_sql: bool) -> Res<()> {
+        if !name.is_empty() && self.statements.contains_key(name) {
+            return err("42P05", format!("prepared statement \"{name}\" already exists"));
+        }
+        let mut plan = None;
+        if let Some(stmt) = &stmt {
+            self.check(stmt)?;
+            if is_planned(stmt) {
+                plan = Some(self.fresh_plan(stmt, &declared, None)?);
+            }
+        }
+        let new = Prepared { stmt: stmt.map(Arc::new), text: text.into(), declared, plan, from_sql, made: now() };
+        self.statements.insert(name.to_string(), new);
+        self.show_prepared();
+        Ok(())
+    }
+
+    /// Keeps a plan that was made again.
+    pub fn keep_plan(&mut self, name: &str, plan: &Arc<Compiled>) {
+        if let Some(p) = self.statements.get_mut(name) {
+            p.plan = Some(plan.clone());
+        }
+    }
+
+    pub fn forget(&mut self, name: &str) -> bool {
+        let is_known = self.statements.remove(name).is_some();
+        self.show_prepared();
+        is_known
+    }
+
+    /// Leaves the statements' rows for `pg_prepared_statements`.
+    fn show_cursors(&self) {
+        let row = |(name, c): (&String, &Cursor)| {
+            vec![Val::text(name.clone()), Val::text(c.text.clone()), Val::Bool(c.how.is_held), Val::Bool(c.how.is_binary), Val::Bool(c.how.scrolls != Some(false)), Val::Time(c.made)]
+        };
+        let rows = self.cursors.iter().map(row).collect();
+        NOTES.with(|n| n.borrow_mut().cursors = rows);
+    }
+
+    fn show_prepared(&self) {
+        // Only named ones are listed, and most sessions have none.
+        if !self.statements.keys().any(|k| !k.is_empty()) && NOTES.with(|n| n.borrow().prepared.is_empty()) {
+            return;
+        }
+        let types = |list: &[Ty]| List::array(Ty::Reg(2206), list.iter().map(|t| Val::Int(t.oid() as i64)).collect());
+        let mut rows = Vec::new();
+        for (name, p) in self.statements.iter().filter(|p| !p.0.is_empty()) {
+            let params = p.plan.as_ref().map_or(types(&p.declared), |plan| types(&plan.params));
+            let results = p.plan.as_ref().map_or(Val::Null, |plan| types(&plan.tys));
+            rows.push(vec![Val::text(name.clone()), Val::text(p.text.to_string()), Val::Time(p.made), params, results, Val::Bool(p.from_sql), Val::Int(0), Val::Int(0)]);
+        }
+        NOTES.with(|n| n.borrow_mut().prepared = rows);
+    }
+
+    /// The values of an `EXECUTE`, with the parameters' types.
+    pub fn arguments(&mut self, name: &str, args: &[crate::ast::Expr], tys: &[Ty]) -> Res<Vec<Val<'static>>> {
+        if args.len() != tys.len() {
+            let (has, needs) = (args.len(), tys.len());
+            return crate::types::err_detail("42601", format!("wrong number of parameters for prepared statement \"{name}\""), format!("Expected {needs} parameters but got {has}."));
+        }
+        let mut list = Vec::new();
+        for (e, ty) in args.iter().zip(tys) {
+            let mut b = Binder::new(self.db, Vec::new());
+            let (x, from) = b.bind_in(e, "EXECUTE parameters")?;
+            list.push(b.assign(x, from, *ty, "", 0)?);
+        }
+        let env = self.env();
+        self.lend(|| {
+            let c = Ctx { env: &env, vars: &[] };
+            let mut out = Vec::new();
+            for x in &list {
+                out.push(eval(x, &NO_ROW, &c)?.owned());
+            }
+            Ok(out)
+        })
+    }
+
+    // Statements without a plan.
+
+    /// The columns that a statement without a plan gives.
+    pub fn describe(&self, stmt: &Stmt) -> Res<(Vec<String>, Vec<Ty>)> {
+        Ok(match stmt {
+            Stmt::Show(name) if name == "all" => (vec!["name".to_string(), "setting".to_string(), "description".to_string()], vec![Ty::Text; 3]),
+            Stmt::Show(name) => (vec![crate::catalog::setting(name).map_or(name.clone(), |s| s.name.to_string())], vec![Ty::Text]),
+            Stmt::Fetch { name, is_move: false, .. } => {
+                let c = self.cursor(name)?;
+                (c.names.clone(), c.tys.clone())
+            }
+            Stmt::Execute { name, .. } => {
+                let p = self.prepared(name)?;
+                match (&p.plan, &p.stmt) {
+                    (Some(plan), _) => (plan.names.clone(), plan.tys.clone()),
+                    (None, Some(stmt)) => self.describe(stmt)?,
+                    _ => (Vec::new(), Vec::new()),
+                }
+            }
+            Stmt::CallProcedure(call) => {
+                let columns = crate::routine::outs_of(call)?;
+                (columns.iter().map(|c| c.0.clone()).collect(), columns.iter().map(|c| c.1).collect())
+            }
+            _ => (Vec::new(), Vec::new()),
+        })
+    }
+
+    pub fn cursor(&self, name: &str) -> Res<&Cursor> {
+        match self.cursors.get(name) {
+            Some(c) => Ok(c),
+            None => err("34000", format!("cursor \"{name}\" does not exist")),
+        }
+    }
+
+    pub fn outside(&mut self, what: &str) -> Res<()> {
+        if self.depth > 0 {
+            return err("25001", format!("{what} cannot be executed from a function"));
+        }
+        // PostgreSQL has no such rule for a checkpoint.
+        if self.is_explicit || self.is_many && what != "CHECKPOINT" { err("25001", format!("{what} cannot run inside a transaction block")) } else { Ok(()) }
+    }
+
+    pub fn is_in_block(&self) -> bool {
+        self.is_explicit || self.depth > 0
+    }
+
+    /// Runs a query and keeps its rows for a cursor.
+    pub fn open(&mut self, name: String, plan: &Compiled, params: Vec<Val<'static>>, how: Holding) -> Res<()> {
+        if self.cursors.contains_key(&name) {
+            return err("42P03", format!("cursor \"{name}\" already exists"));
+        }
+        // shortcut: all of its rows are read now. PostgreSQL reads them as they are fetched.
+        let mut kept = Kept::default();
+        self.has_places = true;
+        self.run(plan, params, &mut kept)?;
+        let places = take_places(&mut kept.0, plan.names.len());
+        let text = self.peer.doing.lock().query.clone();
+        self.keep_cursor(name, Cursor { names: plan.names.clone(), tys: plan.tys.clone(), rows: kept.0, places, at: 0, how, text, made: self.began, level: Some(0) });
+        Ok(())
+    }
+
+    pub fn keep_cursor(&mut self, name: String, mut c: Cursor) {
+        note_place(&name, None);
+        c.level = Some(self.txn().saves.len());
+        self.cursors.insert(name, c);
+        self.show_cursors();
+    }
+
+    pub fn cursor_mut(&mut self, name: &str) -> Res<&mut Cursor> {
+        match self.cursors.get_mut(name) {
+            Some(c) => Ok(c),
+            None => err("34000", format!("cursor \"{name}\" does not exist")),
+        }
+    }
+
+    pub fn close_cursor(&mut self, name: &str) -> Res<()> {
+        self.cursor(name)?;
+        self.cursors.remove(name);
+        self.show_cursors();
+        forget_place(name);
+        Ok(())
+    }
+
+    /// Ends the transaction inside of a procedure, and starts the next.
+    #[unconfined]
+    pub fn end_inside(&mut self, is_commit: bool) -> Res<()> {
+        self.end(is_commit)?;
+        self.began = now();
+        self.txn();
+        Ok(())
+    }
+
+    pub fn set_modes(&mut self, level: Option<Level>, read_only: Option<bool>) -> Res<()> {
+        if let Some(level) = level {
+            if self.txn().snap.is_some() && level != self.txn().level {
+                return err("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query".to_string());
+            }
+            if level != self.txn().level {
+                self.txn().level = level;
+                crate::serial::begin(level == Level::Serializable);
+            }
+            set("transaction_isolation", Some(level.name()), true)?;
+        }
+        if let Some(is_read_only) = read_only {
+            let txn = self.txn();
+            if txn.is_read_only && !is_read_only {
+                if txn.saves.iter().any(|s| !s.name.is_empty()) {
+                    return err("25001", "cannot set transaction read-write mode inside a read-only transaction".to_string());
+                }
+                if txn.snap.is_some() {
+                    return err("25001", "transaction read-write mode must be set before any query".to_string());
+                }
+            }
+            txn.is_read_only = is_read_only;
+            set("transaction_read_only", Some(if is_read_only { "on" } else { "off" }), true)?;
+        }
+        Ok(())
+    }
+
+    /// Runs a statement that has no plan. Gives its tag, and maybe rows.
+    pub fn utility(&mut self, stmt: &Stmt) -> Res<(String, Answer)> {
+        // What changes tables that must not be in use.
+        let doing = match stmt {
+            Stmt::AlterTable { .. } => "ALTER TABLE",
+            Stmt::Drop { kind: Kind::Table, .. } => "DROP TABLE",
+            Stmt::Drop { kind: Kind::Index, .. } => "DROP INDEX",
+            Stmt::Drop { kind: Kind::Trigger, .. } => "DROP TRIGGER",
+            Stmt::Truncate { .. } => "TRUNCATE",
+            Stmt::CreateIndex(_) => "CREATE INDEX",
+            Stmt::CreateTable(c) if c.bound.is_some() => "CREATE TABLE .. PARTITION OF",
+            Stmt::Reindex(..) => "REINDEX INDEX",
+            Stmt::Cluster(..) => "CLUSTER",
+            _ => "",
+        };
+        let before = std::mem::replace(&mut self.doing, doing);
+        let result = self.utility_in(stmt);
+        self.doing = before;
+        result
+    }
+
+    fn utility_in(&mut self, stmt: &Stmt) -> Res<(String, Answer)> {
+        let mut answer = Answer::default();
+        let tag = match stmt {
+            Stmt::Begin(level, read_only) => {
+                if self.is_explicit {
+                    self.warning("25001", "there is already a transaction in progress");
+                }
+                self.is_explicit = true;
+                self.set_modes(*level, *read_only)?;
+                "BEGIN"
+            }
+            Stmt::Commit(chains) | Stmt::Rollback(chains) => {
+                if *chains && !self.is_explicit {
+                    let what = if matches!(stmt, Stmt::Commit(_)) { "COMMIT" } else { "ROLLBACK" };
+                    return err("25P01", format!("{what} AND CHAIN can only be used in transaction blocks"));
+                }
+                if !self.is_explicit {
+                    self.warning("25P01", "there is no transaction in progress");
+                }
+                let is_commit = matches!(stmt, Stmt::Commit(_)) && !self.has_failed;
+                let modes = self.txn.as_ref().map(|t| (t.level, t.is_read_only));
+                self.is_explicit = false;
+                self.has_failed = false;
+                self.end(is_commit)?;
+                if let (true, Some((level, read_only))) = (*chains, modes) {
+                    self.is_explicit = true;
+                    self.set_modes(Some(level), Some(read_only))?;
+                }
+                if is_commit { "COMMIT" } else { "ROLLBACK" }
+            }
+            Stmt::PrepareTransaction => {
+                let was_explicit = self.is_explicit;
+                if !was_explicit {
+                    self.warning("25P01", "there is no transaction in progress");
+                }
+                let had_failed = std::mem::take(&mut self.has_failed);
+                self.is_explicit = false;
+                self.end(false)?;
+                if was_explicit && !had_failed {
+                    return err_hint("55000", "prepared transactions are disabled".to_string(), "Set \"max_prepared_transactions\" to a nonzero value.");
+                }
+                "ROLLBACK"
+            }
+            Stmt::FinishPrepared { name, commits } => {
+                if self.is_explicit {
+                    return err("25001", format!("{} PREPARED cannot run inside a transaction block", if *commits { "COMMIT" } else { "ROLLBACK" }));
+                }
+                return err("42704", format!("prepared transaction with identifier \"{name}\" does not exist"));
+            }
+            Stmt::Savepoint(name) => {
+                if !self.is_explicit {
+                    return err("25P01", "SAVEPOINT can only be used in transaction blocks".to_string());
+                }
+                self.mark(name);
+                "SAVEPOINT"
+            }
+            Stmt::Release(name) | Stmt::RollbackTo(name) => {
+                let is_release = matches!(stmt, Stmt::Release(_));
+                if !self.is_explicit {
+                    return err("25P01", format!("{} can only be used in transaction blocks", if is_release { "RELEASE SAVEPOINT" } else { "ROLLBACK TO SAVEPOINT" }));
+                }
+                let Some(place) = self.txn().saves.iter().rposition(|s| s.name == *name) else {
+                    return err("3B001", format!("savepoint \"{name}\" does not exist"));
+                };
+                if is_release {
+                    self.unmark(place);
+                    "RELEASE"
+                } else {
+                    self.go_back(place);
+                    self.has_failed = false;
+                    "ROLLBACK"
+                }
+            }
+            Stmt::SetTransaction(level, read_only, for_session) => {
+                if *for_session {
+                    if let Some(level) = level {
+                        set("default_transaction_isolation", Some(level.name()), false)?;
+                    }
+                    if let Some(r) = read_only {
+                        set("default_transaction_read_only", Some(if *r { "on" } else { "off" }), false)?;
+                    }
+                } else if self.is_explicit || self.depth > 0 {
+                    self.set_modes(*level, *read_only)?;
+                } else {
+                    self.warning("25P01", "SET TRANSACTION can only be used in transaction blocks");
+                }
+                "SET"
+            }
+            Stmt::Constraints(names, is_deferred) => {
+                if !self.is_in_block() {
+                    self.warning("25P01", "SET CONSTRAINTS can only be used in transaction blocks");
+                }
+                let mut said = if names.is_empty() { Vec::new() } else { settings::current().deferral.to_vec() };
+                if names.is_empty() {
+                    said.push((0, *is_deferred));
+                }
+                for name in names {
+                    said.extend(modify::constraints_named(self.db, name)?.into_iter().map(|id| (id, *is_deferred)));
+                }
+                let said = Arc::new(said);
+                settings::change(&mut |s| s.deferral = said.clone());
+                if !is_deferred && !self.txn().later.is_empty() {
+                    let env = self.env();
+                    // If one of them fails, they all still wait.
+                    *env.later.lock() = self.txn().later.clone();
+                    let db = self.db;
+                    let waiting = self.lend(|| modify::settle(db, &env, false))?;
+                    self.txn().later = waiting;
+                }
+                "SET CONSTRAINTS"
+            }
+            Stmt::Set(name, value, is_local) => {
+                self.txn();
+                if *is_local && !self.is_in_block() {
+                    self.warning("25P01", "SET LOCAL can only be used in transaction blocks");
+                }
+                if value.is_none() && matches!(name.as_str(), "transaction_isolation" | "transaction_read_only" | "transaction_deferrable") {
+                    return err("55P02", format!("parameter \"{name}\" cannot be reset"));
+                }
+                match value.as_deref().filter(|_| name == "transaction_isolation").map(Level::named) {
+                    Some(Some(level)) if self.is_in_block() => self.set_modes(Some(level), None)?,
+                    _ => set(name, value.as_deref(), *is_local || name.starts_with("transaction_"))?,
+                }
+                if name == "transaction_read_only" {
+                    let is_on = settings::current().is_locked;
+                    self.set_modes(None, Some(is_on))?;
+                }
+                if value.is_none() && !is_local { "RESET" } else { "SET" }
+            }
+            Stmt::ResetAll => {
+                self.txn();
+                settings::change(&mut |s| s.reset_all());
+                "RESET"
+            }
+            Stmt::Discard => {
+                self.outside("DISCARD ALL")?;
+                set("session_authorization", None, false)?;
+                settings::change(&mut |s| s.reset_all());
+                self.statements.clear();
+                self.show_prepared();
+                self.cursors.clear();
+                self.show_cursors();
+                self.peer.channels.lock().clear();
+                peers::unlock_all(self.peer.pid, false);
+                info::forget_drawn();
+                self.drop_temporary();
+                "DISCARD ALL"
+            }
+            Stmt::Show(name) => {
+                (answer.names, answer.tys) = self.describe(stmt)?;
+                self.txn();
+                let now = settings::current();
+                if name == "all" {
+                    for f in crate::catalog::lines(crate::catalog::SETTINGS) {
+                        let name = *at(&f, 0);
+                        let value = now.get(name).unwrap_or_default();
+                        answer.rows.push(vec![Val::text(name.to_string()), Val::text(value), Val::text(crate::catalog::unescape(at(&f, 4)))]);
+                    }
+                } else {
+                    match now.get(name) {
+                        Some(value) => answer.rows.push(vec![Val::text(value)]),
+                        None => return err("42704", format!("unrecognized configuration parameter \"{name}\"")),
+                    }
+                }
+                "SHOW"
+            }
+            Stmt::Prepare { name, tys, stmt } => {
+                let text = self.peer.doing.lock().query.clone();
+                self.prepare(name, Some(Stmt::clone(stmt)), &text, tys.clone(), true)?;
+                "PREPARE"
+            }
+            Stmt::Deallocate(name) => match name {
+                Some(name) => {
+                    if !self.forget(name) {
+                        return err("26000", format!("prepared statement \"{name}\" does not exist"));
+                    }
+                    "DEALLOCATE"
+                }
+                None => {
+                    self.statements.clear();
+                    self.show_prepared();
+                    "DEALLOCATE ALL"
+                }
+            },
+            Stmt::Declare { name, query, how } => {
+                if !self.is_in_block() && !how.is_held {
+                    return err("25P01", "DECLARE CURSOR can only be used in transaction blocks".to_string());
+                }
+                self.txn();
+                let mut plan = Arc::new(self.compile_cursor(&Stmt::Select(query.clone()), &|| None)?);
+                while !self.lock_plan(&plan)? {
+                    plan = Arc::new(self.compile_cursor(&Stmt::Select(query.clone()), &|| None)?);
+                }
+                let mut how = *how;
+                if let Some(lock) = query.locks.first() {
+                    let lock = crate::plan::strength_name(lock.strength);
+                    if how.is_held {
+                        return err_detail("0A000", format!("DECLARE CURSOR WITH HOLD ... {} is not supported", lock), "Holdable cursors must be READ ONLY.".to_string());
+                    }
+                    if how.scrolls == Some(true) {
+                        return err_detail("0A000", format!("DECLARE SCROLL CURSOR ... {} is not supported", lock), "Scrollable cursors must be READ ONLY.".to_string());
+                    }
+                }
+                how.scrolls = Some(how.scrolls.unwrap_or(query.locks.is_empty()));
+                self.open(name.clone(), &plan, Vec::new(), how)?;
+                "DECLARE CURSOR"
+            }
+            Stmt::Fetch { name, how, is_move } => {
+                (answer.names, answer.tys) = self.describe(stmt)?;
+                let c = self.cursor_mut(name)?;
+                let rows = c.go(*how)?;
+                note_place(name, c.place());
+                let tag = format!("{} {}", if *is_move { "MOVE" } else { "FETCH" }, rows.len());
+                if !is_move {
+                    answer.rows = rows;
+                }
+                return Ok((tag, answer));
+            }
+            Stmt::Close(name) => match name {
+                Some(name) => {
+                    self.close_cursor(name)?;
+                    "CLOSE CURSOR"
+                }
+                None => {
+                    self.cursors.clear();
+                    self.show_cursors();
+                    PLACES.with(|p| p.borrow_mut().clear());
+                    "CLOSE CURSOR ALL"
+                }
+            },
+            Stmt::Listen(channel) => {
+                let mut all = self.peer.channels.lock();
+                if !all.contains(channel) {
+                    all.push(channel.clone());
+                }
+                "LISTEN"
+            }
+            Stmt::Unlisten(channel) => {
+                self.peer.channels.lock().retain(|c| channel.as_ref().is_some_and(|gone| c != gone));
+                "UNLISTEN"
+            }
+            Stmt::Notify(channel, text) => {
+                self.txn();
+                note_notify(channel, text);
+                "NOTIFY"
+            }
+            Stmt::LockTable(names, strength, waits) => {
+                if !self.is_in_block() {
+                    return err("25P01", "LOCK TABLE can only be used in transaction blocks".to_string());
+                }
+                for name in names {
+                    self.lock_relation(name, *strength, *waits)?;
+                }
+                "LOCK TABLE"
+            }
+            Stmt::Alone(what, inner) => {
+                self.outside(what)?;
+                self.check_alone(inner)?;
+                return self.utility(inner);
+            }
+            Stmt::Reindex(kind, name, is_concurrent) => {
+                self.reindex(*kind, name.as_ref(), *is_concurrent)?;
+                "REINDEX"
+            }
+            Stmt::Analyze(names) => {
+                for (name, columns) in names {
+                    self.check_analyzed(name, columns)?;
+                    if let crate::db::Relation::Table(t) = self.db.relation(name)? {
+                        if roles::check(t.id, b'm', 0).is_err() {
+                            self.warning("01000", &format!("permission denied to analyze \"{}\", skipping it", t.name));
+                        }
+                    }
+                }
+                "ANALYZE"
+            }
+            Stmt::Cluster(table, index) => {
+                self.cluster(table.as_ref(), index.as_deref())?;
+                "CLUSTER"
+            }
+            Stmt::Vacuum(names, is_full, analyzes) => {
+                self.outside("VACUUM")?;
+                let mut tables = Vec::new();
+                for (name, columns) in names {
+                    if !columns.is_empty() && !analyzes {
+                        return err("0A000", "ANALYZE option must be specified when a column list is provided".to_string());
+                    }
+                    self.check_analyzed(name, columns)?;
+                    tables.push(match self.db.relation_with_rows(name)? {
+                        crate::db::Relation::Table(t) => t,
+                        _ => self.db.table(name)?,
+                    });
+                }
+                if names.is_empty() {
+                    tables = self.db.tables();
+                }
+                for table in tables {
+                    if roles::check(table.id, b'm', 0).is_err() {
+                        self.warning("01000", &format!("permission denied to vacuum \"{}\", skipping it", table.name));
+                        continue;
+                    }
+                    self.lock(&table, *is_full)?;
+                    if let Some(table) = self.db.table_by_id(table.id) {
+                        if *is_full {
+                            self.write_again(&table, None)?;
+                        } else {
+                            table.vacuum(&self.db.storage, &peers::is_asked_to_stop)?;
+                            self.peer.check()?;
+                        }
+                    }
+                    self.end(true)?;
+                }
+                "VACUUM"
+            }
+            Stmt::Checkpoint => {
+                self.outside("CHECKPOINT")?;
+                if !roles::has_rights_of(roles::current(), 4544) {
+                    let detail = "Only roles with privileges of the \"pg_checkpoint\" role may execute this command.";
+                    return err_detail("42501", "permission denied to execute CHECKPOINT command".to_string(), detail.to_string());
+                }
+                self.end(true)?;
+                if let Err(e) = self.db.checkpoint(true) {
+                    return err("58030", format!("could not write a checkpoint: {e}"));
+                }
+                "CHECKPOINT"
+            }
+            Stmt::Nothing(tag) => tag,
+            Stmt::Do(language, body) => {
+                crate::routine::run_block(self, language, body)?;
+                "DO"
+            }
+            Stmt::CallProcedure(call) => {
+                self.txn();
+                let row = crate::routine::call_procedure(self, call, None)?;
+                (answer.names, answer.tys) = self.describe(stmt)?;
+                if !answer.names.is_empty() {
+                    answer.rows.push(row);
+                }
+                "CALL"
+            }
+            _ => return self.define(stmt).map(|tag| (tag, answer)),
+        };
+        Ok((tag.to_string(), answer))
+    }
+}
+
+pub fn client_gone<T>(e: std::io::Error) -> Res<T> {
+    Err(Box::new(PgErr { code: "08006", msg: format!("could not send data to client: {e}"), detail: None, hint: None, at: 0, about: None, inner: None }))
+}

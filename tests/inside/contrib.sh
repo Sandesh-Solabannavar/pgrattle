@@ -1,0 +1,10 @@
+#!/bin/bash
+# contrib.sh EXTENSION TEST...: runs the regression tests of one of PostgreSQL's extensions on a new server. ../contrib.sh runs this in the container.
+ext=$1; shift; O=/out/contrib/$ext; mkdir -p $O; export PGTZ=America/Los_Angeles PGDATESTYLE="Postgres, MDY" LC_MESSAGES=C PGOPTIONS="-c intervalstyle=postgres_verbose"
+cd /postgres/contrib/$ext; /server -D /tmp/d -p 5504 2> $O/log &
+for i in $(seq 100); do psql -h 127.0.0.1 -p 5504 -U postgres -c 'select 1' > /dev/null 2>&1 && break; sleep .05; done
+for t in "$@"; do
+  timeout ${T:-20} psql -X -a -q -h 127.0.0.1 -p 5504 -U postgres -d contrib_regression < sql/$t.sql > $O/$t.out 2>&1
+  kill -0 %1 2>/dev/null || { echo "$ext/$t: $(tail -n 1 $O/log)"; break; }
+done
+exit 0

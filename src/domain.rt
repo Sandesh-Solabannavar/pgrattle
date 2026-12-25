@@ -1,0 +1,361 @@
+//! Domains: types with a default and conditions of their own, whose values are kept as those of another type.
+
+use crate::ast::{Constraint, DomainChange, Expr, Name, Rule};
+use crate::catalog;
+use crate::db::{self, Object};
+use crate::eval::{Ctx, Row, eval};
+use crate::expr::X;
+use crate::heap::{Check, Right};
+use crate::plan::Binder;
+use crate::roles;
+use crate::safe::at;
+use crate::session::Session;
+use crate::types::{PgErr, Res, Ty, Val, about, err, placed};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Drop)]
+pub struct Domain {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    /// What it is made from, which may be another domain.
+    pub base: Ty,
+    /// What the condition that forbids nulls is called.
+    pub not_null: Option<String>,
+    pub default: Option<String>,
+    pub checks: Vec<Check>,
+    pub rights: Option<Vec<Right>>,
+    /// The bound conditions, for one state of the catalog.
+    ready: Mutex<Option<(u64, Arc<Vec<X>>)>>,
+}
+
+/// The parts of a domain that are kept.
+#[derive(Clone, Debug, Drop)]
+pub struct Parts {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    pub base: Ty,
+    pub not_null: Option<String>,
+    pub default: Option<String>,
+    pub checks: Vec<Check>,
+    pub rights: Option<Vec<Right>>,
+}
+
+impl Parts {
+    pub fn finish(self) -> Domain {
+        let Parts { id, schema, name, owner, base, not_null, default, checks, rights } = self;
+        Domain { id, schema, name, owner, base, not_null, default, checks, rights, ready: Mutex::new(None) }
+    }
+}
+
+impl Domain {
+    pub fn parts(&self) -> Parts {
+        Parts {
+            id: self.id,
+            schema: self.schema,
+            name: self.name.clone(),
+            owner: self.owner,
+            base: self.base,
+            not_null: self.not_null.clone(),
+            default: self.default.clone(),
+            checks: self.checks.clone(),
+            rights: self.rights.clone(),
+        }
+    }
+
+    /// The conditions that no longer work since a type changed.
+    pub fn broken(&self) -> Vec<(String, Box<PgErr>)> {
+        self.checks.iter().filter_map(|c| bind(self.base, &c.text).err().map(|mut e| {
+            // The place would be one in the condition.
+            e.at = 0;
+            (c.name.clone(), e)
+        })).collect()
+    }
+
+    fn conditions(&self) -> Res<Arc<Vec<X>>> {
+        let version = db::the().version.load(std::sync::atomic::Ordering::Acquire);
+        if let Some((of, list)) = &*self.ready.lock() {
+            if *of == version {
+                return Ok(list.clone());
+            }
+        }
+        let mut list = Vec::new();
+        for c in &self.checks {
+            list.push(bind(self.base, &c.text)?);
+        }
+        let list = Arc::new(list);
+        *self.ready.lock() = Some((version, list.clone()));
+        Ok(list)
+    }
+}
+
+/// Binds a stored condition over `VALUE`.
+fn bind(base: Ty, text: &str) -> Res<X> {
+    Ok(db::the().bind_over("", &[("value".to_string(), base)], text)?.0)
+}
+
+/// A condition in PostgreSQL's words.
+pub fn shown(base: Ty, x: &X) -> String {
+    let value = crate::heap::Column::new("VALUE".to_string(), base);
+    // `VALUE` is a word of the language and not a name, so it has no quotes.
+    crate::deparse::show_as(x, Some(Ty::Bool), &[value]).replace("\"VALUE\"", "VALUE")
+}
+
+pub fn definition(d: &Domain, c: &Check) -> String {
+    let text = bind(d.base, &c.text).map_or(c.text.clone(), |x| shown(d.base, &x));
+    format!("CHECK ({text}){}", if c.is_valid { "" } else { " NOT VALID" })
+}
+
+/// The type that a domain is made from, which may be another domain.
+pub fn below(oid: u32) -> Ty {
+    db::get().and_then(|db| db.domain(oid)).map_or(Ty::Text, |d| d.base)
+}
+
+/// The type that a domain's values are kept as.
+pub fn base(oid: u32) -> Ty {
+    let mut ty = Ty::Domain(oid);
+    while let Ty::Domain(oid) = ty {
+        ty = match db::get().and_then(|db| db.domain(oid)) {
+            Some(d) => d.base,
+            None => Ty::Text,
+        };
+    }
+    ty
+}
+
+/// The default of a domain or of one that it is made from.
+pub fn default_of(ty: Ty) -> Option<String> {
+    let mut ty = ty;
+    while let Ty::Domain(oid) = ty {
+        let d = db::get()?.domain(oid)?;
+        if d.default.is_some() {
+            return d.default.clone();
+        }
+        ty = d.base;
+    }
+    None
+}
+
+/// Fails if a value of the type below is none of the domain's.
+pub fn check(oid: u32, v: &Val) -> Res<()> {
+    check_as(oid, oid, v)
+}
+
+/// The same for a domain that another one, which errors name, is made from.
+fn check_as(oid: u32, top: u32, v: &Val) -> Res<()> {
+    let Some(d) = db::get().and_then(|db| db.domain(oid)) else { return Ok(()) };
+    if d.not_null.is_some() && v.is_null() {
+        return tell(err("23502", format!("domain {} does not allow null values", Ty::Domain(top).name())), &d, "");
+    }
+    if let Ty::Domain(below) = d.base {
+        check_as(below, top, v)?;
+    }
+    let row = [v.clone()];
+    for (x, c) in d.conditions()?.iter().zip(&d.checks) {
+        if matches!(eval(x, &Row::Vals(&row), &Ctx::plain())?, Val::Bool(false)) {
+            return tell(err("23514", format!("value for domain {} violates check constraint \"{}\"", Ty::Domain(top).name(), c.name)), &d, &c.name);
+        }
+    }
+    Ok(())
+}
+
+fn null_name(d: &Parts) -> String {
+    crate::ddl::free_name(&d.name, "", "not_null", &|n| d.checks.iter().any(|c| c.name == n))
+}
+
+/// Says which domain an error is about.
+fn tell<T>(result: Res<T>, d: &Domain, constraint: &str) -> Res<T> {
+    result.map_err(|mut e| {
+        e.about = Some(Box::new([catalog::schema_name(d.schema).unwrap_or_default(), String::new(), String::new(), constraint.to_string()]));
+        e
+    })
+}
+
+/// The domains among types, with whatever is made of them, that end in one.
+fn holds(ty: Ty, id: u32) -> bool {
+    match ty {
+        Ty::Domain(oid) => oid == id || db::the().domain(oid).is_some_and(|d| holds(d.base, id)),
+        _ => false,
+    }
+}
+
+/// Whether a type is a composite one, or has it or a domain somewhere inside of it.
+pub fn contains(ty: Ty, id: u32) -> bool {
+    match ty {
+        Ty::Array(elem) => elem == id || contains(Ty::from_oid(elem), id),
+        Ty::Record(oid) if oid == id => true,
+        Ty::Record(oid) if oid < catalog::SHAPE && oid != 2249 => catalog::row_columns(oid).unwrap_or_default().iter().any(|c| holds(c.1, id) || contains(c.1, id)),
+        Ty::Domain(_) => contains(ty.base(), id),
+        _ => false,
+    }
+}
+
+impl Session {
+    pub fn create_domain(&mut self, name: &Name, ty: Ty, default: Option<&Expr>, rules: &[Constraint]) -> Res<String> {
+        let schema = self.schema_to(name.schema.as_deref())?;
+        self.may_create(schema)?;
+        if catalog::type_row(ty.oid()).is_some_and(|t| t.kind == b'p') || ty == Ty::Unknown {
+            return placed(err("42804", format!("\"{}\" is not a valid base type for a domain", ty.name())), name.at);
+        }
+        roles::check_type(ty)?;
+        let id = self.db.new_oids(2);
+        let mut d = Parts { id, schema, name: name.name.clone(), owner: self.user(), base: ty, not_null: None, default: None, checks: Vec::new(), rights: None };
+        if let Some(e) = default {
+            d.default = Some(self.default_text(e, ty, &d.name)?);
+        }
+        for c in rules {
+            match &c.rule {
+                Rule::NotNull(_) if d.not_null.is_some() => return err("42601", "redundant NOT NULL constraint definition".to_string()),
+                Rule::NotNull(_) => d.not_null = Some(c.name.clone().unwrap_or_else(|| null_name(&d))),
+                _ => {
+                    let check = self.domain_check(&d, c)?;
+                    d.checks.push(check);
+                }
+            }
+        }
+        d.checks.sort_by(|a, b| a.name.cmp(&b.name));
+        self.add(Object::Domain(Arc::new(d.finish())))?;
+        Ok("CREATE DOMAIN".to_string())
+    }
+
+    /// Binds a new condition, and names it.
+    fn domain_check(&mut self, d: &Parts, c: &Constraint) -> Res<Check> {
+        let Rule::Check(e, _) = &c.rule else { return err("42601", "specifying constraint deferrability not supported for domains".to_string()) };
+        let bound = self.db.bind_new("", &[("value".to_string(), d.base)], e, "check constraints");
+        let (x, ty) = match bound {
+            Err(e) if e.code == "42703" && !e.msg.contains("\"value\"") => return err("42P10", "cannot use table references in domain check constraint".to_string()),
+            bound => bound?,
+        };
+        let x = Binder::new(self.db, Vec::new()).assign(x, ty, Ty::Bool, "", 0)?;
+        let is_taken = |n: &str| d.checks.iter().any(|c| c.name == n);
+        let name = match &c.name {
+            Some(name) if is_taken(name) => return err("42710", format!("constraint \"{name}\" for domain \"{}\" already exists", d.name)),
+            Some(name) => name.clone(),
+            None => crate::ddl::free_name(&d.name, "", "check", &is_taken),
+        };
+        let text = db::storing(|| shown(d.base, &x));
+        Ok(Check { id: self.db.new_oids(1), name, text, is_valid: !c.not_valid, is_local: true, no_inherit: false, is_enforced: true })
+    }
+
+    /// The domain of a name, for its owner to change.
+    pub fn own_domain(&self, name: &Name) -> Res<Arc<Domain>> {
+        let Some(ty) = catalog::type_named(name.schema.as_deref(), &name.name) else { return err("42704", format!("type \"{}\" does not exist", name.show())) };
+        let Some(d) = self.db.domain(ty.oid()) else { return err("42809", format!("{} is not a domain", ty.name())) };
+        roles::check_owner(d.owner, "domain", &d.name)?;
+        Ok(d)
+    }
+
+    pub fn alter_domain(&mut self, name: &Name, change: &DomainChange) -> Res<String> {
+        let old = self.own_domain(name)?;
+        let mut d = old.parts();
+        let done = Ok("ALTER DOMAIN".to_string());
+        match change {
+            DomainChange::Default(None) => d.default = None,
+            DomainChange::Default(Some(e)) => d.default = Some(self.default_text(e, d.base, &d.name)?),
+            DomainChange::NotNull(is_set) => {
+                if *is_set == d.not_null.is_some() {
+                    return done;
+                }
+                d.not_null = is_set.then(|| null_name(&d));
+                if *is_set {
+                    self.check_stored(&old, None)?;
+                }
+            }
+            DomainChange::Add(c) => match &c.rule {
+                Rule::NotNull(_) => {
+                    if d.not_null.is_some() {
+                        return done;
+                    }
+                    d.not_null = Some(c.name.clone().unwrap_or_else(|| null_name(&d)));
+                    self.check_stored(&old, None)?;
+                }
+                _ => {
+                    let check = self.domain_check(&d, c)?;
+                    if check.is_valid {
+                        self.check_stored(&old, Some(&check))?;
+                    }
+                    d.checks.push(check);
+                    d.checks.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+            },
+            DomainChange::Validate(which) => {
+                let Some(i) = d.checks.iter().position(|c| c.name == *which) else {
+                    return err("42704", format!("constraint \"{which}\" of domain \"{}\" does not exist", d.name));
+                };
+                let mut check = at(&d.checks, i).clone();
+                if !check.is_valid {
+                    self.check_stored(&old, Some(&check))?;
+                    check.is_valid = true;
+                    *crate::safe::at_mut(&mut d.checks, i) = check;
+                }
+            }
+            DomainChange::Drop(which, if_exists) => {
+                let is_not_null = d.not_null.as_ref() == Some(which);
+                let count = d.checks.len();
+                d.checks.retain(|c| c.name != *which);
+                if is_not_null {
+                    d.not_null = None;
+                } else if d.checks.len() == count {
+                    if *if_exists {
+                        self.notice(format!("constraint \"{which}\" of domain \"{}\" does not exist, skipping", d.name));
+                        return done;
+                    }
+                    return err("42704", format!("constraint \"{which}\" of domain \"{}\" does not exist", d.name));
+                }
+            }
+            DomainChange::Rename(from, to) => {
+                if d.checks.iter().any(|c| c.name == *to) || d.not_null.as_ref() == Some(to) {
+                    return err("42710", format!("constraint \"{to}\" for domain {} already exists", d.name));
+                }
+                if d.not_null.as_ref() == Some(from) {
+                    d.not_null = Some(to.clone());
+                } else if let Some(c) = d.checks.iter_mut().find(|c| c.name == *from) {
+                    c.name = to.clone();
+                } else {
+                    return err("42704", format!("constraint \"{from}\" for domain {} does not exist", d.name));
+                }
+            }
+        }
+        self.store(Object::Domain(Arc::new(d.finish())))?;
+        done
+    }
+
+    /// Fails if a stored value of a domain breaks a new condition, or is null if there is none.
+    fn check_stored(&mut self, d: &Domain, check: Option<&Check>) -> Res<()> {
+        let x = match check {
+            Some(c) => Some(bind(d.base, &c.text)?),
+            None => None,
+        };
+        for t in self.db.tables() {
+            for (i, c) in t.columns.iter().enumerate().rev() {
+                if contains(c.ty, d.id) {
+                    return err("0A000", format!("cannot alter type \"{}\" because column \"{}.{}\" uses it", d.name, t.name, c.name));
+                }
+                if !holds(c.ty, d.id) {
+                    continue;
+                }
+                self.lock(&t, false)?;
+                let env = self.env();
+                let ctx = Ctx { env: &env, vars: &[] };
+                let bad = match &x {
+                    Some(x) => {
+                        X::Not(Box::new(crate::expr::rewrite(x, &mut |x| Ok(if matches!(x, X::Col(_)) { Some(X::Col(i)) } else { None }))?))
+                    }
+                    None => X::IsNull(Box::new(X::Col(i)), false),
+                };
+                let msg = match &x {
+                    Some(_) => format!("column \"{}\" of table \"{}\" contains values that violate the new constraint", c.name, t.name),
+                    None => format!("column \"{}\" of table \"{}\" contains null values", c.name, t.name),
+                };
+                let code = if x.is_some() { "23514" } else { "23502" };
+                self.lend(|| crate::modify::check_none(&ctx, &t, &bad, &mut || about(err(code, msg.clone()), &t, &c.name, "")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+

@@ -1,0 +1,2106 @@
+//! Tables as pages of row versions, and their indexes.
+//!
+//! An update that changes no indexed column and fits in the page makes a heap-only version, which only the
+//! version before it points to. So the indexes stay as they are, and a full page is pruned of old versions.
+//!
+//! What changes a page is logged while the page is locked, and the page keeps the log's end from then. So after a
+//! crash, the log says of each page what it still lacks.
+
+use crate::invert;
+use crate::ast::{Action, Strength, Waiting};
+use crate::eval::{Ctx, Row, eval, is_true};
+use crate::expr::X;
+use crate::family::Kin;
+use crate::row;
+use crate::safe::{at as item, at_mut, len32, part, put_at, bug};
+use crate::spill::Sorter;
+use crate::store::Frame;
+use crate::lists::Gathered;
+use crate::tree::{Key, Leaf, Tree};
+use crate::txn::{FROZEN, Own, Snapshot, Txns};
+use crate::types::{Res, Ty, Val, about, err, err_detail, show_string};
+use crate::wal::{self, Wal, u32_at, u64_at};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A row version's page, and its slot in the low 16 bits.
+pub type Tid = u64;
+pub const NONE: Tid = u64::MAX;
+
+pub fn tid(page: usize, slot: usize) -> Tid {
+    (page as u64) << 16 | slot as u64
+}
+
+pub fn page_of(t: Tid) -> usize {
+    (t >> 16) as usize
+}
+
+pub fn slot_of(t: Tid) -> usize {
+    (t & 0xffff) as usize
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Free for a new version.
+    Unused,
+    /// A version that indexes point to.
+    Root,
+    HeapOnly,
+    /// Its version is gone, and `next` has the oldest one that is left.
+    Redirect,
+    /// Gone, but indexes may still point here.
+    Dead,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    pub kind: Kind,
+    pub xmin: u64,
+    pub xmax: u64,
+    pub next: Tid,
+    at: u32,
+    len: u32,
+}
+
+const EMPTY: Slot = Slot { kind: Kind::Unused, xmin: 0, xmax: 0, next: NONE, at: 0, len: 0 };
+
+const PAGE: usize = 8192;
+/// What a version costs beside its row, which is about PostgreSQL's 24-byte header and 4-byte pointer.
+const OVERHEAD: usize = 28;
+
+#[derive(Drop)]
+pub struct Page {
+    pub slots: Vec<Slot>,
+    data: Vec<u8>,
+    /// Everyone sees every version here, so a scan needn't ask.
+    pub is_all_visible: bool,
+    /// Where each row starts, if they are all visible. Slots are large, so a scan does without them.
+    starts: Vec<u32>,
+    /// The latest transaction that changed the page.
+    newest: u64,
+    /// The log's end after the last change.
+    lsn: u64,
+    /// Whether the file lacks a change.
+    pub is_dirty: AtomicBool,
+    /// Whether only the file has the page.
+    pub is_out: bool,
+    /// What it has if it isn't one of a table's.
+    leaf: Option<Arc<Leaf>>,
+}
+
+/// What an image starts with: a checksum of the rest, the page's heap, number, log position, number of slots, and
+/// how many bytes there are.
+const IMAGE: usize = 36;
+/// What of a slot is there in an image, beside its kind.
+const HAS_XMIN: u8 = 8;
+const HAS_XMAX: u8 = 16;
+const HAS_NEXT: u8 = 32;
+const IS_LONG: u8 = 64;
+const KINDS: [Kind; 5] = [Kind::Unused, Kind::Root, Kind::HeapOnly, Kind::Redirect, Kind::Dead];
+
+/// What the image of an index's page has for its number of slots.
+const LEAF: u32 = u32::MAX;
+
+/// Writes the start of an image, and fills it up to whole units.
+fn finish(out: &mut Vec<u8>, heap: u32, number: usize, lsn: u64, count: u32) {
+    let len = len32(out.len());
+    put_at(out, 8, &heap.to_le_bytes());
+    put_at(out, 12, &(number as u64).to_le_bytes());
+    put_at(out, 20, &lsn.to_le_bytes());
+    put_at(out, 28, &count.to_le_bytes());
+    put_at(out, 32, &len.to_le_bytes());
+    let sum = wal::checksum(part(out, 8, out.len()));
+    put_at(out, 0, &sum.to_le_bytes());
+    out.resize(out.len().next_multiple_of(1024), 0);
+}
+
+pub fn leaf_image(heap: u32, number: usize, leaf: &Leaf) -> Vec<u8> {
+    let mut out = vec![0; IMAGE];
+    leaf.write(&mut out);
+    finish(&mut out, heap, number, 0, LEAF);
+    out
+}
+
+/// A slot that pruning changed: its number, new kind and what it redirects to.
+type Pruned = Vec<u8>;
+
+impl Page {
+    pub fn new() -> Page {
+        Page { data: Vec::with_capacity(PAGE), is_out: false, ..Page::absent() }
+    }
+
+    /// What is left in memory of a page that only the file has.
+    pub fn absent() -> Page {
+        Page { slots: Vec::new(), data: Vec::new(), is_all_visible: false, starts: Vec::new(), newest: 0, lsn: 0, is_dirty: AtomicBool::new(false), is_out: true, leaf: None }
+    }
+
+    /// One of an index.
+    pub fn leaf(leaf: Arc<Leaf>) -> Page {
+        Page { leaf: Some(leaf), is_out: false, is_all_visible: true, is_dirty: AtomicBool::new(true), ..Page::absent() }
+    }
+
+    #[inline]
+    pub fn leaf_ref(&self) -> &Arc<Leaf> {
+        match &self.leaf {
+            Some(leaf) => leaf,
+            None => bug("a page isn't an index's"),
+        }
+    }
+
+    pub fn leaf_mut(&mut self) -> &mut Arc<Leaf> {
+        match &mut self.leaf {
+            Some(leaf) => leaf,
+            None => bug("a page isn't an index's"),
+        }
+    }
+
+    /// Whether a version has a transaction id before some.
+    pub fn has_before(&self, limit: u64) -> bool {
+        !self.is_all_visible && self.slots.iter().any(|s| (s.xmin > FROZEN && s.xmin < limit) || (s.xmax != 0 && s.xmax < limit))
+    }
+
+    /// About how much memory it takes, or will once it is full.
+    pub fn size(&self) -> usize {
+        PAGE.max(self.data.len()) + 2500
+    }
+
+    /// The page as the file has it, and the oldest transaction id in that. Ids that no longer matter are left out,
+    /// which are those before `oldest`.
+    pub fn image(&self, heap: u32, number: usize, txns: &Txns, oldest: u64) -> (Vec<u8>, u64) {
+        let mut first = u64::MAX;
+        if let Some(leaf) = &self.leaf {
+            return (leaf_image(heap, number, leaf), first);
+        }
+        let mut out = vec![0; IMAGE];
+        for s in &self.slots {
+            let holds = matches!(s.kind, Kind::Root | Kind::HeapOnly);
+            // A heap-only version keeps its id, by which the version before it knows it.
+            let is_old = s.kind == Kind::Root && s.xmin < oldest && txns.is_committed(s.xmin);
+            let xmin = if is_old { FROZEN } else { s.xmin };
+            let is_kept = s.xmax == 0 || !txns.is_aborted(s.xmax);
+            let (xmax, next) = if is_kept { (s.xmax, s.next) } else { (0, NONE) };
+            let mut flags = KINDS.iter().position(|k| *k == s.kind).unwrap_or(0) as u8;
+            let start = out.len();
+            out.push(0);
+            if holds {
+                if s.len > 0xffff {
+                    flags |= IS_LONG;
+                    out.extend_from_slice(&s.len.to_le_bytes());
+                } else {
+                    out.extend_from_slice(&(s.len as u16).to_le_bytes());
+                }
+            }
+            for (flag, value, none) in [(HAS_XMIN, xmin, FROZEN), (HAS_XMAX, xmax, 0), (HAS_NEXT, next, NONE)] {
+                if value != none && (holds || flag == HAS_NEXT) {
+                    flags |= flag;
+                    out.extend_from_slice(&value.to_le_bytes());
+                    if flag != HAS_NEXT {
+                        first = first.min(value);
+                    }
+                }
+            }
+            *at_mut(&mut out, start) = flags;
+        }
+        for i in 0..self.slots.len() {
+            if self.holds_row(i) {
+                out.extend_from_slice(self.row(i));
+            }
+        }
+        finish(&mut out, heap, number, self.lsn, len32(self.slots.len()));
+        (out, first)
+    }
+
+    /// Reads an image, and which page it is of. None if it is damaged.
+    pub fn read_image(image: &[u8]) -> Option<(Page, usize)> {
+        let len = u32_at(image, 32) as usize;
+        if len < IMAGE || len > image.len() || wal::checksum(part(image, 8, len)) != u64_at(image, 0) {
+            return None;
+        }
+        if u32_at(image, 28) == LEAF {
+            let page = Page::leaf(Arc::new(Leaf::read(part(image, IMAGE, len))));
+            page.is_dirty.store(false, Ordering::Relaxed);
+            return Some((page, u64_at(image, 12) as usize));
+        }
+        let mut page = Page::new();
+        page.lsn = u64_at(image, 20);
+        let count = u32_at(image, 28) as usize;
+        page.slots.reserve(count);
+        page.is_all_visible = true;
+        let (mut at, mut start) = (IMAGE, 0);
+        for _ in 0..count {
+            let flags = *image.get(at)?;
+            at += 1;
+            let mut s = Slot { kind: *KINDS.get((flags & 7) as usize)?, at: start, ..EMPTY };
+            let holds = matches!(s.kind, Kind::Root | Kind::HeapOnly);
+            if holds {
+                s.xmin = FROZEN;
+                if flags & IS_LONG != 0 {
+                    s.len = u32_at(image, at);
+                    at += 4;
+                } else {
+                    s.len = *image.get(at)? as u32 | (*image.get(at + 1)? as u32) << 8;
+                    at += 2;
+                }
+                start += s.len;
+                page.starts.push(s.at);
+            }
+            for (flag, to) in [(HAS_XMIN, &mut s.xmin), (HAS_XMAX, &mut s.xmax), (HAS_NEXT, &mut s.next)] {
+                if flags & flag != 0 {
+                    *to = u64_at(image, at);
+                    at += 8;
+                }
+            }
+            page.is_all_visible &= !holds || (s.xmin == FROZEN && s.xmax == 0);
+            page.newest = page.newest.max(s.xmax).max(if s.xmin == FROZEN { 0 } else { s.xmin });
+            page.slots.push(s);
+        }
+        page.data.extend_from_slice(image.get(at..len)?);
+        if page.data.len() != start as usize {
+            return None;
+        }
+        Some((page, u64_at(image, 12) as usize))
+    }
+
+    #[inline]
+    pub fn row(&self, slot: usize) -> &[u8] {
+        let s = item(&self.slots, slot);
+        part(&self.data, s.at as usize, s.at as usize + s.len as usize)
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The slots of the rows that a snapshot sees.
+    pub fn visible_slots(&self, txns: &Txns, snap: &Snapshot) -> Vec<usize> {
+        let sees = |s: &Slot| self.is_all_visible || txns.sees(s.xmin, s.xmax, snap);
+        (0..self.slots.len()).filter(|&i| self.holds_row(i) && sees(item(&self.slots, i))).collect()
+    }
+
+    pub fn start(&self, slot: usize) -> u32 {
+        item(&self.slots, slot).at
+    }
+
+    /// Where the rows start that a snapshot sees.
+    pub fn visible(&self, txns: &Txns, snap: &Snapshot) -> Vec<u32> {
+        if self.is_all_visible {
+            return self.starts.clone();
+        }
+        let mut out = Vec::with_capacity(self.slots.len());
+        for s in &self.slots {
+            if matches!(s.kind, Kind::Root | Kind::HeapOnly) && txns.sees(s.xmin, s.xmax, snap) {
+                out.push(s.at);
+            }
+        }
+        out
+    }
+
+    /// Notes that a transaction changes the page.
+    fn touch(&mut self, xid: u64) {
+        self.is_all_visible = false;
+        self.newest = self.newest.max(xid);
+        self.is_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Drops the versions that nobody sees, and marks what everyone sees.
+    fn tidy(&mut self, number: usize, txns: &Txns, oldest: u64) -> Pruned {
+        let pruned = self.prune(number, txns, oldest);
+        self.is_all_visible = true;
+        self.starts.clear();
+        for s in &mut self.slots {
+            if !matches!(s.kind, Kind::Root | Kind::HeapOnly) {
+                continue;
+            }
+            if s.xmin < oldest && txns.is_committed(s.xmin) {
+                s.xmin = FROZEN;
+            }
+            if s.xmax != 0 && txns.is_aborted(s.xmax) {
+                s.xmax = 0;
+                s.next = NONE;
+            }
+            self.is_all_visible &= s.xmin == FROZEN && s.xmax == 0;
+            self.starts.push(s.at);
+        }
+        pruned
+    }
+
+    /// A row that is longer than a page gets one of its own.
+    fn fits(&self, len: usize) -> bool {
+        (self.data.is_empty() && len > 0) || self.data.len() + len + (self.slots.len() + 1) * OVERHEAD <= PAGE
+    }
+
+    fn put(&mut self, slot: usize, kind: Kind, xid: u64, bytes: &[u8]) {
+        let at = len32(self.data.len());
+        self.data.extend_from_slice(bytes);
+        *at_mut(&mut self.slots, slot) = Slot { kind, xmin: xid, xmax: 0, next: NONE, at, len: len32(bytes.len()) };
+        self.touch(xid);
+    }
+
+    fn add(&mut self, kind: Kind, xid: u64, bytes: &[u8]) -> usize {
+        let slot = match self.slots.iter().position(|s| s.kind == Kind::Unused) {
+            Some(free) => free,
+            None => {
+                self.slots.push(EMPTY);
+                self.slots.len() - 1
+            }
+        };
+        self.put(slot, kind, xid, bytes);
+        slot
+    }
+
+    pub fn holds_row(&self, slot: usize) -> bool {
+        matches!(item(&self.slots, slot).kind, Kind::Root | Kind::HeapOnly)
+    }
+
+    /// The heap-only version that replaced this one, if its slot hasn't been reused since.
+    fn next_in_chain(&self, page: usize, slot: usize) -> Option<usize> {
+        let s = *item(&self.slots, slot);
+        if s.next == NONE || page_of(s.next) != page {
+            return None;
+        }
+        let next = slot_of(s.next);
+        let n = self.slots.get(next)?;
+        if n.kind == Kind::HeapOnly && n.xmin == s.xmax { Some(next) } else { None }
+    }
+
+    /// The versions that an index entry leads to.
+    fn chain(&self, page: usize, slot: usize) -> Vec<usize> {
+        let mut at = match self.slots.get(slot) {
+            Some(s) if s.kind == Kind::Redirect => Some(slot_of(s.next)),
+            Some(s) if s.kind == Kind::Root => Some(slot),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        while let Some(slot) = at {
+            out.push(slot);
+            at = self.next_in_chain(page, slot);
+        }
+        out
+    }
+
+    /// The version in an index entry's chain that a transaction with these ids would see now.
+    pub fn live(&self, page: usize, slot: usize, txns: &Txns, own: &Own) -> Option<&[u8]> {
+        let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+        self.chain(page, slot).into_iter().find(|at| is_live(item(&self.slots, *at))).map(|at| self.row(at))
+    }
+
+    /// Whether others have changed one entry's rows, or any, and committed that after a snapshot.
+    pub fn has_news(&self, slot: Option<usize>, page: usize, txns: &Txns, snap: &Snapshot) -> bool {
+        let is_new = |xid: u64| xid > FROZEN && !snap.own.has(xid) && txns.is_committed(xid) && !txns.is_past(xid, snap);
+        let is_changed = |s: &Slot| matches!(s.kind, Kind::Root | Kind::HeapOnly) && (is_new(s.xmin) || s.xmax != 0 && is_new(s.xmax));
+        match slot {
+            None => !self.is_all_visible && self.newest >= snap.first() && self.slots.iter().any(is_changed),
+            Some(slot) => self.chain(page, slot).into_iter().any(|at| is_changed(item(&self.slots, at))),
+        }
+    }
+
+    /// The version in an index entry's chain that a snapshot sees.
+    #[inline]
+    pub fn find(&self, page: usize, slot: usize, txns: &Txns, snap: &Snapshot) -> Option<usize> {
+        let mut at = slot;
+        match self.slots.get(at)?.kind {
+            Kind::Redirect => at = slot_of(item(&self.slots, at).next),
+            // A scan may have found a heap-only one, if no index did.
+            Kind::Root | Kind::HeapOnly => {}
+            _ => return None,
+        }
+        loop {
+            let s = item(&self.slots, at);
+            if txns.sees(s.xmin, s.xmax, snap) {
+                return Some(at);
+            }
+            at = self.next_in_chain(page, at)?;
+        }
+    }
+
+    /// Frees the versions that no snapshot can see any more.
+    fn prune(&mut self, page: usize, txns: &Txns, oldest: u64) -> Pruned {
+        let before: Vec<(Kind, Tid)> = self.slots.iter().map(|s| (s.kind, s.next)).collect();
+        let is_dead = |s: &Slot| {
+            txns.is_aborted(s.xmin) || (s.xmax != 0 && s.xmax < oldest && txns.is_committed(s.xmax))
+        };
+        let mut keep = vec![false; self.slots.len()];
+        for root in 0..self.slots.len() {
+            let start = match item(&self.slots, root).kind {
+                Kind::Root => root,
+                Kind::Redirect => slot_of(item(&self.slots, root).next),
+                _ => continue,
+            };
+            let mut live = Some(start);
+            while let Some(at) = live {
+                if !is_dead(item(&self.slots, at)) {
+                    break;
+                }
+                live = self.next_in_chain(page, at);
+            }
+            let Some(first) = live else {
+                *at_mut(&mut self.slots, root) = Slot { kind: Kind::Dead, ..EMPTY };
+                continue;
+            };
+            if first != root {
+                *at_mut(&mut self.slots, root) = Slot { kind: Kind::Redirect, next: tid(page, first), ..EMPTY };
+            }
+            let mut at = Some(first);
+            while let Some(slot) = at {
+                // An aborted version at the end of a chain goes too. Whoever follows it checks who made it.
+                if txns.is_aborted(item(&self.slots, slot).xmin) {
+                    break;
+                }
+                *at_mut(&mut keep, slot) = true;
+                at = self.next_in_chain(page, slot);
+            }
+        }
+        for i in 0..self.slots.len() {
+            if item(&self.slots, i).kind == Kind::HeapOnly && !*item(&keep, i) {
+                *at_mut(&mut self.slots, i) = EMPTY;
+            }
+        }
+        let mut changed = Vec::new();
+        for (i, (s, old)) in self.slots.iter().zip(&before).enumerate() {
+            if s.kind != old.0 || (s.kind == Kind::Redirect && s.next != old.1) {
+                note_pruned(&mut changed, i, s);
+            }
+        }
+        if !changed.is_empty() {
+            self.trim();
+        }
+        changed
+    }
+
+    /// Lets go of what pruned slots held.
+    fn trim(&mut self) {
+        while self.slots.last().is_some_and(|s| s.kind == Kind::Unused) {
+            self.slots.pop();
+        }
+        self.compact();
+        self.is_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Does again what pruning did, after a crash.
+    fn prune_again(&mut self, page: usize, pruned: &[u8]) {
+        for one in pruned.chunks_exact(5) {
+            let [a, b, kind, c, d] = one else { continue };
+            let slot = *a as usize | (*b as usize) << 8;
+            let kind = KINDS.get(*kind as usize).copied().unwrap_or(Kind::Unused);
+            let next = if kind == Kind::Redirect { tid(page, *c as usize | (*d as usize) << 8) } else { NONE };
+            if let Some(s) = self.slots.get_mut(slot) {
+                *s = Slot { kind, next, ..EMPTY };
+            }
+        }
+        self.is_all_visible = false;
+        self.trim();
+    }
+
+    /// Drops the bytes that no slot uses. The rows move, so where they start is noted anew.
+    fn compact(&mut self) {
+        self.starts.clear();
+        let used: usize = (0..self.slots.len()).filter(|&i| self.holds_row(i)).map(|i| item(&self.slots, i).len as usize).sum();
+        let mut data = Vec::with_capacity(PAGE.max(used));
+        for i in 0..self.slots.len() {
+            if self.holds_row(i) {
+                let at = len32(data.len());
+                data.extend_from_slice(self.row(i));
+                at_mut(&mut self.slots, i).at = at;
+                self.starts.push(at);
+            }
+        }
+        self.data = data;
+    }
+
+    /// Whether the latest version in an entry's chain keeps others from taking its key.
+    fn claim(&self, page: usize, slot: usize, txns: &Txns, own: &Own) -> Claim {
+        let mut at = match self.slots.get(slot) {
+            Some(s) if s.kind == Kind::Redirect => slot_of(s.next),
+            Some(s) if s.kind == Kind::Root => slot,
+            _ => return Claim::Free,
+        };
+        loop {
+            let s = *item(&self.slots, at);
+            if txns.is_aborted(s.xmin) {
+                return Claim::Free;
+            }
+            if !own.has(s.xmin) && !txns.is_committed(s.xmin) && !txns.is_same(own.xid, s.xmin) {
+                return Claim::Wait(s.xmin);
+            }
+            if s.xmax == 0 || txns.is_aborted(s.xmax) {
+                return Claim::Taken(tid(page, at));
+            }
+            if !own.has(s.xmax) && !txns.is_committed(s.xmax) && !txns.is_same(own.xid, s.xmax) {
+                return Claim::Wait(s.xmax);
+            }
+            match self.next_in_chain(page, at) {
+                Some(next) => at = next,
+                None => return Claim::Free,
+            }
+        }
+    }
+}
+
+fn note_pruned(out: &mut Pruned, slot: usize, s: &Slot) {
+    let kind = KINDS.iter().position(|k| *k == s.kind).unwrap_or(0) as u8;
+    let next = if s.kind == Kind::Redirect { slot_of(s.next) } else { 0 };
+    out.extend_from_slice(&(slot as u16).to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(&(next as u16).to_le_bytes());
+}
+
+/// Tidies a page, which takes out all that is older than any open transaction.
+pub fn freeze(heap: &Heap, page: &Frame, number: usize, db: &Storage, oldest: u64) -> Res<()> {
+    let mut page = page.write();
+    let pruned = page.tidy(number, &db.txns, oldest);
+    heap.log_pruned(db, &mut page, number, &pruned)
+}
+
+/// Tidies a page for a scan, if everyone sees all that was done to it. The next scans are faster for it.
+pub fn settle(heap: &Heap, page: &Frame, number: usize, db: &Storage, oldest: u64) -> Res<()> {
+    let is_due = {
+        let page = page.read();
+        !page.is_all_visible && page.newest < oldest
+    };
+    if is_due { freeze(heap, page, number, db, oldest) } else { Ok(()) }
+}
+
+#[derive(Drop)]
+enum Claim {
+    Free,
+    Taken(Tid),
+    Wait(u64),
+}
+
+/// How a column of an index is written.
+#[derive(Clone, Debug, Drop)]
+pub struct IndexKey {
+    pub text: String,
+    pub ty: Ty,
+    pub desc: bool,
+    pub nulls_first: bool,
+    /// The operator class, or 0 for the system's own for the type.
+    pub class: u32,
+    /// The class's options, as the index's definition says them.
+    pub options: String,
+    /// What the entries for this column are, if there may be several for a row.
+    pub kind: invert::Kind,
+}
+
+#[derive(Debug, Drop)]
+pub struct Index {
+    pub id: u32,
+    pub name: String,
+    /// What its entries are sorted by, over the table's columns.
+    pub keys: Vec<X>,
+    pub shown: Vec<IndexKey>,
+    /// Columns that come with it, which only matter to those that read its definition.
+    pub include: Vec<usize>,
+    /// The rows that it has, if not all.
+    pub filter: Option<X>,
+    pub filter_text: Option<String>,
+    pub is_unique: bool,
+    pub is_primary: bool,
+    /// Whether nulls count as equal.
+    pub nulls_equal: bool,
+    /// Whether two rows may have the same key until the statement's end, or as long as the transaction likes.
+    pub is_deferrable: bool,
+    pub is_deferred: bool,
+    /// The oid of the constraint that it is for, or 0.
+    pub constraint: u32,
+    /// The index of the partitioned table that it is a part of, or 0.
+    pub parent: u32,
+    pub method: String,
+    /// For an exclusion constraint, the oids of the operators that no two rows may all fulfil.
+    pub operators: Vec<u32>,
+    /// What those operators say of a row's keys and those of another that come after them.
+    pub probes: Vec<X>,
+    /// Whether it is a key `WITHOUT OVERLAPS`, whose last column is a range that may not be empty.
+    pub is_temporal: bool,
+    /// Whether it is of a kind that finds keys here. Others are only remembered.
+    pub is_btree: bool,
+    /// Shared by the versions of the index's definition.
+    pub tree: Arc<Tree>,
+}
+
+/// The entries from a first key up to but not including a last one.
+#[derive(Drop)]
+pub enum Range {
+    Int(i64, i64),
+    Bytes(Vec<u8>, Vec<u8>),
+}
+
+impl Range {
+    /// The first entry in it, and the first after it.
+    pub fn ends(self) -> ((Key, Tid), (Key, Tid)) {
+        match self {
+            Range::Int(low, high) => ((Key::Int(low), 0), (Key::Int(high), NONE)),
+            Range::Bytes(low, high) => ((Key::Bytes(low), 0), (Key::Bytes(high), 0)),
+        }
+    }
+}
+
+/// What a unique index says about a new row.
+#[derive(Drop)]
+enum Clash {
+    None,
+    With(Tid),
+    Wait(u64),
+}
+
+fn int_key(row: &[u8], tys: &[Ty], keys: &[X]) -> i64 {
+    match keys.first() {
+        Some(X::Col(c)) => match row::column(tys, row, *c) {
+            Val::Int(i) => i,
+            _ => bug("an integer index over a null"),
+        },
+        _ => bug("an integer index over an expression"),
+    }
+}
+
+impl Index {
+    /// Whether it has several entries for a row.
+    pub fn is_inverted(&self) -> bool {
+        !self.is_btree && self.shown.iter().any(|s| s.kind != invert::Kind::None)
+    }
+
+    pub fn has_entries(&self) -> bool {
+        self.is_btree || self.is_inverted()
+    }
+
+    /// The entries of a row in an inverted index.
+    fn entries(&self, row: &[u8], tys: &[Ty], give: &mut dyn FnMut(&[u8])) -> Res<()> {
+        for (i, (x, shown)) in self.keys.iter().zip(&self.shown).enumerate() {
+            if shown.kind == invert::Kind::None {
+                continue;
+            }
+            let v = match x {
+                X::Col(c) => row::column(tys, row, *c),
+                x => eval(x, &Row::Stored(tys, row), &Ctx::plain())?,
+            };
+            match invert::column_of(self, i) {
+                None => invert::entries(shown.kind, &v, give)?,
+                Some(c) => {
+                    let mut with = vec![c];
+                    invert::entries(shown.kind, &v, &mut |key| {
+                        with.truncate(1);
+                        with.extend_from_slice(key);
+                        give(&with);
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Which columns its keys are, without those that are expressions.
+    pub fn columns(&self) -> Vec<usize> {
+        self.keys.iter().filter_map(|k| if let X::Col(c) = k { Some(*c) } else { None }).collect()
+    }
+
+    /// Whether rows can only be in each other's way if this key is the same in both.
+    fn is_equal(&self, i: usize) -> bool {
+        matches!(self.probes.get(i), Some(X::Cmp(crate::ast::Op::Eq, _, _)))
+    }
+
+    /// Whether its entries are in the order of its keys, as they are shown.
+    pub fn is_in_order(&self) -> bool {
+        (1..self.operators.len()).all(|i| self.is_equal(i - 1) || !self.is_equal(i))
+    }
+
+    /// The sort key of a row, and whether a part of it is null.
+    pub fn sort_key(&self, row: &[u8], tys: &[Ty]) -> Res<(Vec<u8>, bool)> {
+        if self.operators.is_empty() {
+            return self.key_of(self.keys.iter(), row, tys);
+        }
+        // Those that have to be equal come first, so that others in the way are found among few.
+        let (mut key, mut has_null) = self.group(row, tys)?;
+        let rest = self.keys.iter().enumerate().filter(|(i, _)| !self.is_equal(*i)).map(|(_, x)| x);
+        let (more, is_null) = self.key_of(rest, row, tys)?;
+        key.extend_from_slice(&more);
+        has_null |= is_null;
+        Ok((key, has_null))
+    }
+
+    /// The first part of a row's sort key, which is the same in all rows that can be in its way.
+    fn group(&self, row: &[u8], tys: &[Ty]) -> Res<(Vec<u8>, bool)> {
+        self.key_of(self.keys.iter().enumerate().filter(|(i, _)| self.is_equal(*i)).map(|(_, x)| x), row, tys)
+    }
+
+    fn key_of<'x>(&self, keys: impl Iterator<Item = &'x X> + Drop, row: &[u8], tys: &[Ty]) -> Res<(Vec<u8>, bool)> {
+        let mut key = Vec::with_capacity(self.keys.len() * 9);
+        let mut has_null = false;
+        for x in keys {
+            if let X::Col(c) = x {
+                let v = row::column(tys, row, *c);
+                has_null |= v.is_null();
+                v.sort_key(&mut key);
+                continue;
+            }
+            let v = eval(x, &Row::Stored(tys, row), &Ctx::plain())?;
+            has_null |= v.is_null();
+            v.sort_key(&mut key);
+        }
+        Ok((key, has_null))
+    }
+
+    fn covers(&self, row: &[u8], tys: &[Ty]) -> Res<bool> {
+        match &self.filter {
+            Some(x) => is_true(x, &Row::Stored(tys, row), &Ctx::plain()),
+            None => Ok(true),
+        }
+    }
+
+    /// Whether its keys can have the short form.
+    fn has_int_key(&self, table: &Table) -> bool {
+        match self.keys.as_slice() {
+            [X::Col(c)] => self.operators.is_empty() && item(&table.columns, *c).ty.is_int() && item(&table.columns, *c).not_null && !item(&table.columns, *c).rule.is_invalid && self.filter.is_none(),
+            _ => false,
+        }
+    }
+
+    /// The key of a row, and whether a part of it is null.
+    fn key(&self, row: &[u8], tys: &[Ty], is_int: bool) -> Res<(Key, bool)> {
+        if is_int {
+            return Ok((Key::Int(int_key(row, tys, &self.keys)), false));
+        }
+        let (key, has_null) = self.sort_key(row, tys)?;
+        Ok((Key::Bytes(key), has_null))
+    }
+
+    /// The versions in a range, in the order of their keys.
+    pub fn search(&self, range: Range) -> Vec<Tid> {
+        let mut out = Vec::new();
+        let (from, to) = range.ends();
+        self.tree.search(&from, &to, &mut out);
+        out
+    }
+
+    fn clash(&self, db: &Storage, heap: &Heap, own: &Own, skip: Tid, key: &Key) -> Clash {
+        let _looking = heap.looking.read();
+        for old in self.tree.with_key(key) {
+            if old == skip {
+                continue;
+            }
+            let page = heap.page(page_of(old));
+            let claim = page.read().claim(page_of(old), slot_of(old), &db.txns, own);
+            match claim {
+                Claim::Free => {}
+                Claim::Wait(xid) => return Clash::Wait(xid),
+                Claim::Taken(t) => return Clash::With(t),
+            }
+        }
+        Clash::None
+    }
+
+    /// Adds an entry for a new row, unless another row has its key, or may have.
+    fn insert(&self, db: &Storage, table: &Table, own: &Own, new: Tid, bytes: &[u8]) -> Res<Clash> {
+        if !self.has_entries() || !self.covers(bytes, &table.tys)? {
+            return Ok(Clash::None);
+        }
+        if self.is_inverted() {
+            self.tree.enter(|give| self.entries(bytes, &table.tys, give), new)?;
+            return Ok(Clash::None);
+        }
+        let (key, has_null) = self.key(bytes, &table.tys, self.tree.is_int())?;
+        if !self.operators.is_empty() {
+            self.check_filled(table, bytes)?;
+            let group = Key::Bytes(self.group(bytes, &table.tys)?.0);
+            let _alone = self.tree.alone(&group);
+            let clash = if has_null || self.is_deferrable { Clash::None } else { self.rival(db, table, own, new, bytes)? };
+            if matches!(clash, Clash::None) {
+                self.tree.insert(key, new);
+            }
+            return Ok(clash);
+        }
+        if self.is_unique && !self.is_deferrable && (!has_null || self.nulls_equal) {
+            let _alone = self.tree.alone(&key);
+            let clash = self.clash(db, &table.heap, own, new, &key);
+            if matches!(clash, Clash::None) {
+                self.tree.insert(key, new);
+            }
+            return Ok(clash);
+        }
+        self.tree.insert(key, new);
+        Ok(Clash::None)
+    }
+
+    /// The values of its keys in a row.
+    fn values(&self, row: &[u8], tys: &[Ty]) -> Res<Vec<Val<'static>>> {
+        self.keys.iter().map(|x| Ok(eval(x, &Row::Stored(tys, row), &Ctx::plain())?.owned())).collect()
+    }
+
+    /// Whether two rows, given as the values of their keys, may not both be there.
+    fn is_barred(&self, one: &[Val<'static>], other: Vec<Val<'static>>) -> Res<bool> {
+        let mut both = one.to_vec();
+        both.extend(other);
+        for x in &self.probes {
+            if !is_true(x, &Row::Vals(&both), &Ctx::plain())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the rows of a group that are there can't overlap, so that they are in the order of both their bounds.
+    fn is_apart(&self) -> bool {
+        let others = (0..self.probes.len()).filter(|i| !self.is_equal(*i)).collect::<Vec<_>>();
+        // The oid of `&&` for ranges.
+        !self.is_deferrable && matches!(others.as_slice(), [i] if self.operators.get(*i) == Some(&3888))
+    }
+
+    /// The row that keeps a new one out of an exclusion constraint, or may do so. The group's lock is held.
+    /// shortcut: apart from ranges that may not overlap, this looks at all rows of the group. A tree of areas, as GiST
+    /// has, would do better if groups get large.
+    fn rival(&self, db: &Storage, table: &Table, own: &Own, skip: Tid, bytes: &[u8]) -> Res<Clash> {
+        let mine = self.values(bytes, &table.tys)?;
+        let from = self.group(bytes, &table.tys)?.0;
+        let mut to = from.clone();
+        let is_apart = self.is_apart();
+        let range = (0..mine.len()).find(|i| !self.is_equal(*i)).and_then(|i| mine.get(i));
+        match range.filter(|_| is_apart).and_then(crate::ranges::past) {
+            // Those that begin after its end are not in its way.
+            Some(end) => end.sort_key(&mut to),
+            None => to.push(0xff),
+        }
+        let _looking = table.heap.looking.read();
+        let mut found = Vec::new();
+        self.tree.search(&(Key::Bytes(from), 0), &(Key::Bytes(to), 0), &mut found);
+        for old in found.into_iter().rev() {
+            if old == skip {
+                continue;
+            }
+            let page = table.heap.page(page_of(old));
+            let (claim, row) = {
+                let page = page.read();
+                let claim = page.claim(page_of(old), slot_of(old), &db.txns, own);
+                if matches!(claim, Claim::Free) {
+                    continue;
+                }
+                // All versions behind an entry have the same keys.
+                let Some(first) = page.chain(page_of(old), slot_of(old)).first().copied() else { continue };
+                (claim, page.row(first).to_vec())
+            };
+            let is_barred = self.is_barred(&mine, self.values(&row, &table.tys)?)?;
+            match claim {
+                Claim::Wait(xid) if is_barred => return Ok(Clash::Wait(xid)),
+                Claim::Taken(t) if is_barred => return Ok(Clash::With(t)),
+                // Those before it end before it begins.
+                Claim::Taken(_) if is_apart => break,
+                _ => {}
+            }
+        }
+        Ok(Clash::None)
+    }
+
+    /// Fails if a key `WITHOUT OVERLAPS` has nothing in its range.
+    fn check_filled(&self, table: &Table, bytes: &[u8]) -> Res<()> {
+        let Some(X::Col(c)) = self.keys.last().filter(|_| self.is_temporal) else { return Ok(()) };
+        if crate::ranges::is_empty(&row::column(&table.tys, bytes, *c)) {
+            let name = &item(&table.columns, *c).name;
+            return err("23514", format!("empty WITHOUT OVERLAPS value found in column \"{name}\" in relation \"{}\"", table.name));
+        }
+        Ok(())
+    }
+
+    /// Checks all rows that an exclusion constraint has just got.
+    fn check_rivals(&self, table: &Table, txns: &Txns, own: &Own) -> Res<()> {
+        let mut all = Vec::new();
+        self.tree.search(&(Key::Bytes(Vec::new()), 0), &(Key::Bytes(vec![0xff; 9]), 0), &mut all);
+        let is_apart = self.is_apart();
+        let mut group = Vec::new();
+        let mut before: Vec<Tid> = Vec::new();
+        for t in all {
+            let bytes = |t: Tid| {
+                let page = table.heap.page(page_of(t));
+                let page = page.read();
+                let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+                page.chain(page_of(t), slot_of(t)).into_iter().find(|t| is_live(item(&page.slots, *t))).map(|t| page.row(t).to_vec())
+            };
+            let Some(row) = bytes(t) else { continue };
+            self.check_filled(table, &row)?;
+            let now = self.group(&row, &table.tys)?.0;
+            if now != group {
+                group = now;
+                before.clear();
+            }
+            let mine = self.values(&row, &table.tys)?;
+            if mine.iter().any(|v| v.is_null()) {
+                continue;
+            }
+            for other in &before {
+                let is_older = *other < t;
+                let Some(other) = bytes(*other) else { continue };
+                if self.is_barred(&mine, self.values(&other, &table.tys)?)? {
+                    let (other, row) = if is_older { (&other, &row) } else { (&row, &other) };
+                    let msg = format!("could not create exclusion constraint \"{}\"", self.name);
+                    let detail = format!("Key {} conflicts with key {}.", self.describe(other, &table.tys), self.describe(row, &table.tys));
+                    return about(err_detail("23P01", msg, detail), table, "", &self.name);
+                }
+            }
+            if is_apart {
+                before.clear();
+            }
+            before.push(t);
+        }
+        Ok(())
+    }
+
+    /// Finds the live row that has a new row's key, if the index is unique, or keeps it out otherwise. Waits for those
+    /// that may yet be.
+    pub fn find_clash(&self, db: &Storage, table: &Table, own: &Own, bytes: &[u8]) -> Res<Option<Tid>> {
+        if !self.operators.is_empty() && self.covers(bytes, &table.tys)? {
+            if self.sort_key(bytes, &table.tys)?.1 {
+                return Ok(None);
+            }
+            loop {
+                match self.rival(db, table, own, NONE, bytes)? {
+                    Clash::None => return Ok(None),
+                    Clash::With(t) => return Ok(Some(t)),
+                    Clash::Wait(xid) => db.txns.wait(own.xid, xid)?,
+                }
+            }
+        }
+        if !self.is_btree || !self.is_unique || !self.covers(bytes, &table.tys)? {
+            return Ok(None);
+        }
+        let (key, has_null) = self.key(bytes, &table.tys, self.tree.is_int())?;
+        if has_null && !self.nulls_equal {
+            return Ok(None);
+        }
+        loop {
+            match self.clash(db, &table.heap, own, NONE, &key) {
+                Clash::None => return Ok(None),
+                Clash::With(t) => return Ok(Some(t)),
+                Clash::Wait(xid) => db.txns.wait(own.xid, xid)?,
+            }
+        }
+    }
+
+    /// The live row that a row's exclusion constraint doesn't allow next to it, if the row is still there. Waits for
+    /// those that may yet be.
+    fn other_rival(&self, db: &Storage, table: &Table, own: &Own, bytes: &[u8]) -> Res<Option<Tid>> {
+        let (key, has_null) = self.sort_key(bytes, &table.tys)?;
+        if has_null {
+            return Ok(None);
+        }
+        loop {
+            let is_live = |t: &Tid| {
+                let page = table.heap.page(page_of(*t));
+                let claim = page.read().claim(page_of(*t), slot_of(*t), &db.txns, own);
+                matches!(claim, Claim::Taken(_))
+            };
+            let me = {
+                let _looking = table.heap.looking.read();
+                self.tree.with_key(&Key::Bytes(key.clone())).into_iter().find(is_live)
+            };
+            let Some(me) = me else { return Ok(None) };
+            match self.rival(db, table, own, me, bytes)? {
+                Clash::None => return Ok(None),
+                Clash::With(t) => return Ok(Some(t)),
+                Clash::Wait(xid) => db.txns.wait(own.xid, xid)?,
+            }
+        }
+    }
+
+    /// Another live row that a row may not be next to, or that has its key. Waits for those that may yet be.
+    pub fn is_doubled(&self, db: &Storage, table: &Table, own: &Own, bytes: &[u8]) -> Res<Option<Tid>> {
+        if !self.is_btree || !self.covers(bytes, &table.tys)? {
+            return Ok(None);
+        }
+        if !self.operators.is_empty() {
+            return self.other_rival(db, table, own, bytes);
+        }
+        let (key, has_null) = self.key(bytes, &table.tys, self.tree.is_int())?;
+        if has_null && !self.nulls_equal {
+            return Ok(None);
+        }
+        'again: loop {
+            let mut looking = Some(table.heap.looking.read());
+            let mut found = None;
+            for old in self.tree.with_key(&key) {
+                let page = table.heap.page(page_of(old));
+                let claim = page.read().claim(page_of(old), slot_of(old), &db.txns, own);
+                match claim {
+                    Claim::Free => {}
+                    Claim::Wait(xid) => {
+                        looking = None;
+                        db.txns.wait(own.xid, xid)?;
+                        continue 'again;
+                    }
+                    Claim::Taken(t) if found.is_some_and(|f| f != t) => return Ok(found),
+                    Claim::Taken(t) => found = Some(t),
+                }
+            }
+            drop(looking);
+            return Ok(None);
+        }
+    }
+
+    /// The keys and their values in a row, as messages show them.
+    fn describe(&self, bytes: &[u8], tys: &[Ty]) -> String {
+        let (mut names, mut values) = (Vec::new(), Vec::new());
+        for (x, shown) in self.keys.iter().zip(&self.shown) {
+            names.push(shown.text.clone());
+            values.push(match eval(x, &Row::Stored(tys, bytes), &Ctx::plain()) {
+                Ok(Val::Null) => "null".to_string(),
+                Ok(v) => show_string(&v, shown.ty),
+                Err(_) => "?".to_string(),
+            });
+        }
+        format!("({})=({})", names.join(", "), values.join(", "))
+    }
+
+    /// The error for a row that can't be there next to `other`.
+    pub fn is_taken<T>(&self, bytes: &[u8], other: Tid, table: &Table) -> Res<T> {
+        let mut used = Vec::new();
+        self.keys.iter().for_each(|x| crate::expr::columns_of(x, &mut used));
+        if !self.operators.is_empty() {
+            let msg = format!("conflicting key value violates exclusion constraint \"{}\"", self.name);
+            if !crate::roles::may_see(table, &used) {
+                return err_detail("23P01", msg, "Key conflicts with existing key.".to_string());
+            }
+            let page = table.heap.page(page_of(other));
+            let old = page.read().row(slot_of(other)).to_vec();
+            let detail = format!("Key {} conflicts with existing key {}.", self.describe(bytes, &table.tys), self.describe(&old, &table.tys));
+            return err_detail("23P01", msg, detail);
+        }
+        let msg = format!("duplicate key value violates unique constraint \"{}\"", self.name);
+        let detail = if crate::roles::may_see(table, &used) { format!("Key {} already exists.", self.describe(bytes, &table.tys)) } else { String::new() };
+        err_detail("23505", msg, detail)
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Debug, Drop)]
+pub struct NotNull {
+    pub name: String,
+    pub no_inherit: bool,
+    /// As for a column.
+    pub is_local: bool,
+    /// Whether rows from before it may have nulls.
+    pub is_invalid: bool,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Column {
+    pub name: String,
+    pub ty: Ty,
+    pub not_null: bool,
+    /// What keeps nulls out, if `not_null`.
+    pub rule: NotNull,
+    /// The default, or how a generated column is computed, as SQL.
+    pub default: Option<String>,
+    pub is_generated: bool,
+    /// Whether a generated one is said not to be stored. It is here all the same, which only its errors can tell.
+    pub is_virtual: bool,
+    /// What `SET STORAGE`, `SET STATISTICS` and `COLLATE` said. They change nothing here.
+    pub storage: Option<u8>,
+    pub stats: Option<i32>,
+    pub collation: Option<String>,
+    /// `a` for an identity that is always generated, `d` for one by default.
+    pub identity: Option<u8>,
+    /// Whether it was defined for this table itself, and isn't only inherited.
+    pub is_local: bool,
+}
+
+impl Column {
+    pub fn new(name: String, ty: Ty) -> Column {
+        Column { name, ty, not_null: false, rule: NotNull::default(), default: None, is_generated: false, is_virtual: false, storage: None, stats: None, collation: None, identity: None, is_local: true }
+    }
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Check {
+    pub id: u32,
+    pub name: String,
+    pub text: String,
+    pub is_valid: bool,
+    /// As for a column.
+    pub is_local: bool,
+    /// Whether children do without it.
+    pub no_inherit: bool,
+    pub is_enforced: bool,
+}
+
+/// A foreign key.
+#[derive(Clone, Debug, Drop)]
+pub struct Foreign {
+    pub id: u32,
+    pub name: String,
+    pub columns: Vec<usize>,
+    pub target: u32,
+    pub targets: Vec<usize>,
+    pub on_delete: Action,
+    pub on_update: Action,
+    /// The only columns that `SET NULL` or `SET DEFAULT` changes when a row is deleted, if not all.
+    pub only: Vec<usize>,
+    pub is_full: bool,
+    /// Whether its last column is a range that ranges of the target have to cover.
+    pub is_period: bool,
+    pub is_deferrable: bool,
+    pub is_deferred: bool,
+    pub is_valid: bool,
+    pub is_enforced: bool,
+    /// The parent's foreign key that a partition has it from, or 0.
+    pub parent: u32,
+}
+
+#[derive(Default, Drop)]
+struct LockState {
+    /// The sessions that have it.
+    holders: Vec<u32>,
+    is_exclusive: bool,
+    wants_exclusive: usize,
+}
+
+/// What all versions of a table's definition share.
+#[derive(Default, Drop)]
+pub struct Guard {
+    pub is_dropped: AtomicBool,
+    lock: Mutex<LockState>,
+}
+
+impl Guard {
+    /// The other sessions whose locks keep one from having the table, alone or not.
+    pub fn blockers(&self, pid: u32, is_alone: bool) -> Vec<u32> {
+        let state = self.lock.lock();
+        if is_alone || state.is_exclusive { state.holders.iter().copied().filter(|&h| h != pid).collect() } else { Vec::new() }
+    }
+}
+
+impl std::fmt::Debug for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Guard")
+    }
+}
+
+/// A right that a role has on something, and whether it may pass it on.
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Right {
+    /// 0 for everyone.
+    pub role: u32,
+    /// A letter as in PostgreSQL's access lists.
+    pub right: u8,
+    pub can_grant: bool,
+    pub by: u32,
+    /// The number of the column that it is for, from 1, or 0 for the whole object.
+    pub column: u32,
+}
+
+/// A table's definition. A change makes a new one, so whoever holds one sees no change of it.
+#[derive(Clone, Debug, Drop)]
+pub struct Table {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    /// None as long as the owner alone may use it.
+    pub rights: Option<Vec<Right>>,
+    pub columns: Vec<Column>,
+    pub tys: Vec<Ty>,
+    pub heap: Arc<Heap>,
+    pub indexes: Vec<Arc<Index>>,
+    pub checks: Vec<Check>,
+    pub foreigns: Vec<Foreign>,
+    /// A materialized view's query, and whether it has been run.
+    pub view: Option<(String, bool)>,
+    pub is_temporary: bool,
+    /// Whether it is said to need no log. It has one all the same.
+    pub is_unlogged: bool,
+    /// Its storage parameters.
+    pub options: Vec<(String, String)>,
+    /// What a commit does to a temporary table: `d` drops it, and `r` deletes its rows.
+    pub on_commit: u8,
+    /// Whether its policies hold, and whether they do for its owner too.
+    pub row_security: bool,
+    pub force_row_security: bool,
+    /// Whether `DISABLE TRIGGER ALL` has switched off the checks of foreign keys from it and to it.
+    pub skips_foreigns: bool,
+    /// The index whose order its rows were last written in, or 0.
+    pub clustered: u32,
+    /// What tells its rows apart for subscribers: `d` the primary key, `n` nothing, `f` all columns, or `i` with an index.
+    pub replica: (u8, u32),
+    pub kin: Kin,
+    pub guard: Arc<Guard>,
+}
+
+pub type PageRef = Arc<Frame>;
+
+/// Sessions insert into different pages, so that they don't wait for each other.
+const STRIPES: usize = 8;
+
+/// A table's rows.
+#[derive(Drop)]
+pub struct Heap {
+    pub id: u32,
+    /// Whether changes go into the log.
+    pub is_logged: bool,
+    pub pages: RwLock<Vec<PageRef>>,
+    targets: Vec<AtomicUsize>,
+    /// Pages that a vacuum found room in.
+    roomy: Mutex<Vec<usize>>,
+    /// Who holds a lock on a row without changing it.
+    locks: Mutex<HashMap<Tid, Vec<(u64, Strength)>>>,
+    /// How many rows have such a lock, so that most changes needn't look.
+    locked: AtomicUsize,
+    /// About how many rows have died since the last vacuum whose index entries are still there.
+    /// shortcut: those of transactions that were rolled back don't count, nor those from before the server started.
+    pub dead: AtomicUsize,
+    /// What happened to the rows since the server started, by the sessions' stripes.
+    tallies: Vec<Tally>,
+    /// How often it was read as a whole, or how often its index was looked into if it has an index's leaves.
+    pub scans: AtomicU64,
+    /// Held by a vacuum, of which there may be one at a time.
+    vacuum: Mutex<()>,
+    /// Held for reading from when places are found in a unique index until the rows there have been looked at. Others
+    /// only look for rows that a snapshot sees, which no vacuum touches.
+    looking: RwLock<()>,
+}
+
+/// How many rows were inserted, updated, deleted, and updated within their page.
+#[derive(Default, Drop)]
+#[repr(align(64))]
+struct Tally([AtomicU64; 4]);
+
+impl std::fmt::Debug for Heap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Heap({})", self.id)
+    }
+}
+
+/// What a transaction needs to change rows.
+#[derive(Drop)]
+pub struct Writer {
+    pub own: Own,
+    /// A concurrent change is an error, and isn't followed.
+    pub is_repeatable: bool,
+    pub stripe: usize,
+    /// The rows that it has locked.
+    pub held: Arc<Mutex<Vec<(Arc<Heap>, Tid)>>>,
+}
+
+#[derive(Drop)]
+pub enum Change {
+    Skip,
+    Delete,
+    Update(Vec<u8>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Locked {
+    Yes,
+    /// Another transaction has changed the row since the snapshot.
+    Changed,
+    /// It is locked, and the caller doesn't want to wait.
+    Busy,
+}
+
+fn clashes(a: Strength, b: Strength) -> bool {
+    match (a.min(b), a.max(b)) {
+        (_, Strength::Update) => true,
+        (Strength::KeyShare, _) => false,
+        (Strength::Share, Strength::Share) => false,
+        _ => true,
+    }
+}
+
+const RETRY: &str = "could not serialize access due to concurrent update";
+
+impl Heap {
+    pub fn new(id: u32, is_logged: bool) -> Heap {
+        let mut targets = Vec::new();
+        for _ in 0..STRIPES {
+            targets.push(AtomicUsize::new(usize::MAX));
+        }
+        Heap {
+            id,
+            is_logged,
+            pages: RwLock::new(Vec::new()),
+            targets,
+            roomy: Mutex::new(Vec::new()),
+            locks: Mutex::new(HashMap::new()),
+            locked: AtomicUsize::new(0),
+            dead: AtomicUsize::new(0),
+            tallies: (0..STRIPES).map(|_| Tally::default()).collect(),
+            scans: AtomicU64::new(0),
+            vacuum: Mutex::new(()),
+            looking: RwLock::new(()),
+        }
+    }
+
+    #[inline]
+    pub fn page(&self, i: usize) -> PageRef {
+        item(&self.pages.read(), i).clone()
+    }
+
+    /// Stores a new version that indexes will point to.
+    fn place(&self, db: &Storage, xid: u64, stripe: usize, bytes: &[u8]) -> Res<Tid> {
+        let put = |i: usize, page: &mut Page| {
+            let new = tid(i, page.add(Kind::Root, xid, bytes));
+            self.log(db, page, wal::INSERT, xid, &[new], bytes)?;
+            Ok(new)
+        };
+        let target = item(&self.targets, stripe % STRIPES);
+        let i = target.load(Ordering::Relaxed);
+        if i != usize::MAX {
+            let page = self.page(i);
+            let mut page = page.write();
+            if page.fits(bytes.len()) {
+                return put(i, &mut page);
+            }
+        }
+        while let Some(i) = self.take_roomy() {
+            let page = self.page(i);
+            let mut page = page.write();
+            if page.fits(bytes.len()) {
+                target.store(i, Ordering::Relaxed);
+                return put(i, &mut page);
+            }
+        }
+        let mut page = Page::new();
+        let out = {
+            let mut pages = self.pages.write();
+            let i = pages.len();
+            let new = put(i, &mut page)?;
+            pages.push(Arc::new(Frame::new(i, page)));
+            target.store(i, Ordering::Relaxed);
+            new
+        };
+        if let Some(store) = crate::store::get() {
+            store.make_room(&db.txns);
+        }
+        Ok(out)
+    }
+
+    /// Some pages from a place on. None if someone is adding to the list, since who asks must not wait.
+    pub fn some_pages(&self, from: usize, count: usize) -> Vec<PageRef> {
+        match self.pages.try_read() {
+            Ok(pages) => pages.iter().skip(from).take(count).cloned().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn take_roomy(&self) -> Option<usize> {
+        self.roomy.lock().pop()
+    }
+
+    fn log(&self, db: &Storage, page: &mut Page, kind: u8, xid: u64, numbers: &[u64], bytes: &[u8]) -> Res<()> {
+        if self.is_logged {
+            page.lsn = db.wal.append(kind, xid, self.id, numbers, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn log_pruned(&self, db: &Storage, page: &mut Page, number: usize, pruned: &[u8]) -> Res<()> {
+        if pruned.is_empty() { Ok(()) } else { self.log(db, page, wal::PRUNE, 0, &[number as u64], pruned) }
+    }
+
+    /// Who holds a lock on a row that keeps others from one of a strength.
+    fn blocker(&self, db: &Storage, own: &Own, at: Tid, strength: Strength) -> Option<u64> {
+        if self.locked.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let locks = self.locks.lock();
+        let holders = locks.get(&at)?;
+        holders.iter().find(|(xid, s)| !own.has(*xid) && clashes(*s, strength) && db.txns.is_running(*xid) && !db.txns.is_same(own.xid, *xid)).map(|h| h.0)
+    }
+
+    fn hold(&self, at: Tid, xid: u64, strength: Strength) -> bool {
+        let mut locks = self.locks.lock();
+        let holders = locks.entry(at).or_default();
+        if let Some(own) = holders.iter_mut().find(|h| h.0 == xid) {
+            own.1 = own.1.max(strength);
+            return false;
+        }
+        holders.push((xid, strength));
+        self.locked.store(locks.len(), Ordering::Release);
+        true
+    }
+
+    /// The version that a row has now, if updates have replaced the one at a place.
+    pub fn latest(&self, txns: &Txns, found: Tid) -> Tid {
+        let mut at = found;
+        loop {
+            let page = self.page(page_of(at));
+            let next = match page.read().slots.get(slot_of(at)) {
+                Some(s) if s.kind == Kind::Redirect || s.xmax != 0 && !txns.is_aborted(s.xmax) => s.next,
+                _ => NONE,
+            };
+            if next == NONE {
+                return at;
+            }
+            at = next;
+        }
+    }
+
+    /// Lets go of a row, as a transaction that has ended does.
+    pub fn release(&self, at: Tid, own: &Own) {
+        let mut locks = self.locks.lock();
+        let is_free = match locks.get_mut(&at) {
+            Some(holders) => {
+                holders.retain(|h| !own.has(h.0));
+                holders.is_empty()
+            }
+            None => false,
+        };
+        if is_free {
+            locks.remove(&at);
+        }
+        self.locked.store(locks.len(), Ordering::Release);
+    }
+
+    /// The locks on a row also hold for the version that takes its place.
+    fn carry(&self, from: Tid, to: Tid) {
+        if self.locked.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut locks = self.locks.lock();
+        if let Some(holders) = locks.get(&from).cloned() {
+            locks.insert(to, holders);
+            self.locked.store(locks.len(), Ordering::Release);
+        }
+    }
+
+    /// Locks a row that a snapshot sees.
+    pub fn lock_row(self: &Arc<Self>, db: &Storage, w: &Writer, at: Tid, strength: Strength, waiting: Waiting) -> Res<Locked> {
+        loop {
+            let page_ref = self.page(page_of(at));
+            let page = page_ref.write();
+            let Some(s) = page.slots.get(slot_of(at)).copied() else { return Ok(Locked::Changed) };
+            let mut blocker = None;
+            if s.xmax != 0 && !db.txns.is_aborted(s.xmax) {
+                if w.own.has(s.xmax) {
+                    return Ok(Locked::Yes);
+                }
+                // An update that leaves the keys alone does not stand in the way of a lock on just the key.
+                let keeps_key = page.next_in_chain(page_of(at), slot_of(at)).is_some();
+                if strength == Strength::KeyShare && keeps_key {
+                    if db.txns.is_running(s.xmax) {
+                        self.hold(at, w.own.xid, strength);
+                        self.hold(s.next, w.own.xid, strength);
+                        w.held.lock().extend([(self.clone(), at), (self.clone(), s.next)]);
+                        return Ok(Locked::Yes);
+                    }
+                }
+                blocker = Some(s.xmax);
+            }
+            if blocker.is_none() {
+                blocker = self.blocker(db, &w.own, at, strength);
+                if blocker.is_none() {
+                    if self.hold(at, w.own.xid, strength) {
+                        w.held.lock().push((self.clone(), at));
+                    }
+                    return Ok(Locked::Yes);
+                }
+            }
+            drop(page);
+            let Some(xid) = blocker else { continue };
+            if db.txns.is_running(xid) && waiting != Waiting::Wait {
+                return Ok(Locked::Busy);
+            }
+            db.txns.wait(w.own.xid, xid)?;
+            let is_gone = s.xmax == xid && !db.txns.is_aborted(xid);
+            if is_gone {
+                if w.is_repeatable {
+                    return err("40001", RETRY.to_string());
+                }
+                return Ok(Locked::Changed);
+            }
+        }
+    }
+
+    /// Does again what a record of the log says, unless the page already has it.
+    pub fn redo(&self, r: &wal::Record, lsn: u64) -> Res<()> {
+        let first = u64_at(r.body, 0);
+        let number = if matches!(r.kind, wal::PRUNE | wal::FREE) { first as usize } else { page_of(first) };
+        while self.pages.read().len() <= number {
+            let mut pages = self.pages.write();
+            let i = pages.len();
+            pages.push(Arc::new(Frame::new(i, Page::new())));
+        }
+        let page = self.page(number);
+        let mut page = page.write();
+        if page.lsn >= lsn {
+            return Ok(());
+        }
+        page.lsn = lsn;
+        let mut put = |at: Tid, kind: Kind, bytes: &[u8]| {
+            while page.slots.len() <= slot_of(at) {
+                page.slots.push(EMPTY);
+            }
+            page.put(slot_of(at), kind, r.xid, bytes);
+        };
+        match r.kind {
+            wal::INSERT => put(first, Kind::Root, part(r.body, 8, r.body.len())),
+            wal::UPDATE | wal::DELETE => {
+                let new = if r.kind == wal::UPDATE { u64_at(r.body, 8) } else { NONE };
+                if new != NONE {
+                    put(new, Kind::HeapOnly, part(r.body, 16, r.body.len()));
+                }
+                let Some(old) = page.slots.get_mut(slot_of(first)) else { return err("XX001", "the log changes a row that isn't there".to_string()) };
+                (old.xmax, old.next) = (r.xid, new);
+                page.touch(r.xid);
+            }
+            wal::PRUNE | wal::FREE => page.prune_again(number, part(r.body, 8, r.body.len())),
+            _ => return err("XX001", format!("the log has a record of the unknown kind {}", r.kind)),
+        }
+        Ok(())
+    }
+
+    /// Shows each row that a transaction with these ids would see now, and where it is.
+    pub fn each_live(&self, txns: &Txns, own: &Own, f: &mut dyn FnMut(Tid, &[u8]) -> Res<()>) -> Res<()> {
+        let pages = self.pages.read().clone();
+        for (i, page) in pages.iter().enumerate() {
+            let page = page.read();
+            for (j, s) in page.slots.iter().enumerate() {
+                let is_live = page.holds_row(j)
+                    && (own.has(s.xmin) || txns.is_committed(s.xmin))
+                    && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+                if is_live {
+                    f(tid(i, j), page.row(j))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An estimate, for the planner.
+    fn tally(&self, stripe: usize, what: usize) {
+        item(&item(&self.tallies, stripe % STRIPES).0, what).fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many rows were inserted, updated, deleted, and updated within their page.
+    pub fn tallied(&self, what: usize) -> i64 {
+        self.tallies.iter().filter_map(|t| t.0.get(what)).map(|n| n.load(Ordering::Relaxed)).sum::<u64>().cast_signed()
+    }
+
+    pub fn row_count(&self) -> usize {
+        let pages = self.pages.read();
+        match pages.first() {
+            Some(first) => first.read().slots.len() * pages.len(),
+            None => 0,
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.read().len()
+    }
+}
+
+impl Table {
+    pub fn find_column(&self, name: &str) -> Res<usize> {
+        match self.columns.iter().position(|c| c.name == name) {
+            Some(i) => Ok(i),
+            None => err("42703", format!("column \"{name}\" of relation \"{}\" does not exist", self.name)),
+        }
+    }
+
+    pub fn is_dropped(&self) -> bool {
+        self.guard.is_dropped.load(Ordering::Acquire)
+    }
+
+    /// Takes the table lock, which its transaction holds until it ends. `held` is what it already has.
+    pub fn lock(&self, exclusive: bool, held: bool, waits: bool) -> Res<()> {
+        let me = crate::peers::me();
+        me.wait(|| self.lock_when_free(&me, exclusive, held, waits))
+    }
+
+    #[unconfined]
+    fn lock_when_free(&self, me: &Arc<crate::peers::Peer>, exclusive: bool, held: bool, waits: bool) -> Res<()> {
+        let mut state = self.guard.lock.lock();
+        let mut wait = crate::peers::Wait::new(me);
+        state.wants_exclusive += exclusive as usize;
+        loop {
+            let is_free = if exclusive {
+                state.holders.len() == held as usize && !state.is_exclusive
+            } else {
+                !state.is_exclusive && state.wants_exclusive == 0
+            };
+            if is_free {
+                break;
+            }
+            drop(state);
+            // Only DDL makes anyone wait here.
+            let result = if waits {
+                wait.a_bit(|| crate::peers::Want::Table(self.guard.clone(), exclusive))
+            } else {
+                err("55P03", format!("could not obtain lock on relation \"{}\"", self.name))
+            };
+            state = self.guard.lock.lock();
+            if let Err(e) = result {
+                state.wants_exclusive -= exclusive as usize;
+                return Err(e);
+            }
+        }
+        wait.end();
+        state.wants_exclusive -= exclusive as usize;
+        if !held {
+            state.holders.push(me.pid);
+        }
+        state.is_exclusive = exclusive;
+        Ok(())
+    }
+
+    pub fn unlock(&self, exclusive: bool) {
+        let pid = crate::peers::me().pid;
+        let mut state = self.guard.lock.lock();
+        if let Some(i) = state.holders.iter().position(|&h| h == pid) {
+            state.holders.swap_remove(i);
+        }
+        if exclusive {
+            state.is_exclusive = false;
+        }
+    }
+
+    /// Whether two versions of a row have the same keys in the unique indexes, or in all of them.
+    fn same_keys(&self, old: &[u8], new: &[u8], only_unique: bool) -> Res<bool> {
+        for index in &self.indexes {
+            if only_unique && !index.is_unique {
+                continue;
+            }
+            if index.sort_key(old, &self.tys)?.0 != index.sort_key(new, &self.tys)?.0 {
+                return Ok(false);
+            }
+            if index.filter.is_some() && index.covers(old, &self.tys)? != index.covers(new, &self.tys)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Makes a version that has no place in some index invisible to all, which it was only to others before.
+    fn take_back(&self, db: &Storage, own: &Own, new: Tid) -> Res<()> {
+        let page = self.heap.page(page_of(new));
+        let mut page = page.write();
+        at_mut(&mut page.slots, slot_of(new)).xmax = own.xid;
+        page.touch(own.xid);
+        self.heap.log(db, &mut page, wal::DELETE, own.xid, &[new], &[])
+    }
+
+    /// Stores a version and enters it in the indexes. Gives the index and row that have its key if one does.
+    /// A checkpoint that has the version's record behind it has its entries too, since both are done while none begins.
+    fn enter(&self, db: &Storage, w: &Writer, bytes: &[u8], placed: &mut dyn FnMut(Tid)) -> Res<(Tid, Option<(Arc<Index>, Tid)>)> {
+        let mut gate = db.gate.read();
+        let new = self.heap.place(db, w.own.xid, w.stripe, bytes)?;
+        placed(new);
+        for index in &self.indexes {
+            loop {
+                match index.insert(db, self, &w.own, new, bytes) {
+                    Ok(Clash::None) => break,
+                    Ok(Clash::With(old)) => {
+                        self.take_back(db, &w.own, new)?;
+                        return Ok((new, Some((index.clone(), old))));
+                    }
+                    Ok(Clash::Wait(xid)) => {
+                        drop(gate);
+                        if let Err(e) = db.txns.wait(w.own.xid, xid) {
+                            self.take_back(db, &w.own, new)?;
+                            return Err(e);
+                        }
+                        gate = db.gate.read();
+                        if self.heap.is_logged {
+                            db.wal.append(wal::ENTER, w.own.xid, self.heap.id, &[new], &[])?;
+                        }
+                    }
+                    Err(e) => {
+                        self.take_back(db, &w.own, new)?;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        drop(gate);
+        Ok((new, None))
+    }
+
+    /// Stores a row. Gives the index and row that have its key if one does, and then the new row isn't there.
+    pub fn try_insert(&self, db: &Storage, w: &Writer, bytes: &[u8]) -> Res<Result<Tid, (Arc<Index>, Tid)>> {
+        Ok(match self.enter(db, w, bytes, &mut |_| ())? {
+            (_, Some(other)) => Err(other),
+            (new, None) => {
+                self.heap.tally(w.stripe, 0);
+                Ok(new)
+            }
+        })
+    }
+
+    pub fn insert(&self, db: &Storage, w: &Writer, bytes: &[u8]) -> Res<Tid> {
+        match self.try_insert(db, w, bytes)? {
+            Ok(new) => Ok(new),
+            Err((index, other)) => about(index.is_taken(bytes, other, self), self, "", &index.name),
+        }
+    }
+
+    /// Changes one row that the statement's scan found. `decide` sees the row, and whether it's a later version
+    /// than the scan saw, whose conditions have to be checked again. Gives where the row then is, if it was changed.
+    pub fn change(
+        &self,
+        db: &Storage,
+        w: &Writer,
+        found: Tid,
+        decide: &mut dyn FnMut(&[u8], bool) -> Res<Change>,
+    ) -> Res<Option<Tid>> {
+        let (mut at, mut is_later) = (found, false);
+        let (heap, own) = (&self.heap, &w.own);
+        loop {
+            let page_ref = heap.page(page_of(at));
+            let page = page_ref.read();
+            let slot = slot_of(at);
+            let s = *item(&page.slots, slot);
+            if own.has(s.xmax) {
+                return Ok(None);
+            }
+            if s.xmax != 0 && !db.txns.is_aborted(s.xmax) {
+                // This also returns at once for a transaction that has just committed.
+                drop(page);
+                db.txns.wait(own.xid, s.xmax)?;
+                if db.txns.is_aborted(s.xmax) {
+                    continue;
+                }
+                if w.is_repeatable {
+                    return err("40001", RETRY.to_string());
+                }
+                // The deleter may have set `next` after the copy above was taken.
+                let next = item(&page_ref.read().slots, slot).next;
+                if next == NONE {
+                    return Ok(None);
+                }
+                at = next;
+                is_later = true;
+                continue;
+            }
+            // The decision may read other tables, or this one, so no page is locked meanwhile.
+            let old = page.row(slot).to_vec();
+            drop(page);
+            let decided = decide(&old, is_later)?;
+            let strength = match &decided {
+                Change::Skip => return Ok(None),
+                Change::Delete => Strength::Update,
+                Change::Update(new) => if self.same_keys(&old, new, true)? { Strength::NoKeyUpdate } else { Strength::Update },
+            };
+            let mut page = page_ref.write();
+            let now = *item(&page.slots, slot);
+            if now.xmax != 0 && !db.txns.is_aborted(now.xmax) {
+                // Someone else was faster.
+                continue;
+            }
+            if let Some(xid) = heap.blocker(db, own, at, strength) {
+                drop(page);
+                db.txns.wait(own.xid, xid)?;
+                continue;
+            }
+            at_mut(&mut page.slots, slot).xmax = own.xid;
+            at_mut(&mut page.slots, slot).next = NONE;
+            page.touch(own.xid);
+            heap.tally(w.stripe, if matches!(decided, Change::Delete) { 2 } else { 1 });
+            let Change::Update(bytes) = decided else {
+                heap.log(db, &mut page, wal::DELETE, own.xid, &[at], &[])?;
+                heap.dead.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(at));
+            };
+            let same_keys = self.same_keys(&old, &bytes, false)?;
+            if same_keys && !page.fits(bytes.len()) {
+                let pruned = page.prune(page_of(at), &db.txns, db.txns.oldest());
+                heap.log_pruned(db, &mut page, page_of(at), &pruned)?;
+            }
+            if same_keys && page.fits(bytes.len()) {
+                heap.tally(w.stripe, 3);
+                let new = tid(page_of(at), page.add(Kind::HeapOnly, own.xid, &bytes));
+                at_mut(&mut page.slots, slot).next = new;
+                heap.carry(at, new);
+                heap.log(db, &mut page, wal::UPDATE, own.xid, &[at, new], &bytes)?;
+                return Ok(Some(new));
+            }
+            // The old version is ours now, so its page can be let go while another is changed. The log needn't have where
+            // the new one is, since only those that wait for this transaction ask.
+            heap.log(db, &mut page, wal::DELETE, own.xid, &[at], &[])?;
+            heap.dead.fetch_add(1, Ordering::Relaxed);
+            drop(page);
+            let (new, clash) = self.enter(db, w, &bytes, &mut |new| {
+                let mut page = page_ref.write();
+                at_mut(&mut page.slots, slot).next = new;
+                // The file may already have the page without this, and then it has to have it again.
+                page.touch(own.xid);
+                heap.carry(at, new);
+            })?;
+            if let Some((index, other)) = clash {
+                return about(index.is_taken(&bytes, other, self), self, "", &index.name);
+            }
+            return Ok(Some(new));
+        }
+    }
+
+    /// Whether someone waits to have the table alone.
+    pub fn is_wanted(&self) -> bool {
+        self.guard.lock.lock().wants_exclusive > 0
+    }
+
+    /// Whether so many rows have died that a vacuum is worth it, by PostgreSQL's usual measure.
+    pub fn is_worn(&self) -> bool {
+        self.heap.dead.load(Ordering::Relaxed) > 50 + self.heap.row_count() / 5
+    }
+
+    /// Frees dead rows and their index entries. Others may use the table meanwhile. It ends early if `is_over` says so.
+    pub fn vacuum(&self, db: &Storage, is_over: &dyn Fn() -> bool) -> Res<()> {
+        let _alone = self.heap.vacuum.lock();
+        self.heap.dead.store(0, Ordering::Relaxed);
+        let oldest = db.txns.oldest();
+        let count = self.heap.page_count();
+        let mut dead: HashSet<Tid> = HashSet::new();
+        for i in 0..count {
+            if is_over() {
+                return Ok(());
+            }
+            let page = self.heap.page(i);
+            let is_clean = |page: &Page| page.is_all_visible && !page.slots.iter().any(|s| s.kind == Kind::Dead);
+            if is_clean(&page.read()) {
+                continue;
+            }
+            let mut page = page.write();
+            let pruned = page.tidy(i, &db.txns, oldest);
+            self.heap.log_pruned(db, &mut page, i, &pruned)?;
+            dead.extend(page.slots.iter().enumerate().filter(|(_, s)| s.kind == Kind::Dead).map(|(j, _)| tid(i, j)));
+        }
+        if !dead.is_empty() {
+            for index in &self.indexes {
+                index.tree.remove(&dead);
+            }
+            // Whoever had found one of those entries before is done with it after this.
+            drop(self.heap.looking.write());
+        }
+        let mut roomy = Vec::new();
+        for i in 0..count {
+            let page = self.heap.page(i);
+            let (has_dead, is_roomy) = {
+                let page = page.read();
+                (page.slots.iter().enumerate().any(|(j, s)| s.kind == Kind::Dead && dead.contains(&tid(i, j))), page.data.len() + page.slots.len() * OVERHEAD < PAGE / 2)
+            };
+            if has_dead {
+                let mut page = page.write();
+                let mut freed = Vec::new();
+                for (j, s) in page.slots.iter_mut().enumerate() {
+                    // Others may have died since, and those still have their entries.
+                    if s.kind == Kind::Dead && dead.contains(&tid(i, j)) {
+                        *s = EMPTY;
+                        note_pruned(&mut freed, j, s);
+                    }
+                }
+                page.trim();
+                self.heap.log(db, &mut page, wal::FREE, 0, &[i as u64], &freed)?;
+            }
+            if is_roomy {
+                roomy.push(i);
+            }
+        }
+        *self.heap.roomy.lock() = roomy;
+        for target in &self.heap.targets {
+            target.store(usize::MAX, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Fills an inverted index. Several threads each do a part of the table, as much at a time as there is memory for.
+    fn build_lists(&self, index: &Index, txns: &Txns, own: &Own) -> Res<()> {
+        let count = self.heap.page_count();
+        let can_share = index.keys.iter().chain(&index.filter).all(crate::exec::is_shareable);
+        let threads = if can_share { crate::batch::threads() } else { 1 };
+        let gather = |from: usize, to: usize| -> Res<Gathered> {
+            let mut out = Gathered::default();
+            let me = crate::peers::me();
+            for i in from..to {
+                me.check()?;
+                let page = self.heap.page(i);
+                let page = page.read();
+                for root in 0..page.slots.len() {
+                    let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+                    let Some(at) = page.chain(i, root).into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
+                    let row = page.row(at);
+                    if index.covers(row, &self.tys)? {
+                        index.entries(row, &self.tys, &mut |key| out.push(key, tid(i, root)))?;
+                    }
+                }
+            }
+            Ok(out)
+        };
+        let room = crate::spill::room();
+        let mut sorter = Sorter::new(room);
+        let (mut from, mut step) = (0, 4096);
+        loop {
+            let to = count.min(from + step);
+            let share = (to - from).div_ceil(if to - from < 32 { 1 } else { threads }).max(1);
+            let (me, settings, now) = (crate::peers::me(), crate::settings::current(), crate::settings::now());
+            let mut parts = Vec::new();
+            thread::scope(|s| {
+                let mut workers = Vec::new();
+                for start in (from + share..to).step_by(share) {
+                    let (me, settings, gather) = (me.clone(), settings.clone(), &gather);
+                    workers.push(s.spawn(move || {
+                        crate::settings::enter(settings);
+                        crate::settings::set_now(now);
+                        crate::peers::adopt(me);
+                        gather(start, to.min(start + share)).map(|g| (g.size(), g.sorted()))
+                    }));
+                }
+                parts.push(gather(from, to.min(from + share)).map(|g| (g.size(), g.sorted())));
+                for worker in workers {
+                    parts.push(worker.join());
+                }
+            });
+            let (mut size, mut lists) = (0, Vec::new());
+            for part in parts {
+                let (own, list) = part?;
+                size += own;
+                lists.push(list.into_iter().peekable());
+            }
+            // The keys in order, and for each its rows of the first part first.
+            let mut give = |to: &mut dyn FnMut(&[u8], &[u8]) -> Res<()>| -> Res<()> {
+                while let Some(key) = lists.iter_mut().filter_map(|l| l.peek().map(|e| e.0.clone())).min() {
+                    for l in &mut lists {
+                        if let Some((key, list)) = l.next_if(|e| e.0 == key) {
+                            to(&key, list.bytes())?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if from == 0 && to == count {
+                return index.tree.fill_lists(|to| {
+                    give(&mut |key, list| {
+                        to(key, list);
+                        Ok(())
+                    })
+                });
+            }
+            give(&mut |key, list| {
+                sorter.push(|out| {
+                    out.extend_from_slice(key);
+                    let end = out.len();
+                    out.extend_from_slice(list);
+                    end
+                })
+            })?;
+            step = (step as f64 * (room as f64 / size.max(1) as f64).clamp(0.1, 4.0)) as usize + 1;
+            from = to;
+            if from == count {
+                break;
+            }
+        }
+        index.tree.fill_lists(|to| {
+            sorter.give(&mut |key, list| {
+                to(key, list);
+                Ok(true)
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Fills a new index. Its caller holds the table exclusively.
+    pub fn build(&self, index: &Index, txns: &Txns, own: &Own) -> Res<()> {
+        if !index.has_entries() {
+            return Ok(());
+        }
+        if index.is_inverted() {
+            return self.build_lists(index, txns, own);
+        }
+        let is_int = index.has_int_key(self);
+        // Integers get a key whose bytes sort as they do.
+        let mut sorter = Sorter::new(crate::spill::room());
+        for i in 0..self.heap.page_count() {
+            let page = self.heap.page(i);
+            let page = page.read();
+            for root in 0..page.slots.len() {
+                // The entry has to point at the root of the version's chain.
+                // shortcut: a snapshot older than the index misses versions that were already replaced.
+                // PostgreSQL makes such snapshots avoid the index.
+                let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+                let Some(at) = page.chain(i, root).into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
+                let row = page.row(at);
+                if !index.covers(row, &self.tys)? {
+                    continue;
+                }
+                let key = index.key(row, &self.tys, is_int)?.0;
+                sorter.push(|out| {
+                    match &key {
+                        Key::Int(i) => out.extend_from_slice(&(i.cast_unsigned() ^ (1 << 63)).to_be_bytes()),
+                        Key::Bytes(b) => out.extend_from_slice(b),
+                    }
+                    let end = out.len();
+                    out.extend_from_slice(&tid(i, root).to_le_bytes());
+                    end
+                })?;
+            }
+        }
+        let clash = |t: Tid| -> Res<()> {
+            let page = self.heap.page(page_of(t));
+            let page = page.read();
+            let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+            let Some(at) = page.chain(page_of(t), slot_of(t)).into_iter().find(|at| is_live(item(&page.slots, *at))) else { return Ok(()) };
+            if index.key(page.row(at), &self.tys, is_int)?.1 && !index.nulls_equal {
+                return Ok(());
+            }
+            let what = index.describe(page.row(at), &self.tys);
+            let msg = format!("could not create unique index \"{}\"", index.name);
+            about(err_detail("23505", msg, format!("Key {what} is duplicated.")), self, "", &index.name)
+        };
+        // Rows come from the first page on, and those with the same key stay in that order, as the tree wants them.
+        index.tree.fill(is_int, |to| {
+            let mut last: Option<Vec<u8>> = None;
+            sorter.give(&mut |key, rest| {
+                let t = u64_at(rest, 0);
+                if index.is_unique && index.operators.is_empty() {
+                    match &mut last {
+                        Some(last) if last.as_slice() == key => clash(t)?,
+                        Some(last) => {
+                            last.clear();
+                            last.extend_from_slice(key);
+                        }
+                        None => last = Some(key.to_vec()),
+                    }
+                }
+                let key = match key {
+                    [a, b, c, d, e, f, g, h] if is_int => Key::Int((u64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) ^ (1 << 63)).cast_signed()),
+                    key => Key::Bytes(key.to_vec()),
+                };
+                to(key, t)?;
+                Ok(true)
+            })?;
+            Ok(())
+        })?;
+        if index.operators.is_empty() { Ok(()) } else { index.check_rivals(self, txns, own) }
+    }
+
+    /// Brings the indexes that a checkpoint had up to date with what the log did after it: `freed` are the slots that
+    /// a vacuum let go of, and `added` those that got a version.
+    pub fn enter_again(&self, freed: Option<&HashSet<Tid>>, added: &[Tid]) -> Res<()> {
+        for index in &self.indexes {
+            if !index.has_entries() || !index.tree.is_ready() {
+                continue;
+            }
+            if let Some(freed) = freed {
+                index.tree.remove(freed);
+            }
+            let is_int = index.tree.is_int();
+            for t in added {
+                let page = self.heap.page(page_of(*t));
+                let page = page.read();
+                let Some(at) = page.chain(page_of(*t), slot_of(*t)).first().copied() else { continue };
+                if index.covers(page.row(at), &self.tys)? {
+                    if index.is_inverted() {
+                        index.tree.enter(|give| index.entries(page.row(at), &self.tys, give), *t)?;
+                        continue;
+                    }
+                    index.tree.insert(index.key(page.row(at), &self.tys, is_int)?.0, *t);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What changing rows needs beside the table.
+#[derive(Drop)]
+pub struct Storage {
+    pub txns: Txns,
+    pub wal: Wal,
+    /// Whoever logs something and then changes what a checkpoint reads holds this shared, so that a checkpoint finds
+    /// both done or neither.
+    pub gate: RwLock<()>,
+}

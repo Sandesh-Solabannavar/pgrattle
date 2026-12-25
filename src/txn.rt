@@ -1,0 +1,409 @@
+//! Transaction ids, commit status, snapshots and row-lock waits.
+
+use crate::safe::{at, at_mut};
+use crate::types::{Res, err, err_hint};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// The id of a row version that everyone can see.
+pub const FROZEN: u64 = 1;
+pub const FIRST: u64 = 3;
+
+const RUNNING: u8 = 0;
+const COMMITTED: u8 = 1;
+const ABORTED: u8 = 2;
+
+const CHUNK: usize = 1 << 20;
+/// Chunks are used in turn, so these are for the 4 billion latest transactions. Checkpoints see to it that no page
+/// has older ones.
+const CHUNKS: usize = 4096;
+
+#[derive(Drop)]
+struct State {
+    next: u64,
+    /// In ascending order. This includes those that are committed but not yet durable.
+    active: Vec<u64>,
+    /// Those, each with the log's end that has to be on disk first.
+    logged: Vec<(u64, u64)>,
+    /// The oldest id that each session's snapshot may still ask about, or 0.
+    horizons: Vec<Arc<AtomicU64>>,
+    /// Which transaction each blocked one waits for.
+    waits: HashMap<u64, u64>,
+    /// The transaction that each savepoint's id is a part of.
+    parents: HashMap<u64, u64>,
+    sleeping: usize,
+}
+
+#[derive(Drop)]
+pub struct Txns {
+    state: Mutex<State>,
+    changed: Condvar,
+    status: Vec<OnceLock<Vec<AtomicU8>>>,
+}
+
+#[derive(Clone, Default, Drop)]
+pub struct Snapshot {
+    xmin: u64,
+    xmax: u64,
+    active: Vec<u64>,
+    pub own: Own,
+}
+
+/// How well transactions are kept apart.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Level {
+    Uncommitted,
+    Committed,
+    Repeatable,
+    Serializable,
+}
+
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Uncommitted => "read uncommitted",
+            Level::Committed => "read committed",
+            Level::Repeatable => "repeatable read",
+            Level::Serializable => "serializable",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Level> {
+        [Level::Uncommitted, Level::Committed, Level::Repeatable, Level::Serializable].into_iter().find(|l| l.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// A transaction's ids. Each savepoint starts another one.
+#[derive(Clone, Default, Drop)]
+pub struct Own {
+    /// The newest, which its changes are made with. 0 before the first.
+    pub xid: u64,
+    pub others: Vec<u64>,
+}
+
+impl Snapshot {
+    /// The first transaction that was still running.
+    pub fn first(&self) -> u64 {
+        self.xmin
+    }
+
+    /// The first transaction that hadn't begun yet.
+    pub fn next(&self) -> u64 {
+        self.xmax
+    }
+
+    /// The oldest transaction still running, the next one and all that run, as PostgreSQL's `pg_snapshot` has them.
+    pub fn show(&self) -> String {
+        let mut all = self.active.clone();
+        if self.own.xid != 0 {
+            all.push(self.own.xid);
+        }
+        all.sort_unstable();
+        all.dedup();
+        let next = all.last().map_or(self.xmax, |x| self.xmax.max(x + 1));
+        let shown: Vec<String> = all.iter().map(|x| x.to_string()).collect();
+        format!("{}:{next}:{}", all.first().unwrap_or(&next), shown.join(","))
+    }
+}
+
+impl Own {
+    pub fn xid(&self) -> u64 {
+        self.xid
+    }
+
+    pub fn one(xid: u64) -> Own {
+        Own { xid, others: Vec::new() }
+    }
+
+    #[inline]
+    pub fn has(&self, xid: u64) -> bool {
+        // They are in ascending order.
+        xid != 0 && (xid == self.xid || (!self.others.is_empty() && self.others.binary_search(&xid).is_ok()))
+    }
+
+    pub fn newest(&self) -> u64 {
+        self.xid.max(self.others.last().copied().unwrap_or(0))
+    }
+}
+
+impl Txns {
+    pub fn new() -> Txns {
+        let mut status = Vec::new();
+        for _ in 0..CHUNKS {
+            status.push(OnceLock::new());
+        }
+        let state = State {
+            next: FIRST,
+            active: Vec::new(),
+            logged: Vec::new(),
+            horizons: Vec::new(),
+            waits: HashMap::new(),
+            parents: HashMap::new(),
+            sleeping: 0,
+        };
+        Txns { state: Mutex::new(state), changed: Condvar::new(), status }
+    }
+
+    fn slot(&self, xid: u64) -> &AtomicU8 {
+        let chunk = at(&self.status, xid as usize / CHUNK % CHUNKS).get_or_init(|| {
+            let mut chunk = Vec::with_capacity(CHUNK);
+            for _ in 0..CHUNK {
+                chunk.push(AtomicU8::new(RUNNING));
+            }
+            chunk
+        });
+        at(chunk, xid as usize % CHUNK)
+    }
+
+    pub fn is_committed(&self, xid: u64) -> bool {
+        xid == FROZEN || self.slot(xid).load(Ordering::Acquire) == COMMITTED
+    }
+
+    pub fn is_aborted(&self, xid: u64) -> bool {
+        xid != FROZEN && self.slot(xid).load(Ordering::Acquire) == ABORTED
+    }
+
+    /// Gives each session a horizon to publish its snapshots through.
+    pub fn register(&self) -> Arc<AtomicU64> {
+        let horizon = Arc::new(AtomicU64::new(0));
+        self.state.lock().horizons.push(horizon.clone());
+        horizon
+    }
+
+    pub fn unregister(&self, horizon: &Arc<AtomicU64>) {
+        self.state.lock().horizons.retain(|h| !Arc::ptr_eq(h, horizon));
+    }
+
+    /// The next id, the oldest one that may matter, and from that on which are committed, a bit for each.
+    pub fn save(&self, floor: u64) -> (u64, Vec<u8>) {
+        let next = self.state.lock().next;
+        let mut bits = vec![0u8; (next.saturating_sub(floor) as usize).div_ceil(8)];
+        for (i, xid) in (floor..next).enumerate() {
+            if self.is_committed(xid) {
+                *at_mut(&mut bits, i / 8) |= 1 << (i % 8);
+            }
+        }
+        (next, bits)
+    }
+
+    /// Goes back to what `save` gave.
+    pub fn load(&self, floor: u64, next: u64, bits: &[u8]) {
+        for (i, xid) in (floor..next).enumerate() {
+            let is_committed = *at(bits, i / 8) & 1 << (i % 8) != 0;
+            self.slot(xid).store(if is_committed { COMMITTED } else { ABORTED }, Ordering::Relaxed);
+        }
+        self.state.lock().next = next;
+    }
+
+    /// Notes a commit that the log has.
+    pub fn commit_again(&self, xid: u64) {
+        self.slot(xid).store(COMMITTED, Ordering::Relaxed);
+    }
+
+    /// The log had transactions up to but not including `next`. Those that didn't commit never will.
+    pub fn end_recovery(&self, next: u64) {
+        let mut state = self.state.lock();
+        for xid in state.next..next {
+            if self.is_running(xid) {
+                self.slot(xid).store(ABORTED, Ordering::Relaxed);
+            }
+        }
+        state.next = state.next.max(next);
+    }
+
+    /// No page has an id before `floor` any more, so the space for those can serve new ones.
+    pub fn forget_before(&self, from: u64, floor: u64) {
+        for chunk in from / CHUNK as u64..floor / CHUNK as u64 {
+            if let Some(chunk) = at(&self.status, chunk as usize % CHUNKS).get() {
+                chunk.iter().for_each(|x| x.store(RUNNING, Ordering::Relaxed));
+            }
+        }
+    }
+
+    /// Gives a new id. `parent` is the first one of the transaction that it is a part of, or 0.
+    pub fn begin(&self, parent: u64) -> u64 {
+        let mut state = self.state.lock();
+        let xid = state.next;
+        state.next += 1;
+        state.active.push(xid);
+        if parent != 0 {
+            state.parents.insert(xid, parent);
+        }
+        xid
+    }
+
+    pub fn is_running(&self, xid: u64) -> bool {
+        xid != FROZEN && self.slot(xid).load(Ordering::Acquire) == RUNNING
+    }
+
+    /// Ends a transaction whose commit is in the log up to `end`, but may not be on disk. Those that write can go on
+    /// from its rows at once, since a crash that loses it also loses their own commits, which come later in the log.
+    /// Others don't see it until `make_visible`. That way, transactions on one row can share a sync.
+    pub fn commit(&self, own: &Own, end: u64) {
+        let mut state = self.state.lock();
+        for xid in own.others.iter().chain(std::iter::once(&own.xid)) {
+            self.slot(*xid).store(COMMITTED, Ordering::Release);
+            state.logged.push((end, *xid));
+            state.parents.remove(xid);
+        }
+        if state.sleeping > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Shows all commits that the log holds up to `end`, at once: one of them may have changed another's rows.
+    pub fn make_visible(&self, end: u64) {
+        let mut state = self.state.lock();
+        let logged = std::mem::take(&mut state.logged);
+        for (at, xid) in logged {
+            if at <= end {
+                state.active.retain(|&x| x != xid);
+            } else {
+                state.logged.push((at, xid));
+            }
+        }
+        if state.sleeping > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    pub fn abort(&self, xid: u64) {
+        // The status comes first, so whoever finds the id gone also finds its outcome.
+        self.slot(xid).store(ABORTED, Ordering::Release);
+        let mut state = self.state.lock();
+        state.active.retain(|&x| x != xid);
+        state.parents.remove(&xid);
+        if state.sleeping > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    pub fn snapshot(&self, own: Own, horizon: &AtomicU64) -> Snapshot {
+        let state = self.state.lock();
+        let xmin = state.active.first().copied().unwrap_or(state.next);
+        horizon.store(xmin, Ordering::Release);
+        let mut active = state.active.clone();
+        // A writer may have changed the rows of a commit that isn't durable yet, so it has to see that one's work.
+        if (own.xid != 0 || !own.others.is_empty()) && !state.logged.is_empty() {
+            active.retain(|&x| !self.is_committed(x));
+        }
+        Snapshot { xmin, xmax: state.next, active, own }
+    }
+
+    /// Every version deleted by a transaction before this one is invisible to all.
+    pub fn oldest(&self) -> u64 {
+        let state = self.state.lock();
+        let mut oldest = state.active.first().copied().unwrap_or(state.next);
+        for horizon in &state.horizons {
+            let h = horizon.load(Ordering::Acquire);
+            if h != 0 && h < oldest {
+                oldest = h;
+            }
+        }
+        oldest
+    }
+
+    /// Whether two ids belong to one transaction.
+    pub fn is_same(&self, a: u64, b: u64) -> bool {
+        let state = self.state.lock();
+        let top = |xid: u64| state.parents.get(&xid).copied().unwrap_or(xid);
+        top(a) == top(b)
+    }
+
+    /// Lets those that wait see whether they still should.
+    pub fn wake(&self) {
+        if self.state.lock().sleeping > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Which transaction this one waits for.
+    pub fn waited_for(&self, xid: u64) -> Option<u64> {
+        self.state.lock().waits.get(&xid).copied()
+    }
+
+    /// Sleeps until `other` commits or aborts, or fails if that would wait for `own`.
+    pub fn wait(&self, own: u64, other: u64) -> Res<()> {
+        let me = crate::peers::me();
+        me.wait(|| self.wait_as(&me, own, other))
+    }
+
+    fn wait_as(&self, me: &crate::peers::Peer, own: u64, other: u64) -> Res<()> {
+        let mut state = self.state.lock();
+        let top = |state: &State, xid: u64| state.parents.get(&xid).copied().unwrap_or(xid);
+        let own = top(&state, own);
+        while state.active.contains(&other) && !self.is_committed(other) {
+            let mut next = Some(top(&state, other));
+            if next == Some(own) {
+                let msg = "tuple to be updated was already modified by an operation triggered by the current command";
+                return err_hint("27000", msg.to_string(), "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.");
+            }
+            while let Some(x) = next {
+                if x == own {
+                    state.waits.remove(&own);
+                    return err("40P01", "deadlock detected".to_string());
+                }
+                next = state.waits.get(&x).copied();
+            }
+            let waited = top(&state, other);
+            state.waits.insert(own, waited);
+            state.sleeping += 1;
+            state = self.changed.wait(state);
+            state.sleeping -= 1;
+            if let Err(e) = me.check_wait() {
+                state.waits.remove(&own);
+                return Err(e);
+            }
+        }
+        state.waits.remove(&own);
+        Ok(())
+    }
+
+    /// Whether a snapshot counts a transaction's work as done.
+    pub fn is_past(&self, xid: u64, snap: &Snapshot) -> bool {
+        if xid == FROZEN {
+            return true;
+        }
+        xid < snap.xmax
+            && (xid < snap.xmin || snap.active.binary_search(&xid).is_err())
+            && self.is_committed(xid)
+    }
+
+    #[inline]
+    pub fn sees(&self, xmin: u64, xmax: u64, snap: &Snapshot) -> bool {
+        if xmin != FROZEN && !snap.own.has(xmin) && !self.is_past(xmin, snap) {
+            return false;
+        }
+        xmax == 0 || (!snap.own.has(xmax) && !self.is_past(xmax, snap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_and_deadlocks() {
+        let t = Txns::new();
+        let h = t.register();
+        let (a, b) = (t.begin(0), t.begin(0));
+        let before = t.snapshot(Own::default(), &h);
+        assert!(!t.sees(a, 0, &before));
+        t.commit(&Own::one(a), 10);
+        assert!(!t.sees(a, 0, &t.snapshot(Own::default(), &h)), "a commit that isn't durable is not seen");
+        assert!(t.sees(a, 0, &t.snapshot(Own::one(b), &h)), "but a writer sees it");
+        assert_eq!(t.oldest(), a);
+        assert!(t.wait(b, a).is_ok(), "and doesn't wait for it");
+        t.make_visible(9);
+        assert!(!t.sees(a, 0, &t.snapshot(Own::default(), &h)));
+        t.make_visible(10);
+        assert!(!t.sees(a, 0, &before), "a snapshot doesn't change");
+        assert!(t.sees(a, 0, &t.snapshot(Own::default(), &h)));
+        assert!(t.sees(FROZEN, b, &t.snapshot(Own::default(), &h)), "an open delete is not seen");
+        assert!(!t.sees(FROZEN, b, &t.snapshot(Own::one(b), &h)), "but its own is");
+        assert_eq!(t.wait(b, b).unwrap_err().code, "27000");
+        t.abort(b);
+        assert!(t.sees(FROZEN, b, &t.snapshot(Own::default(), &h)));
+    }
+}

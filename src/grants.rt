@@ -1,0 +1,1019 @@
+//! What roles are given and what is taken from them: memberships, privileges and objects.
+
+use crate::ast::{Kind, Name, RoleOptions};
+use crate::auth;
+use crate::catalog;
+use crate::db::{self, Composite, Enum, FIRST_ROLE, Function, Member, Object, Relation, Role, Schema, Sequence, View};
+use crate::heap::{Right, Table};
+use crate::info::LETTERS;
+use crate::plan::{SYSTEM_AT, SYSTEM_COLUMNS};
+use crate::roles;
+use crate::safe::len32;
+use crate::session::Session;
+use crate::settings;
+use crate::system::DATABASE;
+use crate::things::Sort;
+use crate::types::{Res, Ty, err, err_detail, err_hint, unsupported};
+use std::sync::Arc;
+
+const PG_DATABASE_OWNER: u32 = 6171;
+
+/// What `GRANT` and `REVOKE` say of privileges on objects.
+#[derive(Clone, Debug, Drop)]
+pub struct Grant {
+    pub is_grant: bool,
+    /// Each with the columns that it is for, or none for the whole object.
+    pub privileges: Vec<(String, Vec<String>)>,
+    pub kind: Kind,
+    pub names: Vec<Name>,
+    pub all_in: bool,
+    pub roles: Vec<String>,
+    /// `WITH GRANT OPTION`, or `GRANT OPTION FOR`.
+    pub has_option: bool,
+    pub is_cascade: bool,
+    pub by: Option<String>,
+}
+
+/// What `GRANT` and `REVOKE` say of memberships.
+#[derive(Clone, Debug, Drop)]
+pub struct GrantRole {
+    pub is_grant: bool,
+    pub granted: Vec<String>,
+    pub roles: Vec<String>,
+    /// The options that are given or taken: to add others, to inherit, and to become the role.
+    pub admin: Option<bool>,
+    pub inherit: Option<bool>,
+    pub set: Option<bool>,
+    pub is_cascade: bool,
+    pub by: Option<String>,
+}
+
+/// The privileges that an object has before any was given: all of its owner's, and some of everyone's.
+pub fn usual_rights(o: &Object, owner: u32) -> Vec<Right> {
+    if let Object::Thing(t) = o {
+        if t.sort == Sort::DefaultRights {
+            return first_rights(t.part("defaclobjtype"), owner);
+        }
+    }
+    let (all, public) = match o {
+        Object::Schema(_) => ("UC", ""),
+        Object::Sequence(_) => ("rwU", ""),
+        Object::Function(_) => ("X", "X"),
+        Object::Database(_) => ("CTc", "Tc"),
+        Object::Enum(_) | Object::Composite(_) | Object::Range(_) | Object::Domain(_) | Object::Base(_) => ("U", "U"),
+        Object::Thing(t) if t.sort == Sort::Large => ("rw", ""),
+        Object::Thing(_) => ("U", ""),
+        _ => ("arwdDxtm", ""),
+    };
+    let one = |role: u32, right: u8| Right { role, right, can_grant: false, by: owner, column: 0 };
+    public.bytes().map(|r| one(0, r)).chain(all.bytes().map(|r| one(owner, r))).collect()
+}
+
+/// The privileges that a new object has, by the letter of its kind in `pg_default_acl`.
+pub fn first_rights(kind: &str, owner: u32) -> Vec<Right> {
+    let (all, public) = match kind {
+        "S" => ("rwU", ""),
+        "f" => ("X", "X"),
+        "T" => ("U", "U"),
+        "n" => ("UC", ""),
+        "L" => ("rw", ""),
+        _ => ("arwdDxtm", ""),
+    };
+    let one = |role: u32, right: u8| Right { role, right, can_grant: false, by: owner, column: 0 };
+    public.bytes().map(|r| one(0, r)).chain(all.bytes().map(|r| one(owner, r))).collect()
+}
+
+/// The privileges that a statement is about, each with its columns, or none for all of them, and the roles.
+fn asked(g: &Grant) -> Res<(Vec<(Option<u8>, &[String])>, Vec<u32>)> {
+    let all = match g.kind {
+        Kind::Schema => "UC",
+        Kind::Sequence => "rwU",
+        Kind::Database => "CTc",
+        Kind::Function | Kind::Aggregate | Kind::Procedure | Kind::Routine => "X",
+        Kind::Type | Kind::Domain => "U",
+        Kind::Thing(Sort::Large) => "rw",
+        _ => "arwdDxtm",
+    };
+    let mut wanted: Vec<(Option<u8>, &[String])> = Vec::new();
+    for (word, columns) in &g.privileges {
+        let upper = word.to_ascii_uppercase();
+        if !columns.is_empty() && g.kind != Kind::Table {
+            return err("0LP01", "column privileges are only valid for relations".to_string());
+        }
+        if upper == "ALL" {
+            wanted.push((None, columns));
+            continue;
+        }
+        let letter = LETTERS.iter().find(|l| l.1 == upper || upper == "TEMP" && l.1 == "TEMPORARY").map(|l| l.0);
+        let bad = |what: &str| err("0LP01", format!("invalid privilege type {upper} for {what}"));
+        match letter {
+            Some(l) if !columns.is_empty() && !b"rawx".contains(&l) => return bad("column"),
+            // `GRANT USAGE ON TABLE` a sequence is allowed.
+            Some(l) if all.as_bytes().contains(&l) || g.kind == Kind::Table && l == b'U' => wanted.push((Some(l), columns)),
+            Some(_) => return bad(if g.kind == Kind::Table { "relation" } else { crate::ddl::kind_name(g.kind) }),
+            None => return err("42601", format!("unrecognized privilege type \"{word}\"")),
+        }
+    }
+    let mut whom = Vec::new();
+    for name in &g.roles {
+        whom.push(if name == "public" { 0 } else { roles::needed(name)?.id });
+    }
+    if g.is_grant && g.has_option && whom.contains(&0) {
+        return err("0LP01", "grant options can only be granted to roles".to_string());
+    }
+    Ok((wanted, whom))
+}
+
+/// The rights of an object after its owner has changed.
+fn moved_rights(rights: &Option<Vec<Right>>, from: u32, to: u32) -> Option<Vec<Right>> {
+    let mut out: Vec<Right> = Vec::new();
+    for r in rights.as_ref()? {
+        let role = if r.role == from { to } else { r.role };
+        let by = if r.by == from { to } else { r.by };
+        match out.iter_mut().find(|o| (o.role, o.right, o.by, o.column) == (role, r.right, by, r.column)) {
+            Some(same) => same.can_grant |= r.can_grant,
+            None => out.push(Right { role, by, ..r.clone() }),
+        }
+    }
+    Some(out)
+}
+
+/// Takes a privilege away, or only the option to give it, with what was given by means of it.
+fn revoke_right(rights: &mut Vec<Right>, role: u32, (right, column): (u8, u32), by: u32, only_option: bool, is_cascade: bool, owner: u32) -> Res<()> {
+    let Some(i) = rights.iter().position(|r| (r.role, r.right, r.by, r.column) == (role, right, by, column)) else { return Ok(()) };
+    let mut had_option = false;
+    if let Some(r) = rights.get_mut(i) {
+        had_option = r.can_grant;
+        r.can_grant = false;
+    }
+    if !only_option {
+        rights.remove(i);
+    }
+    if !had_option || role == owner || rights.iter().any(|r| (r.role, r.right, r.column) == (role, right, column) && r.can_grant) {
+        return Ok(());
+    }
+    while let Some(next) = rights.iter().find(|r| (r.by, r.right, r.column) == (role, right, column)).map(|r| r.role) {
+        if !is_cascade {
+            return err_hint("2BP01", "dependent privileges exist".to_string(), "Use CASCADE to revoke them too.");
+        }
+        revoke_right(rights, next, (right, column), role, false, true, owner)?;
+    }
+    Ok(())
+}
+
+/// The same for a membership. False if there is no such.
+fn revoke_member(all: &mut Vec<(u32, Member)>, member: u32, by: u32, option: Option<u8>, is_cascade: bool) -> Res<bool> {
+    let Some(i) = all.iter().position(|m| m.0 == member && m.1.by == by) else { return Ok(false) };
+    if let Some((_, m)) = all.get_mut(i) {
+        match option {
+            Some(b'i') => {
+                m.inherits = false;
+                return Ok(true);
+            }
+            Some(b's') => {
+                m.can_set = false;
+                return Ok(true);
+            }
+            _ => m.can_add = false,
+        }
+    }
+    if option.is_none() {
+        all.remove(i);
+    }
+    if all.iter().any(|m| m.0 == member && m.1.can_add) {
+        return Ok(true);
+    }
+    while let Some(next) = all.iter().find(|m| m.1.by == member).map(|m| m.0) {
+        if !is_cascade {
+            return err_hint("2BP01", "dependent privileges exist".to_string(), "Use CASCADE to revoke them too.");
+        }
+        revoke_member(all, next, member, None, true)?;
+    }
+    Ok(true)
+}
+
+/// An object with another owner and other rights.
+pub fn owned_by(o: &Object, owner: u32, rights: Option<Vec<Right>>) -> Option<Object> {
+    Some(match o {
+        Object::Table(t) => Object::Table(Arc::new(Table { owner, rights, ..Table::clone(t) })),
+        Object::View(v) => Object::View(Arc::new(View { owner, rights, ..View::clone(v) })),
+        Object::Sequence(s) => Object::Sequence(Arc::new(Sequence { owner, rights, ..Sequence::clone(s) })),
+        Object::Schema(s) => Object::Schema(Arc::new(Schema { owner, rights, ..Schema::clone(s) })),
+        Object::Database(s) => Object::Database(Arc::new(Schema { owner, rights, ..Schema::clone(s) })),
+        Object::Enum(e) => Object::Enum(Arc::new(Enum { owner, rights, ..Enum::clone(e) })),
+        Object::Thing(t) => Object::Thing(Arc::new(crate::things::Thing { owner, rights, ..crate::things::Thing::clone(t) })),
+        Object::Composite(c) => Object::Composite(Arc::new(Composite { owner, rights, ..Composite::clone(c) })),
+        Object::Base(b) => Object::Base(Arc::new(crate::bases::BaseType { owner, rights, ..crate::bases::BaseType::clone(b) })),
+        Object::Range(r) => Object::Range(Arc::new(crate::ranges::RangeType { owner, rights, ..crate::ranges::RangeType::clone(r) })),
+        Object::Domain(d) => Object::Domain(Arc::new(crate::domain::Parts { owner, rights, ..d.parts() }.finish())),
+        Object::Function(f) => {
+            let mut new = Function { owner, rights, ..Function::clone(f) };
+            new.proc = crate::routine::proc_of(&new);
+            Object::Function(Arc::new(new))
+        }
+        _ => return None,
+    })
+}
+
+fn denied<T: Drop>(what: &str, detail: String) -> Res<T> {
+    err_detail("42501", format!("permission denied to {what}"), detail)
+}
+
+impl Session {
+    fn is_super(&self) -> bool {
+        self.db.role(self.user()).is_some_and(|r| r.is_super)
+    }
+
+    /// Whether the current role may change another, which takes both the attribute and the option.
+    fn may_manage(&self, role: u32) -> bool {
+        self.is_super() || self.db.role(self.user()).is_some_and(|r| r.can_create_role) && roles::is_admin(self.user(), role)
+    }
+
+    pub fn check_may_manage(&self, role: u32) -> Res<()> {
+        if self.may_manage(role) {
+            return Ok(());
+        }
+        let name = roles::name_of(role).unwrap_or_default();
+        err_detail("42501", "permission denied".to_string(), format!("The current user must have the ADMIN option on role \"{name}\"."))
+    }
+
+    /// Fails unless the current role has an attribute itself that it gives or takes. A superuser needs none.
+    fn check_attributes(&self, o: &RoleOptions, what: &str, shown: &dyn Fn(&str) -> String) -> Res<()> {
+        let Some(me) = self.db.role(self.user()) else { return denied(what, shown("SUPERUSER")) };
+        if me.is_super {
+            return Ok(());
+        }
+        // A new role may go without what its creator lacks.
+        let is_new = what == "create role";
+        let wants = |o: Option<bool>| o == Some(true) || !is_new && o.is_some();
+        for (is_wanted, has, name) in [
+            (wants(o.superuser), false, "SUPERUSER"),
+            (wants(o.create_db), me.can_create_db, "CREATEDB"),
+            (wants(o.replication), me.can_replicate, "REPLICATION"),
+            (wants(o.bypass_rls), me.bypasses_rls, "BYPASSRLS"),
+        ] {
+            if is_wanted && !has {
+                return denied(what, shown(name));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_role(&mut self, r: &mut Role, o: &RoleOptions) -> Res<()> {
+        r.is_super = o.superuser.unwrap_or(r.is_super);
+        r.can_create_db = o.create_db.unwrap_or(r.can_create_db);
+        r.can_create_role = o.create_role.unwrap_or(r.can_create_role);
+        r.inherits = o.inherit.unwrap_or(r.inherits);
+        r.can_login = o.login.unwrap_or(r.can_login);
+        r.can_replicate = o.replication.unwrap_or(r.can_replicate);
+        r.bypasses_rls = o.bypass_rls.unwrap_or(r.bypasses_rls);
+        r.limit = o.limit.unwrap_or(r.limit);
+        if r.limit < -1 {
+            return err("22023", format!("invalid connection limit: {}", r.limit));
+        }
+        if let Some(until) = &o.valid_until {
+            crate::types::parse(until, Ty::Timestamptz(7))?;
+            r.valid_until = Some(until.clone());
+        }
+        if let Some(password) = &o.password {
+            r.password = match password {
+                Some(p) if p.is_empty() => {
+                    self.notice("empty string is not a valid password, clearing password".to_string());
+                    None
+                }
+                Some(p) => Some(auth::secret(p, &r.name)),
+                None => None,
+            };
+        }
+        Ok(())
+    }
+
+    pub fn create_role(&mut self, name: &str, o: &RoleOptions) -> Res<String> {
+        let me = self.user();
+        if !self.db.role(me).is_some_and(|r| r.is_super || r.can_create_role) {
+            return denied("create role", "Only roles with the CREATEROLE attribute may create roles.".to_string());
+        }
+        self.check_attributes(o, "create role", &|a| format!("Only roles with the {a} attribute may create roles with the {a} attribute."))?;
+        if name.starts_with("pg_") {
+            return err_detail("42939", format!("role name \"{name}\" is reserved"), "Role names starting with \"pg_\" are reserved.".to_string());
+        }
+        let mut new = Role { id: self.db.new_oids(1), name: name.to_string(), inherits: true, limit: -1, ..Role::default() };
+        self.apply_role(&mut new, o)?;
+        let id = new.id;
+        self.add(Object::Role(Arc::new(new)))?;
+        let mut plain = GrantRole {
+            is_grant: true,
+            granted: Vec::new(),
+            roles: vec![name.to_string()],
+            admin: None,
+            inherit: None,
+            set: None,
+            is_cascade: false,
+            by: None,
+        };
+        for group in &o.member_of {
+            plain.granted.push(group.clone());
+        }
+        self.grant_role(&plain)?;
+        // Whoever creates a role may then manage it, but doesn't get its privileges by that.
+        if !self.is_super() {
+            let Some(old) = self.db.role(me) else { return err("42704", format!("role with OID {me} does not exist")) };
+            let mut creator = Role::clone(&old);
+            creator.member_of.push(Member { of: id, by: FIRST_ROLE, can_add: true, inherits: false, can_set: false });
+            self.store(Object::Role(Arc::new(creator)))?;
+        }
+        plain.granted = vec![name.to_string()];
+        for (members, admin) in [(&o.members, None), (&o.admins, Some(true))] {
+            plain.roles = members.clone();
+            plain.admin = admin;
+            self.grant_role(&plain)?;
+        }
+        Ok("CREATE ROLE".to_string())
+    }
+
+    pub fn alter_role(&mut self, name: &str, o: &RoleOptions) -> Res<String> {
+        let old = roles::needed(name)?;
+        let is_super = self.is_super();
+        if !is_super && old.is_super {
+            return denied("alter role", "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.".to_string());
+        }
+        let attribute = |a: &str| format!("Only roles with the {a} attribute may change the {a} attribute.");
+        if !is_super && o.superuser.is_some() {
+            return denied("alter role", attribute("SUPERUSER"));
+        }
+        if !self.may_manage(old.id) {
+            let is_more = [o.inherit, o.create_role, o.create_db, o.login, o.replication, o.bypass_rls].iter().any(|o| o.is_some());
+            if is_more || o.limit.is_some() || o.valid_until.is_some() {
+                return denied("alter role", format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{name}\" may alter this role."));
+            }
+            if o.password.is_some() && old.id != self.user() {
+                let detail = "To change another role's password, the current user must have the CREATEROLE attribute and the ADMIN option on the role.";
+                return denied("alter role", detail.to_string());
+            }
+        } else {
+            self.check_attributes(o, "alter role", &attribute)?;
+        }
+        let mut new = Role::clone(&old);
+        self.apply_role(&mut new, o)?;
+        self.store(Object::Role(Arc::new(new)))?;
+        Ok("ALTER ROLE".to_string())
+    }
+
+    pub fn alter_role_set(&mut self, name: &str, setting: &str, value: Option<&str>) -> Res<String> {
+        let old = roles::needed(name)?;
+        if old.is_super && !self.is_super() {
+            return denied("alter role", "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.".to_string());
+        }
+        if old.id != self.user() && !self.may_manage(old.id) {
+            return denied("alter role", format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{name}\" may alter this role."));
+        }
+        if catalog::setting(setting).is_none() && !setting.contains('.') {
+            return err("42704", format!("unrecognized configuration parameter \"{setting}\""));
+        }
+        crate::session::may_set(setting)?;
+        let mut new = Role::clone(&old);
+        new.settings.retain(|s| s.0 != setting);
+        if let Some(value) = value {
+            new.settings.push((setting.to_string(), value.to_string()));
+        }
+        self.store(Object::Role(Arc::new(new)))?;
+        Ok("ALTER ROLE".to_string())
+    }
+
+    pub fn rename_role(&mut self, name: &str, to: &str) -> Res<()> {
+        let old = roles::needed(name)?;
+        let now = settings::current();
+        if old.name == now.login {
+            return err("0A000", "session user cannot be renamed".to_string());
+        }
+        if old.name == now.user {
+            return err("0A000", "current user cannot be renamed".to_string());
+        }
+        for name in [name, to] {
+            if name.starts_with("pg_") {
+                return err_detail("42939", format!("role name \"{name}\" is reserved"), "Role names starting with \"pg_\" are reserved.".to_string());
+            }
+        }
+        if self.db.role_named(to).is_some() {
+            return err("42710", format!("role \"{to}\" already exists"));
+        }
+        if old.is_super && !self.is_super() {
+            return denied("rename role", "Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute.".to_string());
+        }
+        if !self.may_manage(old.id) {
+            return denied("rename role", format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{name}\" may rename this role."));
+        }
+        let mut new = Role { name: to.to_string(), ..Role::clone(&old) };
+        // Its hash has the old name in it.
+        if new.password.as_ref().is_some_and(|p| p.starts_with("md5")) {
+            new.password = None;
+            self.notice("MD5 password cleared because of role rename".to_string());
+        }
+        // Their lists have the role's name.
+        let larges = self.larges_of(&[old.id])?;
+        self.store(Object::Role(Arc::new(new)))?;
+        larges.into_iter().try_for_each(|o| self.store(o))
+    }
+
+    /// Fails if roles may not be dropped at all.
+    pub fn may_drop_roles(&self) -> Res<()> {
+        if self.db.role(self.user()).is_some_and(|r| r.is_super || r.can_create_role) {
+            return Ok(());
+        }
+        denied("drop role", "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.".to_string())
+    }
+
+    /// Fails if a role may not be dropped, or still owns something or has rights on it. Then takes its memberships away.
+    pub fn check_unused(&mut self, role: &Role) -> Res<()> {
+        if role.id == self.user() {
+            return err("55006", "current user cannot be dropped".to_string());
+        }
+        if role.name == settings::current().login {
+            return err("55006", "session user cannot be dropped".to_string());
+        }
+        if role.is_super && !self.is_super() {
+            return denied("drop role", "Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.".to_string());
+        }
+        if !self.may_manage(role.id) {
+            return denied("drop role", format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{}\" may drop this role.", role.name));
+        }
+        if role.id < db::FIRST_OID {
+            return err("2BP01", format!("cannot drop role {} because it is required by the database system", role.name));
+        }
+        let mut lines = Vec::new();
+        for o in self.db.all().into_iter().chain(self.larges_of(&[role.id])?) {
+            if let Object::Role(member) = &o {
+                for m in member.member_of.iter().filter(|m| m.by == role.id && m.of != role.id && member.id != role.id) {
+                    lines.push(format!("privileges for membership of role {} in role {}", member.name, roles::name_of(m.of).unwrap_or_default()));
+                }
+            }
+            if let Object::Policy(p) = &o {
+                if p.roles.contains(&role.id) {
+                    lines.push(format!("target of {}", self.object_name(p.id)));
+                }
+            }
+            let Some((owner, rights)) = o.owned() else { continue };
+            let name = if matches!(&o, Object::Thing(t) if t.sort == Sort::Large) { format!("large object {}", o.id()) } else { self.object_name(o.id()) };
+            if owner == role.id {
+                lines.push(format!("owner of {name}"));
+            } else if rights.iter().any(|r| r.role == role.id || r.by == role.id) {
+                lines.push(format!("privileges for {name}"));
+            }
+        }
+        if !lines.is_empty() {
+            return err_detail("2BP01", format!("role \"{}\" cannot be dropped because some objects depend on it", role.name), lines.join("\n"));
+        }
+        self.store_members(role.id, Vec::new())
+    }
+
+    fn members_of(&self, role: u32) -> Vec<(u32, Member)> {
+        let mut out = Vec::new();
+        for o in self.db.all() {
+            if let Object::Role(r) = o {
+                out.extend(r.member_of.iter().filter(|m| m.of == role).map(|m| (r.id, m.clone())));
+            }
+        }
+        out
+    }
+
+    fn store_members(&mut self, role: u32, members: Vec<(u32, Member)>) -> Res<()> {
+        for o in self.db.all() {
+            let Object::Role(old) = o else { continue };
+            let mut new = Role::clone(&old);
+            let place = new.member_of.iter().position(|m| m.of == role).unwrap_or(new.member_of.len());
+            new.member_of.retain(|m| m.of != role);
+            for (_, m) in members.iter().filter(|m| m.0 == old.id).rev() {
+                new.member_of.insert(place, m.clone());
+            }
+            if new.member_of != old.member_of {
+                self.store(Object::Role(Arc::new(new)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Who counts as having given a membership.
+    fn role_grantor(&self, role: &Role, given: Option<&str>, is_grant: bool) -> Res<u32> {
+        let me = self.user();
+        let Some(name) = given else {
+            if self.is_super() {
+                return Ok(FIRST_ROLE);
+            }
+            return roles::best_admin(me, role.id).map_or_else(|| err("XX000", "no possible grantors".to_string()), Ok);
+        };
+        let by = roles::needed(name)?.id;
+        let verb = if is_grant { "grant" } else { "revoke" };
+        if !roles::has_rights_of(me, by) {
+            return if is_grant {
+                denied(&format!("grant privileges as role \"{name}\""), format!("Only roles with privileges of role \"{name}\" may grant privileges as this role."))
+            } else {
+                denied(&format!("{verb} privileges granted by role \"{name}\""), format!("Only roles with privileges of role \"{name}\" may revoke privileges granted by this role."))
+            };
+        }
+        if is_grant && by != FIRST_ROLE && roles::best_admin(by, role.id) != Some(by) {
+            return denied(&format!("grant privileges as role \"{name}\""), format!("The grantor must have the ADMIN option on role \"{}\".", role.name));
+        }
+        Ok(by)
+    }
+
+    pub fn grant_role(&mut self, g: &GrantRole) -> Res<String> {
+        let mut members = Vec::new();
+        for name in &g.roles {
+            members.push(roles::needed(name)?);
+        }
+        for name in &g.granted {
+            let role = roles::needed(name)?;
+            let verb = if g.is_grant { "grant" } else { "revoke" };
+            if g.is_grant && role.id == PG_DATABASE_OWNER {
+                return err("0A000", format!("role \"{name}\" cannot have explicit members"));
+            }
+            if role.is_super && !self.is_super() {
+                return denied(&format!("{verb} role \"{name}\""), format!("Only roles with the SUPERUSER attribute may {verb} roles with the SUPERUSER attribute."));
+            }
+            if !self.is_super() && !roles::is_admin(self.user(), role.id) {
+                return denied(&format!("{verb} role \"{name}\""), format!("Only roles with the ADMIN option on role \"{name}\" may {verb} this role."));
+            }
+            let by = self.role_grantor(&role, g.by.as_deref(), g.is_grant)?;
+            let mut all = self.members_of(role.id);
+            if g.is_grant {
+                for member in &members {
+                    if member.id == PG_DATABASE_OWNER {
+                        return err("0A000", format!("role \"{}\" cannot be a member of any role", member.name));
+                    }
+                    if roles::is_linked(role.id, member.id) {
+                        return err("0LP01", format!("role \"{name}\" is a member of role \"{}\"", member.name));
+                    }
+                }
+                if g.admin == Some(true) && by != FIRST_ROLE {
+                    let mut left = all.clone();
+                    for member in &members {
+                        while let Some(by) = left.iter().find(|m| m.0 == member.id).map(|m| m.1.by) {
+                            revoke_member(&mut left, member.id, by, None, true)?;
+                        }
+                    }
+                    if members.iter().any(|m| m.id == FIRST_ROLE) || !left.iter().any(|m| m.0 == by && m.1.can_add) {
+                        return err("0LP01", "ADMIN option cannot be granted back to your own grantor".to_string());
+                    }
+                }
+            }
+            for member in &members {
+                let by_name = roles::name_of(by).unwrap_or_default();
+                if !g.is_grant {
+                    let option = if g.admin.is_some() { Some(b'a') } else if g.inherit.is_some() { Some(b'i') } else { g.set.map(|_| b's') };
+                    if !revoke_member(&mut all, member.id, by, option, g.is_cascade)? {
+                        self.tell("WARNING", "01000", format!("role \"{}\" has not been granted membership in role \"{name}\" by role \"{by_name}\"", member.name));
+                    }
+                    continue;
+                }
+                let Some((_, old)) = all.iter_mut().find(|m| m.0 == member.id && m.1.by == by) else {
+                    let new = Member {
+                        of: role.id,
+                        by,
+                        can_add: g.admin.unwrap_or(false),
+                        inherits: g.inherit.unwrap_or(member.inherits),
+                        can_set: g.set.unwrap_or(true),
+                    };
+                    all.push((member.id, new));
+                    continue;
+                };
+                let new = Member {
+                    can_add: g.admin.unwrap_or(old.can_add),
+                    inherits: g.inherit.unwrap_or(old.inherits),
+                    can_set: g.set.unwrap_or(old.can_set),
+                    ..old.clone()
+                };
+                if new == *old {
+                    self.notice(format!("role \"{}\" has already been granted membership in role \"{name}\" by role \"{by_name}\"", member.name));
+                }
+                *old = new;
+            }
+            self.store_members(role.id, all)?;
+        }
+        Ok(if g.is_grant { "GRANT ROLE" } else { "REVOKE ROLE" }.to_string())
+    }
+
+    /// Everything of a kind in some schemas, or what has these names.
+    fn meant(&mut self, g: &Grant) -> Res<Vec<Object>> {
+        let mut out = Vec::new();
+        if g.all_in {
+            for name in &g.names {
+                let Some(schema) = catalog::schema_oid(&name.name) else { return err("3F000", format!("schema \"{}\" does not exist", name.name)) };
+                roles::check(schema, b'U', 0)?;
+                for o in self.db.all() {
+                    let is_meant = match &o {
+                        Object::Table(t) => g.kind == Kind::Table && t.schema == schema,
+                        Object::View(t) => g.kind == Kind::Table && t.schema == schema,
+                        Object::Sequence(t) => g.kind == Kind::Sequence && t.schema == schema,
+                        Object::Function(f) => f.schema == schema && (g.kind == Kind::Routine || g.kind == if f.is_procedure { Kind::Procedure } else { Kind::Function }),
+                        _ => false,
+                    };
+                    if is_meant {
+                        out.push(o);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        for name in &g.names {
+            let is_everyones = match g.kind {
+                Kind::Schema => match catalog::schema_oid(&name.name).map(|id| self.db.object(id)) {
+                    Some(Some(o)) => {
+                        out.push(o);
+                        false
+                    }
+                    Some(None) => true,
+                    None => return err("3F000", format!("schema \"{}\" does not exist", name.name)),
+                },
+                Kind::Table | Kind::Sequence => {
+                    let found = match self.db.relation(name)? {
+                        Relation::Table(t) => Some(Object::Table(self.lock_named(name, true).unwrap_or(t))),
+                        Relation::View(v) => Some(Object::View(v)),
+                        Relation::Sequence(s) => Some(Object::Sequence(s)),
+                        Relation::System(_) => None,
+                    };
+                    let is_none = found.is_none();
+                    out.extend(found);
+                    is_none
+                }
+                Kind::Function | Kind::Aggregate | Kind::Procedure | Kind::Routine => match self.routine_named(name, g.kind) {
+                    Ok(f) => {
+                        out.push(Object::Function(f));
+                        false
+                    }
+                    Err(e) if e.code == "2BP01" => true,
+                    Err(e) => return Err(e),
+                },
+                Kind::Database => {
+                    out.push(Object::Database(self.db.database()));
+                    false
+                }
+                Kind::Thing(Sort::Large) => {
+                    out.push(self.large(crate::large::number(&name.name)?)?);
+                    false
+                }
+                Kind::Type | Kind::Domain => match catalog::type_named(name.schema.as_deref(), &name.name) {
+                    None => return err("42704", format!("type \"{}\" does not exist", name.show())),
+                    Some(Ty::Array(_)) => return err_hint("0LP01", "cannot set privileges of array types".to_string(), "Set the privileges of the element type instead."),
+                    Some(Ty::Multi(_)) => return err_hint("0LP01", "cannot set privileges of multirange types".to_string(), "Set the privileges of the range type instead."),
+                    Some(ty) if g.kind == Kind::Domain && !matches!(ty, Ty::Domain(_)) => return err("42809", format!("\"{}\" is not a domain", name.name)),
+                    Some(ty) => match self.db.object(ty.oid()) {
+                        Some(o @ (Object::Enum(_) | Object::Composite(_) | Object::Range(_) | Object::Domain(_) | Object::Base(_))) => {
+                            out.push(o);
+                            false
+                        }
+                        // shortcut: the type of a table's rows has no rights of its own.
+                        _ => true,
+                    },
+                },
+                _ => true,
+            };
+            if is_everyones {
+                // What the system has is as it is for everyone: giving them does nothing, and taking them can't be done.
+                if !self.is_super() {
+                    return err("42501", format!("permission denied for {} {}", crate::ddl::kind_name(g.kind), name.name));
+                }
+                if !g.is_grant {
+                    return unsupported("REVOKE on objects of the system");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn grant(&mut self, g: &Grant) -> Res<String> {
+        let me = self.user();
+        if let Some(by) = &g.by {
+            if roles::needed(by)?.id != me {
+                return err("0A000", "grantor must be current user".to_string());
+            }
+        }
+        asked(g)?;
+        for o in self.meant(g)? {
+            let Some((owner, _)) = o.owned() else { continue };
+            if let Some(rights) = self.changed_rights(g, &o)? {
+                self.store_owned(&o, owner, Some(rights))?;
+            }
+        }
+        Ok(if g.is_grant { "GRANT" } else { "REVOKE" }.to_string())
+    }
+
+    /// What an object's privileges become, if that is anything else than what they are.
+    pub fn changed_rights(&mut self, g: &Grant, o: &Object) -> Res<Option<Vec<Right>>> {
+        let (wanted, whom) = asked(g)?;
+        let Some((owner, _)) = o.owned() else { return Ok(None) };
+        let mut rights = o.rights().cloned().unwrap_or_else(|| usual_rights(o, owner));
+        let before = rights.clone();
+        let whole: Vec<u8> = usual_rights(o, owner).iter().filter(|r| r.role == owner).map(|r| r.right).collect();
+        if g.kind == Kind::Table && !matches!(o, Object::Sequence(_)) && wanted.iter().any(|w| w.0 == Some(b'U')) {
+            return err("0LP01", "invalid privilege type USAGE for table".to_string());
+        }
+        let of_whole: Vec<u8> = wanted.iter().filter(|w| w.1.is_empty()).flat_map(|w| w.0.map_or(whole.clone(), |l| vec![l])).collect();
+        let is_all = wanted.iter().any(|w| w.0.is_none());
+        if !of_whole.is_empty() {
+            self.grant_part(g, o, &mut rights, 0, &of_whole, &whom, is_all, &whole)?;
+        }
+        let names: Vec<String> = match o {
+            Object::Table(t) => t.columns.iter().map(|c| c.name.clone()).collect(),
+            Object::View(v) => v.columns.iter().map(|c| c.0.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let mut of_columns: Vec<(u32, Vec<u8>, bool)> = Vec::new();
+        for (letter, columns) in &wanted {
+            for name in *columns {
+                let of_system = || SYSTEM_COLUMNS.iter().position(|s| s.0 == name && matches!(o, Object::Table(_))).map(|i| SYSTEM_AT + i);
+                let Some(i) = names.iter().position(|n| n == name).or_else(of_system) else {
+                    return err("42703", format!("column \"{name}\" of relation \"{}\" does not exist", self.bare_name(o)));
+                };
+                let i = len32(i) + 1;
+                let letters = letter.map_or(b"arwx".to_vec(), |l| vec![l]);
+                match of_columns.iter_mut().find(|c| c.0 == i) {
+                    Some(c) => c.1.extend(letters),
+                    None => of_columns.push((i, letters, letter.is_none())),
+                }
+            }
+        }
+        for (column, letters, is_all) in of_columns {
+            self.grant_part(g, o, &mut rights, column, &letters, &whom, is_all, b"arwx")?;
+        }
+        // Taking something from the whole table takes it from its columns too.
+        if !g.is_grant {
+            let mut single: Vec<(u32, u8)> = rights.iter().filter(|r| r.column > 0 && of_whole.contains(&r.right)).map(|r| (r.column, r.right)).collect();
+            single.dedup();
+            for (column, letter) in single {
+                self.grant_part(g, o, &mut rights, column, &[letter], &whom, true, b"arwx")?;
+            }
+        }
+        let is_changed = rights != before || o.rights().is_none() && !of_whole.is_empty();
+        Ok(is_changed.then_some(rights))
+    }
+
+    /// Gives or takes some privileges on an object, or on one of its columns.
+    #[allow(clippy::too_many_arguments)]
+    fn grant_part(&mut self, g: &Grant, o: &Object, rights: &mut Vec<Right>, column: u32, wanted: &[u8], whom: &[u32], is_all: bool, whole: &[u8]) -> Res<()> {
+        let me = self.user();
+        let owner = o.owned().map_or(0, |o| o.0);
+        let name = self.bare_name(o);
+        let is_here = |r: &Right| r.column == 0 || r.column == column;
+        // The owner may give everything, and others what they got with that option.
+        let mut by = owner;
+        let mut given = wanted.to_vec();
+        if !roles::has_rights_of(me, owner) {
+            (by, given) = (me, Vec::new());
+            for role in roles::inherited(me) {
+                let can: Vec<u8> = wanted.iter().copied().filter(|l| rights.iter().any(|r| r.role == role && r.right == *l && r.can_grant && is_here(r))).collect();
+                if can.len() > given.len() {
+                    (by, given) = (role, can);
+                }
+            }
+        }
+        let shown = match (o, crate::safe::low32(column as u64).checked_sub(1)) {
+            (Object::Table(t), Some(i)) => t.columns.get(i as usize).map(|c| c.name.clone()),
+            (Object::View(v), Some(i)) => v.columns.get(i as usize).map(|c| c.0.clone()),
+            _ => None,
+        };
+        if given.is_empty() && !wanted.is_empty() {
+            if !whole.iter().any(|l| rights.iter().any(|r| r.right == *l && is_here(r) && (r.role == 0 || roles::is_member(me, r.role)))) {
+                return err("42501", match shown {
+                    Some(c) => format!("permission denied for column \"{c}\" of relation \"{name}\""),
+                    None => format!("permission denied for {} {name}", o.word()),
+                });
+            }
+        }
+        if given.len() < wanted.len() && (given.is_empty() || !is_all) {
+            let count = if given.is_empty() { "no" } else { "not all" };
+            let (code, done) = if g.is_grant { ("01007", "were granted") } else { ("01006", "could be revoked") };
+            let what = shown.map_or(format!("\"{name}\""), |c| format!("column \"{c}\" of relation \"{name}\""));
+            self.tell("WARNING", code, format!("{count} privileges {done} for {what}"));
+        }
+        for role in whom {
+            for letter in &given {
+                let key = (*letter, column);
+                if !g.is_grant {
+                    revoke_right(rights, *role, key, by, g.has_option, g.is_cascade, owner)?;
+                    continue;
+                }
+                if g.has_option && by != owner {
+                    let mut left = rights.clone();
+                    while let Some(by) = left.iter().find(|r| (r.role, r.right, r.column) == (*role, *letter, column) && r.can_grant).map(|r| r.by) {
+                        revoke_right(&mut left, *role, key, by, true, true, owner)?;
+                    }
+                    if *role == owner || !left.iter().any(|r| (r.role, r.right) == (by, *letter) && is_here(r) && r.can_grant) {
+                        return err("0LP01", "grant options cannot be granted back to your own grantor".to_string());
+                    }
+                }
+                match rights.iter_mut().find(|r| (r.role, r.right, r.by, r.column) == (*role, *letter, by, column)) {
+                    Some(old) => old.can_grant |= g.has_option,
+                    None => rights.push(Right { role: *role, right: *letter, can_grant: g.has_option, by, column }),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bare_name(&self, o: &Object) -> String {
+        match o {
+            Object::Table(t) => t.name.clone(),
+            Object::View(t) => t.name.clone(),
+            Object::Sequence(t) => t.name.clone(),
+            Object::Enum(t) => t.name.clone(),
+            Object::Composite(t) => t.name.clone(),
+            Object::Domain(t) => t.name.clone(),
+            Object::Range(t) => t.name.clone(),
+            Object::Base(t) => t.name.clone(),
+            Object::Function(t) => t.name.clone(),
+            Object::Schema(t) => t.name.clone(),
+            Object::Thing(t) => t.title().to_string(),
+            Object::Database(_) => settings::current().database.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Fails unless the current role owns an object.
+    pub fn check_owns(&self, o: &Object) -> Res<()> {
+        let owner = match o {
+            Object::Trigger(_) | Object::Policy(_) | Object::Rewrite(_) => match self.db.object(if let Object::Policy(p) = o { p.table } else if let Object::Rewrite(r) = o { r.table } else if let Object::Trigger(t) = o { t.table } else { 0 }) {
+                Some(table) => return roles::check_owner(table.owned().map_or(0, |o| o.0), "relation", &self.bare_name(&table)),
+                None => return Ok(()),
+            },
+            Object::Thing(t) if t.sort == Sort::Cast => {
+                let ends = ["castsource", "casttarget"].map(|p| t.part(p).parse::<u32>().unwrap_or(0));
+                let owners = ends.map(|ty| self.db.object(crate::classes::type_object(ty)).and_then(|o| o.owned().map(|o| o.0)).unwrap_or(FIRST_ROLE));
+                if owners.iter().any(|o| roles::has_rights_of(self.user(), *o)) {
+                    return Ok(());
+                }
+                let [from, to] = ends.map(|t| catalog::format_type(t, -1));
+                return err("42501", format!("must be owner of type {from} or type {to}"));
+            }
+            o => match o.owned() {
+                Some((owner, _)) => owner,
+                None if matches!(o, Object::Thing(_)) && !self.is_super() => return err("42501", "must be superuser".to_string()),
+                None => return Ok(()),
+            },
+        };
+        // PostgreSQL calls all kinds of routines functions here.
+        let word = match o {
+            Object::Function(_) => "function",
+            o => o.word(),
+        };
+        roles::check_owner(owner, word, &self.bare_name(o))
+    }
+
+    fn store_owned(&mut self, o: &Object, owner: u32, rights: Option<Vec<Right>>) -> Res<()> {
+        match owned_by(o, owner, rights) {
+            Some(new) => self.store(new),
+            None => Ok(()),
+        }
+    }
+
+    /// Gives an object to another role, with what belongs to it. No rights are checked.
+    fn hand_over(&mut self, o: &Object, to: u32) -> Res<()> {
+        let Some((owner, _)) = o.owned() else { return Ok(()) };
+        self.store_owned(o, to, moved_rights(&o.rights().cloned(), owner, to))?;
+        if let Object::Table(t) = o {
+            for o in self.db.all() {
+                if matches!(&o, Object::Sequence(s) if s.part_of.is_some_and(|p| p.0 == t.id)) {
+                    self.hand_over(&o, to)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `ALTER … OWNER TO`. Whoever does that must be able to become the new owner, who must be able to create such an object there.
+    pub fn set_owner(&mut self, o: &Object, to: u32) -> Res<()> {
+        if o.owned().is_some_and(|(owner, _)| owner == to) {
+            return Ok(());
+        }
+        self.check_owns(o)?;
+        if !self.is_super() {
+            roles::check_can_be(to)?;
+            match o {
+                Object::Schema(_) | Object::Database(_) => roles::check(DATABASE, b'C', 0)?,
+                o => {
+                    if let Some(schema) = o.schema() {
+                        roles::check(schema, b'C', to)?;
+                    }
+                }
+            }
+        }
+        self.hand_over(o, to)
+    }
+
+    fn check_rights_of(&self, names: &[String], what: &str) -> Res<Vec<u32>> {
+        let mut out = Vec::new();
+        for name in names {
+            let role = roles::needed(name)?.id;
+            if !roles::has_rights_of(self.user(), role) {
+                return denied(&format!("{what} objects"), format!("Only roles with privileges of role \"{name}\" may {what} objects owned by it."));
+            }
+            if role < db::FIRST_OID {
+                let what = if what == "drop" { "drop" } else { "reassign ownership of" };
+                return err("2BP01", format!("cannot {what} objects owned by role {name} because they are required by the database system"));
+            }
+            out.push(role);
+        }
+        Ok(out)
+    }
+
+    pub fn reassign_owned(&mut self, of: &[String], to: &str) -> Res<String> {
+        let of = self.check_rights_of(of, "reassign")?;
+        let new = roles::needed(to)?.id;
+        if !roles::has_rights_of(self.user(), new) {
+            return denied("reassign objects", format!("Only roles with privileges of role \"{to}\" may reassign objects to it."));
+        }
+        for o in self.db.all() {
+            // What belongs to a table has gone with it.
+            let Some(o) = self.db.object(o.id()) else { continue };
+            if o.owned().is_some_and(|(owner, _)| of.contains(&owner)) {
+                self.hand_over(&o, new)?;
+            }
+        }
+        for o in self.larges_of(&of)? {
+            if o.owned().is_some_and(|(owner, _)| of.contains(&owner)) {
+                self.hand_over(&o, new)?;
+            }
+        }
+        Ok("REASSIGN OWNED".to_string())
+    }
+
+    pub fn drop_owned(&mut self, of: &[String], is_cascade: bool) -> Res<String> {
+        let of = self.check_rights_of(of, "drop")?;
+        let mut ids = Vec::new();
+        for o in self.db.all() {
+            if o.id() != DATABASE && o.owned().is_some_and(|(owner, _)| of.contains(&owner)) {
+                ids.push(o.id());
+            }
+        }
+        self.drop_all(&ids, "desired object(s)", is_cascade)?;
+        for o in self.larges_of(&of)? {
+            if o.owned().is_some_and(|(owner, _)| of.contains(&owner)) {
+                self.drop_large(o.id())?;
+            }
+        }
+        for o in self.db.all().into_iter().chain(self.larges_of(&of)?) {
+            if let Object::Policy(p) = &o {
+                if p.roles.iter().any(|r| of.contains(r)) {
+                    // One that is left without a role would be for nobody.
+                    let roles: Vec<u32> = p.roles.iter().copied().filter(|r| !of.contains(r)).collect();
+                    if roles.is_empty() {
+                        self.remove(p.id)?;
+                    } else {
+                        self.store(Object::Policy(Arc::new(crate::policy::Policy { roles, ..crate::policy::Policy::clone(p) })))?;
+                    }
+                }
+            }
+            let Some((owner, rights)) = o.owned() else { continue };
+            if rights.iter().any(|r| of.contains(&r.role) || of.contains(&r.by)) {
+                let mut left = rights.to_vec();
+                left.retain(|r| !of.contains(&r.role) && !of.contains(&r.by));
+                self.store_owned(&o, owner, Some(left))?;
+            }
+        }
+        for role in of {
+            for group in self.db.all() {
+                let mut all = self.members_of(group.id());
+                let before = all.len();
+                all.retain(|m| m.1.by != role);
+                if all.len() < before {
+                    self.store_members(group.id(), all)?;
+                }
+            }
+        }
+        Ok("DROP OWNED".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revoked() {
+        let one = |role: u32, by: u32, can_grant: bool| Right { role, right: b'r', can_grant, by, column: 0 };
+        // 1 owns it, and it went from 2 to 3 to 4.
+        let all = vec![one(1, 1, false), one(2, 1, true), one(3, 2, true), one(4, 3, false)];
+        let mut some = all.clone();
+        assert!(revoke_right(&mut some, 2, (b'r', 0), 1, false, false, 1).is_err());
+        let mut some = all.clone();
+        revoke_right(&mut some, 2, (b'r', 0), 1, true, true, 1).unwrap();
+        assert_eq!(some.iter().map(|r| r.role).collect::<Vec<_>>(), [1, 2]);
+        // With the option from another too, the rest stays.
+        let mut some = all.clone();
+        some.push(one(2, 5, true));
+        revoke_right(&mut some, 2, (b'r', 0), 1, false, false, 1).unwrap();
+        assert_eq!(some.len(), 4);
+        assert_eq!(moved_rights(&Some(all), 1, 2).unwrap().iter().map(|r| (r.role, r.by, r.can_grant)).collect::<Vec<_>>(), [(2, 2, true), (3, 2, true), (4, 3, false)]);
+    }
+
+    #[test]
+    fn members() {
+        let one = |by: u32| Member { of: 9, by, can_add: true, inherits: true, can_set: true };
+        let mut all = vec![(1, one(10)), (2, one(1)), (3, one(2))];
+        assert!(revoke_member(&mut all.clone(), 1, 10, None, false).is_err());
+        assert!(!revoke_member(&mut all, 1, 11, None, false).unwrap());
+        assert!(revoke_member(&mut all, 1, 10, Some(b's'), false).unwrap());
+        assert_eq!(all.len(), 3);
+        assert!(revoke_member(&mut all, 1, 10, None, true).unwrap());
+        assert!(all.is_empty());
+    }
+}

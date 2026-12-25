@@ -1,0 +1,442 @@
+//! Views that rows can be put into: which ones, and what a change of one comes to.
+
+use crate::ast::{Expr, From, Item, Name, Returning, Select};
+use crate::db::{Db, Object, Relation, View};
+use crate::expr::{columns_of, Column, Scope, X, rewrite, split};
+use crate::heap::Table;
+use crate::modify::{DELETE, INSERT, UPDATE};
+use crate::plan::{Binder, rename};
+use crate::safe::at;
+use crate::types::{PgErr, Res, Ty, Val, err, err_detail, err_hint, is_same_value, parse, placed};
+use std::sync::Arc;
+
+/// What a statement changes, and the names that it knows it by.
+#[derive(Debug, Drop)]
+pub struct Target {
+    /// The table whose rows change, or the form of `source`.
+    pub table: Arc<Table>,
+    /// The view whose triggers take its rows in place of a change.
+    pub source: Option<Arc<View>>,
+    /// The view that the statement names, if its rows are those of `table`.
+    pub view: Option<Arc<View>>,
+    /// That view's columns.
+    pub columns: Vec<Shown>,
+    /// The conditions of all views on the way, the innermost first.
+    pub filters: Vec<X>,
+    /// Those that new rows have to meet, with the views' names.
+    pub checks: Vec<(String, X)>,
+    /// What the views put into the table's columns when nothing is given.
+    defaults: Vec<(usize, String)>,
+    /// Whether the table's children are left out.
+    pub only: bool,
+    /// The table and the views, each with the role that uses it, and which of the table's columns a view's are.
+    uses: Vec<Use>,
+    /// Which of the table's columns the view's query reads.
+    reads: Vec<usize>,
+}
+
+/// A relation, the role that uses it, which of the table's columns its own are, and which of those a view's query reads.
+type Use = (u32, u32, Vec<Option<usize>>, Vec<usize>);
+
+/// A view's column over the table's columns.
+#[derive(Clone, Debug, Drop)]
+pub struct Shown {
+    pub name: String,
+    pub x: X,
+    pub ty: Ty,
+    /// The table's column that it is, or why it can't be changed: a column and view, and the reason.
+    pub place: Result<usize, (String, String, &'static str)>,
+}
+
+/// More columns than any relation has.
+const NO_COLUMN: usize = 0xffff;
+
+const SINGLE: &str = "Views that do not select from a single table or view are not automatically updatable.";
+
+impl Target {
+    fn of(table: Arc<Table>, own: Use) -> Target {
+        Target { table, source: None, view: None, columns: Vec::new(), filters: Vec::new(), checks: Vec::new(), defaults: Vec::new(), only: false, uses: vec![own], reads: Vec::new() }
+    }
+
+    /// The role that uses the table.
+    pub fn role(&self) -> u32 {
+        self.uses.iter().find(|u| u.0 == self.table.id).map_or(0, |u| u.1)
+    }
+
+    /// The columns that a statement can name.
+    pub fn width(&self) -> usize {
+        if self.view.is_some() { self.columns.len() } else { self.table.columns.len() }
+    }
+
+    pub fn find(&self, name: &str) -> Res<usize> {
+        let Some(view) = &self.view else { return self.table.find_column(name) };
+        match self.columns.iter().position(|c| c.name == name) {
+            Some(i) => Ok(i),
+            None => err("42703", format!("column \"{name}\" of relation \"{}\" does not exist", view.name)),
+        }
+    }
+
+    /// Adds the view's columns to a scope that has those of its table from `start` on.
+    pub fn show(&self, alias: &str, renamed: &[String], start: usize, scope: &mut Scope) -> Res<()> {
+        let Some(view) = &self.view else { return Ok(()) };
+        let mut names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
+        rename(&mut names, renamed, alias)?;
+        let shown: Arc<str> = alias.into();
+        scope.tables.push((alias.to_string(), scope.columns.len(), names.len(), view.id + 1));
+        for (name, c) in names.into_iter().zip(&self.columns) {
+            // A row that was rejected has no system columns.
+            let is_missing = |c: usize| start > 0 && c >= self.table.columns.len();
+            let x = rewrite(&c.x, &mut |x| {
+                Ok(if let X::Col(c) = x { Some(if is_missing(*c) { X::Const(Val::Null) } else { X::Col(start + c) }) } else { None })
+            })?;
+            scope.shown.push((scope.columns.len(), x.clone()));
+            scope.star.push((name.clone(), x, c.ty));
+            // Only its table's name leads to a column of a row that was rejected.
+            scope.columns.push(Column { table: shown.clone(), name, ty: c.ty, is_merged: start > 0, is_system: false });
+        }
+        Ok(())
+    }
+
+    /// Adds the names for a changed row as it was and as it is. The columns of the first start at `from`. Each has a
+    /// condition for whether there is such a row, unless there always is.
+    pub fn show_both(&self, names: &Returning, from: usize, old: Option<X>, new: Option<X>, scope: &mut Scope) -> Res<()> {
+        for (given, name, start, gate) in [(&names.old, "old", from, old), (&names.new, "new", 0, new)] {
+            let shown = given.as_ref().map_or(name, |g| &g.0);
+            if scope.tables.iter().any(|t| t.0 == shown) {
+                if let Some((_, at)) = given {
+                    return placed(err("42712", format!("table name \"{shown}\" specified more than once")), *at);
+                }
+                continue;
+            }
+            let mut columns: Vec<(String, X, Ty)> = Vec::new();
+            for (i, c) in self.table.columns.iter().enumerate() {
+                columns.push((c.name.clone(), X::Col(i), c.ty));
+            }
+            if self.view.is_some() {
+                columns = self.columns.iter().map(|c| (c.name.clone(), c.x.clone(), c.ty)).collect();
+            }
+            let first = scope.columns.len();
+            scope.tables.push((shown.to_string(), first, columns.len(), self.view.as_ref().map_or(self.table.id, |v| v.id) + 1));
+            let table: Arc<str> = shown.into();
+            for (name, x, ty) in columns {
+                // An old row's system columns aren't kept.
+                let is_missing = |c: usize| start > 0 && c >= self.table.columns.len();
+                let x = rewrite(&x, &mut |x| {
+                    Ok(if let X::Col(c) = x { Some(if is_missing(*c) { X::Const(Val::Null) } else { X::Col(start + c) }) } else { None })
+                })?;
+                let x = match &gate {
+                    Some(gate) => X::Case(vec![(gate.clone(), x)], None),
+                    None => x,
+                };
+                scope.shown.push((scope.columns.len(), x));
+                scope.columns.push(Column { table: table.clone(), name, ty, is_merged: true, is_system: false });
+            }
+            scope.gates.extend(gate.map(|g| (first, g)));
+        }
+        Ok(())
+    }
+
+    /// The table's column that one of the columns is.
+    pub fn place(&self, column: usize, verb: &str) -> Res<usize> {
+        if self.view.is_none() {
+            return Ok(column);
+        }
+        match &at(&self.columns, column).place {
+            Ok(c) => Ok(*c),
+            Err((name, view, why)) => err_detail("0A000", format!("cannot {verb} column \"{name}\" of view \"{view}\""), why.to_string()),
+        }
+    }
+}
+
+fn refuse<T>(view: &View, event: u8, why: &str) -> Res<T> {
+    let (verb, doing, word) = match event {
+        INSERT => ("insert into", "inserting into", "INSERT"),
+        DELETE => ("delete from", "deleting from", "DELETE"),
+        _ => ("update", "updating", "UPDATE"),
+    };
+    let hint = format!("To enable {doing} the view, provide an INSTEAD OF {word} trigger or an unconditional ON {word} DO INSTEAD rule.");
+    err_hint("55000", format!("cannot {verb} view \"{}\"", view.name), &hint).map_err(|mut e: Box<PgErr>| {
+        e.detail = Some(why.to_string());
+        e
+    })
+}
+
+/// What in a query keeps its rows from being a table's.
+fn obstacle(s: &Select) -> Option<&'static str> {
+    Some(if s.distinct.is_some() {
+        "Views containing DISTINCT are not automatically updatable."
+    } else if !s.groups.is_empty() {
+        "Views containing GROUP BY are not automatically updatable."
+    } else if s.having.is_some() {
+        "Views containing HAVING are not automatically updatable."
+    } else if s.set.is_some() {
+        "Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable."
+    } else if !s.with.ctes.is_empty() {
+        "Views containing WITH are not automatically updatable."
+    } else if s.limit.is_some() || s.offset.is_some() {
+        "Views containing LIMIT or OFFSET are not automatically updatable."
+    } else if matches!(s.from.as_slice(), [From::Sample { .. }]) {
+        "Views containing TABLESAMPLE are not automatically updatable."
+    } else {
+        return None;
+    })
+}
+
+impl Binder<'_> {
+    /// Finds what an `INSERT`, `UPDATE` or `DELETE` is for.
+    pub fn destination(&mut self, name: &Name, event: u8) -> Res<Target> {
+        let right = match event {
+            INSERT => b'a',
+            DELETE => b'd',
+            UPDATE => b'w',
+            _ => b'r',
+        };
+        match placed(self.db.relation_with_rows(name), name.at)? {
+            Relation::View(v) => self.through(&v, event, right, false),
+            Relation::Table(t) if t.view.is_some() => err("42809", format!("cannot change materialized view \"{}\"", t.name)),
+            Relation::Table(t) => {
+                if event & (UPDATE | DELETE) != 0 {
+                    crate::cluster::check_published(self.db, &t, event)?;
+                    if t.kin.split.is_some() {
+                        for part in crate::family::below(self.db, &t) {
+                            crate::cluster::check_published(self.db, &part, event)?;
+                        }
+                    }
+                }
+                Ok(self.plain(t, right, name.only))
+            }
+            Relation::Sequence(s) => placed(err("42809", format!("cannot change sequence \"{}\"", s.name)), name.at),
+            Relation::System(s) => err("42501", format!("permission denied for {} {}", if s.kind == b'v' { "view" } else { "table" }, s.name)),
+        }
+    }
+
+    fn plain(&mut self, table: Arc<Table>, right: u8, only: bool) -> Target {
+        self.passed.iter_mut().for_each(|p| p.push(table.id));
+        self.note(&table, right);
+        Target { only, ..Target::of(table.clone(), (table.id, self.role, Vec::new(), Vec::new())) }
+    }
+
+    /// Notes that a statement also uses its target in another way.
+    pub fn uses_target(&mut self, t: &Target, right: u8) {
+        for (id, role, _, _) in &t.uses {
+            self.uses_as(*id, right, *role);
+        }
+    }
+
+    /// Notes which of the table's columns a statement uses, and which of the views' those are.
+    pub fn uses_target_columns(&mut self, t: &Target, right: u8, columns: &[usize]) {
+        let own = t.table.columns.len();
+        let columns: Vec<usize> = columns.iter().copied().filter(|c| *c < own).collect();
+        for (i, (id, role, places, _)) in t.uses.iter().enumerate() {
+            // Who reads a view that has another in it needs all that its query reads of that one.
+            let more: &[usize] = t.uses.get(i + 1).filter(|_| right == b'r' && !columns.is_empty()).map_or(&[], |u| &u.3);
+            if *id == t.table.id {
+                self.uses_columns(*id, right, *role, &columns);
+                self.uses_columns(*id, right, *role, more);
+                continue;
+            }
+            let more: Vec<usize> = more.iter().filter_map(|c| places.iter().position(|p| *p == Some(*c))).collect();
+            self.uses_columns(*id, right, *role, &more);
+            // What isn't plainly a column of this view needs the privilege on all of it.
+            let shown: Vec<usize> = columns.iter().map(|c| places.iter().position(|p| *p == Some(*c)).unwrap_or(NO_COLUMN)).collect();
+            self.uses_columns(*id, right, *role, &shown);
+        }
+    }
+
+    /// Follows a view to the table that its rows are from. No event stands for any, without regard to triggers.
+    fn through(&mut self, view: &Arc<View>, event: u8, right: u8, is_cascaded: bool) -> Res<Target> {
+        self.uses(view.id, right);
+        self.passed.iter_mut().for_each(|p| p.push(view.id));
+        let own = (view.id, self.role, Vec::new(), Vec::new());
+        let triggers = self.db.triggers_of(view.id);
+        let is_instead = |r: &crate::rules::Rewrite| r.is_instead && r.event & event != 0;
+        if self.rows_of.is_none() && self.db.rules_of(view.id).iter().any(|r| is_instead(r) && r.when.is_some()) && self.passed.is_none() {
+            return crate::rules::conditional(&view.name, event);
+        }
+        let has = |event: u8| triggers.iter().any(|t| t.timing == b'i' && t.events & event != 0);
+        let all = self.merging.unwrap_or(event);
+        if self.merging.is_some() && [INSERT, UPDATE, DELETE].iter().all(|e| all & e == 0 || has(*e)) || self.merging.is_none() && has(event) || self.is_checking_rule || self.rows_of == Some(view.id) {
+            let mut t = Target::of(Arc::new(view.form()), own);
+            t.source = Some(view.clone());
+            return Ok(t);
+        }
+        let check = view.option("check_option").unwrap_or("");
+        let is_cascaded = is_cascaded || check == "cascaded";
+        let mut t = self.inside(&view.text, Some(view), &mut |b, s| {
+            // The names that a view was given for its columns are around its query.
+            let s = match (s.from.as_slice(), s.items.as_slice()) {
+                ([From::Query { query, alias, .. }], [Item::Star(None, _)]) if alias.name.as_deref() == Some("?") => query,
+                _ => s,
+            };
+            b.see_through(view, s, event, right, is_cascaded, check == "local")
+        })?;
+        if self.merging.is_some() && has(all) {
+            return err_hint(
+                "0A000",
+                format!("cannot merge into view \"{}\"", view.name),
+                "To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers.",
+            )
+            .map_err(|mut e: Box<PgErr>| {
+                e.detail = Some("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.".to_string());
+                e
+            });
+        }
+        t.uses.push((own.0, own.1, t.columns.iter().map(|c| c.place.as_ref().ok().copied()).collect(), std::mem::take(&mut t.reads)));
+        Ok(t)
+    }
+
+    fn see_through(&mut self, view: &Arc<View>, s: &Select, event: u8, right: u8, is_cascaded: bool, is_checked: bool) -> Res<Target> {
+        if let Some(why) = obstacle(s) {
+            return refuse(view, event, why);
+        }
+        let [From::Table(name, alias)] = s.from.as_slice() else { return refuse(view, event, SINGLE) };
+        let base = match self.db.relation(name)? {
+            Relation::Table(t) if t.view.is_none() => self.plain(t, right, name.only),
+            Relation::View(v) => self.through(&v, event, right, is_cascaded)?,
+            Relation::System(s) if event != 0 && s.kind != b'v' => return err("42501", format!("permission denied for table {}", s.name)),
+            _ => return refuse(view, event, SINGLE),
+        };
+        let mut scope = self.target_scope(&base, alias.name.as_ref().unwrap_or(&name.name), &alias.columns)?;
+        // The names that the base's columns have here.
+        let names: Vec<String> = scope.star.iter().map(|s| s.0.clone()).collect();
+        (scope.aggs, scope.overs, scope.sets) = (Some(Vec::new()), Some(Vec::new()), Some(Vec::new()));
+        scope.clause = "SELECT";
+        let own = base.table.columns.len();
+        let mut columns: Vec<Shown> = Vec::new();
+        for item in &s.items {
+            for (x, name, from) in self.item(item, &mut scope)? {
+                let i = columns.len();
+                let Some((shown, ty)) = view.columns.get(i).cloned() else { return err("XX000", format!("view \"{}\" has lost a column", view.name)) };
+                let cannot = |why: &'static str| Err((shown.clone(), view.name.clone(), why));
+                let is_row = matches!(x, X::Row(_, _));
+                let other = || cannot(if is_row { "View columns that return whole-row references are not updatable." } else { "View columns that are not columns of their base relation are not updatable." });
+                let place = if base.view.is_some() {
+                    let name = match item {
+                        Item::Expr(Expr::Col(parts, _), _) => parts.last().cloned(),
+                        Item::Star(_, _) => Some(name),
+                        _ => None,
+                    };
+                    match name.and_then(|n| names.iter().position(|m| *m == n)) {
+                        Some(i) => at(&base.columns, i).place.clone(),
+                        None => other(),
+                    }
+                } else {
+                    match &x {
+                        X::Col(c) if *c < own => Ok(*c),
+                        X::Col(_) => cannot("View columns that refer to system columns are not updatable."),
+                        _ => other(),
+                    }
+                };
+                let (x, from) = self.known((x, from))?;
+                let is_same = from.form() == ty.form() && from.plain() == ty.plain() || is_same_value(from, ty);
+                let x = if is_same { x } else { X::Cast(Box::new(x), from, ty, false) };
+                columns.push(Shown { name: shown, x, ty, place });
+            }
+        }
+        for (is_used, what) in [
+            (scope.aggs.as_ref().is_some_and(|a| !a.is_empty()), "Views that return aggregate functions are not automatically updatable."),
+            (scope.overs.as_ref().is_some_and(|o| !o.is_empty()), "Views that return window functions are not automatically updatable."),
+            (scope.sets.as_ref().is_some_and(|s| !s.is_empty()), "Views that return set-returning functions are not automatically updatable."),
+        ] {
+            if is_used {
+                return refuse(view, event, what);
+            }
+        }
+        if event & (INSERT | UPDATE) != 0 && columns.iter().all(|c| c.place.is_err()) && base.view.is_none() {
+            return refuse(view, event, "Views that have no updatable columns are not automatically updatable.");
+        }
+        (scope.aggs, scope.overs, scope.sets) = (None, None, None);
+        let mut reads = Vec::new();
+        columns.iter().for_each(|c| columns_of(&c.x, &mut reads));
+        let own_count = own;
+        let Target { table, source, mut filters, mut checks, defaults, only, uses, .. } = base;
+        if let Some(filter) = &s.filter {
+            let x = self.condition(filter, &mut scope, "WHERE")?;
+            if is_cascaded || is_checked {
+                checks.push((view.name.clone(), x.clone()));
+            }
+            columns_of(&x, &mut reads);
+            split(x, &mut filters);
+        }
+        reads.retain(|c| *c < own_count);
+        // An outer view's default comes before those of the views in it.
+        let mut own: Vec<(usize, String)> = Vec::new();
+        for (i, text) in &view.defaults {
+            if let Some(Shown { place: Ok(c), .. }) = columns.get(*i) {
+                own.push((*c, text.clone()));
+            }
+        }
+        own.extend(defaults);
+        Ok(Target { table, source, view: Some(view.clone()), columns, filters, checks, defaults: own, only, uses, reads })
+    }
+
+    /// What one of the table's columns gets when no value is given for it.
+    pub fn default_for(&mut self, t: &Target, column: usize) -> Res<X> {
+        let Some((_, text)) = t.defaults.iter().find(|d| d.0 == column) else { return self.default_of(&t.table, column) };
+        let c = at(&t.table.columns, column);
+        let (x, from) = crate::catalog::trusting(|| self.bind_alone(&crate::sql::parse_expr(text)?))?;
+        self.assign(x, from, c.ty, &c.name, 0)
+    }
+}
+
+/// What can be done to a relation, as PostgreSQL's numbers for the statements, and to a column of it if one is given.
+pub fn updatable(db: &Db, id: u32, column: Option<usize>, with_triggers: bool) -> i64 {
+    let view = match db.object(id) {
+        Some(Object::Table(t)) => return if t.view.is_none() && column.is_none_or(|c| c < t.columns.len()) { 28 } else { 0 },
+        Some(Object::View(v)) => v,
+        _ => return 0,
+    };
+    let mut found = 0;
+    for rule in db.rules_of(id).iter().filter(|r| r.is_instead && r.when.is_none()) {
+        found |= if rule.event == UPDATE { 4 } else if rule.event == INSERT { 8 } else { 16 };
+    }
+    for (event, bit) in [(UPDATE, 4), (INSERT, 8), (DELETE, 16)] {
+        let mut b = Binder::new(db, Vec::new());
+        b.passed = Some(Vec::new());
+        let through = b.through(&view, if with_triggers { event } else { 0 }, b'r', false);
+        let is_ruled = |r: &Arc<crate::rules::Rewrite>| r.is_instead && r.when.is_none() && r.event == event;
+        if b.passed.iter().flatten().any(|id| *id != view.id && db.rules_of(*id).iter().any(is_ruled)) {
+            found |= bit;
+        }
+        let Ok(t) = through else { continue };
+        let is_open = match column {
+            Some(c) if t.view.is_some() => t.columns.get(c).is_some_and(|c| c.place.is_ok()),
+            Some(c) => c < t.table.columns.len(),
+            None => event == DELETE || t.view.is_none() || t.columns.iter().any(|c| c.place.is_ok()),
+        };
+        found |= if is_open { bit } else { 0 };
+    }
+    found
+}
+
+/// Checks a view's options, and whether the view can keep its promise to check new rows.
+pub fn check_options(db: &Db, view: &Arc<View>) -> Res<()> {
+    for (name, value) in &view.options {
+        match name.as_str() {
+            "security_barrier" | "security_invoker" => {
+                if parse(value, Ty::Bool).is_err() {
+                    return err("22023", format!("invalid value for boolean option \"{name}\": {value}"));
+                }
+            }
+            "check_option" => {
+                if !matches!(value.as_str(), "local" | "cascaded") {
+                    let detail = "Valid values are \"local\" and \"cascaded\".";
+                    return err_detail("22023", format!("invalid value for enum option \"check_option\": {value}"), detail.to_string());
+                }
+            }
+            _ => return err("22023", format!("unrecognized parameter \"{name}\"")),
+        }
+    }
+    if view.option("check_option").is_some() {
+        if let Err(e) = Binder::new(db, Vec::new()).through(view, 0, b'r', false) {
+            // A view inside may get its triggers later.
+            if let (true, Some(why)) = (e.msg == format!("cannot update view \"{}\"", view.name), &e.detail) {
+                return err_hint("0A000", "WITH CHECK OPTION is supported only on automatically updatable views".to_string(), why);
+            }
+            if e.code != "55000" {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}

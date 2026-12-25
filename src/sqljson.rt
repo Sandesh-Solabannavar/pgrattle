@@ -1,0 +1,984 @@
+//! The functions of SQL/JSON: `JSON_VALUE`, `JSON_TABLE` and the others with their own syntax.
+
+use crate::ast::{Call, Expr, JsonArg, JsonBehavior, JsonCall, JsonColumn, JsonColumnKind, JsonFormat, JsonKind};
+use crate::catalog::{self, Context, can_cast, quote_name};
+use crate::eval::{Ctx, NO_ROW, Row, eval};
+use crate::expr::{Scope, SetCall, X, columns_of, place_of};
+use crate::plan::Binder;
+use crate::funcs::{Emit, SetF, grouping};
+use crate::json::{self, Json};
+use crate::jsonpath::{self, Item, Path, Vars};
+use crate::numeric::Number;
+use crate::safe::{at, at_mut};
+use crate::types::{NUMERIC, PgErr, Res, Ty, Val, cast, err, err_detail, err_hint, parse, placed, show_string};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JsonOp {
+    /// Its value with a format. The second argument is the value as it was given, which is only shown.
+    Formatted,
+    Object,
+    Array,
+    Parse,
+    Scalar,
+    Serialize,
+    Is,
+    Exists,
+    Query,
+    Value,
+}
+
+/// What is done where nothing is found, or on an error.
+#[derive(Clone, Debug, Drop)]
+pub struct Behavior {
+    word: &'static str,
+    /// The place of its value among the arguments, and that value's type.
+    value: Option<(usize, Ty)>,
+}
+
+/// All about a function of SQL/JSON but its arguments, which are its values, or else a document, a path, what is
+/// passed to the path and then values of `DEFAULT`.
+#[derive(Clone, Debug, Drop)]
+pub struct JsonRun {
+    pub op: JsonOp,
+    pub ret: Ty,
+    /// The arguments' types.
+    tys: Vec<Ty>,
+    format: JsonFormat,
+    /// The kind that `IS JSON` asks for.
+    is: &'static str,
+    is_unique: bool,
+    is_absent: bool,
+    wrapper: Option<bool>,
+    omits: bool,
+    names: Vec<String>,
+    on_empty: Option<Behavior>,
+    on_error: Option<Behavior>,
+    /// A column of `JSON_TABLE`.
+    column: Option<String>,
+}
+
+fn run_of(op: JsonOp, ret: Ty, tys: Vec<Ty>) -> JsonRun {
+    JsonRun {
+        op,
+        ret,
+        tys,
+        format: None,
+        is: "",
+        is_unique: false,
+        is_absent: false,
+        wrapper: None,
+        omits: false,
+        names: Vec::new(),
+        on_empty: None,
+        on_error: None,
+        column: None,
+    }
+}
+
+/// What `JSON_TABLE` reads: the items of a path, a value of each for every column, and the same below each item.
+#[derive(Debug, Drop)]
+pub struct TablePlan {
+    path: Arc<Path>,
+    shown: String,
+    name: String,
+    throws: bool,
+    names: Vec<String>,
+    /// The place in the row, and what gives the value. None counts the items.
+    columns: Vec<(usize, String, Option<(JsonRun, Vec<X>)>)>,
+    nested: Vec<TablePlan>,
+}
+
+fn is_string(ty: Ty) -> bool {
+    catalog::category(ty.oid()).0 == b'S'
+}
+
+impl Binder<'_> {
+    /// Binds a value for JSON as text of JSON, if it isn't one that only `to_json` can turn into that.
+    fn json_value(&mut self, arg: &JsonArg, default: Option<Ty>, target: Option<Ty>, is_passing: bool, scope: &mut Scope) -> Res<(X, Ty)> {
+        let bound = self.bind(&arg.expr, scope)?;
+        let (raw, from) = self.known(bound)?;
+        let place = place_of(&arg.expr);
+        let is_json = matches!(from, Ty::Json | Ty::Jsonb);
+        let format = match &arg.format {
+            Some((Some(_), at)) if from != Ty::Bytea => {
+                return placed(err("42804", "JSON ENCODING clause is only allowed for bytea input type".to_string()), *at);
+            }
+            Some(_) => if is_json { None } else { Some(Ty::Json) },
+            None if is_passing => {
+                let is_scalar = from.is_number() && !matches!(from, Ty::Oid | Ty::Reg(_)) || is_string(from);
+                if is_scalar || matches!(from, Ty::Bool | Ty::Date | Ty::Time(_) | Ty::Timetz(_) | Ty::Timestamp(_) | Ty::Timestamptz(_)) {
+                    return Ok((raw, from));
+                }
+                default
+            }
+            None => if is_json { None } else { default },
+        };
+        if format.is_none() && target.is_none_or(|t| t == from) {
+            return Ok((raw, from));
+        }
+        if !is_passing && target.is_none() && from != Ty::Bytea && !is_string(from) {
+            let (kind, place) = arg.format.as_ref().map_or(("implicit", place), |f| ("explicit", f.1));
+            return placed(err("42804", format!("cannot use non-string types with {kind} FORMAT JSON clause")), place);
+        }
+        let (mut x, mut ty) = (raw.clone(), from);
+        if format == Some(Ty::Json) && from == Ty::Bytea {
+            x = self.from_bytes(x, &arg.format)?;
+            ty = Ty::Text;
+        }
+        let to = target.or(format).unwrap_or(Ty::Json);
+        let x = if can_cast(ty.oid(), to.oid(), Context::Explicit) {
+            placed(self.explicit(x, ty, to), place)?.0
+        } else if target.is_some() {
+            return placed(err("42846", format!("cannot cast type {} to {}", ty.name(), to.name())), place);
+        } else {
+            self.call_named(if to == Ty::Json { "to_json" } else { "to_jsonb" }, vec![(x, ty)], place)?.0
+        };
+        if arg.format.is_none() {
+            return Ok((x, to));
+        }
+        let mut run = run_of(JsonOp::Formatted, to, vec![to, from]);
+        run.format = arg.format.clone();
+        Ok((X::Json(Arc::new(run), vec![x, raw]), to))
+    }
+
+    fn from_bytes(&mut self, x: X, format: &JsonFormat) -> Res<X> {
+        let encoding = format.as_ref().and_then(|f| f.0.clone()).unwrap_or("UTF8".to_string());
+        Ok(self.call_named("convert_from", vec![(x, Ty::Bytea), (X::Const(Val::text(encoding)), Ty::Name)], 0)?.0)
+    }
+
+    /// The type after `RETURNING`.
+    fn json_returning(&self, call: &JsonCall, allows_format: bool) -> Res<Option<Ty>> {
+        let Some((ty, _, format)) = &call.returning else { return Ok(None) };
+        if catalog::type_row(ty.oid()).is_some_and(|t| t.kind == b'p') {
+            return err("0A000", "returning pseudo-types is not supported in SQL/JSON functions".to_string());
+        }
+        let Some((encoding, at)) = format else { return Ok(Some(*ty)) };
+        let is_document = matches!(ty, Ty::Bytea | Ty::Json | Ty::Jsonb);
+        if !allows_format && !is_document && !is_string(*ty) {
+            return placed(err("0A000", "cannot use JSON format with non-string output types".to_string()), *at);
+        }
+        if *ty != Ty::Bytea && encoding.is_some() {
+            return placed(err("0A000", "cannot set JSON encoding for non-bytea output types".to_string()), *at);
+        }
+        if encoding.as_ref().is_some_and(|e| e != "UTF8") {
+            return placed(err_hint("0A000", "unsupported JSON encoding".to_string(), "Only UTF8 JSON encoding is supported."), *at);
+        }
+        Ok(Some(*ty))
+    }
+
+    /// The value of a constructor as the type that is wanted.
+    fn json_output(&mut self, x: X, from: Ty, to: Ty) -> Res<(X, Ty)> {
+        if from == to {
+            return Ok((x, to));
+        }
+        if to == Ty::Bytea {
+            let text = self.explicit(x, from, Ty::Text)?;
+            return self.call_named("convert_to", vec![text, (X::Const(Val::text("UTF8".to_string())), Ty::Name)], 0);
+        }
+        check_output(from, to)?;
+        Ok((X::Cast(Box::new(x), from, to, false), to))
+    }
+
+    pub fn bind_json(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<(X, Ty)> {
+        let op = match &call.kind {
+            JsonKind::Object => JsonOp::Object,
+            JsonKind::Array => JsonOp::Array,
+            JsonKind::Parse => return self.json_parse(call, scope),
+            JsonKind::Scalar => {
+                let bound = self.bind(&one(call)?.expr, scope)?;
+                let (x, ty) = self.known(bound)?;
+                return Ok((X::Json(Arc::new(run_of(JsonOp::Scalar, Ty::Json, vec![ty])), vec![x]), Ty::Json));
+            }
+            JsonKind::Serialize => return self.json_serialize(call, scope),
+            JsonKind::Formatted => return self.json_value(one(call)?, None, None, false, scope),
+            JsonKind::ObjectAgg | JsonKind::ArrayAgg => return self.json_agg(call, scope),
+            JsonKind::Is(kind) => return self.is_json(call, kind, scope),
+            JsonKind::Exists | JsonKind::Query | JsonKind::Value => {
+                let (document, _) = self.json_document(call, scope)?;
+                let (run, mut args) = self.json_path_call(call, scope)?;
+                let ret = run.ret;
+                args.insert(0, document);
+                return Ok((X::Json(Arc::new(run), args), ret));
+            }
+            JsonKind::Table => return placed(err("42601", "syntax error at or near \"json_table\"".to_string()), call.at),
+        };
+        if let Some(query) = &call.path {
+            if let Expr::Scalar(q) = query {
+                if let Some(crate::ast::From::Query { query, .. }) = q.from.first() {
+                    if !matches!(query.items.as_slice(), [crate::ast::Item::Expr(_, _)]) && self.nested(scope, &mut |b| b.select(query))?.0.tys.len() != 1 {
+                        return placed(err("42601", "subquery must return only one column".to_string()), call.at);
+                    }
+                }
+            }
+            return self.bind(query, scope);
+        }
+        let (mut args, mut tys) = (Vec::new(), Vec::new());
+        for (i, arg) in call.args.iter().enumerate() {
+            let (x, ty) = if op == JsonOp::Object && i % 2 == 0 { self.bind(&arg.expr, scope)? } else { self.json_value(arg, None, None, false, scope)? };
+            args.push(x);
+            tys.push(ty);
+        }
+        let made = if tys.contains(&Ty::Jsonb) { Ty::Jsonb } else { Ty::Json };
+        let ret = self.json_returning(call, true)?.unwrap_or(made);
+        check_output(form_of(ret), ret)?;
+        let mut run = run_of(op, ret, tys);
+        run.is_unique = call.is_unique;
+        run.is_absent = call.is_absent;
+        run.format = call.returning.as_ref().and_then(|r| r.2.clone());
+        Ok((X::Json(Arc::new(run), args), ret))
+    }
+
+    fn json_parse(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<(X, Ty)> {
+        let arg = one(call)?;
+        let (x, ty) = if call.is_unique {
+            let (x, ty) = self.json_text(arg, scope)?;
+            if ty != Ty::Text {
+                return placed(err("42804", "cannot use non-string types with WITH UNIQUE KEYS clause".to_string()), call.at);
+            }
+            (x, ty)
+        } else {
+            self.json_value(arg, Some(Ty::Json), Some(Ty::Json), false, scope)?
+        };
+        let mut run = run_of(JsonOp::Parse, Ty::Json, vec![ty]);
+        run.is_unique = call.is_unique;
+        Ok((X::Json(Arc::new(run), vec![x]), Ty::Json))
+    }
+
+    /// Binds what may be JSON, as text if it is a string.
+    fn json_text(&mut self, arg: &JsonArg, scope: &mut Scope) -> Res<(X, Ty)> {
+        let (x, ty) = self.bind(&arg.expr, scope)?;
+        if ty == Ty::Bytea {
+            return Ok((self.from_bytes(x, &arg.format)?, Ty::Text));
+        }
+        if let Some((Some(_), at)) = &arg.format {
+            return placed(err("0A000", "cannot use JSON FORMAT ENCODING clause for non-bytea input types".to_string()), *at);
+        }
+        if ty == Ty::Unknown || is_string(ty) { Ok((self.coerce(x, ty, Ty::Text)?, Ty::Text)) } else { Ok((x, ty)) }
+    }
+
+    fn is_json(&mut self, call: &JsonCall, kind: &'static str, scope: &mut Scope) -> Res<(X, Ty)> {
+        let (x, ty) = self.json_text(one(call)?, scope)?;
+        if !matches!(ty, Ty::Text | Ty::Json | Ty::Jsonb) {
+            return err("42804", format!("cannot use type {} in IS JSON predicate", ty.name()));
+        }
+        let mut run = run_of(JsonOp::Is, Ty::Bool, vec![ty]);
+        run.is = kind;
+        run.is_unique = call.is_unique;
+        Ok((X::Json(Arc::new(run), vec![x]), Ty::Bool))
+    }
+
+    fn json_serialize(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<(X, Ty)> {
+        let (x, ty) = self.json_value(one(call)?, Some(Ty::Json), None, false, scope)?;
+        let ret = self.json_returning(call, true)?.unwrap_or(Ty::Text);
+        if ret != Ty::Bytea && !is_string(ret) {
+            return err_hint("42804", format!("cannot use type {} in RETURNING clause of JSON_SERIALIZE()", ret.name()), "Try returning a string type or bytea.");
+        }
+        Ok((X::Json(Arc::new(run_of(JsonOp::Serialize, ret, vec![ty])), vec![x]), ret))
+    }
+
+    /// `JSON_OBJECTAGG` and `JSON_ARRAYAGG` are the aggregates `json_object_agg` and `json_agg`.
+    fn json_agg(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<(X, Ty)> {
+        let wanted = self.json_returning(call, true)?;
+        let made = match wanted {
+            Some(ty) => form_of(ty),
+            None => {
+                let (aggs, overs) = (scope.aggs.take(), scope.overs.take());
+                let mut found = Ty::Json;
+                for arg in &call.args {
+                    let bound = self.json_value(arg, None, None, false, scope);
+                    if matches!(bound, Ok((_, Ty::Jsonb))) {
+                        found = Ty::Jsonb;
+                    }
+                }
+                (scope.aggs, scope.overs) = (aggs, overs);
+                found
+            }
+        };
+        let mut name = if made == Ty::Jsonb { "jsonb" } else { "json" }.to_string();
+        name.push_str(if call.kind == JsonKind::ObjectAgg { "_object_agg" } else { "_agg" });
+        if call.is_unique {
+            name.push_str("_unique");
+        }
+        if call.is_absent {
+            name.push_str("_strict");
+        }
+        let args: Vec<Expr> = call.args.iter().map(|a| match a.format {
+            Some(_) => Expr::Json(Box::new(JsonCall { kind: JsonKind::Formatted, args: vec![a.clone()], ..JsonCall::clone(call) })),
+            None => a.expr.clone(),
+        }).collect();
+        let plain = Call { schema: Some("pg_catalog".to_string()), name, args, order: call.order.clone(), filter: call.filter.clone(), over: call.over.clone(), at: call.at, ..Call::default() };
+        let (x, _) = self.bind(&Expr::Call(Box::new(plain)), scope)?;
+        self.json_output(x, made, wanted.unwrap_or(made))
+    }
+
+    /// Binds a function's document, which is one of `jsonb`.
+    fn json_document(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<(X, Ty)> {
+        self.json_value(one(call)?, if matches!(call.kind, JsonKind::Query | JsonKind::Table) { Some(Ty::Jsonb) } else { None }, Some(Ty::Jsonb), false, scope)
+    }
+
+    fn json_passing(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<Vec<(X, Ty)>> {
+        let mut out = Vec::new();
+        for (arg, _) in &call.passing {
+            out.push(self.json_value(arg, Some(Ty::Jsonb), None, true, scope)?);
+        }
+        Ok(out)
+    }
+
+    /// Binds a function with a path. Its arguments come without the document.
+    fn json_path_call(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<(JsonRun, Vec<X>)> {
+        let (op, name) = match call.kind {
+            JsonKind::Exists => (JsonOp::Exists, "JSON_EXISTS()"),
+            JsonKind::Query => (JsonOp::Query, "JSON_QUERY()"),
+            _ => (JsonOp::Value, "JSON_VALUE()"),
+        };
+        if let (Some((_, _, Some((_, at)))), true) = (&call.returning, op != JsonOp::Query) {
+            return placed(err("42601", format!("cannot specify FORMAT JSON in RETURNING clause of {name}")), *at);
+        }
+        if op == JsonOp::Query && call.omits == Some(true) && call.wrapper.is_some() {
+            return placed(err("42601", "SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used".to_string()), call.at);
+        }
+        let (allowed, listed, columns): (&[&str], &str, &str) = match op {
+            JsonOp::Query => (&["ERROR", "NULL", "EMPTY ARRAY", "EMPTY OBJECT", "DEFAULT"], "Only ERROR, NULL, EMPTY ARRAY, EMPTY OBJECT, or DEFAULT expression", "formatted columns"),
+            JsonOp::Exists => (&["ERROR", "TRUE", "FALSE", "UNKNOWN"], "Only ERROR, TRUE, FALSE, or UNKNOWN", "EXISTS columns"),
+            _ => (&["ERROR", "NULL", "DEFAULT"], "Only ERROR, NULL, or DEFAULT expression", "scalar columns"),
+        };
+        for (behavior, on) in [(&call.on_empty, "ON EMPTY"), (&call.on_error, "ON ERROR")] {
+            let Some(b) = behavior else { continue };
+            if !allowed.contains(&b.word) {
+                let (what, place) = match &call.name {
+                    Some(column) => (format!("invalid {on} behavior for column \"{column}\""), columns),
+                    None => (format!("invalid {on} behavior"), name),
+                };
+                return placed(err_detail("42601", what, format!("{listed} is allowed in {on} for {place}.")), b.at);
+            }
+        }
+        let mut args = Vec::new();
+        let path = match &call.path {
+            Some(e) => {
+                let (x, ty) = self.bind(e, scope)?;
+                if ty != Ty::Unknown && ty != Ty::Other(4072) && !is_string(ty) {
+                    return placed(err("42804", format!("JSON path expression must be of type jsonpath, not of type {}", ty.name())), place_of(e));
+                }
+                placed(self.explicit(x, ty, Ty::Other(4072)), place_of(e))?.0
+            }
+            None => X::Const(Val::text(jsonpath::read(&format!("$.{}", json::quote(call.name.as_deref().unwrap_or(""))))?.show())),
+        };
+        args.push(path);
+        // The document comes before these.
+        let mut tys = vec![Ty::Jsonb, Ty::Other(4072)];
+        for (x, ty) in self.json_passing(call, scope)? {
+            args.push(x);
+            tys.push(ty);
+        }
+        let ret = self.json_returning(call, false)?.unwrap_or(match op {
+            JsonOp::Exists => Ty::Bool,
+            JsonOp::Query => Ty::Jsonb,
+            _ => Ty::Text,
+        });
+        let mut run = run_of(op, ret, tys);
+        run.names = call.passing.iter().map(|p| p.1.clone()).collect();
+        run.wrapper = call.wrapper;
+        run.omits = call.omits == Some(true);
+        run.column = call.name.clone();
+        run.format = call.returning.as_ref().and_then(|r| r.2.clone());
+        if op != JsonOp::Exists {
+            run.on_empty = self.json_behavior(&call.on_empty, "NULL", ret, &mut args, scope)?;
+        }
+        run.on_error = self.json_behavior(&call.on_error, if op == JsonOp::Exists { "FALSE" } else { "NULL" }, ret, &mut args, scope)?;
+        Ok((run, args))
+    }
+
+    fn json_behavior(&mut self, behavior: &Option<JsonBehavior>, default: &'static str, ret: Ty, args: &mut Vec<X>, scope: &mut Scope) -> Res<Option<Behavior>> {
+        let Some(b) = behavior else { return Ok(Some(Behavior { word: default, value: None })) };
+        let Some(e) = &b.value else { return Ok(Some(Behavior { word: b.word, value: None })) };
+        let place = place_of(e);
+        let wrong = |msg: &str| placed(err("42804", msg.to_string()), place);
+        let before = self.levels.last().map_or(0, |l| l.args.len());
+        let sets = scope.sets.as_ref().map_or(0, |s| s.len());
+        let aggs = scope.aggs.as_ref().map_or(0, |a| a.len());
+        let (x, ty) = self.bind(e, scope)?;
+        if scope.sets.as_ref().map_or(0, |s| s.len()) != sets {
+            return wrong("DEFAULT expression must not return a set");
+        }
+        let mut inner = &x;
+        while let X::Cast(x, _, _, _) = inner {
+            inner = x;
+        }
+        let is_plain = matches!(inner, X::Const(_) | X::Param(_) | X::Var(_) | X::Col(_) | X::Call(_, _) | X::Arith(_, _, _, _) | X::Cmp(_, _, _) | X::Neg(_, _) | X::Like(_, _, _, _) | X::Array(_, _, _));
+        if !is_plain || scope.aggs.as_ref().map_or(0, |a| a.len()) != aggs {
+            return wrong("can only specify a constant, non-aggregate function, or operator expression for DEFAULT");
+        }
+        let mut columns = Vec::new();
+        columns_of(&x, &mut columns);
+        if matches!(inner, X::Col(_)) {
+            return wrong("can only specify a constant, non-aggregate function, or operator expression for DEFAULT");
+        }
+        if !columns.is_empty() || self.levels.last().map_or(0, |l| l.args.len()) != before {
+            return wrong("DEFAULT expression must not contain column references");
+        }
+        let (x, ty) = if matches!(x, X::Const(Val::Null)) || ty == Ty::Jsonb || ty == Ty::Bool && ret.base() != Ty::Int4 || ty == ret {
+            (x, ty)
+        } else {
+            let known = if ty == Ty::Unknown { Ty::Text } else { ty };
+            let how = if is_string(ret) || catalog::category(ret.oid()).0 == b'V' { Context::Assignment } else { Context::Explicit };
+            if ty != Ty::Unknown && !can_cast(known.oid(), ret.oid(), how) {
+                let hint = format!("You will need to explicitly cast the expression to type {}.", ret.name());
+                return placed(err_hint("42846", format!("cannot cast behavior expression of type {} to {}", known.name(), ret.name()), &hint), place);
+            }
+            let x = if how == Context::Assignment { self.assign(x, ty, ret, "", place)? } else { placed(self.explicit(x, ty, ret), place)?.0 };
+            (x, ret)
+        };
+        args.push(x);
+        // The document is the first argument, and not yet among these.
+        Ok(Some(Behavior { word: "DEFAULT", value: Some((args.len(), ty)) }))
+    }
+
+    pub fn bind_json_table(&mut self, call: &JsonCall, scope: &mut Scope) -> Res<SetCall> {
+        if let Some(b) = call.on_error.as_ref().filter(|b| !matches!(b.word, "ERROR" | "EMPTY ARRAY")) {
+            let detail = "Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause.";
+            return placed(err_detail("42601", "invalid ON ERROR behavior".to_string(), detail.to_string()), b.at);
+        }
+        let mut count = 0;
+        let mut names = vec![call.name.clone().unwrap_or_else(|| path_name(&mut count))];
+        check_names(&call.columns, &mut names)?;
+        let (document, _) = self.json_document(call, scope)?;
+        let passing = self.json_passing(call, scope)?;
+        let throws = call.on_error.as_ref().is_some_and(|b| b.word == "ERROR");
+        let mut columns = Vec::new();
+        let root = at(&names, 0).clone();
+        let plan = self.json_level(call, &call.columns, call, root, throws, &mut count, &mut columns, scope)?;
+        let mut args = vec![document];
+        args.extend(passing.iter().map(|p| p.0.clone()));
+        let tys = std::iter::once(Ty::Jsonb).chain(passing.iter().map(|p| p.1)).collect();
+        let info = crate::eval::CallInfo { name: "json_table", proc: 0, f: grouping, args: tys, ret: Ty::Record(2249), is_strict: false, is_volatile: false, is_spread: false };
+        Ok(SetCall { f: SetF(table), info: Arc::new(info), args, columns, json: Some(Arc::new(plan)) })
+    }
+
+    fn json_level(&mut self, whole: &JsonCall, list: &[JsonColumn], of: &JsonCall, name: String, throws: bool, count: &mut usize, all: &mut Vec<(String, Ty)>, scope: &mut Scope) -> Res<TablePlan> {
+        let (text, place) = match &of.path {
+            Some(Expr::Lit(Val::Text(t), _, at)) => (t.to_string(), *at),
+            _ => ("$".to_string(), 0),
+        };
+        let path = placed(jsonpath::compile(&text), place)?;
+        let mut columns = Vec::new();
+        for c in list {
+            let name = c.call.name.clone().unwrap_or_default();
+            match c.kind {
+                JsonColumnKind::Nested => continue,
+                JsonColumnKind::Ordinality => {
+                    if columns.iter().any(|c: &(usize, String, Option<(JsonRun, Vec<X>)>)| c.2.is_none()) {
+                        return placed(err("42601", "only one FOR ORDINALITY column is allowed".to_string()), c.call.at);
+                    }
+                    columns.push((all.len(), name.clone(), None));
+                    all.push((name, Ty::Int4));
+                }
+                _ => {
+                    let call = JsonCall { passing: whole.passing.clone(), ..c.call.clone() };
+                    let bound = self.json_path_call(&call, scope)?;
+                    let ty = bound.0.ret;
+                    columns.push((all.len(), name.clone(), Some(bound)));
+                    all.push((name, ty));
+                }
+            }
+        }
+        let mut nested = Vec::new();
+        for c in list.iter().filter(|c| c.kind == JsonColumnKind::Nested) {
+            let name = c.call.name.clone().unwrap_or_else(|| path_name(count));
+            nested.push(self.json_level(whole, &c.call.columns, &c.call, name, throws, count, all, scope)?);
+        }
+        let names = whole.passing.iter().map(|p| p.1.clone()).collect();
+        Ok(TablePlan { shown: path.show(), path, name, throws, names, columns, nested })
+    }
+}
+
+fn one(call: &JsonCall) -> Res<&JsonArg> {
+    match call.args.first() {
+        Some(arg) => Ok(arg),
+        None => err("42601", "syntax error at or near \")\"".to_string()),
+    }
+}
+
+fn path_name(count: &mut usize) -> String {
+    *count += 1;
+    format!("json_table_path_{}", *count - 1)
+}
+
+fn check_names(columns: &[JsonColumn], names: &mut Vec<String>) -> Res<()> {
+    for c in columns {
+        if let Some(name) = &c.call.name {
+            if names.contains(name) {
+                return placed(err("42712", format!("duplicate JSON_TABLE column or path name: {name}")), c.call.at);
+            }
+            names.push(name.clone());
+        }
+        check_names(&c.call.columns, names)?;
+    }
+    Ok(())
+}
+
+/// Which of the two types of JSON a result is made as.
+fn form_of(ret: Ty) -> Ty {
+    if ret == Ty::Jsonb { Ty::Jsonb } else { Ty::Json }
+}
+
+fn check_output(from: Ty, to: Ty) -> Res<()> {
+    if from != to && to != Ty::Bytea && !can_cast(from.oid(), to.oid(), Context::Assignment) {
+        return err("42846", format!("cannot cast type {} to {}", from.name(), to.name()));
+    }
+    Ok(())
+}
+
+/// Whether an object somewhere in a document has a key twice.
+fn repeats(json: &Json) -> bool {
+    match json {
+        Json::Arr(items) => items.iter().any(repeats),
+        Json::Obj(fields) => {
+            let mut seen = std::collections::HashSet::new();
+            fields.iter().any(|f| !seen.insert(&f.0) || repeats(&f.1))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a function may give other results under other settings, which only its path tells.
+pub fn is_mutable(r: &JsonRun, args: &[X]) -> bool {
+    if !matches!(r.op, JsonOp::Exists | JsonOp::Query | JsonOp::Value) {
+        return matches!(r.op, JsonOp::Object | JsonOp::Array | JsonOp::Scalar) && r.tys.iter().any(|t| matches!(t, Ty::Timestamptz(_)));
+    }
+    let Some(X::Const(Val::Text(path))) = args.get(1) else { return true };
+    let vars: Vec<(&str, Ty)> = r.names.iter().map(|n| n.as_str()).zip(r.tys.iter().skip(2).copied()).collect();
+    jsonpath::read(path).map_or(true, |p| p.is_mutable(&vars))
+}
+
+/// Evaluates a function on a row.
+pub fn run<'a>(r: &JsonRun, args: &'a [X], row: &Row<'a>, c: &Ctx<'a>) -> Res<Val<'static>> {
+    let value = |i: usize| -> Res<Val<'static>> { Ok(eval(at(args, i), row, c)?.owned()) };
+    match r.op {
+        JsonOp::Formatted => value(0),
+        JsonOp::Exists | JsonOp::Query | JsonOp::Value => {
+            let Val::Text(document) = value(0)? else { return Ok(Val::Null) };
+            let Val::Text(path) = value(1)? else { return Ok(Val::Null) };
+            let mut vars = Vec::new();
+            for (i, name) in r.names.iter().enumerate() {
+                vars.push((name.clone(), item_of(&value(i + 2)?, *at(&r.tys, i + 2))?));
+            }
+            follow(r, &json::read(&document)?, &*jsonpath::compile(&path)?, &vars, &|i| value(i))
+        }
+        _ => {
+            let mut vals = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                vals.push(value(i)?);
+            }
+            construct(r, &vals)
+        }
+    }
+}
+
+fn construct(r: &JsonRun, vals: &[Val<'static>]) -> Res<Val<'static>> {
+    let first = vals.first().unwrap_or(&Val::Null);
+    let ty = r.tys.first().copied().unwrap_or(Ty::Text);
+    let made = form_of(r.ret);
+    let text = match r.op {
+        JsonOp::Is if first.is_null() => return Ok(Val::Null),
+        JsonOp::Is => return Ok(Val::Bool(is_valid(r, first, ty))),
+        _ if first.is_null() && !matches!(r.op, JsonOp::Object | JsonOp::Array) => return Ok(Val::Null),
+        JsonOp::Parse => {
+            if r.is_unique {
+                let text = show_string(first, ty);
+                if repeats(&json::read(&text)?) {
+                    return err("22030", "duplicate JSON object key value".to_string());
+                }
+            }
+            return Ok(first.clone());
+        }
+        JsonOp::Scalar => return Ok(Val::text(json::from_value(first, ty))),
+        JsonOp::Serialize => show_string(first, ty),
+        JsonOp::Array => {
+            let items = vals.iter().zip(&r.tys).filter(|v| !r.is_absent || !v.0.is_null());
+            format!("[{}]", items.map(|(v, ty)| json::from_value(v, *ty)).collect::<Vec<_>>().join(", "))
+        }
+        _ => {
+            let mut keys: Vec<String> = Vec::new();
+            let mut fields = Vec::new();
+            for (pair, tys) in vals.chunks(2).zip(r.tys.chunks(2)) {
+                let ([key, value], [key_ty, value_ty]) = (pair, tys) else { continue };
+                if key.is_null() {
+                    let what = if made == Ty::Jsonb { format!("argument {}: key must not be null", fields.len() * 2 + 1) } else { "null value not allowed for object key".to_string() };
+                    return err("22023", what);
+                }
+                if matches!(key, Val::List(_)) || matches!(key_ty, Ty::Json | Ty::Jsonb) {
+                    return err("22023", "key value must be scalar, not array, composite, or json".to_string());
+                }
+                let is_left_out = r.is_absent && value.is_null();
+                // A null that isn't kept may repeat a key in `json`, but its key counts for those after it.
+                if is_left_out && !r.is_unique {
+                    continue;
+                }
+                let key = show_string(key, *key_ty);
+                if r.is_unique {
+                    if keys.contains(&key) {
+                        return err("22030", if made == Ty::Jsonb { "duplicate JSON object key value".to_string() } else { format!("duplicate JSON object key value: {}", json::quote(&key)) });
+                    }
+                    if is_left_out {
+                        if made == Ty::Json {
+                            keys.push(key);
+                        }
+                        continue;
+                    }
+                    keys.push(key.clone());
+                }
+                fields.push(format!("{} : {}", json::quote(&key), json::from_value(value, *value_ty)));
+            }
+            format!("{{{}}}", fields.join(", "))
+        }
+    };
+    let text = if made == Ty::Jsonb { json::normal(&text)? } else { text };
+    match r.ret {
+        Ty::Json | Ty::Jsonb => Ok(Val::text(text)),
+        Ty::Bytea => Ok(Val::Bytes(text.into_bytes().into())),
+        to => cast(Val::text(text), Ty::Text, to, false),
+    }
+}
+
+fn is_valid(r: &JsonRun, v: &Val, ty: Ty) -> bool {
+    let Val::Text(text) = v else { return false };
+    let kind = match text.trim_start_matches([' ', '\t', '\n', '\r']).bytes().next() {
+        Some(b'{') => "OBJECT",
+        Some(b'[') => "ARRAY",
+        _ => "SCALAR",
+    };
+    if !r.is.is_empty() && r.is != kind {
+        return false;
+    }
+    if ty == Ty::Jsonb || ty == Ty::Json && !r.is_unique {
+        return true;
+    }
+    json::read(text).is_ok_and(|j| !r.is_unique || !repeats(&j))
+}
+
+/// A value that is passed to a path.
+fn item_of(v: &Val<'static>, ty: Ty) -> Res<Item<'static>> {
+    Ok(Item::of_json(match (v, ty.plain()) {
+        (Val::Null, _) => Json::Null,
+        (Val::Bool(b), _) => Json::Bool(*b),
+        (Val::Text(t), Ty::Json | Ty::Jsonb) => json::read(t)?.normalized()?,
+        (Val::Text(t), _) => Json::Str(t.to_string()),
+        (_, Ty::Date | Ty::Time(_) | Ty::Timetz(_) | Ty::Timestamp(_) | Ty::Timestamptz(_)) => return Ok(Item::Moment(v.clone(), ty.plain(), 0)),
+        (_, from) if from.is_number() => Json::Num(Number::of(&cast(v.clone(), from, NUMERIC, false)?).show()),
+        (_, other) => return err("22023", format!("could not convert value of type {} to jsonpath", other.name())),
+    }))
+}
+
+/// An error that `ON ERROR` may turn into a value.
+fn soft<T>(r: &JsonRun, result: Res<T>) -> Res<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(_) if r.on_error.as_ref().is_none_or(|b| b.word != "ERROR") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs a path on a document and makes a value of what it finds.
+fn follow(r: &JsonRun, document: &Json, path: &Path, vars: &[(String, Item)], default: &dyn Fn(usize) -> Res<Val<'static>>) -> Res<Val<'static>> {
+    let throws = r.on_error.as_ref().is_some_and(|b| b.word == "ERROR");
+    let vars = if vars.is_empty() { Vars::None } else { Vars::List(vars) };
+    let on_error = || behave(r, &r.on_error, "ON ERROR", default);
+    let of = |rest: &str| match &r.column {
+        Some(c) => format!("JSON path expression for column \"{c}\" must return {rest}"),
+        None => format!("JSON path expression in {} must return {rest}", if r.op == JsonOp::Query { "JSON_QUERY" } else { "JSON_VALUE" }),
+    };
+    if r.op == JsonOp::Exists {
+        let Some(is) = jsonpath::exists(path, vars, document, throws, true)? else { return on_error() };
+        return match soft(r, say_bool(is, r.ret))? {
+            Some(v) => Ok(v),
+            None => on_error(),
+        };
+    }
+    let (found, is_done) = jsonpath::query(path, vars, document, throws, true)?;
+    if !is_done {
+        return on_error();
+    }
+    let has_wrapper = r.wrapper.is_some_and(|always| always || found.len() > 1) && !found.is_empty();
+    if found.len() > 1 && !has_wrapper {
+        let e = if r.op == JsonOp::Query {
+            err_hint("22034", of("single item when no wrapper is requested"), "Use the WITH WRAPPER clause to wrap SQL/JSON items into an array.")
+        } else {
+            err("22034", of("single scalar item"))
+        };
+        return if throws { e } else { on_error() };
+    }
+    let is_empty = found.is_empty();
+    let made = if has_wrapper {
+        fill(Some(&Json::Arr(found.into_iter().map(|i| i.into_json()).collect())), r)
+    } else {
+        match found.into_iter().next() {
+            None => {
+                if r.on_empty.as_ref().is_some_and(|b| b.word == "ERROR") {
+                    return err("22035", match &r.column {
+                        Some(c) => format!("no SQL/JSON item found for specified path of column \"{c}\""),
+                        None => "no SQL/JSON item found for specified path".to_string(),
+                    });
+                }
+                behave(r, &r.on_empty, "ON EMPTY", default)
+            }
+            Some(item) if r.op == JsonOp::Query => fill(Some(&item.into_json()), r),
+            Some(item) => {
+                if item.has_parts() {
+                    return if throws { err("2203F", of("single scalar item")) } else { on_error() };
+                }
+                scalar(item, r)
+            }
+        }
+    };
+    if is_empty {
+        return made;
+    }
+    match soft(r, made)? {
+        Some(v) => Ok(v),
+        None => on_error(),
+    }
+}
+
+/// The one value that `JSON_VALUE` finds, as its type.
+fn scalar(item: Item, r: &JsonRun) -> Res<Val<'static>> {
+    let text = match item {
+        Item::Moment(v, ty, _) => {
+            if r.ret.plain() == ty {
+                return cast(v, ty, r.ret, false);
+            }
+            show_string(&v, ty)
+        }
+        item => match item.into_json() {
+            Json::Null => return match r.ret {
+                Ty::Domain(_) => cast_domain(Val::Null, r.ret),
+                _ => Ok(Val::Null),
+            },
+            j if matches!(r.ret, Ty::Json | Ty::Jsonb) => j.show(),
+            // A boolean's text is a letter here.
+            Json::Bool(b) if !matches!(r.ret, Ty::Domain(_)) => if b { "t" } else { "f" }.to_string(),
+            j => j.text().unwrap_or_default(),
+        },
+    };
+    if r.ret == Ty::Text { Ok(Val::text(text)) } else { parse(&text, r.ret) }
+}
+
+fn cast_domain(v: Val<'static>, ty: Ty) -> Res<Val<'static>> {
+    if let Ty::Domain(oid) = ty {
+        crate::domain::check(oid, &v)?;
+    }
+    Ok(v)
+}
+
+/// A document as a function's type.
+fn fill(json: Option<&Json>, r: &JsonRun) -> Res<Val<'static>> {
+    match json {
+        Some(j) if r.omits => {
+            let text = if let Json::Str(s) = j { s.clone() } else { j.show() };
+            json::fill(Some(&Json::Str(text)), r.ret, None, false, true, None)
+        }
+        json => json::fill(json, r.ret, None, true, false, None),
+    }
+}
+
+fn say_bool(is: bool, ret: Ty) -> Res<Val<'static>> {
+    match ret {
+        Ty::Bool => Ok(Val::Bool(is)),
+        ret if ret.base() == Ty::Int4 => cast(Val::Int(is as i64), Ty::Int4, ret, false),
+        ret => json::fill(Some(&Json::Bool(is)), ret, None, true, false, None),
+    }
+}
+
+/// The value that `ON EMPTY` or `ON ERROR` gives.
+fn behave(r: &JsonRun, behavior: &Option<Behavior>, on: &str, default: &dyn Fn(usize) -> Res<Val<'static>>) -> Res<Val<'static>> {
+    let Some(b) = behavior else { return Ok(Val::Null) };
+    let made = match (b.word, &b.value) {
+        ("TRUE" | "FALSE", _) => say_bool(b.word == "TRUE", r.ret),
+        ("EMPTY ARRAY", _) => fill(Some(&Json::Arr(Vec::new())), r),
+        ("EMPTY OBJECT", _) => fill(Some(&Json::Obj(Vec::new())), r),
+        ("DEFAULT", Some((i, ty))) => {
+            let v = default(*i)?;
+            match (&v, ty) {
+                _ if *ty == r.ret => return Ok(v),
+                (Val::Null, _) => fill(None, r),
+                (Val::Bool(b), _) => fill(Some(&Json::Bool(*b)), r),
+                (Val::Text(t), Ty::Jsonb) => fill(Some(&json::read(t)?), r),
+                _ => return Ok(v),
+            }
+        }
+        _ => fill(None, r),
+    };
+    match made {
+        Err(e) if r.on_error.as_ref().is_none_or(|b| b.word != "ERROR") => {
+            err_detail("42804", format!("could not coerce {on} expression ({}) to the RETURNING type", b.word), PgErr::clone(&e).msg)
+        }
+        made => made,
+    }
+}
+
+/// The rows of `JSON_TABLE`.
+fn table<'a>(set: &SetCall, c: &Ctx<'a>, v: &[Val<'a>], emit: Emit) -> Res<bool> {
+    let (Some(plan), Some(Val::Text(document))) = (&set.json, v.first()) else { return Ok(true) };
+    let mut vars = Vec::new();
+    for (i, name) in plan.names.iter().enumerate() {
+        vars.push((name.clone(), item_of(&at(v, i + 1).owned(), *at(&set.info.args, i + 1))?));
+    }
+    let mut row = vec![Val::Null; set.columns.len()];
+    Ok(level(plan, &json::read(document)?, &vars, c, &mut row, emit)?.is_some())
+}
+
+/// Emits the rows of a path. Gives whether there were any, or None if no more are wanted.
+fn level(plan: &TablePlan, document: &Json, vars: &[(String, Item)], c: &Ctx, row: &mut Vec<Val<'static>>, emit: Emit) -> Res<Option<bool>> {
+    let list = if vars.is_empty() { Vars::None } else { Vars::List(vars) };
+    let (found, is_done) = jsonpath::query(&plan.path, list, document, plan.throws, true)?;
+    if !is_done {
+        return Ok(Some(false));
+    }
+    let mut has_rows = false;
+    for (n, item) in found.into_iter().enumerate() {
+        has_rows = true;
+        let item = item.into_json();
+        for (place, _, column) in &plan.columns {
+            *at_mut(row, *place) = match column {
+                None => Val::Int(n as i64 + 1),
+                Some((r, args)) => {
+                    let inner = Ctx { env: c.env, vars: c.vars };
+                    let value = |i: usize| -> Res<Val<'static>> { Ok(eval(at(args, i - 1), &NO_ROW, &inner)?.owned()) };
+                    let Val::Text(path) = value(1)? else { continue };
+                    follow(r, &item, &*jsonpath::compile_often(&path)?, vars, &value)?
+                }
+            };
+        }
+        let mut is_empty = true;
+        for nested in &plan.nested {
+            match level(nested, &item, vars, c, row, emit)? {
+                Some(any) => is_empty &= !any,
+                None => return Ok(None),
+            }
+            clear(nested, row);
+        }
+        if is_empty && !emit(row.clone())? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(has_rows))
+}
+
+fn clear(plan: &TablePlan, row: &mut Vec<Val<'static>>) {
+    for (place, _, _) in &plan.columns {
+        *at_mut(row, *place) = Val::Null;
+    }
+    plan.nested.iter().for_each(|n| clear(n, row));
+}
+
+fn show_format(format: &JsonFormat) -> String {
+    match format {
+        Some((Some(encoding), _)) => format!(" FORMAT JSON ENCODING {encoding}"),
+        Some((None, _)) => " FORMAT JSON".to_string(),
+        None => String::new(),
+    }
+}
+
+type Show<'s> = &'s dyn Fn(&X, Option<Ty>) -> String;
+
+fn show_behavior(r: &JsonRun, args: &[X], first: usize, default: &str, show: Show) -> String {
+    let mut out = String::new();
+    for (behavior, on) in [(&r.on_empty, "EMPTY"), (&r.on_error, "ERROR")] {
+        let Some(b) = behavior.as_ref().filter(|b| b.word != default) else { continue };
+        out.push_str(&match &b.value {
+            Some((i, ty)) => format!(" DEFAULT {} ON {on}", show(at(args, *i - first), Some(*ty))),
+            None => format!(" {} ON {on}", b.word),
+        });
+    }
+    out
+}
+
+fn show_shape(r: &JsonRun) -> String {
+    let wrapper = match r.wrapper {
+        None => " WITHOUT WRAPPER",
+        Some(true) => " WITH UNCONDITIONAL WRAPPER",
+        Some(false) => " WITH CONDITIONAL WRAPPER",
+    };
+    format!("{wrapper}{}", if r.omits { " OMIT QUOTES" } else { " KEEP QUOTES" })
+}
+
+/// Shows a function as PostgreSQL does.
+pub fn show(r: &JsonRun, args: &[X], show: Show) -> String {
+    let arg = |i: usize| show(at(args, i), r.tys.get(i).copied());
+    let returning = if matches!(r.op, JsonOp::Parse | JsonOp::Scalar) { String::new() } else { format!(" RETURNING {}", r.ret.full_name()) };
+    let absent = match (r.op, r.is_absent) {
+        (JsonOp::Object, true) => " ABSENT ON NULL",
+        (JsonOp::Array, false) => " NULL ON NULL",
+        _ => "",
+    };
+    let unique = if r.is_unique { " WITH UNIQUE KEYS" } else { "" };
+    match r.op {
+        JsonOp::Formatted => format!("{}{}", arg(1), show_format(&r.format)),
+        JsonOp::Is => format!("({} IS JSON{}{}{unique})", arg(0), if r.is.is_empty() { "" } else { " " }, r.is),
+        JsonOp::Exists | JsonOp::Query | JsonOp::Value => {
+            let mut out = format!("{}({}, {}", match r.op {
+                JsonOp::Exists => "JSON_EXISTS",
+                JsonOp::Query => "JSON_QUERY",
+                _ => "JSON_VALUE",
+            }, arg(0), show(at(args, 1), Some(Ty::Text)).trim_end_matches("::text"));
+            for (i, name) in r.names.iter().enumerate() {
+                out.push_str(&format!("{} {} AS {}", if i == 0 { " PASSING" } else { "," }, arg(i + 2), quote_name(name)));
+            }
+            if r.op != JsonOp::Exists || r.ret != Ty::Bool {
+                out.push_str(&returning);
+            }
+            if r.op == JsonOp::Query {
+                out.push_str(&show_shape(r));
+            }
+            out.push_str(&show_behavior(r, args, 0, if r.op == JsonOp::Exists { "FALSE" } else { "NULL" }, show));
+            out + ")"
+        }
+        op => {
+            let name = match op {
+                JsonOp::Object => "JSON_OBJECT",
+                JsonOp::Array => "JSON_ARRAY",
+                JsonOp::Parse => "JSON",
+                JsonOp::Scalar => "JSON_SCALAR",
+                _ => "JSON_SERIALIZE",
+            };
+            let mut out = format!("{name}(");
+            for i in 0..args.len() {
+                out.push_str(if i == 0 { "" } else if op == JsonOp::Object && i % 2 == 1 { " : " } else { ", " });
+                out.push_str(&arg(i));
+            }
+            format!("{out}{absent}{unique}{returning})")
+        }
+    }
+}
+
+/// Shows a call of `JSON_TABLE`.
+pub fn show_table(set: &SetCall, show: Show) -> String {
+    let Some(plan) = &set.json else { return String::new() };
+    let mut out = format!("JSON_TABLE({}, {} AS {}", show(at(&set.args, 0), Some(Ty::Jsonb)), catalog::quote_text(&plan.shown), quote_name(&plan.name));
+    for (i, name) in plan.names.iter().enumerate() {
+        out.push_str(&format!("{} {} AS {}", if i == 0 { " PASSING" } else { "," }, show(at(&set.args, i + 1), set.info.args.get(i + 1).copied()), quote_name(name)));
+    }
+    out.push_str(&show_level(plan, show));
+    out + if plan.throws { " ERROR ON ERROR)" } else { ")" }
+}
+
+fn show_level(plan: &TablePlan, show: Show) -> String {
+    let mut parts = Vec::new();
+    for (_, name, column) in &plan.columns {
+        let name = quote_name(name);
+        parts.push(match column {
+            None => format!("{name} FOR ORDINALITY"),
+            Some((r, args)) => {
+                let format = if r.op == JsonOp::Query && is_string(r.ret) { " FORMAT JSON" } else { "" };
+                let (kind, default) = if r.op == JsonOp::Exists { (" EXISTS", "FALSE") } else { ("", "NULL") };
+                let shape = if r.op == JsonOp::Query { show_shape(r) } else { String::new() };
+                let path = show(at(args, 0), Some(Ty::Text));
+                format!("{name} {}{format}{kind} PATH {}{shape}{}", r.ret.full_name(), path.trim_end_matches("::text"), show_behavior(r, args, 1, default, show))
+            }
+        });
+    }
+    for n in &plan.nested {
+        parts.push(format!("NESTED PATH {} AS {}{}", catalog::quote_text(&n.shown), quote_name(&n.name), show_level(n, show)));
+    }
+    format!(" COLUMNS ({})", parts.join(", "))
+}

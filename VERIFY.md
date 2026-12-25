@@ -1,0 +1,89 @@
+# How to check our claims
+
+Each step stands by itself after the first. The numbers are from a 4-core i5-6500T with 15 GB, and times are from there too.
+
+**You need** Linux on x86-64, Docker, git, python3, curl and [gh](https://cli.github.com) with a login. No server or client in this has a network. The scripts write only to `run/` here, and to containers and images of Docker's. All downloads are pinned to a hash in [dev/fetch.sh](dev/fetch.sh), and PostgreSQL's image to version 18.7. Ours was `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`, which you can ask for with `PG_IMAGE=postgres@sha256:...`.
+
+```sh
+git clone https://github.com/Sandesh-Solabannavar/pgrattle && cd pgrattle
+dev/fetch.sh        # Rattle, a compiler, PostgreSQL 18.6's source and pgrust, 1 minute
+```
+
+## 1. The binary is this source
+
+```sh
+dev/build.sh && sha256sum -c results/pgrattle.sha256      # 25 seconds
+```
+
+Builds are deterministic, so you get the file of our release and of our benchmark, bit for bit. You can also use the release for the other steps: unpack it and give its path instead of `run/pgrattle`.
+
+**The compiler is the weak spot.** Anthropic publishes Rattle's source but no binary, and building it takes hours. We used [another person's build](https://github.com/psiloceyeben/rattle-compiler/actions/runs/51012593138) of commit `3237c14`, made by GitHub's machines, with the hash `f33002fb…`. We didn't check that it is that source, and a bad compiler could put anything into our binary. GitHub keeps it until 2027-03-22. To leave it out, [build your own](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source) and run `COMPILER=/path/to/rattle dev/build.sh`. We haven't done that, so we can't say whether you will get the same file.
+
+That it is Rattle and not Rust: `src/` has only `.rt` files and data, and `build.sh` is one call of Rattle's compiler.
+
+## 2. PostgreSQL's regression tests
+
+```sh
+tests/regress.sh run/pgrattle            # 30 seconds. Add -v to see each difference, or the names of some tests.
+tests/contrib.sh run/pgrattle            # 15 seconds
+```
+
+At the end: `45645 of 54121 statements (84.3%), 42 of 231 tests whole` and `2447 of 2666 statements (91.8%), 54 of 102 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
+
+- **How we count.** PostgreSQL itself counts whole tests, by which we pass 42 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
+- Many statements print nothing, and count if they give no error.
+- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 45,667. A slow machine may need that too.
+- The tests are 18.6's, though we compare with 18.7 elsewhere.
+
+## 3. Our own tests
+
+```sh
+tests/run.sh run/pgrattle                # 50 seconds, or name some suites
+```
+
+| Suite | What it checks |
+|---|---|
+| `expected`, `compat` | 23 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
+| `fuzz` | 906 statements made at random. None gives other rows than PostgreSQL. It refuses 10 that PostgreSQL runs, for a division by zero or a number out of range, and runs 1 or 2 that PostgreSQL refuses. |
+| `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change |
+| `crash`, `crash-16mb` | The server is killed with `kill -9` during transfers, three times each. No commit that a client was told of is lost, and the sums are right. |
+| `again` | All kinds of objects are the same after a restart from the log and from a base file |
+| `inverted` | Inverted indexes find what a full read finds, also after kills |
+| `spill` | Sorts, joins and groups with 16 MB for tables give the same as with 4 GB |
+| `login` | Passwords, `pg_hba.conf` and TLS, against psql and OpenSSL |
+| `limits` | Extreme values, broken messages and noise don't stop the server |
+
+- `dev/expected.sh && git diff` makes the expected output again with PostgreSQL 18.7, in a minute. It shows that we didn't change it in our favour.
+- `ROUNDS=20 tests/run.sh run/pgrattle crash` kills it more often. **A kill isn't a power cut**, which we haven't tested.
+- `dev/rustcheck.sh test` runs 77 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported none. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
+
+## 4. Clients
+
+```sh
+tests/clients.sh run/pgrattle            # 3 minutes the first time, for an image with the clients
+```
+
+Django with its admin, SQLAlchemy with Alembic, asyncpg, Sequelize, Knex, TypeORM, `pg_dump` and psql's `\d` commands do the same with PostgreSQL 18.7 and with pgrattle. The versions are in [requirements.txt](tests/clients/requirements.txt) and [package.json](tests/clients/package.json). Three steps of Sequelize and one of TypeORM fail with both. `run/out/clients` has all that each step gave.
+
+## 5. Speed
+
+```sh
+bench/all.sh run/pgrattle                # 35 minutes, on a machine that does nothing else. The results go to run/results.
+bench/wide.sh run/pgrattle               # 1 minute
+```
+
+For a quick look at part of it: `SCALE=5 SECONDS_EACH=3 ROUNDS=1 DATA=/dev/shm bench/bench.sh run/short.tsv run/deps/pgrust run/pgrattle`, in 2 minutes.
+
+- [bench.sh](bench/bench.sh) has each setting. All three servers sync each commit. PostgreSQL and pgrust get 2 GB of `shared_buffers` and 4 GB of `max_wal_size`, and otherwise their defaults, with two parallel workers for each query. pgrattle has no such settings and uses all cores.
+- The transactions are `pgbench`'s own, and the queries are in [analytic.sql](bench/analytic.sql). [memory.tsv](results/memory.tsv) has each run, and a hash of each query's answer. The hashes are the same for all three, apart from `filter_sum`, which adds up balances that the transactions before it changed at random.
+- "On disk" is the median of six runs of 15 seconds, one for each order of the servers: [disk-1.tsv](results/disk-1.tsv) to `disk-6.tsv`. A disk's speed varies a lot, so take that as rough.
+- `wide.sh` runs 163 statements of many kinds once each on PostgreSQL and pgrattle, and lists them from our worst to our best. We used these to find slow spots, so they aren't neutral either. PostgreSQL's time for some is less than a millisecond, which is mostly noise.
+
+## What nobody has checked
+
+- The code, by a person. The cryptography, by an expert.
+- Power cuts, broken disks and full disks.
+- More than one machine, more than four cores, more than 100 connections, and days of running.
+- Whether the compiler does what Rattle's documents say. No proof covers any of this.
+
+Found something that is wrong? Please open an issue.

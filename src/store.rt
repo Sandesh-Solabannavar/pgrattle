@@ -1,0 +1,484 @@
+//! The file that pages go to at checkpoints, and when memory runs short.
+//!
+//! No page is written over. Each write takes a free place, and the page's old place is free again once a later
+//! checkpoint doesn't need it. So a crash finds every page whole, as the last checkpoint left it, and the log from
+//! there on brings it up to date.
+
+use crate::heap::{Heap, Page, Storage, freeze, leaf_image};
+use crate::safe::bug;
+use crate::tree::{Leaf, Shape, Tree};
+use crate::txn::Txns;
+use crate::types::Res;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+
+/// Places are counted in these.
+const UNIT: u64 = 1024;
+/// New pages go next to each other in stretches of this many units, so that a scan reads them in one go.
+const STRETCH: u64 = 1024;
+
+/// Where a page is in the file: its first unit, and in the low 16 bits how many it has. 0 is nowhere.
+pub type Place = u64;
+
+/// Free stretches of the file.
+#[derive(Default, Drop)]
+struct Space {
+    free: BTreeMap<u64, u64>,
+    by_size: BTreeSet<(u64, u64)>,
+    /// How many units those are together.
+    gaps: u64,
+    end: u64,
+    /// The stretch that is being filled: where it goes on, and how much is left.
+    current: (u64, u64),
+    /// Counts the checkpoints' looks at where the pages are.
+    generation: u32,
+    /// Places that an earlier look saw, and when they were given up.
+    waiting: Vec<(u32, Place)>,
+}
+
+impl Space {
+    fn give(&mut self, at: u64, len: u64) {
+        let (mut at, mut len) = (at, len);
+        self.gaps += len;
+        if let Some((&before, &size)) = self.free.range(..at).next_back() {
+            if before + size == at {
+                self.free.remove(&before);
+                self.by_size.remove(&(size, before));
+                (at, len) = (before, size + len);
+            }
+        }
+        if let Some(size) = self.free.remove(&(at + len)) {
+            self.by_size.remove(&(size, at + len));
+            len += size;
+        }
+        self.free.insert(at, len);
+        self.by_size.insert((len, at));
+    }
+
+    fn take_free(&mut self, least: u64) -> Option<(u64, u64)> {
+        // The smallest that will do, so that large ones stay.
+        let &(size, at) = self.by_size.range((least, 0)..).next()?;
+        self.by_size.remove(&(size, at));
+        self.free.remove(&at);
+        self.gaps -= size;
+        Some((at, size))
+    }
+
+    fn take(&mut self, len: u64) -> u64 {
+        if self.current.1 < len {
+            let old = std::mem::take(&mut self.current);
+            if old.1 > 0 {
+                self.give(old.0, old.1);
+            }
+            // Smaller gaps are filled before the file grows, if they are a fair part of it.
+            let found = self.take_free(STRETCH).or_else(|| if self.gaps > self.end / 4 { self.take_free(len) } else { None });
+            self.current = found.unwrap_or_else(|| {
+                let at = self.end;
+                self.end += STRETCH.max(len);
+                (at, STRETCH.max(len))
+            });
+        }
+        let at = self.current.0;
+        self.current = (at + len, self.current.1 - len);
+        at
+    }
+
+}
+
+#[derive(Drop)]
+pub struct Store {
+    file: File,
+    space: Mutex<Space>,
+    /// How many bytes of pages may be in memory, and how many are.
+    pub limit: usize,
+    used: AtomicUsize,
+    heaps: Mutex<Vec<Weak<Heap>>>,
+    /// Where the search for pages to drop goes on: a heap's place in the list, and a page.
+    hand: Mutex<(usize, usize)>,
+}
+
+static STORE: OnceLock<Store> = OnceLock::new();
+
+pub fn get() -> Option<&'static Store> {
+    STORE.get()
+}
+
+/// Opens the file. `used` is where the last checkpoint has its pages.
+#[unconfined]
+pub fn open(folder: &str, limit: usize) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&format!("{folder}/pages"))?;
+    let store = Store {
+        file,
+        space: Mutex::new(Space { end: 1, generation: 1, ..Space::default() }),
+        limit,
+        used: AtomicUsize::new(0),
+        heaps: Mutex::new(Vec::new()),
+        hand: Mutex::new((0, 0)),
+    };
+    let _ = STORE.set(store);
+    Ok(())
+}
+
+fn units(place: Place) -> (u64, u64) {
+    (place >> 16, place & 0xffff)
+}
+
+impl Store {
+    /// Takes note of the places that are in use. All others are free.
+    pub fn claim(&self, mut places: Vec<Place>) {
+        places.retain(|p| *p != 0);
+        places.sort();
+        let mut space = self.space.lock();
+        let mut at = 1;
+        for place in places {
+            let (start, len) = units(place);
+            if start > at {
+                space.give(at, start - at);
+            }
+            at = start + len;
+        }
+        space.end = at;
+    }
+
+    pub fn add_heap(&self, heap: &Arc<Heap>) {
+        let mut heaps = self.heaps.lock();
+        heaps.retain(|h| h.upgrade().is_some());
+        heaps.push(Arc::downgrade(heap));
+    }
+
+    /// Writes an image to a new place.
+    #[unconfined]
+    fn write(&self, image: &[u8]) -> io::Result<Place> {
+        let len = (image.len() as u64).div_ceil(UNIT);
+        if len > 0xffff {
+            return Err(io::Error::other("a row is too long"));
+        }
+        let at = self.space.lock().take(len);
+        if let Err(e) = self.file.write_all_at(image, at * UNIT) {
+            self.space.lock().give(at, len);
+            return Err(e);
+        }
+        Ok(at << 16 | len)
+    }
+
+    fn move_to(&self, frame: &Frame, place: Place) {
+        let mut space = self.space.lock();
+        let old = frame.place.swap(place, Ordering::AcqRel);
+        let made = frame.made.swap(space.generation, Ordering::Relaxed);
+        give_up(&mut space, old, made);
+    }
+
+    #[unconfined]
+    fn load(&self, frame: &Frame) -> Page {
+        let (at, len) = units(frame.place.load(Ordering::Acquire));
+        let mut image = vec![0; (len * UNIT) as usize];
+        if let Err(e) = self.file.read_exact_at(&mut image, at * UNIT) {
+            bug(&format!("could not read a page: {e}"));
+        }
+        match Page::read_image(&image) {
+            Some((page, number)) if number == frame.number => page,
+            _ => bug("a page in the data file is damaged"),
+        }
+    }
+
+    fn count(&self, frame: &Frame, size: usize) {
+        let old = frame.size.swap(size as u32, Ordering::Relaxed) as usize;
+        self.used.fetch_add(size, Ordering::Relaxed);
+        self.used.fetch_sub(old, Ordering::Relaxed);
+    }
+
+    /// Drops pages from memory if there are too many. It never waits for a page, since its caller may have some locked.
+    pub fn make_room(&self, txns: &Txns) {
+        let used = self.used.load(Ordering::Relaxed);
+        if used <= self.limit {
+            return;
+        }
+        let hand = if used > self.limit + self.limit / 8 {
+            self.hand.lock()
+        } else {
+            match self.hand.try_lock() {
+                Ok(hand) => hand,
+                Err(_) => return,
+            }
+        };
+        let mut hand = hand;
+        let heaps: Vec<Arc<Heap>> = self.heaps.lock().iter().filter_map(|h| h.upgrade()).collect();
+        let goal = self.limit - self.limit / 50;
+        let oldest = txns.oldest();
+        // Each page may be passed over once for having been used, and its heap once for being busy.
+        let mut rounds = 0;
+        while rounds < 3 && self.used.load(Ordering::Relaxed) > goal {
+            let Some(heap) = heaps.get(hand.0) else {
+                *hand = (0, 0);
+                rounds += 1;
+                continue;
+            };
+            let frames = heap.some_pages(hand.1, 64);
+            if frames.is_empty() {
+                *hand = (hand.0 + 1, 0);
+                continue;
+            }
+            hand.1 += frames.len();
+            for frame in &frames {
+                if frame.size.load(Ordering::Relaxed) == 0 || frame.is_used.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                self.drop_page(heap, frame, txns, oldest);
+            }
+        }
+    }
+
+    fn drop_page(&self, heap: &Heap, frame: &Frame, txns: &Txns, oldest: u64) {
+        let Ok(mut page) = frame.page.try_write() else { return };
+        if page.is_out {
+            return;
+        }
+        if page.is_dirty.load(Ordering::Relaxed) || frame.place.load(Ordering::Relaxed) == 0 {
+            if let Err(e) = self.save(heap, frame, &page, txns, oldest) {
+                bug(&format!("could not write a page: {e}"));
+            }
+        }
+        *page = Page::absent();
+        self.count(frame, 0);
+    }
+
+    /// Writes a page that nobody is changing.
+    fn save(&self, heap: &Heap, frame: &Frame, page: &Page, txns: &Txns, oldest: u64) -> io::Result<()> {
+        let (image, first) = page.image(heap.id, frame.number, txns, oldest);
+        self.move_to(frame, self.write(&image)?);
+        frame.oldest.store(first, Ordering::Relaxed);
+        page.is_dirty.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Takes transaction ids before `limit` out of all pages, which no open transaction may still ask about.
+    pub fn forget_before(&self, limit: u64, db: &Storage, oldest: u64) -> Res<()> {
+        let heaps: Vec<Arc<Heap>> = self.heaps.lock().iter().filter_map(|h| h.upgrade()).collect();
+        for heap in &heaps {
+            for i in 0..heap.page_count() {
+                let frame = heap.page(i);
+                if frame.oldest.load(Ordering::Relaxed) < limit || frame.page.read().has_before(limit) {
+                    freeze(heap, &frame, i, db, oldest)?;
+                    frame.read().is_dirty.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a heap's changed pages. `pace` runs after each.
+    pub fn save_heap(&self, heap: &Heap, db: &Storage, oldest: u64, pace: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        let mut at = 0;
+        loop {
+            let frames: Vec<Arc<Frame>> = heap.pages.read().iter().skip(at).take(256).cloned().collect();
+            if frames.is_empty() {
+                return Ok(());
+            }
+            at += frames.len();
+            for frame in &frames {
+                let page = frame.page.read();
+                if page.is_out || !page.is_dirty.load(Ordering::Relaxed) {
+                    continue;
+                }
+                self.save(heap, frame, &page, &db.txns, oldest)?;
+                drop(page);
+                pace()?;
+            }
+        }
+    }
+
+    /// Writes a tree as it is at one moment, and gives that. `pace` runs after each page.
+    pub fn save_tree(&self, tree: &Tree, pace: &mut dyn FnMut() -> io::Result<()>) -> io::Result<Shape> {
+        // Whatever is in a place that this sees has to stay there, so nobody may think that no checkpoint knows it.
+        let mut shape = tree.shape(|| self.space.lock().generation += 1);
+        for (_, _, frame, place, leaf) in &mut shape.leaves {
+            let Some(leaf) = leaf.take() else { continue };
+            *place = self.write(&leaf_image(tree.heap.id, frame.number, &leaf))?;
+            let page = frame.page.read();
+            if !page.is_out && Arc::ptr_eq(page.leaf_ref(), &leaf) {
+                self.move_to(frame, *place);
+                page.is_dirty.store(false, Ordering::Relaxed);
+                frame.made.store(0, Ordering::Relaxed);
+            } else {
+                // It has changed since, so only this checkpoint wants this.
+                give_up(&mut self.space.lock(), *place, 0);
+            }
+            drop(page);
+            pace()?;
+        }
+        Ok(shape)
+    }
+
+    /// Counts the checkpoints' looks. The result goes to `publish`.
+    pub fn generation(&self) -> u32 {
+        self.space.lock().generation
+    }
+
+    /// Where the pages of some heaps are now, each with its oldest transaction id.
+    pub fn look(&self, heaps: &[Arc<Heap>]) -> Vec<Vec<(Place, u64)>> {
+        let mut space = self.space.lock();
+        let mut out = Vec::new();
+        for heap in heaps {
+            let pages = heap.pages.read();
+            out.push(pages.iter().map(|f| (f.place.load(Ordering::Acquire), f.oldest.load(Ordering::Relaxed))).collect());
+        }
+        space.generation += 1;
+        out
+    }
+
+    /// A checkpoint is on disk that first looked in a generation, so the places that only earlier ones needed are free.
+    pub fn publish(&self, generation: u32) {
+        let mut space = self.space.lock();
+        let waiting = std::mem::take(&mut space.waiting);
+        for (when, place) in waiting {
+            if when <= generation {
+                let (at, len) = units(place);
+                space.give(at, len);
+            } else {
+                space.waiting.push((when, place));
+            }
+        }
+    }
+
+    #[unconfined]
+    pub fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+}
+
+fn give_up(space: &mut Space, place: Place, made: u32) {
+    if place == 0 {
+        return;
+    }
+    if made == space.generation {
+        let (at, len) = units(place);
+        space.give(at, len);
+    } else {
+        let now = space.generation;
+        space.waiting.push((now, place));
+    }
+}
+
+/// A page, which may be in memory or only in the file.
+pub struct Frame {
+    pub number: usize,
+    page: RwLock<Page>,
+    place: AtomicU64,
+    /// The generation that the place was taken in.
+    made: AtomicU32,
+    /// What the page counts for in memory.
+    size: AtomicU32,
+    is_used: AtomicBool,
+    /// The oldest transaction id in the page's image, or `u64::MAX`.
+    oldest: AtomicU64,
+}
+
+impl Frame {
+    pub fn new(number: usize, page: Page) -> Frame {
+        let frame = Frame {
+            number,
+            size: AtomicU32::new(0),
+            page: RwLock::new(page),
+            place: AtomicU64::new(0),
+            made: AtomicU32::new(0),
+            is_used: AtomicBool::new(true),
+            oldest: AtomicU64::new(u64::MAX),
+        };
+        if let Some(store) = get() {
+            let size = frame.page.read().size();
+            store.count(&frame, size);
+        }
+        frame
+    }
+
+    /// One that only the file has.
+    pub fn stored(number: usize, place: Place, oldest: u64) -> Frame {
+        Frame {
+            number,
+            size: AtomicU32::new(0),
+            page: RwLock::new(if place == 0 { Page::new() } else { Page::absent() }),
+            place: AtomicU64::new(place),
+            made: AtomicU32::new(0),
+            is_used: AtomicBool::new(false),
+            oldest: AtomicU64::new(oldest),
+        }
+    }
+
+    /// Where an index's page is, and what is in it if the file doesn't have that.
+    pub fn look(&self) -> (Place, Option<Arc<Leaf>>) {
+        let page = self.page.read();
+        let place = self.place.load(Ordering::Acquire);
+        let is_there = page.is_out || (place != 0 && !page.is_dirty.load(Ordering::Relaxed));
+        (place, if is_there { None } else { Some(page.leaf_ref().clone()) })
+    }
+
+    #[inline]
+    pub fn read(&self) -> RwLockReadGuard<'_, Page> {
+        let page = self.page.read();
+        if page.is_out {
+            drop(page);
+            return RwLockWriteGuard::downgrade(self.load(self.page.write()));
+        }
+        // A page that is only read once, as by a scan, is the first to go again.
+        if !self.is_used.load(Ordering::Relaxed) {
+            self.is_used.store(true, Ordering::Relaxed);
+        }
+        page
+    }
+
+    #[inline]
+    pub fn write(&self) -> RwLockWriteGuard<'_, Page> {
+        let page = self.page.write();
+        if page.is_out {
+            return self.load(page);
+        }
+        if !self.is_used.load(Ordering::Relaxed) {
+            self.is_used.store(true, Ordering::Relaxed);
+        }
+        page
+    }
+
+    #[inline(never)]
+    fn load<'a>(&'a self, mut page: RwLockWriteGuard<'a, Page>) -> RwLockWriteGuard<'a, Page> {
+        if page.is_out {
+            let Some(store) = get() else { bug("a page is missing") };
+            *page = store.load(self);
+            store.count(self, page.size());
+            if let Some(db) = crate::db::get() {
+                store.make_room(&db.storage.txns);
+            }
+        }
+        page
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let Some(store) = get() else { return };
+        store.count(self, 0);
+        give_up(&mut store.space.lock(), self.place.load(Ordering::Relaxed), self.made.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places() {
+        let mut s = Space { end: 1, ..Space::default() };
+        let a: Vec<u64> = (0..4).map(|_| s.take(8)).collect();
+        assert_eq!(a, [1, 9, 17, 25], "pages that are written together lie together");
+        s.give(9, 8);
+        s.give(25, 8);
+        s.give(17, 8);
+        assert_eq!(s.free.iter().map(|f| (*f.0, *f.1)).collect::<Vec<_>>(), [(9, 24)]);
+        assert_eq!((s.by_size.len(), s.gaps), (1, 24));
+        assert_eq!(s.take_free(20), Some((9, 24)));
+        assert_eq!(s.take_free(1), None);
+    }
+}

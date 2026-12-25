@@ -1,0 +1,707 @@
+//! Dictionaries that find a word's base forms by a list of words and one of endings and beginnings, as Ispell, MySpell
+//! and Hunspell have them. What the files may say, and what comes out, is as in PostgreSQL's `spell.c`.
+
+use crate::funcs::lower;
+use crate::safe::{at, at_mut, part};
+use crate::types::{PgErr, Res, err};
+use std::collections::HashMap;
+
+/// Longer words have no forms.
+const LONGEST: usize = 256;
+const MOST_FORMS: usize = 1023;
+
+const CROSS: u8 = 1;
+const COMPOUND_ONLY: u8 = 0x02;
+const BEGIN: u8 = 0x04;
+const MIDDLE: u8 = 0x08;
+const LAST: u8 = 0x10;
+const COMPOUND: u8 = BEGIN | MIDDLE | LAST;
+const COMPOUND_MASK: u8 = 0x1f;
+const PERMIT: u8 = 0x20;
+const FORBID: u8 = 0x40;
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Mode {
+    #[default]
+    Char,
+    Long,
+    Num,
+}
+
+#[derive(Drop)]
+enum Mask {
+    Any,
+    /// For each character, whether it has to be one of some, or none of them.
+    Sets(Vec<(bool, Vec<char>)>),
+    Regex(String),
+}
+
+#[derive(Drop)]
+struct Affix {
+    flag: String,
+    is_suffix: bool,
+    flags: u8,
+    mask: Mask,
+    find: String,
+    repl: String,
+}
+
+#[derive(Drop)]
+struct Word {
+    text: String,
+    flags: String,
+    compound: u8,
+}
+
+#[derive(Default, Drop)]
+pub struct Ispell {
+    mode: Mode,
+    /// What flags have a meaning in compound words.
+    special: Vec<(String, u8)>,
+    has_compounds: bool,
+    /// Sets of flags that go by number, if the file has any.
+    aliases: Option<Vec<String>>,
+    affixes: Vec<Affix>,
+    /// Sorted, and each only once.
+    words: Vec<Word>,
+    prefixes: HashMap<String, Vec<usize>>,
+    suffixes: HashMap<String, Vec<usize>>,
+    /// The parts between which compound words may be split, and whether each is a suffix.
+    joints: Vec<(String, bool)>,
+}
+
+fn bad<T>(msg: String) -> Res<T> {
+    err("F0000", msg)
+}
+
+fn fault(msg: String) -> Box<PgErr> {
+    match bad::<()>(msg) {
+        Err(e) => e,
+        Ok(()) => crate::safe::bug("no error"),
+    }
+}
+
+/// The number that a text starts with, as `strtol` reads it, and what comes after.
+fn leading(s: &str) -> Option<(i64, &str)> {
+    let t = s.trim_start();
+    let (is_negative, digits) = match t.strip_prefix(['-', '+']) {
+        Some(rest) => (t.starts_with('-'), rest),
+        None => (false, t),
+    };
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let (number, rest) = digits.split_at_checked(end)?;
+    let n: i64 = number.parse().ok()?;
+    Some((if is_negative { -n } else { n }, rest))
+}
+
+fn is_letter(c: char) -> bool {
+    c.is_alphabetic()
+}
+
+/// The parts of a line up to a comment.
+fn fields(line: &str) -> Vec<&str> {
+    line.split_whitespace().take_while(|f| !f.starts_with('#')).take(5).collect()
+}
+
+/// One of the older kind of rules: a mask, what the ending replaces, and the ending.
+fn read_rule(line: &str) -> Res<Option<(String, String, String)>> {
+    let (mut mask, mut find, mut repl) = (String::new(), String::new(), String::new());
+    let mut state = 0;
+    for c in line.chars() {
+        match state {
+            0 | 1 => match c {
+                '#' if state == 0 => return Ok(None),
+                '>' if state == 1 => state = 2,
+                c if c.is_ascii_whitespace() => {}
+                c => {
+                    mask.push(c);
+                    state = 1;
+                }
+            },
+            2 | 4 => match c {
+                '-' if state == 2 => state = 3,
+                '-' => break,
+                c if is_letter(c) || state == 2 && c == '\'' => {
+                    repl.push(c);
+                    state = 5;
+                }
+                c if c.is_ascii_whitespace() => {}
+                _ => return bad("syntax error".to_string()),
+            },
+            3 => match c {
+                ',' => state = 4,
+                c if is_letter(c) => find.push(c),
+                c if c.is_ascii_whitespace() => {}
+                _ => return bad("syntax error".to_string()),
+            },
+            _ => match c {
+                '#' => break,
+                c if is_letter(c) => repl.push(c),
+                c if c.is_ascii_whitespace() => {}
+                _ => return bad("syntax error".to_string()),
+            },
+        }
+    }
+    Ok((!mask.is_empty() && !(find.is_empty() && repl.is_empty())).then_some((mask, find, repl)))
+}
+
+/// Reads a mask that is only letters and sets of them.
+fn read_sets(mask: &str) -> Option<Vec<(bool, Vec<char>)>> {
+    let mut out: Vec<(bool, Vec<char>)> = Vec::new();
+    let (mut in_set, mut is_first) = (false, false);
+    for c in mask.chars() {
+        match c {
+            '[' if !in_set => {
+                out.push((true, Vec::new()));
+                (in_set, is_first) = (true, true);
+                continue;
+            }
+            '^' if in_set && is_first => out.last_mut()?.0 = false,
+            ']' if in_set && !is_first => in_set = false,
+            c if is_letter(c) && in_set => out.last_mut()?.1.push(c),
+            c if is_letter(c) => out.push((true, vec![c])),
+            _ => return None,
+        }
+        is_first = false;
+    }
+    (!in_set).then_some(out)
+}
+
+impl Affix {
+    /// The word without this ending or beginning, if it can have it.
+    fn undo(&self, word: &str, flag: u8, base: Option<&mut usize>) -> Res<Option<String>> {
+        let refuses = if flag == 0 {
+            self.flags & COMPOUND_ONLY != 0
+        } else if flag & BEGIN != 0 {
+            self.flags & FORBID != 0 || self.flags & BEGIN == 0 && self.is_suffix
+        } else if flag & MIDDLE != 0 {
+            self.flags & MIDDLE == 0 || self.flags & FORBID != 0
+        } else {
+            flag & LAST != 0 && (self.flags & FORBID != 0 || self.flags & LAST == 0 && !self.is_suffix)
+        };
+        if refuses {
+            return Ok(None);
+        }
+        let new = if self.is_suffix {
+            let Some(rest) = word.strip_suffix(&self.repl) else { return Ok(None) };
+            if let Some(base) = base {
+                *base = rest.len();
+            }
+            format!("{rest}{}", self.find)
+        } else {
+            if base.is_some_and(|b| *b + self.find.len() <= self.repl.len()) {
+                return Ok(None);
+            }
+            let Some(rest) = word.strip_prefix(&self.repl) else { return Ok(None) };
+            format!("{}{rest}", self.find)
+        };
+        if new.len() >= 2 * LONGEST {
+            return Ok(None);
+        }
+        let fits = match &self.mask {
+            Mask::Any => true,
+            Mask::Regex(r) => crate::regex::is_match(&new, r, "")?,
+            Mask::Sets(sets) => {
+                let chars: Vec<char> = new.chars().collect();
+                let first = if self.is_suffix { chars.len().saturating_sub(sets.len()) } else { 0 };
+                chars.len() >= sets.len() && sets.iter().zip(part(&chars, first, chars.len())).all(|((wanted, set), c)| set.contains(c) == *wanted)
+            }
+        };
+        Ok(fits.then_some(new))
+    }
+}
+
+/// The words that start as another one does so far.
+#[derive(Clone, Copy)]
+struct Range {
+    from: usize,
+    to: usize,
+}
+
+impl Ispell {
+    /// The flags of a set.
+    fn flags_of(&self, set: &str) -> Res<Vec<String>> {
+        let mut out = Vec::new();
+        match self.mode {
+            Mode::Char => out.extend(set.chars().map(|c| c.to_string())),
+            Mode::Long => {
+                let mut chars = set.chars();
+                while let Some(a) = chars.next() {
+                    let Some(b) = chars.next() else { return bad(format!("invalid affix flag \"{a}\" with \"long\" flag value")) };
+                    out.push(format!("{a}{b}"));
+                }
+            }
+            Mode::Num => {
+                let mut rest = set;
+                while !rest.is_empty() {
+                    let Some((n, after)) = leading(rest) else { return bad(format!("invalid affix flag \"{rest}\"")) };
+                    if !(0..=65000).contains(&n) {
+                        return bad(format!("affix flag \"{rest}\" is out of range"));
+                    }
+                    out.push(n.to_string());
+                    let mut has_comma = false;
+                    rest = after;
+                    while let Some(c) = rest.chars().next() {
+                        match c {
+                            c if c.is_ascii_digit() && has_comma => break,
+                            ',' if !has_comma => has_comma = true,
+                            c if c.is_ascii_digit() || c == ',' => return bad(format!("invalid affix flag \"{rest}\"")),
+                            c if c.is_ascii_whitespace() => {}
+                            _ => return bad(format!("invalid character in affix flag \"{rest}\"")),
+                        }
+                        rest = rest.strip_prefix(c).unwrap_or("");
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn has_flag(&self, set: &str, flag: &str) -> Res<bool> {
+        Ok(flag.is_empty() || self.flags_of(set)?.iter().any(|f| f == flag))
+    }
+
+    /// What the flags of a set mean in compound words.
+    fn compound_flags(&self, set: &str) -> Res<u8> {
+        let mut out = 0;
+        if !self.special.is_empty() {
+            for flag in self.flags_of(set)? {
+                out |= self.special.iter().find(|s| s.0 == flag).map_or(0, |s| s.1);
+            }
+        }
+        Ok(out)
+    }
+
+    fn add_special(&mut self, rest: &str, value: u8) -> Res<()> {
+        let Some(flag) = rest.split_whitespace().next() else { return bad("syntax error".to_string()) };
+        self.special.push((flag.to_string(), value));
+        self.has_compounds = true;
+        Ok(())
+    }
+
+    fn add_affix(&mut self, flag: &str, flags: u8, mask: &str, find: &str, repl: &str, is_suffix: bool) -> Res<()> {
+        let mask = if mask == "." || mask.is_empty() {
+            Mask::Any
+        } else if let Some(sets) = read_sets(mask) {
+            Mask::Sets(sets)
+        } else {
+            let pattern = if is_suffix { format!("{mask}$") } else { format!("^{mask}") };
+            crate::regex::compile(&pattern, "")?;
+            Mask::Regex(pattern)
+        };
+        let flags = if flags & (COMPOUND_ONLY | PERMIT) != 0 && flags & COMPOUND == 0 { flags | COMPOUND } else { flags };
+        self.affixes.push(Affix { flag: flag.to_string(), is_suffix, flags, mask, find: find.to_string(), repl: repl.to_string() });
+        Ok(())
+    }
+
+    /// Reads the endings and beginnings. The `usize` of an error is its line, or 0.
+    pub fn read_affixes(&mut self, text: &str) -> Result<(), (usize, Box<PgErr>)> {
+        let (mut is_suffix, mut is_prefix, mut is_old) = (false, false, false);
+        let (mut flag, mut flags) = (String::new(), 0);
+        for (i, line) in text.lines().enumerate() {
+            let place = |e| (i + 1, e);
+            let low = line.to_lowercase();
+            if low.starts_with('#') || low.is_empty() {
+                continue;
+            }
+            let mut is_new = ["COMPOUNDFLAG", "COMPOUNDMIN", "PFX", "SFX"].iter().any(|w| line.starts_with(w));
+            if let (true, Some(from)) = (low.starts_with("compoundwords"), line.find(['l', 'L'])) {
+                let rest = line.get(from..).unwrap_or("");
+                let rest = rest.trim_start_matches(|c: char| !c.is_ascii_whitespace()).trim_start();
+                if rest.chars().next().is_some_and(|c| c.is_ascii()) {
+                    self.add_special(rest, COMPOUND).map_err(place)?;
+                }
+                is_old = true;
+                continue;
+            }
+            if low.starts_with("suffixes") || low.starts_with("prefixes") {
+                (is_suffix, is_prefix, is_old) = (low.starts_with('s'), low.starts_with('p'), true);
+                continue;
+            }
+            if low.starts_with("flag") {
+                let mut rest = line.get(4..).unwrap_or("").trim_start();
+                flags = 0;
+                if let Some(r) = rest.strip_prefix('*') {
+                    (flags, rest) = (CROSS, r);
+                } else if let Some(r) = rest.strip_prefix('~') {
+                    (flags, rest) = (COMPOUND_ONLY, r);
+                }
+                rest = rest.strip_prefix('\\').unwrap_or(rest);
+                let mut chars = rest.chars();
+                is_new = true;
+                if let Some(c) = chars.next().filter(|c| c.is_ascii()) {
+                    flag = c.to_string();
+                    if chars.next().is_none_or(|c| matches!(c, '#' | ':') || c.is_ascii_whitespace()) {
+                        is_old = true;
+                        continue;
+                    }
+                }
+            }
+            if is_new {
+                if is_old {
+                    return Err((i + 1, fault("affix file contains both old-style and new-style commands".to_string())));
+                }
+                return self.read_new_affixes(text);
+            }
+            if !is_suffix && !is_prefix {
+                continue;
+            }
+            if let Some((mask, find, repl)) = read_rule(&low).map_err(place)? {
+                self.add_affix(&flag, flags, &mask, &find, &repl, is_suffix).map_err(place)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_new_affixes(&mut self, text: &str) -> Result<(), (usize, Box<PgErr>)> {
+        self.special.clear();
+        self.has_compounds = false;
+        const SPECIAL: [(&str, u8); 8] = [
+            ("COMPOUNDFLAG", COMPOUND),
+            ("COMPOUNDBEGIN", BEGIN),
+            ("COMPOUNDLAST", LAST),
+            ("COMPOUNDEND", LAST),
+            ("COMPOUNDMIDDLE", MIDDLE),
+            ("ONLYINCOMPOUND", COMPOUND_ONLY),
+            ("COMPOUNDPERMITFLAG", PERMIT),
+            ("COMPOUNDFORBIDFLAG", FORBID),
+        ];
+        let is_blank = |l: &str| l.starts_with(|c: char| c == '#' || c.is_ascii_whitespace()) || l.is_empty();
+        for (i, line) in text.lines().enumerate().filter(|l| !is_blank(l.1)) {
+            let place = |e| (i + 1, e);
+            if let Some((word, value)) = SPECIAL.iter().find(|s| line.starts_with(s.0)) {
+                self.add_special(line.strip_prefix(word).unwrap_or(""), *value).map_err(place)?;
+            } else if let Some(rest) = line.strip_prefix("FLAG") {
+                match rest.trim_start() {
+                    "" => {}
+                    r if r.starts_with("long") => self.mode = Mode::Long,
+                    r if r.starts_with("num") => self.mode = Mode::Num,
+                    r if r.starts_with("default") => {}
+                    _ => return Err(place(fault("Ispell dictionary supports only \"default\", \"long\", and \"num\" flag values".to_string()))),
+                }
+            }
+        }
+        if self.mode == Mode::Num {
+            for s in &mut self.special {
+                match leading(&s.0) {
+                    Some((n, _)) if (0..=65000).contains(&n) => s.0 = n.to_string(),
+                    found => {
+                        let msg = if found.is_none() { format!("invalid affix flag \"{}\"", s.0) } else { format!("affix flag \"{}\" is out of range", s.0) };
+                        return Err((0, fault(msg)));
+                    }
+                }
+            }
+        }
+        let (mut flags, mut is_suffix, mut wanted) = (0, false, 0);
+        for (i, line) in text.lines().enumerate().filter(|l| !is_blank(l.1)) {
+            self.read_new_rule(&fields(line), &mut flags, &mut is_suffix, &mut wanted).map_err(|e| (i + 1, e))?;
+        }
+        if let Some(a) = &self.aliases {
+            if a.len() != wanted + 1 {
+                return Err((0, fault(format!("number of aliases is less than specified number {wanted}"))));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_new_rule(&mut self, f: &[&str], flags: &mut u8, is_suffix: &mut bool, wanted: &mut usize) -> Res<()> {
+        let get = |i: usize| f.get(i).copied().unwrap_or("");
+        let kind = get(0).to_lowercase();
+        if kind.starts_with("af") {
+            match &mut self.aliases {
+                None => {
+                    *wanted = leading(get(1)).and_then(|n| usize::try_from(n.0).ok()).unwrap_or(0);
+                    if *wanted == 0 {
+                        return bad("invalid number of flag vector aliases".to_string());
+                    }
+                    self.aliases = Some(vec![String::new()]);
+                }
+                Some(all) if all.len() <= *wanted => all.push(get(1).to_string()),
+                Some(_) => return bad(format!("number of aliases exceeds specified number {wanted}")),
+            }
+            return Ok(());
+        }
+        let len = get(1).len();
+        if f.len() < 4 || !(kind.starts_with("sfx") || kind.starts_with("pfx")) || len == 0 || len > 1 && self.mode == Mode::Char || len > 2 && self.mode == Mode::Long {
+            return Ok(());
+        }
+        if f.len() == 4 {
+            *is_suffix = kind.starts_with("sfx");
+            *flags = if get(2).starts_with(['y', 'Y']) { CROSS } else { 0 };
+            return Ok(());
+        }
+        let (repl, set) = get(3).split_once('/').unwrap_or((get(3), ""));
+        let mut own = *flags;
+        if get(3).contains('/') {
+            let set = self.set_named(set)?;
+            own |= self.compound_flags(&set)?;
+        }
+        let without_zero = |s: &str| if s.starts_with('0') { String::new() } else { lower(s) };
+        self.add_affix(get(1), own, &get(4).to_lowercase(), &without_zero(get(2)), &without_zero(repl), *is_suffix)
+    }
+
+    /// The flags that an alias stands for, if there are such.
+    fn set_named(&self, s: &str) -> Res<String> {
+        let Some(all) = self.aliases.as_ref().filter(|_| !s.is_empty()) else { return Ok(s.to_string()) };
+        match leading(s) {
+            None => bad(format!("invalid affix alias \"{s}\"")),
+            Some((n, _)) if n > 0 && (n as usize) < all.len() => Ok(at(all, n as usize).clone()),
+            Some((n, _)) if n > all.len() as i64 => bad(format!("invalid affix alias \"{s}\"")),
+            _ => Ok(String::new()),
+        }
+    }
+
+    /// Reads the list of words, after the affixes.
+    pub fn finish(&mut self, words: &str) -> Res<()> {
+        let mut all: Vec<(String, &str)> = Vec::new();
+        for line in words.lines() {
+            let (word, flags) = line.split_once('/').unwrap_or((line, ""));
+            let end = flags.find(|c: char| !c.is_ascii_graphic()).unwrap_or(flags.len());
+            let word = word.split(|c: char| c.is_ascii_whitespace()).next().unwrap_or("");
+            if !word.is_empty() {
+                all.push((lower(word), flags.get(..end).unwrap_or("")));
+            }
+        }
+        if self.aliases.is_some() {
+            let most = self.aliases.as_ref().map_or(0, |a| a.len());
+            let is_number = |f: &str| leading(f).is_some_and(|f| f.0 >= 0 && (f.0 as usize) < most && (f.1.is_empty() || f.1.starts_with(|c: char| c.is_ascii_whitespace())));
+            if let Some((_, flags)) = all.iter().find(|(_, f)| !f.is_empty() && !is_number(f)) {
+                return bad(format!("invalid affix alias \"{flags}\""));
+            }
+        }
+        all.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        for (text, flags) in all {
+            let set = match &self.aliases {
+                None => flags.to_string(),
+                Some(_) if flags.is_empty() => String::new(),
+                Some(aliases) => match leading(flags).filter(|f| f.1.is_empty() || f.1.starts_with(|c: char| c.is_ascii_whitespace())) {
+                    Some((n, _)) if n >= 0 && (n as usize) < aliases.len() => at(aliases, n as usize).clone(),
+                    _ => String::new(),
+                },
+            };
+            let old = self.words.last().filter(|w| w.text == text).map(|w| (w.flags.clone(), w.compound));
+            let mut clears = false;
+            let joined = match old {
+                Some((old, compound)) if old != set => {
+                    clears = compound & self.compound_flags(&set)? & COMPOUND_ONLY == 0;
+                    match (old.is_empty(), set.is_empty()) {
+                        (true, _) => set,
+                        (_, true) => old,
+                        _ if self.mode == Mode::Num => format!("{old},{set}"),
+                        _ => format!("{old}{set}"),
+                    }
+                }
+                Some(_) => {
+                    self.words.pop();
+                    set.clone()
+                }
+                None => set.clone(),
+            };
+            if self.words.last().is_some_and(|w| w.text == text) {
+                self.words.pop();
+            }
+            let mut compound = self.compound_flags(&joined)? & COMPOUND_MASK;
+            if compound & COMPOUND_ONLY != 0 && compound & COMPOUND == 0 {
+                compound |= COMPOUND;
+            }
+            if clears {
+                compound &= !COMPOUND_ONLY;
+            }
+            self.words.push(Word { text, flags: joined, compound });
+        }
+        // Prefixes come first, sorted from their starts, and then suffixes from their ends.
+        self.affixes.sort_by(|a, b| {
+            a.is_suffix.cmp(&b.is_suffix).then_with(|| if a.is_suffix { a.repl.bytes().rev().cmp(b.repl.bytes().rev()) } else { a.repl.as_bytes().cmp(b.repl.as_bytes()) })
+        });
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if self.affixes.iter().any(|a| a.flags & COMPOUND != 0) {
+            for set in self.words.iter().map(|w| &w.flags).chain(self.aliases.iter().flatten()) {
+                used.extend(self.flags_of(set)?);
+            }
+        }
+        for (i, a) in self.affixes.iter().enumerate() {
+            let map = if a.is_suffix { &mut self.suffixes } else { &mut self.prefixes };
+            map.entry(a.repl.clone()).or_default().push(i);
+            if a.flags & COMPOUND != 0 && !a.repl.is_empty() && (a.flag.is_empty() || used.contains(&a.flag)) {
+                let is_known = self.joints.last().is_some_and(|j| j.1 == a.is_suffix && a.repl.as_bytes().ends_with(j.0.as_bytes()));
+                if !is_known {
+                    self.joints.push((a.repl.clone(), a.is_suffix));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn all(&self) -> Range {
+        Range { from: 0, to: self.words.len() }
+    }
+
+    /// The words of a range that go on with a byte after `depth` others.
+    fn step(&self, r: Range, depth: usize, b: u8) -> Option<Range> {
+        let words = part(&self.words, r.from, r.to);
+        let byte = |w: &Word| w.text.as_bytes().get(depth).copied();
+        let from = r.from + words.partition_point(|w| byte(w) < Some(b));
+        let to = r.from + words.partition_point(|w| byte(w) <= Some(b));
+        (from < to).then_some(Range { from, to })
+    }
+
+    /// Whether a word is in the list with a flag, for a place in a compound word or for itself.
+    fn has(&self, word: &str, affix: &str, flag: u8) -> Res<bool> {
+        let Ok(i) = self.words.binary_search_by(|w| w.text.as_bytes().cmp(word.as_bytes())) else { return Ok(false) };
+        let w = at(&self.words, i);
+        let flag = flag & COMPOUND_MASK;
+        if flag == 0 && w.compound & COMPOUND_ONLY != 0 || flag != 0 && flag & w.compound == 0 {
+            return Ok(false);
+        }
+        self.has_flag(&w.flags, affix)
+    }
+
+    /// The affixes that a word has, the shorter ones first.
+    fn affixes_of(&self, word: &str, is_suffix: bool) -> Vec<&Affix> {
+        let mut out = Vec::new();
+        let map = if is_suffix { &self.suffixes } else { &self.prefixes };
+        for i in 0..=word.len() {
+            let piece = if is_suffix { word.get(word.len() - i..) } else { word.get(..i) };
+            if let Some(all) = piece.and_then(|p| map.get(p)) {
+                out.extend(all.iter().map(|a| at(&self.affixes, *a)));
+            }
+        }
+        out
+    }
+
+    /// The forms in the list that a word may come from.
+    fn forms(&self, word: &str, flag: u8) -> Res<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        if word.len() > LONGEST {
+            return Ok(out);
+        }
+        let mut add = |new: String| {
+            if out.len() < MOST_FORMS && out.last() != Some(&new) {
+                out.push(new);
+            }
+        };
+        if self.has(word, "", flag)? {
+            add(word.to_string());
+        }
+        for a in self.affixes_of(word, false) {
+            if let Some(new) = a.undo(word, flag, None)? {
+                if self.has(&new, &a.flag, flag)? {
+                    add(new);
+                }
+            }
+        }
+        for a in self.affixes_of(word, true) {
+            let mut base = 0;
+            let Some(new) = a.undo(word, flag, Some(&mut base))? else { continue };
+            if self.has(&new, &a.flag, flag)? {
+                add(new.clone());
+            }
+            for b in self.affixes_of(&new, false) {
+                let mut keep = base;
+                if let Some(other) = b.undo(&new, flag, Some(&mut keep))? {
+                    let wanted = if a.flags & b.flags & CROSS != 0 { "" } else { b.flag.as_str() };
+                    if self.has(&other, wanted, flag)? {
+                        add(other);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// How much of the rest goes up to the next joint. `i` is the first one to try.
+    fn joint(&self, i: &mut usize, rest: &[u8], is_here: bool) -> Option<usize> {
+        while let Some((joint, is_suffix)) = self.joints.get(*i) {
+            *i += 1;
+            let joint = joint.as_bytes();
+            if rest.len() <= joint.len() {
+                continue;
+            }
+            let found = if is_here { rest.starts_with(joint).then_some(0) } else { rest.windows(joint.len()).position(|w| w == joint) };
+            if let Some(place) = found {
+                return Some(if *is_suffix { place + joint.len() } else { 0 });
+            }
+        }
+        None
+    }
+
+    /// The ways to split a compound word, each a list of its parts after those in `first`.
+    fn split(&self, node: Option<Range>, first: &[String], word: &str, start: usize, least: isize, depth: usize) -> Res<Vec<Vec<String>>> {
+        if depth > 200 {
+            return err("54001", "stack depth limit exceeded".to_string());
+        }
+        let bytes = word.as_bytes();
+        let (mut start, mut level) = (start, if node.is_some() { usize::try_from(least).unwrap_or(0) } else { start });
+        // How many bytes of the words in the range are known so far.
+        let mut known = level - start;
+        let mut node = Some(node.unwrap_or_else(|| self.all()));
+        let mut is_tried = vec![false; bytes.len()];
+        let mut out: Vec<Vec<String>> = vec![first.to_vec()];
+        let piece = |from: usize, to: usize| word.get(from..to).map(|s| s.to_string());
+        while level < bytes.len() {
+            let mut i = 0;
+            while level > start {
+                let Some(len) = self.joint(&mut i, part(bytes, level, bytes.len()), node.is_some()) else { break };
+                let len = level - start + len;
+                if len == 0 || is_tried.get(start + len - 1).copied().unwrap_or(true) || (level + len) as isize - 1 <= least || len >= LONGEST {
+                    continue;
+                }
+                let flag = if level == 0 { BEGIN } else if level == bytes.len() - 1 { LAST } else { MIDDLE };
+                let Some(text) = piece(start, start + len) else { continue };
+                let forms = self.forms(&text, flag)?;
+                if !forms.is_empty() {
+                    *at_mut(&mut is_tried, start + len - 1) = true;
+                    let mut with = at(&out, 0).clone();
+                    with.extend(forms);
+                    out.extend(self.split(None, &with, word, start + len, (start + len) as isize, depth + 1)?);
+                }
+            }
+            let Some(before) = node else { break };
+            node = self.step(before, known, *at(bytes, level));
+            known += 1;
+            if let Some(range) = node {
+                let first = at(&self.words, range.from);
+                let flag = if start == 0 { BEGIN } else if level == bytes.len() - 1 { LAST } else { MIDDLE };
+                let is_word = first.text.len() == known && first.compound & flag != 0;
+                if is_word && !*at(&is_tried, level) && level as isize > least {
+                    if bytes.len() == level + 1 {
+                        at_mut(&mut out, 0).extend(piece(start, bytes.len()));
+                        return Ok(out);
+                    }
+                    // Either the word goes on, or another one starts.
+                    let now = at(&out, 0).clone();
+                    out.extend(self.split(Some(before), &now, word, start, level as isize, depth + 1)?);
+                    level += 1;
+                    at_mut(&mut out, 0).extend(piece(start, level));
+                    (node, known, start) = (Some(self.all()), 0, level);
+                    continue;
+                }
+            }
+            level += 1;
+        }
+        at_mut(&mut out, 0).extend(piece(start, bytes.len()));
+        Ok(out)
+    }
+
+    /// The forms of a word, each with the number of the way in which it was read.
+    pub fn normalize(&self, word: &str) -> Res<Vec<(String, u16)>> {
+        let mut out: Vec<(String, u16)> = Vec::new();
+        let mut variant = 1u16;
+        for form in self.forms(word, 0)? {
+            out.push((form, variant));
+            variant = variant.saturating_add(1);
+        }
+        if self.has_compounds {
+            for parts in self.split(None, &[], word, 0, -1, 0)? {
+                let Some((last, first)) = parts.split_last().filter(|p| !p.1.is_empty()) else { continue };
+                for form in self.forms(last, LAST)? {
+                    out.extend(first.iter().map(|p| (p.clone(), variant)));
+                    out.push((form, variant));
+                    variant = variant.saturating_add(1);
+                }
+            }
+        }
+        out.truncate(MOST_FORMS);
+        Ok(out)
+    }
+}

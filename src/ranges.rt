@@ -1,0 +1,804 @@
+//! Range and multirange types. A range is kept as a list of values that sorts as ranges do: whether it has anything
+//! in it, whether its lower bound is a value, that value, whether it is left out, whether its upper bound is none,
+//! that bound's value, and whether it is taken in. An empty range has only the first. A multirange is a list of ranges.
+
+use crate::ast::{Arg, Name, RangeOption};
+use crate::catalog;
+use crate::datetime::{FOREVER, NEVER};
+use crate::db::{self, Function, Object};
+use crate::eval::{CallInfo, Ctx, F};
+use crate::funcs::{R, SetFn, has, num, text, truth, ty};
+use crate::safe::at;
+use crate::session::Session;
+use crate::types::{List, PgErr, Res, Ty, Val, err, err_detail, err_hint, parse, show_string};
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+/// A range that isn't empty. A bound that is none has no value.
+#[derive(Clone, Debug, Drop)]
+struct Span {
+    low: Option<Val<'static>>,
+    /// Whether the lower bound itself is left out.
+    after: bool,
+    high: Option<Val<'static>>,
+    /// Whether the upper bound itself is taken in.
+    upto: bool,
+}
+
+/// A place between values: none for a bound that has no end, and whether it lies just before or just after its value.
+#[derive(Clone, Copy)]
+struct End<'a> {
+    side: i8,
+    value: Option<&'a Val<'static>>,
+    nudge: i8,
+}
+
+impl End<'_> {
+    fn order(&self, o: &End) -> Ordering {
+        match (self.value, o.value) {
+            (Some(a), Some(b)) => a.order(b).then(self.nudge.cmp(&o.nudge)),
+            (None, None) => self.side.cmp(&o.side),
+            (None, Some(_)) => self.side.cmp(&0),
+            (Some(_), None) => 0.cmp(&o.side),
+        }
+    }
+}
+
+impl Span {
+    fn start(&self) -> End<'_> {
+        End { side: -1, value: self.low.as_ref(), nudge: self.after as i8 }
+    }
+
+    fn end(&self) -> End<'_> {
+        End { side: 1, value: self.high.as_ref(), nudge: if self.upto { 0 } else { -1 } }
+    }
+
+    fn overlaps(&self, o: &Span) -> bool {
+        self.start().order(&o.end()).is_le() && o.start().order(&self.end()).is_le()
+    }
+
+    fn contains(&self, o: &Span) -> bool {
+        self.start().order(&o.start()).is_le() && self.end().order(&o.end()).is_ge()
+    }
+
+    fn is_before(&self, o: &Span) -> bool {
+        self.end().order(&o.start()).is_lt()
+    }
+
+    /// Whether nothing lies between this range's end and the start of another that comes after it.
+    fn touches(&self, o: &Span, range: u32) -> Res<bool> {
+        let (Some(a), Some(b)) = (&self.high, &o.low) else { return Ok(false) };
+        match a.order(b) {
+            Ordering::Equal => Ok(self.upto == o.after),
+            Ordering::Less if is_discrete(range) => {
+                let gap = Span { low: self.high.clone(), after: self.upto, high: o.low.clone(), upto: o.after };
+                Ok(make(range, gap)?.is_none())
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// From the start of one to the end of the other.
+    fn between(a: &Span, b: &Span) -> Span {
+        Span { low: a.low.clone(), after: a.after, high: b.high.clone(), upto: b.upto }
+    }
+
+    fn meet(&self, o: &Span) -> Option<Span> {
+        if !self.overlaps(o) {
+            return None;
+        }
+        let a = if self.start().order(&o.start()).is_ge() { self } else { o };
+        let b = if self.end().order(&o.end()).is_le() { self } else { o };
+        Some(Span::between(a, b))
+    }
+
+    fn join(&self, o: &Span) -> Span {
+        let a = if self.start().order(&o.start()).is_lt() { self } else { o };
+        let b = if self.end().order(&o.end()).is_gt() { self } else { o };
+        Span::between(a, b)
+    }
+}
+
+/// Whether the values of a range type have next ones, so that it is always written as `[a,b)`.
+fn is_discrete(range: u32) -> bool {
+    matches!(range, 3904 | 3912 | 3926)
+}
+
+/// The next value of a discrete type.
+fn next(v: Val<'static>, range: u32) -> Res<Val<'static>> {
+    Ok(match (v, range) {
+        (Val::Int(i), 3904) if i >= i32::MAX as i64 => return err("22003", "integer out of range".to_string()),
+        (Val::Int(i), _) => match i.checked_add(1) {
+            Some(i) => Val::Int(i),
+            None => return err("22003", "bigint out of range".to_string()),
+        },
+        (Val::Date(d), _) if d >= 2_145_031_948 => return err("22008", "date out of range".to_string()),
+        (Val::Date(d), _) => Val::Date(d + 1),
+        (v, _) => v,
+    })
+}
+
+/// The normal form of a range, or none if there is nothing in it.
+fn make(range: u32, s: Span) -> Res<Option<Span>> {
+    let mut s = s;
+    s.after |= s.low.is_none();
+    s.upto &= s.high.is_some();
+    let is_empty = |s: &Span| -> Res<bool> {
+        let (Some(a), Some(b)) = (&s.low, &s.high) else { return Ok(false) };
+        match a.order(b) {
+            Ordering::Greater => err("22000", "range lower bound must be less than or equal to range upper bound".to_string()),
+            Ordering::Equal => Ok(s.after || !s.upto),
+            Ordering::Less => Ok(false),
+        }
+    };
+    if is_empty(&s)? {
+        return Ok(None);
+    }
+    if is_discrete(range) {
+        let is_known = |v: &Val| !matches!(v, Val::Date(FOREVER | NEVER));
+        if let (true, Some(v)) = (s.after, s.low.clone().filter(is_known)) {
+            s.low = Some(next(v, range)?);
+            s.after = false;
+        }
+        if let (true, Some(v)) = (s.upto, s.high.clone().filter(is_known)) {
+            s.high = Some(next(v, range)?);
+            s.upto = false;
+        }
+        if is_empty(&s)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(s))
+}
+
+/// The value of a range.
+fn value(s: Option<Span>, sub: Ty) -> Val<'static> {
+    let vals = match s {
+        None => vec![Val::Bool(false)],
+        Some(s) => vec![
+            Val::Bool(true),
+            Val::Bool(s.low.is_some()),
+            s.low.clone().unwrap_or(Val::Null),
+            Val::Bool(s.after && s.low.is_some()),
+            Val::Bool(s.high.is_none()),
+            s.high.clone().unwrap_or(Val::Null),
+            Val::Bool(s.upto),
+        ],
+    };
+    Val::List(Arc::new(List { tys: vec![sub], dims: Vec::new(), vals }))
+}
+
+fn span(v: &Val) -> Option<Span> {
+    let Val::List(l) = v else { return None };
+    if l.vals.len() < 7 {
+        return None;
+    }
+    let (value, flag) = (|i: usize| Some(at(&l.vals, i).clone()).filter(|v| !v.is_null()), |i: usize| matches!(at(&l.vals, i), Val::Bool(true)));
+    let low = value(2);
+    Some(Span { after: flag(3) || low.is_none(), low, high: value(5), upto: flag(6) })
+}
+
+/// What sorts before all ranges that begin after another ends and after all others, if it has an end.
+pub fn past(v: &Val) -> Option<Val<'static>> {
+    let s = span(v)?;
+    let vals = vec![Val::Bool(true), Val::Bool(true), s.high?, Val::Bool(s.upto)];
+    Some(Val::List(Arc::new(List { tys: Vec::new(), dims: Vec::new(), vals })))
+}
+
+/// Whether a range or a multirange has nothing in it.
+pub fn is_empty(v: &Val) -> bool {
+    matches!(v, Val::List(l) if l.vals.len() < 7 && !matches!(l.vals.first(), Some(Val::List(_))))
+}
+
+/// Whether two ranges or multiranges have a value in common.
+pub fn overlap(a: &Val, b: &Val, ty: Ty) -> bool {
+    let (a, b) = (spans(a, ty), spans(b, ty));
+    a.iter().any(|a| b.iter().any(|b| a.overlaps(b)))
+}
+
+/// Whether ranges together cover another, or as much of it as lies in `within`.
+pub fn covers(all: &[Val<'static>], one: &Val, within: Option<&Val>, ty: Ty) -> Res<bool> {
+    let ty = ty.base();
+    let range = match ty {
+        Ty::Range(r) => r,
+        Ty::Multi(m) => range_of(m),
+        _ => return Ok(false),
+    };
+    let all = gather(range, all.iter().flat_map(|v| spans(v, ty)).collect())?;
+    let all = spans(&all, Ty::Multi(0));
+    let mut parts = spans(one, ty);
+    if let Some(within) = within {
+        let within = spans(within, ty);
+        parts = parts.iter().flat_map(|p| within.iter().filter_map(|w| p.meet(w)).collect::<Vec<_>>()).collect();
+    }
+    Ok(parts.iter().all(|p| all.iter().any(|a| a.contains(p))))
+}
+
+/// The ranges in a range, a multirange, or a single value.
+fn spans(v: &Val, ty: Ty) -> Vec<Span> {
+    match (ty, v) {
+        (Ty::Range(_), v) => span(v).into_iter().collect(),
+        (Ty::Multi(_), Val::List(l)) => l.vals.iter().filter_map(|v| span(v)).collect(),
+        (_, v) => vec![Span { low: Some(v.owned()), after: false, high: Some(v.owned()), upto: true }],
+    }
+}
+
+/// A multirange of any ranges, which are put in order and joined where they meet.
+fn gather(range: u32, list: Vec<Span>) -> Res<Val<'static>> {
+    let mut list = list;
+    list.sort_by(|a, b| a.start().order(&b.start()).then(a.end().order(&b.end())));
+    let mut out: Vec<Span> = Vec::new();
+    for s in list {
+        let joined = match out.last() {
+            Some(last) if last.overlaps(&s) || last.touches(&s, range)? => Some(last.join(&s)),
+            _ => None,
+        };
+        if joined.is_some() {
+            out.pop();
+        }
+        out.push(joined.unwrap_or(s));
+    }
+    let sub = sub_of(range);
+    let vals = out.into_iter().map(|s| value(Some(s), sub)).collect();
+    Ok(Val::List(Arc::new(List { tys: vec![Ty::Range(range)], dims: Vec::new(), vals })))
+}
+
+/// What is left of a range without others, which are in order.
+fn without(s: Span, others: &[Span]) -> Vec<Span> {
+    let (mut out, mut rest) = (Vec::new(), Some(s));
+    for o in others {
+        let Some(s) = rest.take() else { break };
+        if !s.overlaps(o) {
+            rest = Some(s);
+            continue;
+        }
+        if s.start().order(&o.start()).is_lt() {
+            out.push(Span { low: s.low.clone(), after: s.after, high: o.low.clone(), upto: o.after });
+        }
+        if s.end().order(&o.end()).is_gt() {
+            rest = Some(Span { low: o.high.clone(), after: o.upto, high: s.high.clone(), upto: s.upto });
+        }
+    }
+    out.extend(rest);
+    out
+}
+
+// The types.
+
+/// The rows of `pg_range` that every database has: the type, the type of its bounds, and its multirange.
+const KNOWN: [(u32, u32, u32); 6] = [(3904, 23, 4451), (3906, 1700, 4532), (3908, 1114, 4533), (3910, 1184, 4534), (3912, 1082, 4535), (3926, 20, 4536)];
+
+/// The type of a range's bounds.
+pub fn sub_of(range: u32) -> Ty {
+    match KNOWN.iter().find(|k| k.0 == range) {
+        Some(k) => Ty::from_oid(k.1),
+        None => db::get().and_then(|db| db.range(range)).map_or(Ty::Text, |r| r.sub),
+    }
+}
+
+pub fn multi_of(range: u32) -> u32 {
+    KNOWN.iter().find(|k| k.0 == range).map_or(range + 2, |k| k.2)
+}
+
+pub fn range_of(multi: u32) -> u32 {
+    KNOWN.iter().find(|k| k.2 == multi).map_or(multi.saturating_sub(2), |k| k.0)
+}
+
+/// The range type of a range or of a multirange.
+fn range_in(ty: Ty) -> u32 {
+    match ty.base() {
+        Ty::Range(oid) => oid,
+        Ty::Multi(oid) => range_of(oid),
+        _ => 0,
+    }
+}
+
+// Text.
+
+fn malformed<T>(what: &str, text: &str, detail: &str) -> Res<T> {
+    err_detail("22P02", format!("malformed {what} literal: \"{text}\""), detail.to_string())
+}
+
+/// The text of a bound, or none within if there is no bound. Gives none at an unexpected end.
+fn read_bound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Option<String>> {
+    if matches!(chars.peek(), Some(',' | ')' | ']')) {
+        return Some(None);
+    }
+    let (mut out, mut is_quoted) = (String::new(), false);
+    while is_quoted || !matches!(chars.peek(), Some(',' | ')' | ']')) {
+        match chars.next()? {
+            '\\' => out.push(chars.next()?),
+            '"' if is_quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                out.push('"');
+            }
+            '"' => is_quoted = !is_quoted,
+            c => out.push(c),
+        }
+    }
+    Some(Some(out))
+}
+
+pub fn read(text: &str, range: u32) -> Res<Val<'static>> {
+    let bad = |detail: &str| malformed("range", text, detail);
+    let sub = sub_of(range);
+    let is_space = |c: char| c.is_ascii_whitespace() || c == '\u{b}';
+    let trimmed = text.trim_start_matches(is_space);
+    if trimmed.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("empty")) {
+        let is_all = trimmed.get(5..).unwrap_or("").trim_start_matches(is_space).is_empty();
+        return if is_all { Ok(value(None, sub)) } else { bad("Junk after \"empty\" key word.") };
+    }
+    let mut chars = trimmed.chars().peekable();
+    let after = match chars.next() {
+        Some('[') => false,
+        Some('(') => true,
+        _ => return bad("Missing left parenthesis or bracket."),
+    };
+    let Some(low) = read_bound(&mut chars) else { return bad("Unexpected end of input.") };
+    if chars.next() != Some(',') {
+        return bad("Missing comma after lower bound.");
+    }
+    let Some(high) = read_bound(&mut chars) else { return bad("Unexpected end of input.") };
+    let upto = match chars.next() {
+        Some(']') => true,
+        Some(')') => false,
+        _ => return bad("Too many commas."),
+    };
+    if chars.any(|c| !is_space(c)) {
+        return bad("Junk after right parenthesis or bracket.");
+    }
+    let low = match low {
+        Some(low) => Some(parse(&low, sub)?),
+        None => None,
+    };
+    let high = match high {
+        Some(high) => Some(parse(&high, sub)?),
+        None => None,
+    };
+    Ok(value(make(range, Span { low, after, high, upto })?, sub))
+}
+
+pub fn show(v: &Val, range: u32) -> String {
+    let Some(s) = span(v) else { return "empty".to_string() };
+    let sub = sub_of(range);
+    let bound = |v: &Option<Val<'static>>| -> String {
+        let Some(v) = v else { return String::new() };
+        let text = show_string(v, sub);
+        let needs = text.is_empty() || text.contains(|c: char| "\"\\()[],".contains(c) || c.is_ascii_whitespace() || c == '\u{b}');
+        if needs { format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\"\"")) } else { text }
+    };
+    format!("{}{},{}{}", if s.after { '(' } else { '[' }, bound(&s.low), bound(&s.high), if s.upto { ']' } else { ')' })
+}
+
+pub fn read_multi(text: &str, multi: u32) -> Res<Val<'static>> {
+    let bad = |detail: &str| malformed("multirange", text, detail);
+    let range = range_of(multi);
+    let is_space = |b: u8| b.is_ascii_whitespace() || b == 11;
+    let b = text.as_bytes();
+    let mut i = b.iter().position(|b| !is_space(*b)).unwrap_or(b.len());
+    if b.get(i) != Some(&b'{') {
+        return bad("Missing left brace.");
+    }
+    i += 1;
+    let (mut out, mut seen, mut needs_range) = (Vec::new(), 0, true);
+    loop {
+        let Some(&c) = b.get(i) else { return bad("Unexpected end of input.") };
+        i += 1;
+        if is_space(c) {
+            continue;
+        }
+        if !needs_range {
+            match c {
+                b',' => needs_range = true,
+                b'}' => break,
+                _ => return bad("Expected comma or end of multirange."),
+            }
+            continue;
+        }
+        let from = i - 1;
+        match c {
+            b'[' | b'(' => {
+                let mut is_quoted = false;
+                loop {
+                    let Some(&c) = b.get(i) else { return bad("Unexpected end of input.") };
+                    i += 1;
+                    match c {
+                        b'\\' => i += 1,
+                        b'"' if is_quoted && b.get(i) == Some(&b'"') => i += 1,
+                        b'"' => is_quoted = !is_quoted,
+                        b']' | b')' if !is_quoted => break,
+                        _ => {}
+                    }
+                }
+                out.extend(span(&read(crate::safe::text_part(text, from, i), range)?));
+            }
+            b'}' if seen == 0 => break,
+            _ if b.get(from..from + 5).is_some_and(|w| w.eq_ignore_ascii_case(b"empty")) => i = from + 5,
+            _ => return bad("Expected range start."),
+        }
+        seen += 1;
+        needs_range = false;
+    }
+    if b.iter().skip(i).any(|b| !is_space(*b)) {
+        return bad("Junk after closing right brace.");
+    }
+    gather(range, out)
+}
+
+pub fn show_multi(v: &Val, multi: u32) -> String {
+    let Val::List(l) = v else { return String::new() };
+    let all: Vec<String> = l.vals.iter().map(|v| show(v, range_of(multi))).collect();
+    format!("{{{}}}", all.join(","))
+}
+
+/// A multirange of one range.
+pub fn widen(v: &Val, range: u32) -> Res<Val<'static>> {
+    gather(range, span(v).into_iter().collect())
+}
+
+/// A range type that a user made. Its oid is followed by its array's, its multirange's and that one's array's.
+#[derive(Clone, Debug, Drop)]
+pub struct RangeType {
+    pub id: u32,
+    pub schema: u32,
+    pub name: String,
+    pub owner: u32,
+    pub sub: Ty,
+    pub multi: String,
+    pub class: u32,
+    pub collation: u32,
+    /// The function that tells how far two bounds are apart, or 0.
+    pub distance: u32,
+    pub rights: Option<Vec<crate::heap::Right>>,
+}
+
+impl Session {
+    pub fn create_range(&mut self, name: &Name, options: &[(String, RangeOption)]) -> Res<String> {
+        let schema = self.schema_to(name.schema.as_deref())?;
+        self.may_create(schema)?;
+        let schema_name = catalog::schema_name(schema).unwrap_or_default();
+        let is_taken = |s: &Session, n: &str| s.db.type_named(Some(&schema_name), n).is_some();
+        if is_taken(self, &name.name) {
+            return err("42710", format!("type \"{}\" already exists", name.name));
+        }
+        let (mut sub, mut class, mut collation, mut canonical, mut distance, mut multi) = (None, None, None, None, None, None);
+        for (i, (word, value)) in options.iter().enumerate() {
+            if options.iter().take(i).any(|o| o.0 == *word) {
+                return err("42601", "conflicting or redundant options".to_string());
+            }
+            match (word.as_str(), value) {
+                ("subtype", o) => sub = o.ty,
+                ("subtype_opclass", o) => class = o.name.clone(),
+                ("collation", o) => collation = o.name.clone(),
+                ("canonical", o) => canonical = o.name.clone(),
+                ("subtype_diff", o) => distance = o.name.clone(),
+                ("multirange_type_name", o) => multi = o.name.clone(),
+                (word, _) => return err("42601", format!("type attribute \"{word}\" not recognized")),
+            }
+        }
+        let Some(sub) = sub else { return err("42601", "type attribute \"subtype\" is required".to_string()) };
+        crate::roles::check_type(sub)?;
+        if catalog::type_row(sub.oid()).is_some_and(|t| t.kind == b'p') {
+            return err("42804", format!("range subtype cannot be {}", sub.name()));
+        }
+        let class_id = match &class {
+            Some(c) => crate::system::class_named(&c.name, "btree", sub)?,
+            None => match crate::system::class_of(sub.base(), "btree") {
+                0 => {
+                    let msg = format!("data type {} has no default operator class for access method \"btree\"", sub.name());
+                    return err_hint("42704", msg, "You must specify an operator class for the range type or define a default operator class for the subtype.");
+                }
+                id => id,
+            },
+        };
+        let usual = crate::system::collation(sub);
+        let collation = match &collation {
+            Some(_) if usual == 0 => return err("42809", "range collation specified but subtype does not support collation".to_string()),
+            Some(c) => match crate::system::collation_named(&c.name) {
+                Some(oid) => oid,
+                None => return err("42704", format!("collation \"{}\" for encoding \"UTF8\" does not exist", c.name)),
+            },
+            None => usual,
+        };
+        if canonical.is_some() {
+            let hint = "Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE.";
+            return err_hint("42P17", "cannot specify a canonical function without a pre-created shell type".to_string(), hint);
+        }
+        let distance = match distance {
+            None => 0,
+            Some(f) => {
+                let shown = format!("{}({}, {})", f.show(), sub.name(), sub.name());
+                let args = [sub.oid(), sub.oid()];
+                let Some(p) = catalog::procs_in(f.schema.as_deref(), &f.name).into_iter().find(|p| p.args == args) else {
+                    return err("42883", format!("function {shown} does not exist"));
+                };
+                if p.ret != 701 {
+                    return err("42P17", format!("range subtype diff function {shown} must return type double precision"));
+                }
+                if p.volatile != b'i' {
+                    return err("42P17", format!("range subtype diff function {shown} must be immutable"));
+                }
+                p.oid
+            }
+        };
+        let multi = match multi {
+            Some(m) if is_taken(self, &m.name) || m.name == name.name => return err("42710", format!("type \"{}\" already exists", m.name)),
+            Some(m) => m.name,
+            None => {
+                let made = match name.name.find("range") {
+                    Some(i) => format!("{}multi{}", crate::safe::text_part(&name.name, 0, i), crate::safe::text_part(&name.name, i, name.name.len())),
+                    None => format!("{}_multirange", catalog::head(&name.name, 52)),
+                };
+                let made = catalog::head(&made, 63).to_string();
+                if is_taken(self, &made) {
+                    let hint = "You can manually specify a multirange type name using the \"multirange_type_name\" attribute.";
+                    let e = err_hint("42710", format!("type \"{made}\" already exists"), hint);
+                    return e.map_err(|e| PgErr { detail: Some(format!("Failed while creating a multirange type for type \"{}\".", name.name)), ..*e }.into());
+                }
+                made
+            }
+        };
+        let id = self.db.new_oids(10);
+        let owner = self.user();
+        self.add(Object::Range(Arc::new(RangeType { id, schema, name: name.name.clone(), owner, sub, multi: multi.clone(), class: class_id, collation, distance, rights: None })))?;
+        let (range, list, multi_ty) = (Ty::Range(id), Ty::Array(id), Ty::Multi(id + 2));
+        let makers: [(&str, &str, Ty, Vec<(u8, Ty)>); 5] = [
+            (&name.name, "range_constructor2", range, vec![(b'i', sub), (b'i', sub)]),
+            (&name.name, "range_constructor3", range, vec![(b'i', sub), (b'i', sub), (b'i', Ty::Text)]),
+            (&multi, "multirange_constructor0", multi_ty, Vec::new()),
+            (&multi, "multirange_constructor1", multi_ty, vec![(b'i', range)]),
+            (&multi, "multirange_constructor2", multi_ty, vec![(b'v', list)]),
+        ];
+        for (i, (name, body, ret, args)) in makers.into_iter().enumerate() {
+            let args = args.into_iter().map(|(mode, ty)| Arg { name: String::new(), mode, ty, default: None }).collect();
+            let mut f = Function {
+                id: id + 4 + i as u32,
+                schema,
+                name: name.to_string(),
+                owner,
+                rights: None,
+                language: "internal".to_string(),
+                body: body.to_string(),
+                is_bare: false,
+                is_procedure: false,
+                args,
+                ret,
+                gives_set: false,
+                volatile: b'i',
+                is_strict: matches!(ret, Ty::Multi(_)),
+                is_definer: false,
+                is_leakproof: false,
+                parallel: b's',
+                cost: 1.0,
+                rows: 0.0,
+                settings: Vec::new(),
+                agg: None,
+                proc: crate::routine::NO_PROC,
+            };
+            f.proc = crate::routine::proc_of(&f);
+            self.add(Object::Function(Arc::new(f)))?;
+        }
+        Ok("CREATE TYPE".to_string())
+    }
+}
+
+// Functions.
+
+/// The arguments' ranges, and the range type that they are of.
+fn both(i: &CallInfo, v: &[Val]) -> (Vec<Span>, Vec<Span>, u32) {
+    let (a, b) = (ty(i, 0).base(), ty(i, 1).base());
+    (spans(at(v, 0), a), spans(at(v, 1), b), range_in(a).max(range_in(b)))
+}
+
+/// The functions that compare where ranges, multiranges and single values lie.
+fn relate<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let (a, b, range) = both(i, v);
+    let holds = |a: &[Span], b: &[Span]| b.iter().all(|b| a.iter().any(|a| a.contains(b)));
+    let words: Vec<&str> = i.name.split('_').collect();
+    let is = |word: &str| words.contains(&word);
+    if is("contains") {
+        return truth(holds(&a, &b));
+    }
+    if is("contained") {
+        return truth(holds(&b, &a));
+    }
+    if is("overlaps") {
+        return truth(a.iter().any(|a| b.iter().any(|b| a.overlaps(b))));
+    }
+    let (Some(a0), Some(a1), Some(b0), Some(b1)) = (a.first(), a.last(), b.first(), b.last()) else { return truth(false) };
+    truth(if is("before") {
+        a1.is_before(b0)
+    } else if is("after") {
+        b1.is_before(a0)
+    } else if is("overleft") {
+        a1.end().order(&b1.end()).is_le()
+    } else if is("overright") {
+        a0.start().order(&b0.start()).is_ge()
+    } else {
+        a1.touches(b0, range)? || b1.touches(a0, range)?
+    })
+}
+
+fn compare<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let order = at(v, 0).order(at(v, 1));
+    truth(match i.name.rsplit('_').next().unwrap_or("") {
+        "eq" => order.is_eq(),
+        "ne" => order.is_ne(),
+        "lt" => order.is_lt(),
+        "le" => order.is_le(),
+        "gt" => order.is_gt(),
+        "ge" => order.is_ge(),
+        _ => return num(order as i64),
+    })
+}
+
+/// The bounds and what is known of them.
+fn bound<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let all = spans(at(v, 0), ty(i, 0).base());
+    let (Some(first), Some(last)) = (all.first(), all.last()) else {
+        return if i.name == "isempty" { truth(true) } else if matches!(i.name, "lower" | "upper") { Ok(Val::Null) } else { truth(false) };
+    };
+    match i.name {
+        "lower" => Ok(first.low.clone().unwrap_or(Val::Null)),
+        "upper" => Ok(last.high.clone().unwrap_or(Val::Null)),
+        "lower_inc" => truth(!first.after),
+        "upper_inc" => truth(last.upto),
+        "lower_inf" => truth(first.low.is_none()),
+        "upper_inf" => truth(last.high.is_none()),
+        _ => truth(false),
+    }
+}
+
+fn construct<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let range = range_in(i.ret);
+    let hint = "Valid values are \"[]\", \"[)\", \"(]\", and \"()\".";
+    let flags = match v.get(2) {
+        None => "[)",
+        Some(Val::Text(t)) => t.as_ref(),
+        Some(_) => return err("22000", "range constructor flags argument must not be null".to_string()),
+    };
+    let (after, upto) = match flags {
+        "[]" => (false, true),
+        "[)" => (false, false),
+        "(]" => (true, true),
+        "()" => (true, false),
+        _ => return err_hint("42601", "invalid range bound flags".to_string(), hint),
+    };
+    let value_of = |k: usize| Some(at(v, k).owned()).filter(|v| !v.is_null());
+    Ok(value(make(range, Span { low: value_of(0), after, high: value_of(1), upto })?, sub_of(range)))
+}
+
+fn construct_multi<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let range = range_in(i.ret);
+    let list = match (v.first(), i.args.first()) {
+        (Some(Val::List(l)), Some(Ty::Array(_))) => {
+            if l.dims.len() > 1 {
+                return err("21000", "multiranges cannot be constructed from multidimensional arrays".to_string());
+            }
+            if l.vals.iter().any(|v| v.is_null()) {
+                return err("22004", "multirange values cannot contain null members".to_string());
+            }
+            l.vals.iter().filter_map(|v| span(v)).collect()
+        }
+        (Some(v), _) => span(v).into_iter().collect(),
+        (None, _) => Vec::new(),
+    };
+    gather(range, list)
+}
+
+/// `+`, `*` and `-`, and what a multirange spans.
+fn combine<'a>(i: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let range = range_in(i.ret);
+    let sub = sub_of(range);
+    if v.len() == 1 {
+        let all = spans(at(v, 0), ty(i, 0).base());
+        return Ok(value(all.first().zip(all.last()).map(|(a, b)| Span::between(a, b)), sub));
+    }
+    let (a, b, _) = both(i, v);
+    if matches!(i.ret, Ty::Multi(_)) {
+        return gather(range, match i.name {
+            "multirange_union" => a.into_iter().chain(b).collect(),
+            "multirange_minus" => a.into_iter().flat_map(|a| without(a, &b)).collect(),
+            _ => a.iter().flat_map(|a| b.iter().filter_map(|b| a.meet(b))).collect(),
+        });
+    }
+    let (Some(a), Some(b)) = (a.first(), b.first()) else {
+        return match i.name {
+            "range_intersect" => Ok(value(None, sub)),
+            "range_minus" => Ok(at(v, 0).owned()),
+            _ => Ok(at(v, if a.is_empty() { 1 } else { 0 }).owned()),
+        };
+    };
+    let made = match i.name {
+        "range_intersect" => a.meet(b),
+        "range_minus" => {
+            let rest = without(a.clone(), std::slice::from_ref(b));
+            if rest.len() > 1 {
+                return err("22000", "result of range difference would not be contiguous".to_string());
+            }
+            rest.into_iter().next()
+        }
+        "range_union" if !(a.overlaps(b) || a.touches(b, range)? || b.touches(a, range)?) => {
+            return err("22000", "result of range union would not be contiguous".to_string());
+        }
+        _ => Some(a.join(b)),
+    };
+    match made {
+        Some(s) => Ok(value(make(range, s)?, sub)),
+        None => Ok(value(None, sub)),
+    }
+}
+
+fn distance<'a>(_: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let part = |v: &Val| match v {
+        Val::Int(i) | Val::Date(i) => *i as f64,
+        Val::Time(t) => *t as f64 / 1e6,
+        v => crate::numeric::Number::of(v).to_f64(),
+    };
+    Ok(Val::Float(part(at(v, 0)) - part(at(v, 1))))
+}
+
+pub fn find(src: &str) -> Option<F> {
+    let f: F = match src {
+        "range_constructor2" | "range_constructor3" => construct,
+        "multirange_constructor0" | "multirange_constructor1" | "multirange_constructor2" => construct_multi,
+        "range_lower" | "range_upper" | "range_empty" | "range_lower_inc" | "range_upper_inc" | "range_lower_inf" | "range_upper_inf" => bound,
+        "multirange_lower" | "multirange_upper" | "multirange_empty" | "multirange_lower_inc" | "multirange_upper_inc" | "multirange_lower_inf" | "multirange_upper_inf" => bound,
+        "range_eq" | "range_ne" | "range_lt" | "range_le" | "range_gt" | "range_ge" | "range_cmp" => compare,
+        "multirange_eq" | "multirange_ne" | "multirange_lt" | "multirange_le" | "multirange_gt" | "multirange_ge" | "multirange_cmp" => compare,
+        "range_union" | "range_intersect" | "range_minus" | "range_merge" | "range_merge_from_multirange" => combine,
+        "multirange_union" | "multirange_intersect" | "multirange_minus" => combine,
+        "int4range_subdiff" | "int8range_subdiff" | "numrange_subdiff" | "daterange_subdiff" | "tsrange_subdiff" | "tstzrange_subdiff" => distance,
+        "int4range_canonical" | "int8range_canonical" | "daterange_canonical" => |_, _, v| Ok(at(v, 0).owned()),
+        "range_smaller" | "multirange_smaller" => |_, _, v| Ok(at(v, if at(v, 0).order(at(v, 1)).is_le() { 0 } else { 1 }).owned()),
+        "range_larger" | "multirange_larger" => |_, _, v| Ok(at(v, if at(v, 0).order(at(v, 1)).is_ge() { 0 } else { 1 }).owned()),
+        _ => {
+            let is_ours = src.starts_with("range_") || src.starts_with("multirange_") || src.starts_with("elem_contained_by_");
+            let words = ["contains", "contained", "overlaps", "before", "after", "overleft", "overright", "adjacent"];
+            if !is_ours || !src.split('_').any(|w| words.contains(&w)) {
+                return None;
+            }
+            relate
+        }
+    };
+    Some(f)
+}
+
+/// `range_agg` and `range_intersect_agg` over the values that aren't null.
+pub fn gather_agg(info: &CallInfo, rows: &[&[Val<'static>]]) -> R {
+    let arg = ty(info, 0).base();
+    let range = range_in(arg);
+    if info.name == "range_agg" {
+        // Empty ranges still give an empty multirange.
+        let mut given = rows.iter().filter(|r| has(r, 0)).peekable();
+        return if given.peek().is_none() { Ok(Val::Null) } else { gather(range, given.flat_map(|r| spans(at(r, 0), arg)).collect()) };
+    }
+    let mut out: Option<Vec<Span>> = None;
+    for row in rows.iter().filter(|r| has(r, 0)) {
+        let all = spans(at(row, 0), arg);
+        out = Some(match out {
+            None => all,
+            Some(old) => old.iter().flat_map(|a| all.iter().filter_map(|b| a.meet(b))).collect(),
+        });
+    }
+    match (out, arg) {
+        (None, _) => Ok(Val::Null),
+        (Some(all), Ty::Multi(_)) => gather(range, all),
+        (Some(all), _) => match all.into_iter().next() {
+            Some(s) => Ok(value(make(range, s)?, sub_of(range))),
+            None => Ok(value(None, sub_of(range))),
+        },
+    }
+}
+
+/// `unnest` of a multirange.
+pub const UNNEST: SetFn = |_, _, v, emit| {
+    if let Some(Val::List(l)) = v.first() {
+        for v in &l.vals {
+            if !emit(vec![v.clone()])? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+};

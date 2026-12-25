@@ -1,0 +1,174 @@
+//! How a row is laid out in a page: a null bitmap, eight bytes for each column, and then the long values.
+
+use crate::numeric::Big;
+use crate::safe::{at as item, at_mut, len32, part, put_at, signed, bug};
+use crate::types::{Dec, Form, List, Ty, Val, pack_interval, pack_list, unpack_interval, unpack_list};
+use crate::wal::{u32_at, u64_at};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+pub fn bitmap_len(columns: usize) -> usize {
+    columns.div_ceil(64) * 8
+}
+
+/// Marks a numeric that is stored with the long values.
+const LONG: u64 = 0xff;
+/// Marks one that is stored there as a `Big`, after its length.
+const BIG: u64 = 0xfe;
+
+pub fn encode(row: &[Val]) -> Vec<u8> {
+    let head = bitmap_len(row.len());
+    let mut out = vec![0; head + row.len() * 8];
+    // Both have to fit in 32 bits.
+    let long = |out: &mut Vec<u8>, bytes: &[u8]| {
+        let (at, len) = (len32(out.len()), len32(bytes.len()));
+        out.extend_from_slice(bytes);
+        at as u64 | (len as u64) << 32
+    };
+    for (i, v) in row.iter().enumerate() {
+        let word = match v {
+            Val::Null => {
+                *at_mut(&mut out, i / 8) |= 1u8 << (i % 8);
+                0
+            }
+            Val::Bool(b) => *b as u64,
+            Val::Int(n) | Val::Date(n) | Val::Time(n) => n.cast_unsigned(),
+            Val::Float(f) => f.to_bits(),
+            Val::Num(d) => {
+                if d.v.unsigned_abs() < 1 << 55 {
+                    ((d.v as i64) << 8).cast_unsigned() | d.scale as u64
+                } else {
+                    let at = out.len() as u64;
+                    out.extend_from_slice(&d.v.to_le_bytes());
+                    out.push(d.scale as u8);
+                    at << 8 | LONG
+                }
+            }
+            Val::Big(b) => {
+                let (at, bytes) = (out.len() as u64, b.pack());
+                out.extend_from_slice(&len32(bytes.len()).to_le_bytes());
+                out.extend_from_slice(&bytes);
+                at << 8 | BIG
+            }
+            Val::Text(t) | Val::Fold(t) => long(&mut out, t.as_bytes()),
+            Val::Bytes(b) => long(&mut out, b),
+            Val::Interval(v) => long(&mut out, &pack_interval(*v)),
+            Val::List(l) => long(&mut out, &pack_list(l)),
+        };
+        put_at(&mut out, head + i * 8, &word.to_le_bytes());
+    }
+    out
+}
+
+/// Reads one column, in a time that doesn't depend on where it is.
+#[inline]
+pub fn column<'a>(tys: &[Ty], row: &'a [u8], i: usize) -> Val<'a> {
+    if *item(row, i / 8) & 1u8 << (i % 8) != 0 {
+        return Val::Null;
+    }
+    let at = bitmap_len(tys.len()) + i * 8;
+    let word = u64_at(row, at);
+    match item(tys, i).form() {
+        Form::Int => Val::Int(signed(word)),
+        Form::Bool => Val::Bool(word != 0),
+        Form::Date => Val::Date(signed(word)),
+        Form::Time => Val::Time(signed(word)),
+        Form::Float => Val::Float(f64::from_bits(word)),
+        Form::Num if word & 0xff < BIG => Val::Num(Dec { v: (signed(word) >> 8) as i128, scale: (word & 0xff) as u32 }),
+        Form::Text => match std::str::from_utf8(long_part(row, word)) {
+            Ok(t) => Val::Text(Cow::Borrowed(t)),
+            Err(_) => bug("a row holds text that isn't UTF-8"),
+        },
+        form => long_value(form, *item(tys, i), row, word),
+    }
+}
+
+#[inline]
+fn long_part(row: &[u8], word: u64) -> &[u8] {
+    let (start, len) = ((word & 0xffff_ffff) as usize, (word >> 32) as usize);
+    part(row, start, start + len)
+}
+
+/// Apart from `column`, which is small enough without it to become a part of its callers.
+#[inline(never)]
+fn long_value<'a>(form: Form, ty: Ty, row: &'a [u8], word: u64) -> Val<'a> {
+    match form {
+        Form::Num => {
+            let at = (word >> 8) as usize;
+            if word & 0xff == BIG {
+                let len = u32_at(row, at) as usize;
+                return Val::Big(Arc::new(Big::unpack(part(row, at + 4, at + 4 + len))));
+            }
+            let v = (signed(u64_at(row, at + 8)) as i128) << 64 | u64_at(row, at) as i128;
+            Val::Num(Dec { v, scale: *item(row, at + 16) as u32 })
+        }
+        Form::Interval => Val::Interval(unpack_interval(long_part(row, word))),
+        Form::Fold => match std::str::from_utf8(long_part(row, word)) {
+            Ok(t) => Val::Fold(Cow::Borrowed(t)),
+            Err(_) => bug("a row holds text that isn't UTF-8"),
+        },
+        Form::List => {
+            let mut list = unpack_list(long_part(row, word));
+            fill(&mut list, ty);
+            Val::List(Arc::new(list))
+        }
+        _ => Val::Bytes(Cow::Borrowed(long_part(row, word))),
+    }
+}
+
+/// Adds the columns that a composite type has got since a value of it was stored.
+fn fill(list: &mut List, ty: Ty) {
+    let inner: Vec<Ty> = match ty {
+        Ty::Record(oid) if oid >= crate::db::FIRST_OID => {
+            let Some(columns) = crate::db::get().and_then(|db| db.type_columns(oid)) else { return };
+            for (_, ty) in columns.iter().skip(list.vals.len()) {
+                list.tys.push(*ty);
+                list.vals.push(Val::Null);
+            }
+            columns.into_iter().map(|c| c.1).collect()
+        }
+        Ty::Array(_) => match ty.elem() {
+            Some(elem @ Ty::Record(_)) => vec![elem; list.vals.len()],
+            _ => return,
+        },
+        _ => return,
+    };
+    for (v, ty) in list.vals.iter_mut().zip(inner) {
+        if let (Val::List(l), Ty::Record(_) | Ty::Array(_)) = (v, ty) {
+            fill(crate::put::owned(l), ty);
+        }
+    }
+}
+
+/// A text column's bytes, or None if it is null.
+#[inline]
+pub fn text_bytes<'a>(columns: usize, row: &'a [u8], i: usize) -> Option<&'a [u8]> {
+    let is_null = *item(row, i / 8) & 1u8 << (i % 8) != 0;
+    if is_null { None } else { Some(long_part(row, u64_at(row, bitmap_len(columns) + i * 8))) }
+}
+
+pub fn decode<'a>(tys: &[Ty], row: &'a [u8]) -> Vec<Val<'a>> {
+    (0..tys.len()).map(|i| column(tys, row, i)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let tys = [Ty::Int4, Ty::Text, Ty::Numeric(0, 0), Ty::Numeric(0, 0), Ty::Float8, Ty::Text, Ty::Bool];
+        let big = Dec { v: -(1 << 100), scale: 7 };
+        let row = vec![
+            Val::Int(-7),
+            Val::text("héllo".into()),
+            Val::Num(Dec { v: -12345, scale: 2 }),
+            Val::Num(big),
+            Val::Float(-0.5),
+            Val::Null,
+            Val::Bool(true),
+        ];
+        let bytes = encode(&row);
+        assert_eq!(format!("{:?}", decode(&tys, &bytes)), format!("{row:?}"));
+    }
+}

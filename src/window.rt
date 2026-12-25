@@ -1,0 +1,422 @@
+//! Window functions: values that a row gets from the others around it.
+
+use crate::numeric::Number;
+use crate::ast::{Exclude, FrameMode};
+use crate::datetime::{DAY, shift};
+use crate::eval::{NO_ROW, Row, borrow, eval};
+use crate::exec::{Exec, Sink, finish, new_acc, take, untake};
+use crate::expr::{Edge, Over, WinFunc, X};
+use crate::plan::Plan;
+use crate::safe::{add_floats, at, at_mut, divide_floats, len32, part};
+use crate::spill::{Sorter, put_key, room, unpack};
+use crate::wal::u32_at;
+use crate::types::{Res, Ty, Val, err};
+use std::cmp::Ordering;
+
+/// The rows of one partition, in their order.
+#[derive(Drop)]
+struct Part {
+    len: usize,
+    /// Which group of equal rows each is in, and where each group starts.
+    group: Vec<usize>,
+    starts: Vec<usize>,
+    /// What each row is ordered by first, and which of the rows have no null there.
+    keys: Vec<Val<'static>>,
+    first_known: usize,
+    end_known: usize,
+    is_falling: bool,
+}
+
+impl Part {
+    fn group_end(&self, g: usize) -> usize {
+        self.starts.get(g + 1).copied().unwrap_or(self.len)
+    }
+
+    /// The first row whose key isn't before a value, or comes after it.
+    fn bound(&self, v: &Val, after: bool) -> usize {
+        let (mut low, mut high) = (self.first_known, self.end_known);
+        while low < high {
+            let middle = (low + high) / 2;
+            let order = at(&self.keys, middle).order(v);
+            let order = if self.is_falling { order.reverse() } else { order };
+            let is_before = order == Ordering::Less || (after && order == Ordering::Equal);
+            if is_before {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+}
+
+/// A key moved by a frame's offset.
+fn moved(v: &Val, by: &Val, back: bool, ty: Ty) -> Res<Val<'static>> {
+    Ok(match (v, by) {
+        (Val::Int(a), Val::Int(b)) => Val::Int(if back { a.saturating_sub(*b) } else { a.saturating_add(*b) }),
+        (Val::Float(a), Val::Float(b)) => Val::Float(add_floats(*a, if back { -*b } else { *b })),
+        (Val::Num(_) | Val::Big(_), Val::Num(_) | Val::Big(_)) => {
+            let (a, b) = (Number::of(v), Number::of(by));
+            if back { a.sub(&b)?.val() } else { a.add(&b)?.val() }
+        }
+        (Val::Interval(a), Val::Interval(b)) => Val::Interval(if back { a.sub(*b)? } else { a.add(*b)? }),
+        (Val::Time(a), Val::Interval(b)) => {
+            let b = if back { b.neg()? } else { *b };
+            if matches!(ty, Ty::Time(_)) { Val::Time(a.saturating_add(b.us)) } else { Val::Time(shift(*a, b)?) }
+        }
+        _ => return err("0A000", format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}", ty.name())),
+    })
+}
+
+fn is_negative(v: &Val) -> bool {
+    match v {
+        Val::Int(i) => *i < 0,
+        Val::Float(f) => *f < 0.0 || f.is_nan(),
+        Val::Num(_) | Val::Big(_) => Number::of(v).sign() < 0 || Number::of(v).is_nan(),
+        Val::Interval(v) => v.span() < 0,
+        _ => false,
+    }
+}
+
+/// How two windows are told apart: rows are sorted once for all that need the same order.
+fn order_of(o: &Over) -> String {
+    format!("{:?}{:?}", o.partition, o.order)
+}
+
+/// Rows of one partition as they were packed, and which of them start a group of equal ones.
+#[derive(Default, Drop)]
+struct Packed {
+    bytes: Vec<u8>,
+    len: usize,
+    group: Vec<usize>,
+    starts: Vec<usize>,
+}
+
+impl<'a> Exec<'a> {
+    pub fn window(&self, input: &Plan, overs: &[Over], sink: Sink) -> Res<bool> {
+        let mut kinds: Vec<(String, Vec<&Over>, Vec<usize>)> = Vec::new();
+        for (i, over) in overs.iter().enumerate() {
+            let kind = order_of(over);
+            match kinds.iter_mut().find(|k| k.0 == kind) {
+                Some(k) => {
+                    k.1.push(over);
+                    k.2.push(i);
+                }
+                None => kinds.push((kind, vec![over], vec![i])),
+            }
+        }
+        // The rows come out as the last sort left them, which is the shortest one, as in PostgreSQL.
+        let width = |k: &(String, Vec<&Over>, Vec<usize>)| k.1.first().map_or(0, |o| o.partition.len() + o.order.len());
+        kinds.sort_by_key(|k| std::cmp::Reverse(width(k)));
+        let made: Vec<usize> = kinds.iter().flat_map(|k| k.2.iter().copied()).collect();
+        let kinds: Vec<Vec<&Over>> = kinds.into_iter().map(|k| k.1).collect();
+        if made.iter().enumerate().all(|(i, m)| i == *m) {
+            return self.windowed(input, &kinds, sink);
+        }
+        self.windowed(input, &kinds, &mut |row| {
+            let own = row.width() - made.len();
+            let mut out: Vec<Val> = (0..own).map(|i| row.get(i)).collect();
+            for i in 0..made.len() {
+                let place = made.iter().position(|m| *m == i).unwrap_or(0);
+                out.push(row.get(own + place));
+            }
+            sink(&Row::Vals(&out))
+        })
+    }
+
+    /// Gives the rows with what each kind of window makes of them behind them.
+    fn windowed(&self, input: &Plan, kinds: &[Vec<&Over>], sink: Sink) -> Res<bool> {
+        let Some((overs, before)) = kinds.split_last() else { return self.run(input, sink) };
+        let Some(first) = overs.first() else { return self.run(input, sink) };
+        let mut sorter = Sorter::new(room());
+        self.windowed(input, before, &mut |row| {
+            let mut keys: Vec<Val> = Vec::with_capacity(first.partition.len() + first.order.len());
+            for x in first.partition.iter().chain(first.order.iter().map(|o| &o.0)) {
+                keys.push(eval(x, row, self.constants)?);
+            }
+            sorter.push(|out| {
+                let (start, mut middle) = (out.len(), out.len());
+                for (i, v) in keys.iter().enumerate() {
+                    let (desc, nulls_first) = i.checked_sub(first.partition.len()).map_or((false, false), |i| (at(&first.order, i).1, at(&first.order, i).2));
+                    put_key(v, desc, nulls_first, out);
+                    if i + 1 == first.partition.len() {
+                        middle = out.len();
+                    }
+                }
+                let end = out.len();
+                out.extend_from_slice(&len32(middle - start).to_le_bytes());
+                (0..row.width()).for_each(|i| row.get(i).pack(out));
+                end
+            })?;
+            Ok(true)
+        })?;
+        let mut p = Packed::default();
+        let mut last: Vec<u8> = Vec::new();
+        let is_open = sorter.give(&mut |key, rest| {
+            let middle = u32_at(rest, 0) as usize;
+            let is_same = p.len > 0 && last.get(..middle) == key.get(..middle);
+            if !is_same && p.len > 0 {
+                let whole = std::mem::take(&mut p);
+                if !self.partition(whole, overs, sink)? {
+                    return Ok(false);
+                }
+            }
+            if !is_same || last.as_slice() != key {
+                p.starts.push(p.len);
+                last.clear();
+                last.extend_from_slice(key);
+            }
+            p.group.push(p.starts.len() - 1);
+            p.bytes.extend_from_slice(part(rest, 4, rest.len()));
+            p.len += 1;
+            Ok(true)
+        })?;
+        if is_open && p.len > 0 { self.partition(p, overs, sink) } else { Ok(is_open) }
+    }
+
+    fn partition(&self, p: Packed, overs: &[&Over], sink: Sink) -> Res<bool> {
+        let Packed { bytes, len, group, starts } = p;
+        let mut rows: Vec<Val> = Vec::new();
+        let mut place = 0;
+        while place < bytes.len() {
+            rows.push(unpack(&bytes, &mut place));
+        }
+        let width = rows.len() / len;
+        let row = |i: usize| part(&rows, i * width, (i + 1) * width);
+        // Only a range by a distance looks at what the rows are ordered by.
+        let mut keys: Vec<Val<'static>> = Vec::new();
+        let order = overs.first().and_then(|o| o.order.first());
+        let is_far = |e: &Edge| matches!(e, Edge::Before(_) | Edge::After(_));
+        if let (Some((x, _, _)), true) = (order, overs.iter().any(|o| o.mode == FrameMode::Range && (is_far(&o.start) || is_far(&o.end)))) {
+            for i in 0..len {
+                keys.push(eval(x, &Row::Vals(row(i)), self.constants)?.owned());
+            }
+        }
+        let own = Part {
+            len,
+            group,
+            starts,
+            first_known: keys.iter().take_while(|v| v.is_null()).count(),
+            end_known: keys.iter().rposition(|v| !v.is_null()).map_or(0, |i| i + 1),
+            keys,
+            is_falling: order.is_some_and(|o| o.1),
+        };
+        let mut made = Vec::with_capacity(overs.len());
+        for over in overs {
+            made.push(self.over(over, &own, &rows, width)?);
+        }
+        let mut out: Vec<Val> = Vec::with_capacity(width + overs.len());
+        for i in 0..len {
+            out.clear();
+            out.extend(row(i).iter().map(borrow));
+            out.extend(made.iter_mut().map(|m| std::mem::replace(at_mut(m, i), Val::Null)));
+            if !sink(&Row::Vals(&out))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Where the frame of each row starts and ends.
+    fn frames(&self, over: &Over, p: &Part) -> Res<Vec<(usize, usize)>> {
+        let mut offsets = Vec::new();
+        for (edge, what) in [(&over.start, "starting"), (&over.end, "ending")] {
+            offsets.push(match edge {
+                Edge::Before(x) | Edge::After(x) => {
+                    let v = eval(x, &NO_ROW, self.constants)?.owned();
+                    if v.is_null() {
+                        return err("22004", format!("frame {what} offset must not be null"));
+                    }
+                    if is_negative(&v) {
+                        if over.mode == FrameMode::Range {
+                            return err("22013", "invalid preceding or following size in window function".to_string());
+                        }
+                        return err("22013", format!("frame {what} offset must not be negative"));
+                    }
+                    v
+                }
+                _ => Val::Null,
+            });
+        }
+        let len = p.len;
+        let groups = p.starts.len();
+        let count = |v: &Val| if let Val::Int(n) = v { usize::try_from(*n).unwrap_or(usize::MAX) } else { 0 };
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let g = *at(&p.group, i);
+            let mut ends = [0, len];
+            for (n, edge) in [&over.start, &over.end].into_iter().enumerate() {
+                let is_end = n == 1;
+                let offset = at(&offsets, n);
+                let is_back = matches!(edge, Edge::Before(_));
+                let place = match (edge, over.mode) {
+                    (Edge::First, _) => 0,
+                    (Edge::Last, _) => len,
+                    (Edge::Current, FrameMode::Rows) => i + is_end as usize,
+                    (Edge::Current, _) => if is_end { p.group_end(g) } else { *at(&p.starts, g) },
+                    (_, FrameMode::Rows) => {
+                        let i = i + is_end as usize;
+                        if is_back { i.saturating_sub(count(offset)) } else { i.saturating_add(count(offset)).min(len) }
+                    }
+                    (_, FrameMode::Groups) => {
+                        let target = if is_back { g.checked_sub(count(offset)) } else { g.checked_add(count(offset)) };
+                        match target {
+                            None => if is_back { 0 } else { len },
+                            Some(t) if t >= groups => len,
+                            Some(t) => if is_end { p.group_end(t) } else { *at(&p.starts, t) },
+                        }
+                    }
+                    (_, FrameMode::Range) => {
+                        let v = at(&p.keys, i);
+                        if v.is_null() {
+                            // Nulls are only near each other.
+                            if is_end { p.group_end(g) } else { *at(&p.starts, g) }
+                        } else {
+                            let day = |v: &Val| match v {
+                                Val::Date(d) => Val::Time(d.saturating_mul(DAY)),
+                                v => v.owned(),
+                            };
+                            let target = moved(&day(v), offset, is_back != p.is_falling, over.order_ty)?;
+                            if matches!(v, Val::Date(_)) {
+                                let test = |d: &Val| {
+                                    let order = day(d).order(&target);
+                                    let order = if p.is_falling { order.reverse() } else { order };
+                                    order == Ordering::Less || (is_end && order == Ordering::Equal)
+                                };
+                                let known = crate::safe::part(&p.keys, p.first_known, p.end_known);
+                                p.first_known + known.partition_point(test)
+                            } else {
+                                p.bound(&target, is_end)
+                            }
+                        }
+                    }
+                };
+                *at_mut(&mut ends, n) = place;
+            }
+            let [start, end] = ends;
+            out.push((start, end.max(start)));
+        }
+        Ok(out)
+    }
+
+    fn over(&self, over: &Over, p: &Part, rows: &[Val], width: usize) -> Res<Vec<Val<'static>>> {
+        let c = self.constants;
+        let len = p.len;
+        let mut out: Vec<Val<'static>> = Vec::with_capacity(len);
+        let row = |i: usize| Row::Vals(part(rows, i * width, (i + 1) * width));
+        let value = |x: Option<&X>, i: usize| -> Res<Val<'static>> {
+            match x {
+                Some(x) => {
+                    // The row lives as long as this one evaluation needs.
+                    let c = crate::eval::Ctx { env: c.env, vars: c.vars };
+                    Ok(eval(x, &row(i), &c)?.owned())
+                }
+                None => Ok(Val::Null),
+            }
+        };
+        match over.func {
+            WinFunc::RowNumber => out.extend((0..len).map(|i| Val::Int(i as i64 + 1))),
+            WinFunc::Rank => out.extend(p.group.iter().map(|g| Val::Int(*at(&p.starts, *g) as i64 + 1))),
+            WinFunc::DenseRank => out.extend(p.group.iter().map(|g| Val::Int(*g as i64 + 1))),
+            WinFunc::PercentRank => out.extend(p.group.iter().map(|g| {
+                Val::Float(if len < 2 { 0.0 } else { divide_floats(*at(&p.starts, *g) as f64, (len - 1) as f64) })
+            })),
+            WinFunc::CumeDist => out.extend(p.group.iter().map(|g| Val::Float(divide_floats(p.group_end(*g) as f64, len as f64)))),
+            WinFunc::Ntile => {
+                let n = match value(over.args.first(), 0)? {
+                    Val::Int(n) if n < 1 => return err("22014", "argument of ntile must be greater than zero".to_string()),
+                    Val::Int(n) => n as usize,
+                    _ => {
+                        out.resize(len, Val::Null);
+                        return Ok(out);
+                    }
+                };
+                let (size, more) = (len / n, len % n);
+                for i in 0..len {
+                    let large = more * (size + 1);
+                    out.push(Val::Int(if i < large { i / (size + 1) } else { more + (i - large) / size.max(1) } as i64 + 1));
+                }
+            }
+            WinFunc::Lag | WinFunc::Lead => {
+                for i in 0..len {
+                    let by = match over.args.get(1) {
+                        Some(x) => value(Some(x), i)?,
+                        None => Val::Int(1),
+                    };
+                    let Val::Int(by) = by else {
+                        out.push(Val::Null);
+                        continue;
+                    };
+                    let target = if over.func == WinFunc::Lag { (i as i64).checked_sub(by) } else { (i as i64).checked_add(by) };
+                    out.push(match target.and_then(|t| usize::try_from(t).ok()).filter(|t| *t < len) {
+                        Some(t) => value(over.args.first(), t)?,
+                        None => value(over.args.get(2), i)?,
+                    });
+                }
+            }
+            WinFunc::FirstValue | WinFunc::LastValue | WinFunc::NthValue => {
+                for (i, frame) in self.frames(over, p)?.into_iter().enumerate() {
+                    let n = match (over.func, over.args.get(1)) {
+                        (WinFunc::NthValue, x) => match value(x, i)? {
+                            Val::Int(n) if n < 1 => {
+                                return err("22016", "argument of nth_value must be greater than zero".to_string());
+                            }
+                            Val::Int(n) => n as usize,
+                            _ => usize::MAX,
+                        },
+                        _ => 1,
+                    };
+                    let mut in_frame = (frame.0..frame.1).filter(|j| is_kept(over.exclude, p, i, *j));
+                    let found = if over.func == WinFunc::LastValue { in_frame.next_back() } else { in_frame.nth(n - 1) };
+                    out.push(match found {
+                        Some(j) => value(over.args.first(), j)?,
+                        None => Val::Null,
+                    });
+                }
+            }
+            WinFunc::Agg => {
+                let Some(agg) = &over.agg else { return err("XX000", "a window has no function".to_string()) };
+                let frames = self.frames(over, p)?;
+                // While frames start at one place, each only adds rows to the one before. Rows are taken out again where that is exact.
+                let mut acc = new_acc(agg);
+                let mut has = (usize::MAX, 0);
+                for (i, (start, end)) in frames.into_iter().enumerate() {
+                    if over.exclude == Exclude::Nothing && has == (start, end) {
+                        if let Some(last) = out.last().cloned() {
+                            out.push(last);
+                            continue;
+                        }
+                    }
+                    if over.exclude == Exclude::Nothing && has.0 < start && start < has.1 && end >= has.1 {
+                        let c = crate::eval::Ctx { env: c.env, vars: c.vars };
+                        while has.0 < start && untake(&mut acc, agg, &row(has.0), &c)? {
+                            has.0 += 1;
+                        }
+                    }
+                    if over.exclude != Exclude::Nothing || has.0 != start || end < has.1 {
+                        acc = new_acc(agg);
+                        has = (start, start);
+                    }
+                    for j in has.1..end {
+                        if is_kept(over.exclude, p, i, j) {
+                            let c = crate::eval::Ctx { env: c.env, vars: c.vars };
+                            take(&mut acc, agg, &row(j), &c)?;
+                        }
+                    }
+                    has.1 = end;
+                    out.push(finish(&acc, agg, c)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn is_kept(exclude: Exclude, p: &Part, own: usize, other: usize) -> bool {
+    match exclude {
+        Exclude::Nothing => true,
+        Exclude::Current => own != other,
+        Exclude::Group => at(&p.group, own) != at(&p.group, other),
+        Exclude::Ties => own == other || at(&p.group, own) != at(&p.group, other),
+    }
+}

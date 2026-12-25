@@ -1,0 +1,195 @@
+//! Keeps the plans of statements that a client sends as plain text, where only the integers differ from time to time.
+//! `… where id = 5` and `… where id = 7` have the shape `… where id = $1`, so they need neither parsing nor planning again.
+//! Only statements for which the numbers can't change the plan or what the statement means are kept.
+
+use crate::ast::Stmt;
+use crate::plan::{Path, Plan};
+use crate::session::{Compiled, Session};
+use crate::sql;
+use crate::types::{Res, Ty, Val};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A longer text takes long enough by itself.
+const LONGEST: usize = 1000;
+/// With more shapes than this, all are forgotten.
+const MOST: usize = 256;
+
+/// Words after which a number can stand for a column, or that make two equal expressions count.
+const UNSURE: [&str; 10] = ["distinct", "explain", "group", "order", "over", "partition", "rollup", "tablesample", "window", "with"];
+
+#[derive(Drop)]
+struct Kept {
+    stmt: Stmt,
+    plan: Arc<Compiled>,
+}
+
+#[derive(Drop)]
+enum State {
+    /// Its first time might be its only one, so it isn't planned a second time then.
+    Once,
+    Never,
+    Kept(Arc<Kept>),
+}
+
+#[derive(Default, Drop)]
+pub struct Shapes {
+    all: HashMap<String, State>,
+}
+
+/// A text without its integers.
+#[derive(Drop)]
+pub struct Shape {
+    text: String,
+    pub values: Vec<Val<'static>>,
+    /// Where each parameter ends in the text, and by how much the integer was longer.
+    places: Vec<(usize, isize)>,
+}
+
+impl Shape {
+    /// Where a place in the shape's text is in the client's.
+    pub fn place(&self, at: usize) -> usize {
+        let more: isize = self.places.iter().filter(|p| p.0 < at).map(|p| p.1).sum();
+        at.saturating_add_signed(more)
+    }
+}
+
+/// Takes the integers out of a statement. Gives nothing for texts that aren't simple enough.
+pub fn shape(text: &str) -> Option<Shape> {
+    let b = text.as_bytes();
+    if b.len() > LONGEST || !matches!(b.first(), Some(b's' | b'S' | b'i' | b'I' | b'u' | b'U' | b'd' | b'D')) {
+        return None;
+    }
+    let is_name = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let (mut out, mut values, mut places) = (String::with_capacity(b.len() + 16), Vec::new(), Vec::new());
+    // Where the text begins that isn't copied yet.
+    let (mut from, mut i) = (0, 0);
+    // Whether an integer that comes now is a value.
+    let mut is_open = false;
+    while let Some(c) = b.get(i).copied() {
+        let start = i;
+        match c {
+            b'\'' | b'"' | b'$' | b'\\' | 0 => return None,
+            b'-' | b'/' if b.get(i + 1).is_some_and(|n| matches!(n, b'-' | b'*')) => return None,
+            b';' => return if b.get(i + 1..)?.iter().all(|c| c.is_ascii_whitespace()) { finish(out, text.get(from..i)?, values, places) } else { None },
+            b'0'..=b'9' => {
+                while b.get(i).is_some_and(|c| is_name(*c) || *c == b'.') {
+                    i += 1;
+                }
+                let digits = text.get(start..i)?;
+                if is_open && digits.len() <= 9 && digits.bytes().all(|c| c.is_ascii_digit()) {
+                    out.push_str(text.get(from..start)?);
+                    values.push(Val::Int(digits.parse().ok()?));
+                    out.push('$');
+                    out.push_str(&values.len().to_string());
+                    let shown = 1 + if values.len() < 10 { 1 } else if values.len() < 100 { 2 } else { 3 };
+                    places.push((out.len(), digits.len() as isize - shown));
+                    from = i;
+                }
+                is_open = false;
+            }
+            c if is_name(c) => {
+                while b.get(i).is_some_and(|c| is_name(*c)) {
+                    i += 1;
+                }
+                let word = b.get(start..i)?;
+                is_open = word.eq_ignore_ascii_case(b"and") || word.eq_ignore_ascii_case(b"between");
+            }
+            c => {
+                i += 1;
+                if !c.is_ascii_whitespace() {
+                    is_open = matches!(c, b'=' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b',');
+                }
+            }
+        }
+    }
+    finish(out, text.get(from..)?, values, places)
+}
+
+fn finish(mut text: String, rest: &str, values: Vec<Val<'static>>, places: Vec<(usize, isize)>) -> Option<Shape> {
+    text.push_str(rest);
+    Some(Shape { text, values, places })
+}
+
+/// Whether a plan reads tables only through indexes, so that it is a quick one.
+fn is_quick(plan: &Plan) -> bool {
+    let has_index = |path: &Path| matches!(path, Path::Index { .. });
+    let own = match plan {
+        Plan::Once | Plan::Values(_) | Plan::Filter(..) | Plan::Project(..) | Plan::IndexJoin(_) | Plan::Limit { .. } => true,
+        Plan::Agg { groups, .. } => groups.is_empty(),
+        Plan::Scan { path, .. } => has_index(path),
+        Plan::Modify(m) => m.scan().is_none_or(|(path, _)| has_index(path)),
+        _ => false,
+    };
+    let mut all = own;
+    plan.each_input(&mut |p| all = all && is_quick(p));
+    all
+}
+
+impl Shapes {
+    fn get(&self, shape: &Shape) -> Option<Arc<Kept>> {
+        match self.all.get(&shape.text) {
+            Some(State::Kept(kept)) => Some(kept.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The plan that is kept for a shape, with its tables locked. One that is out of date is forgotten.
+pub fn recall(session: &mut Session, shape: &Shape) -> Res<Option<Arc<Compiled>>> {
+    let Some(kept) = session.shapes.get(shape) else { return Ok(None) };
+    session.check(&kept.stmt)?;
+    session.txn();
+    if session.lock_plan(&kept.plan)? {
+        return Ok(Some(kept.plan.clone()));
+    }
+    let _ = session.shapes.all.remove(&shape.text);
+    Ok(None)
+}
+
+/// Learns from a statement that was planned in the usual way. The second time, its shape is planned too.
+pub fn learn(session: &mut Session, shape: &Shape, usual: &Compiled) {
+    let next = match session.shapes.all.get(&shape.text) {
+        None => State::Once,
+        Some(State::Once) => make(session, shape, usual).map_or(State::Never, |k| State::Kept(Arc::new(k))),
+        Some(_) => return,
+    };
+    if session.shapes.all.len() >= MOST {
+        session.shapes.all.clear();
+    }
+    let _ = session.shapes.all.insert(shape.text.clone(), next);
+}
+
+fn make(session: &Session, shape: &Shape, usual: &Compiled) -> Option<Kept> {
+    let is_unsure = |word: &str| UNSURE.iter().any(|u| word.eq_ignore_ascii_case(u));
+    if shape.text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(is_unsure) {
+        return None;
+    }
+    let mut stmts = sql::parse_sent(&shape.text).ok()?;
+    let stmt = stmts.pop().filter(|_| stmts.is_empty())?;
+    if !matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Change(_)) {
+        return None;
+    }
+    let ints = vec![Ty::Int4; shape.values.len()];
+    let plan = session.compile(&stmt, &ints).ok()?;
+    let is_same = plan.names == usual.names && plan.tys == usual.tys && plan.params == ints;
+    if is_same && plan.effects.is_empty() && is_quick(&plan.query.plan) { Some(Kept { stmt, plan: Arc::new(plan) }) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_integers_out() {
+        let s = |t: &str| shape(t).map(|s| (s.text.clone(), s.values.len()));
+        assert_eq!(s("select a1 from t where id = 42 and b=-7;"), Some(("select a1 from t where id = $1 and b=-$2".to_string(), 2)));
+        assert_eq!(s("select 1.5, 3, 12345678901 limit 5"), Some(("select 1.5, $1, 12345678901 limit 5".to_string(), 1)));
+        assert_eq!(s("select a from t order by 1"), Some(("select a from t order by 1".to_string(), 0)));
+        assert_eq!(s("select 1; select 2"), None);
+        assert_eq!(s("select '5'"), None);
+        assert_eq!(s("select 5 -- no"), None);
+        let one = shape("select (12345) + x").map(|s| s.place(15));
+        assert_eq!(one, Some(18));
+    }
+}

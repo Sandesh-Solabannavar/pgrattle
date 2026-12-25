@@ -1,0 +1,689 @@
+//! Inverted indexes: a tree with an entry for each part of a value, such as a word, a key or three letters, and which
+//! entries a row must have if a condition holds for it. That finds a few rows too many, since the condition is checked
+//! again on each row, but never too few.
+
+use crate::ast::Op;
+use crate::expr::{X, is_constant, is_same};
+use crate::funcs;
+use crate::heap::{Index, NONE, Tid};
+use crate::json::{self, Json};
+use crate::jsonpath;
+use crate::regex::{self, Must};
+use crate::safe::{at, part};
+use crate::trigrams;
+use crate::tree::{Key, Tree};
+use crate::tsearch::{self, Node};
+use crate::types::{List, Res, Ty, Val};
+
+/// What the entries for a column are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// The index doesn't help with this column.
+    None,
+    /// The value itself, in the form that other indexes have it in.
+    Whole,
+    Array,
+    Json,
+    JsonPaths,
+    Words,
+    Trigrams,
+    Hstore,
+}
+
+/// How a condition compares a column with a value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    Is(Op),
+    Contains,
+    Contained,
+    Overlaps,
+    HasKey,
+    HasAny,
+    HasAll,
+    Matches,
+    Like(bool),
+    Regex(bool),
+    StartsWith,
+    /// Which of the least likenesses counts.
+    Similar(usize),
+    PathExists,
+    PathMatches,
+}
+
+/// Which entries a row must have.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Need {
+    /// Any row may do.
+    Any,
+    /// No row does.
+    None,
+    One(Vec<u8>),
+    /// An entry from the first on and before the second.
+    Between(Vec<u8>, Vec<u8>),
+    /// At least so many of these.
+    Some(usize, Vec<Need>),
+}
+
+impl Need {
+    pub fn all(list: Vec<Need>) -> Need {
+        Need::Some(list.len(), list)
+    }
+
+    pub fn any(list: Vec<Need>) -> Need {
+        if list.is_empty() { Need::None } else { Need::Some(1, list) }
+    }
+
+    /// Whether it leaves out no rows.
+    pub fn is_any(&self) -> bool {
+        match self {
+            Need::Any => true,
+            Need::Some(n, list) => list.iter().filter(|l| l.is_any()).count() >= *n,
+            _ => false,
+        }
+    }
+}
+
+/// Longer entries are cut.
+const LONGEST: usize = 128;
+
+fn cut(mut key: Vec<u8>) -> Vec<u8> {
+    key.truncate(LONGEST);
+    key
+}
+
+const KINDS: [Kind; 8] = [Kind::None, Kind::Whole, Kind::Array, Kind::Json, Kind::JsonPaths, Kind::Words, Kind::Trigrams, Kind::Hstore];
+
+impl Kind {
+    pub fn number(self) -> u32 {
+        KINDS.iter().position(|k| *k == self).unwrap_or(0) as u32
+    }
+
+    pub fn numbered(n: u32) -> Kind {
+        KINDS.get(n as usize).copied().unwrap_or(Kind::None)
+    }
+
+    /// The kind for a column of an index of some method with an operator class, or the type's own if that is 0.
+    pub fn of(method: &str, class: u32, ty: Ty) -> Kind {
+        if class >= crate::db::FIRST_OID && crate::ext::owner_of(class).is_none() && !crate::ext::is_creating() {
+            return Kind::None;
+        }
+        let name = if class == 0 { String::new() } else { crate::things::shown(crate::things::Sort::Class, class).unwrap_or_default() };
+        match (method, name.rsplit('.').next().unwrap_or("")) {
+            ("gin" | "gist", "gin_trgm_ops" | "gist_trgm_ops") => Kind::Trigrams,
+            ("gin" | "gist", "gin_hstore_ops" | "gist_hstore_ops") => Kind::Hstore,
+            ("gin", "jsonb_path_ops") => Kind::JsonPaths,
+            ("gin", _) if matches!(ty.base(), Ty::Array(_)) => Kind::Array,
+            ("gin", _) if ty.base() == Ty::Jsonb => Kind::Json,
+            ("gin" | "gist", _) if ty.base().oid() == tsearch::VECTOR => Kind::Words,
+            ("spgist", "" | "text_ops") if matches!(ty.base(), Ty::Text | Ty::Varchar(_)) => Kind::Whole,
+            // Those of btree_gin and btree_gist.
+            ("gin" | "gist", _) if class >= crate::db::FIRST_OID => Kind::Whole,
+            _ => Kind::None,
+        }
+    }
+}
+
+/// What a scalar of a document is in an entry. Numbers that are the same have the same float next to them.
+fn scalar(json: &Json) -> Vec<u8> {
+    match json {
+        Json::Null => vec![b'z'],
+        Json::Bool(b) => vec![b'b', *b as u8],
+        Json::Num(n) => {
+            let f = n.parse::<f64>().unwrap_or(0.0);
+            let mut out = vec![b'n'];
+            out.extend_from_slice(&(if f == 0.0 { 0.0 } else { f }).to_bits().to_be_bytes());
+            out
+        }
+        Json::Str(s) => tagged(b's', s),
+        _ => Vec::new(),
+    }
+}
+
+fn tagged(tag: u8, text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 1);
+    out.push(tag);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// The entries for what is in a document. Texts in arrays look like keys, as `?` finds both.
+fn json_entries(json: &Json, is_value: bool, give: Give) {
+    match json {
+        Json::Obj(fields) => {
+            for (key, value) in fields {
+                give(&tagged(b'k', key));
+                json_entries(value, true, give);
+            }
+        }
+        Json::Arr(items) => items.iter().for_each(|i| json_entries(i, false, give)),
+        Json::Str(s) if !is_value => give(&tagged(b'k', s)),
+        other => give(&scalar(other)),
+    }
+}
+
+fn path_entry(path: &[String], value: &Json) -> Vec<u8> {
+    let mut all = Vec::new();
+    for key in path {
+        all.extend_from_slice(key.as_bytes());
+        all.push(0);
+    }
+    all.push(1);
+    all.extend_from_slice(&scalar(value));
+    crate::wal::checksum(&all).to_be_bytes().to_vec()
+}
+
+fn path_entries(json: &Json, path: &mut Vec<String>, give: Give) {
+    match json {
+        Json::Obj(fields) => {
+            for (key, value) in fields {
+                path.push(key.clone());
+                path_entries(value, path, give);
+                path.pop();
+            }
+        }
+        Json::Arr(items) => items.iter().for_each(|i| path_entries(i, path, give)),
+        other => give(&path_entry(path, other)),
+    }
+}
+
+fn sort_key(v: &Val) -> Vec<u8> {
+    let mut out = Vec::new();
+    v.sort_key(&mut out);
+    out
+}
+
+const EMPTY: u8 = 0;
+
+fn pair(key: &str, value: Option<&str>) -> Vec<u8> {
+    let mut out = tagged(b'v', key);
+    out.push(value.is_some() as u8);
+    out.extend_from_slice(value.unwrap_or("").as_bytes());
+    out
+}
+
+fn trigram_entries(text: &str) -> Vec<Vec<u8>> {
+    list(Kind::Trigrams, &Val::text(text.to_string())).unwrap_or_default()
+}
+
+fn text_of<'v>(v: &'v Val) -> &'v str {
+    match v {
+        Val::Text(t) | Val::Fold(t) => t,
+        _ => "",
+    }
+}
+
+/// Where entries go.
+type Give<'g> = &'g mut dyn FnMut(&[u8]);
+
+/// Gives the entries of one value, some of them maybe more than once.
+pub fn entries(kind: Kind, v: &Val, give: Give) -> Res<()> {
+    if v.is_null() {
+        return Ok(());
+    }
+    let give: Give = &mut |key: &[u8]| give(part(key, 0, key.len().min(LONGEST)));
+    match (kind, v) {
+        (Kind::Whole, v) => give(&sort_key(v)),
+        (Kind::Array, Val::List(l)) if l.vals.is_empty() => give(&[EMPTY]),
+        (Kind::Array, Val::List(l)) => l.vals.iter().for_each(|v| give(&sort_key(v))),
+        (Kind::Json, v) => json_entries(&json::read(text_of(v))?, false, give),
+        (Kind::JsonPaths, v) => path_entries(&json::read(text_of(v))?, &mut Vec::new(), give),
+        (Kind::Words, Val::Bytes(b)) => tsearch::unpack(b).iter().for_each(|w| give(w.word.as_bytes())),
+        (Kind::Trigrams, v) => trigrams::each(text_of(v), give),
+        (Kind::Hstore, Val::List(l)) => crate::hstore::pairs_of(l).for_each(|(key, value)| {
+            give(&tagged(b'k', key));
+            give(&pair(key, value));
+        }),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The entries of one value, each once.
+fn list(kind: Kind, v: &Val) -> Res<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    entries(kind, v, &mut |key| out.push(key.to_vec()))?;
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// The operator that a condition has in place of its function's name, by the names in PostgreSQL's catalog.
+fn want_of(symbol: &str, is_left: bool) -> Option<Want> {
+    let turned = |a: Want, b: Want| Some(if is_left { a } else { b });
+    let left = |w: Want| if is_left { Some(w) } else { None };
+    match symbol {
+        "arraycontains" | "jsonb_contains" | "hstore_contains" => turned(Want::Contains, Want::Contained),
+        "arraycontained" | "jsonb_contained" | "hstore_contained" => turned(Want::Contained, Want::Contains),
+        "arrayoverlap" => Some(Want::Overlaps),
+        "jsonb_exists" | "hstore_exists" => left(Want::HasKey),
+        "jsonb_exists_any" | "hstore_exists_any" => left(Want::HasAny),
+        "jsonb_exists_all" | "hstore_exists_all" => left(Want::HasAll),
+        "jsonb_path_exists_opr" => left(Want::PathExists),
+        "jsonb_path_match_opr" => left(Want::PathMatches),
+        "ts_match_vq" => left(Want::Matches),
+        "ts_match_qv" => if is_left { None } else { Some(Want::Matches) },
+        "textregexeq" => left(Want::Regex(false)),
+        "texticregexeq" => left(Want::Regex(true)),
+        "text_starts_with" => left(Want::StartsWith),
+        "similarity_op" => Some(Want::Similar(0)),
+        "word_similarity_op" => if is_left { None } else { Some(Want::Similar(1)) },
+        "word_similarity_commutator_op" => left(Want::Similar(1)),
+        "strict_word_similarity_op" => if is_left { None } else { Some(Want::Similar(2)) },
+        "strict_word_similarity_commutator_op" => left(Want::Similar(2)),
+        _ => None,
+    }
+}
+
+/// Whether entries of a kind help with a comparison.
+fn helps(kind: Kind, want: Want) -> bool {
+    match want {
+        Want::Is(op) => kind == Kind::Whole || op == Op::Eq && matches!(kind, Kind::Array | Kind::Trigrams),
+        Want::Contains => matches!(kind, Kind::Array | Kind::Json | Kind::JsonPaths | Kind::Hstore),
+        Want::Contained => kind == Kind::Array,
+        Want::Overlaps => kind == Kind::Array,
+        Want::HasKey | Want::HasAny | Want::HasAll => matches!(kind, Kind::Json | Kind::Hstore),
+        Want::Matches => kind == Kind::Words,
+        Want::Like(is_fold) | Want::Regex(is_fold) => kind == Kind::Trigrams || kind == Kind::Whole && !is_fold,
+        Want::StartsWith => kind == Kind::Whole,
+        Want::Similar(_) => kind == Kind::Trigrams,
+        Want::PathExists | Want::PathMatches => matches!(kind, Kind::Json | Kind::JsonPaths),
+    }
+}
+
+/// How a condition on an index's key compares it, and with what, if entries of a kind help with that.
+pub fn wanted<'x>(kind: Kind, key: &X, x: &'x X) -> Option<(Want, &'x X)> {
+    let (want, value) = match x {
+        X::Cmp(op, a, b) => {
+            let flipped = match op {
+                Op::Lt => Op::Gt,
+                Op::Le => Op::Ge,
+                Op::Gt => Op::Lt,
+                Op::Ge => Op::Le,
+                Op::Eq => Op::Eq,
+                _ => return None,
+            };
+            if is_same(a, key) { (Want::Is(*op), &**b) } else if is_same(b, key) { (Want::Is(flipped), &**a) } else { return None }
+        }
+        X::Like(a, b, false, is_fold) if is_same(a, key) => (Want::Like(*is_fold), &**b),
+        X::Call(info, args) => match args.as_slice() {
+            [a, b] => {
+                let is_left = is_same(a, key);
+                if !is_left && !is_same(b, key) {
+                    return None;
+                }
+                (want_of(funcs::symbol(info.proc)?, is_left)?, if is_left { b } else { a })
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if helps(kind, want) && is_constant(value) { Some((want, value)) } else { None }
+}
+
+/// The entries for texts that start with something.
+fn prefix(text: &str) -> Need {
+    if text.is_empty() {
+        return Need::Any;
+    }
+    let mut from = sort_key(&Val::text(text.to_string()));
+    // Without the end of the text.
+    from.truncate(from.len().saturating_sub(2));
+    let from = cut(from);
+    let to = after(&from);
+    Need::Between(from, to)
+}
+
+/// The first key after all that begin with one.
+pub fn after(prefix: &[u8]) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.pop() {
+        if last < 0xff {
+            out.push(last + 1);
+            return out;
+        }
+    }
+    vec![0xff; prefix.len() + 1]
+}
+
+fn ones(list: Vec<Vec<u8>>) -> Vec<Need> {
+    list.into_iter().map(|k| Need::One(cut(k))).collect()
+}
+
+/// The parts of a pattern for `LIKE` between its wildcards. A space stands for an end of the text.
+fn between(pattern: &str) -> Vec<Vec<char>> {
+    let mut out = vec![vec![' ']];
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' | '_' => out.push(Vec::new()),
+            '\\' => out.last_mut().into_iter().for_each(|l| l.extend(chars.next())),
+            c => out.last_mut().into_iter().for_each(|l| l.push(c)),
+        }
+    }
+    out.last_mut().into_iter().for_each(|l| l.push(' '));
+    out
+}
+
+fn of_must(must: &Must) -> Need {
+    match must {
+        Must::Nothing => Need::Any,
+        Must::Piece(p) => Need::all(ones(trigrams::pieces(p))),
+        Must::All(list) => Need::all(list.iter().map(of_must).collect()),
+        Must::Any(list) => Need::any(list.iter().map(of_must).collect()),
+    }
+}
+
+fn of_query(node: &Node) -> Need {
+    match node {
+        Node::Stop => Need::Any,
+        Node::Leaf(l) if l.is_prefix => {
+            let from = cut(l.word.as_bytes().to_vec());
+            if from.is_empty() { Need::Any } else { Need::Between(from.clone(), after(&from)) }
+        }
+        Node::Leaf(l) => Need::One(cut(l.word.as_bytes().to_vec())),
+        Node::Join(op, kids) => match op {
+            tsearch::Op::Not => Need::Any,
+            tsearch::Op::Or => Need::any(kids.iter().map(of_query).collect()),
+            _ => Need::all(kids.iter().map(of_query).collect()),
+        },
+    }
+}
+
+/// What a row must have for a path's step to a value to work, or only for its keys.
+fn of_path(kind: Kind, path: &[String], is_exact: bool, value: Option<&Json>) -> Need {
+    if kind == Kind::JsonPaths {
+        return match value {
+            Some(v) if is_exact => Need::One(path_entry(path, v)),
+            _ => Need::Any,
+        };
+    }
+    let mut list: Vec<Need> = path.iter().map(|k| Need::One(cut(tagged(b'k', k)))).collect();
+    match value {
+        // It may be in an array or not.
+        Some(Json::Str(s)) => list.push(Need::any(vec![Need::One(cut(tagged(b'k', s))), Need::One(cut(tagged(b's', s)))])),
+        Some(v) => list.push(Need::One(scalar(v))),
+        None => {}
+    }
+    Need::all(list)
+}
+
+/// What a row must have for a condition with a value to hold.
+pub fn need(kind: Kind, want: Want, v: &Val) -> Res<Need> {
+    if v.is_null() {
+        return Ok(Need::None);
+    }
+    let keys = |tag: u8| -> Vec<Need> {
+        match v {
+            Val::List(l) => l.vals.iter().filter(|v| !v.is_null()).map(|v| Need::One(cut(tagged(tag, text_of(v))))).collect(),
+            _ => Vec::new(),
+        }
+    };
+    Ok(match want {
+        Want::Is(op) if kind == Kind::Whole => {
+            let key = cut(sort_key(v));
+            match op {
+                Op::Eq => Need::One(key),
+                Op::Lt | Op::Le => Need::Between(vec![0], after(&key)),
+                _ => Need::Between(key, sort_key(&Val::Null)),
+            }
+        }
+        Want::Is(_) if kind == Kind::Trigrams => Need::all(ones(trigram_entries(text_of(v)))),
+        Want::Is(_) => Need::all(ones(list(kind, v)?)),
+        Want::Contains if kind == Kind::Array => match v {
+            Val::List(l) if l.vals.iter().any(|v| v.is_null()) => Need::None,
+            Val::List(l) => Need::all(l.vals.iter().map(|v| Need::One(cut(sort_key(v)))).collect()),
+            _ => Need::Any,
+        },
+        Want::Contains if kind == Kind::Hstore => match v {
+            Val::List(l) => Need::all(crate::hstore::pairs_of(l).map(|(k, v)| Need::One(cut(pair(k, v)))).collect()),
+            _ => Need::Any,
+        },
+        Want::Contains => Need::all(ones(list(kind, v)?)),
+        Want::Overlaps | Want::Contained => match v {
+            Val::List(l) => {
+                let mut list: Vec<Need> = l.vals.iter().filter(|v| !v.is_null()).map(|v| Need::One(cut(sort_key(v)))).collect();
+                if want == Want::Contained {
+                    list.push(Need::One(vec![EMPTY]));
+                }
+                Need::any(list)
+            }
+            _ => Need::Any,
+        },
+        Want::HasKey => Need::One(cut(tagged(b'k', text_of(v)))),
+        Want::HasAny => Need::any(keys(b'k')),
+        Want::HasAll => Need::all(keys(b'k')),
+        Want::Matches => match v {
+            Val::Bytes(b) => tsearch::unpack_query(b).map_or(Need::None, |n| of_query(&n)),
+            _ => Need::Any,
+        },
+        Want::StartsWith => prefix(text_of(v)),
+        Want::Like(_) if kind == Kind::Whole => {
+            let parts = between(text_of(v));
+            let first: String = at(&parts, 0).iter().skip(1).collect();
+            // Without a wildcard, the last one ends in a space of its own.
+            prefix(if parts.len() == 1 { part_of(&first) } else { &first })
+        }
+        Want::Like(_) => Need::all(between(text_of(v)).iter().flat_map(|p| ones(trigrams::pieces(p))).collect()),
+        Want::Regex(_) if kind == Kind::Whole => prefix(&regex::start(text_of(v))?),
+        Want::Regex(is_fold) => of_must(&regex::needed(text_of(v), if is_fold { "i" } else { "" })?),
+        Want::Similar(which) => {
+            let text = text_of(v);
+            let list = ones(trigram_entries(text));
+            if list.is_empty() {
+                return Ok(Need::None);
+            }
+            let least = (trigrams::limit(which) * list.len() as f64 - 1e-4).ceil().max(1.0) as usize;
+            Need::Some(least.min(list.len()), list)
+        }
+        Want::PathExists | Want::PathMatches => {
+            jsonpath::read(text_of(v))?.needs(want == Want::PathMatches, &|path, is_exact, value| of_path(kind, path, is_exact, value))
+        }
+    })
+}
+
+fn part_of(text: &str) -> &str {
+    text.strip_suffix(' ').unwrap_or(text)
+}
+
+/// Puts what says which column they are for before entries, if the index has several.
+pub fn in_column(need: Need, column: Option<u8>) -> Need {
+    let Some(c) = column else { return need };
+    let with = |k: Vec<u8>| {
+        let mut out = vec![c];
+        out.extend_from_slice(&k);
+        out
+    };
+    match need {
+        Need::One(k) => Need::One(with(k)),
+        Need::Between(a, b) => Need::Between(with(a), with(b)),
+        Need::Some(n, list) => Need::Some(n, list.into_iter().map(|l| in_column(l, column)).collect()),
+        other => other,
+    }
+}
+
+/// The byte that entries of an index's column begin with.
+pub fn column_of(index: &Index, i: usize) -> Option<u8> {
+    if index.is_btree || index.keys.len() < 2 { None } else { Some(i as u8) }
+}
+
+/// How many leaves have the entries, about.
+pub fn size(tree: &Tree, need: &Need) -> usize {
+    match need {
+        Need::Any => usize::MAX,
+        Need::None => 0,
+        Need::One(k) => tree.breadth(&(Key::Bytes(k.clone()), 0), &(Key::Bytes(k.clone()), NONE)),
+        Need::Between(a, b) => tree.breadth(&(Key::Bytes(a.clone()), 0), &(Key::Bytes(b.clone()), 0)),
+        Need::Some(n, list) if *n == list.len() => list.iter().map(|l| size(tree, l)).min().unwrap_or(usize::MAX),
+        Need::Some(_, list) => list.iter().fold(0, |sum, l| sum.saturating_add(size(tree, l))),
+    }
+}
+
+/// Whether checking some rows is less work than reading so many leaves, which have thousands of entries each. If the
+/// rows are checked in any case, a list with most of a table's rows is of no use.
+pub fn is_enough(rows: usize, leaves: usize, is_checked: bool, all: usize) -> bool {
+    leaves > 1 && (leaves.saturating_mul(8) > rows || is_checked && (leaves - 1).saturating_mul(8000) > all / 2)
+}
+
+/// The rows that indexes found, in order, and whether these surely fulfil the conditions that they were found by.
+pub type Found = (Vec<Tid>, bool);
+
+/// Leaves only what is in another list too. Both are in order.
+pub fn keep_both(list: &mut Vec<Tid>, other: &[Tid]) {
+    let mut i = 0;
+    list.retain(|t| {
+        while other.get(i).is_some_and(|o| o < t) {
+            i += 1;
+        }
+        other.get(i) == Some(t)
+    });
+}
+
+/// The rows that have what is needed, in order. None if that may be any. Needs to know whether they are checked in any
+/// case, and how many rows there are.
+pub fn find(tree: &Tree, need: &Need, is_checked: bool, rows: usize) -> Option<Found> {
+    Some(match need {
+        Need::Any => return None,
+        Need::None => (Vec::new(), true),
+        // What was cut may differ further on.
+        Need::One(k) => (tree.gather(k, None), k.len() < LONGEST),
+        Need::Between(a, b) => (tree.gather(a, Some(b)), a.len() < LONGEST),
+        Need::Some(n, list) => {
+            let free = list.iter().filter(|l| l.is_any()).count();
+            let mut list: Vec<(usize, &Need)> = list.iter().filter(|l| !l.is_any()).map(|l| (size(tree, l), l)).collect();
+            let n = n.checked_sub(free).filter(|n| *n > 0)?;
+            let mut is_exact = free == 0;
+            if n == list.len() {
+                list.sort_by_key(|l| l.0);
+                let mut all: Option<Vec<Tid>> = None;
+                for (leaves, l) in list {
+                    if all.as_ref().is_some_and(|a| is_enough(a.len(), leaves, is_checked, rows)) {
+                        is_exact = false;
+                        break;
+                    }
+                    let (found, is_sure) = find(tree, l, is_checked, rows)?;
+                    is_exact &= is_sure;
+                    match &mut all {
+                        Some(all) => keep_both(all, &found),
+                        None => all = Some(found),
+                    }
+                }
+                return Some((all?, is_exact));
+            }
+            let mut out = Vec::new();
+            for (_, l) in &list {
+                let (found, is_sure) = find(tree, l, is_checked, rows)?;
+                is_exact &= is_sure;
+                out.extend(found);
+            }
+            out.sort_unstable();
+            if n > 1 {
+                // Each list has a row at most once.
+                let mut kept = Vec::new();
+                let mut i = 0;
+                while let Some(t) = out.get(i) {
+                    let count = part(&out, i, out.len()).iter().take_while(|o| *o == t).count();
+                    if count >= n {
+                        kept.push(*t);
+                    }
+                    i += count;
+                }
+                return Some((kept, is_exact));
+            }
+            out.dedup();
+            (out, is_exact)
+        }
+    })
+}
+
+/// Whether rows that have what a condition needs surely fulfil it, as far as the entries themselves say.
+pub fn is_exact(kind: Kind, want: Want, v: &Val) -> bool {
+    fn is_plain(node: &Node) -> bool {
+        match node {
+            Node::Leaf(l) => l.weights == 0,
+            Node::Stop => false,
+            Node::Join(op, kids) => matches!(op, tsearch::Op::And | tsearch::Op::Or) && kids.iter().all(is_plain),
+        }
+    }
+    match (want, v) {
+        (Want::Contains | Want::HasKey | Want::HasAny | Want::HasAll, _) => matches!(kind, Kind::Array | Kind::Hstore),
+        (Want::Overlaps, _) => true,
+        (Want::Matches, Val::Bytes(b)) => tsearch::unpack_query(b).is_some_and(|n| is_plain(&n)),
+        (Want::Is(op), _) => kind == Kind::Whole && op == Op::Eq,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> Val<'static> {
+        Val::text(s.to_string())
+    }
+
+    /// Whether a value's entries fulfil a need, by the rule that the search follows.
+    fn has(all: &[Vec<u8>], need: &Need) -> bool {
+        match need {
+            Need::Any => true,
+            Need::None => false,
+            Need::One(k) => all.contains(k),
+            Need::Between(a, b) => all.iter().any(|k| k >= a && k < b),
+            Need::Some(n, list) => list.iter().filter(|l| has(all, l)).count() >= *n,
+        }
+    }
+
+    fn finds(kind: Kind, value: &str, want: Want, other: &str) -> bool {
+        let need = need(kind, want, &text(other)).unwrap();
+        assert!(!need.is_any(), "{other} finds all");
+        has(&list(kind, &text(value)).unwrap(), &need)
+    }
+
+    #[test]
+    fn letters() {
+        for (value, pattern) in [("Hello world", "%lo wor%"), ("Hello world", "hello%"), ("a_bcd", "a\\_bcd"), ("ΑΣ foo", "%ασ f%"), ("xfoo", "%foo")] {
+            assert!(finds(Kind::Trigrams, value, Want::Like(true), pattern), "{value} {pattern}");
+        }
+        assert!(!finds(Kind::Trigrams, "Hello world", Want::Like(true), "%xyz%"));
+        // A piece in the middle of a word has no blanks around it.
+        assert!(!finds(Kind::Trigrams, "foobar", Want::Like(false), "%foo bar%"));
+        for (value, pattern) in [("abcdef", "bcd|xyz"), ("abcdef", "^abc.*def$"), ("foobaz", "foo(bar|baz)"), ("aaaa bcd", "a+ bcd"), ("one two", "\\mtwo\\M")] {
+            assert!(finds(Kind::Trigrams, value, Want::Regex(false), pattern), "{value} {pattern}");
+        }
+        assert!(!finds(Kind::Trigrams, "abcdef", Want::Regex(false), "xyz|foo"));
+        assert!(need(Kind::Trigrams, Want::Regex(false), &text("(abc)?|x")).unwrap().is_any());
+        assert!(finds(Kind::Whole, "abc", Want::Like(false), "ab%"));
+        assert!(finds(Kind::Whole, "abc", Want::Like(false), "abc"));
+        assert!(!finds(Kind::Whole, "abc", Want::Like(false), "b%"));
+        assert!(need(Kind::Whole, Want::Like(false), &text("%b")).unwrap().is_any());
+    }
+
+    #[test]
+    fn documents() {
+        let doc = r#"{"a": {"b": [1, "x", {"c": null}]}, "t": "y", "n": 1.50}"#;
+        for kind in [Kind::Json, Kind::JsonPaths] {
+            for part in [r#"{"a": {"b": [1.0]}}"#, r#"{"a": {"b": ["x"]}}"#, r#"{"t": "y", "n": 1.5}"#, r#"{"a": {"b": [{"c": null}]}}"#] {
+                assert!(finds(kind, doc, Want::Contains, part), "{part}");
+            }
+            assert!(!finds(kind, doc, Want::Contains, r#"{"t": "z"}"#));
+            for path in ["$.t == \"y\"", "$.a.b[*] == 1", "$.a.b[*] == \"x\" && $.n == 1.5", "$.t == \"q\" || $.t == \"y\""] {
+                assert!(finds(kind, doc, Want::PathMatches, path), "{path}");
+            }
+            assert!(finds(kind, doc, Want::PathExists, "$.a ? (@.b == 1)"));
+            assert!(!finds(kind, doc, Want::PathExists, "$.a ? (@.b == 2)"));
+            assert!(need(kind, Want::PathExists, &text("$.t == 1")).unwrap().is_any());
+            assert!(need(kind, Want::PathMatches, &text("!($.t == 1)")).unwrap().is_any());
+        }
+        assert!(finds(Kind::Json, doc, Want::HasKey, "t"));
+        assert!(finds(Kind::Json, r#"["q", 1]"#, Want::HasKey, "q"));
+        assert!(finds(Kind::Json, r#"["q", 1]"#, Want::Contains, "\"q\""));
+        assert!(!finds(Kind::Json, doc, Want::HasKey, "y"));
+    }
+
+    #[test]
+    fn lists() {
+        let mut list = vec![1, 3, 5, 9];
+        keep_both(&mut list, &[2, 3, 4, 9, 10]);
+        assert_eq!(list, vec![3, 9]);
+        assert_eq!(after(&[1, 0xff]), vec![2]);
+    }
+}

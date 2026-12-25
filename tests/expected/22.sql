@@ -1,0 +1,22 @@
+-- Paths through graphs, samples of tables, arrays of rows and commits in two parts.
+create table g(a int, b int); insert into g values (1,2),(1,3),(2,4),(3,4),(4,5),(5,1);
+with recursive s(a,b) as (select a,b from g where a=1 union all select g.a,g.b from g, s where g.a=s.b) search breadth first by a,b set o cycle a set c using p select * from s order by o, p;
+with recursive s(a,b) as (select a,b from g where a=1 union all select g.a,g.b from g, s where g.a=s.b) search depth first by a,b set o cycle a set c using p select * from s order by o, p;
+select array[row(1)] || array[row(2)], array_append(array[row(1)], row(2)), array[row(1)] < array[row(2)];
+create table t as select i from generate_series(1,1000) i;
+select count(*) from t tablesample bernoulli(100);
+select count(*) from t tablesample system(0);
+select count(*) between 20 and 250 from t tablesample bernoulli(10);
+select (select sum(i) from t tablesample bernoulli(10) repeatable(3)) = (select sum(i) from t tablesample bernoulli(10) repeatable(3));
+select * from t tablesample bernoulli(101);
+select * from t tablesample bernoulli(null);
+select * from t tablesample bernoulli(1) repeatable(null);
+select * from t tablesample other(1);
+create view v as select i from t tablesample bernoulli(100);
+insert into v values (1);
+select * from v tablesample bernoulli(100);
+begin; insert into t values (0); prepare transaction 'x1';
+select count(*) from t;
+commit prepared 'x1';
+rollback prepared 'x1';
+begin; commit prepared 'x1'; rollback;

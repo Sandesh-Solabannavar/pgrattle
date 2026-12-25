@@ -1,0 +1,1149 @@
+//! `COPY` between a client and a table.
+
+use crate::ast::{CopyOptions, Expr, Given, Name, Picked, Stmt};
+use crate::catalog::quote_name;
+use crate::eval::{Ctx, NO_ROW, Row, eval};
+use crate::expr::X;
+use crate::heap::{Table, Writer};
+use crate::modify::{INSERT, Modify, Rules, Store, settle};
+use crate::plan::Binder;
+use crate::roles;
+use crate::settings;
+use crate::row;
+use crate::binary::{read_binary, show_binary};
+use crate::safe::{at, at_mut, len16, len32, part};
+use crate::session::{Compiled, Output, Session};
+use crate::types::{err_detail, PgErr, Res, Ty, Val, err, parse, placed, show};
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+/// The options that were given, once they have been checked.
+pub fn options_of(given: Vec<(String, Given, usize)>, is_in: bool) -> Res<CopyOptions> {
+    let mut seen: Vec<String> = Vec::new();
+    let (mut delimiter, mut null, mut quote, mut escape) = (None, None, None, None);
+    let mut o = CopyOptions::default();
+    let refuse = |code: &'static str, msg: String| -> Res<CopyOptions> { err(code, msg) };
+    for (name, value, place) in given {
+        const KNOWN: [&str; 15] = [
+            "format", "freeze", "delimiter", "null", "default", "header", "quote", "escape", "force_quote", "force_not_null", "force_null",
+            "convert_selectively", "encoding", "on_error", "log_verbosity",
+        ];
+        if !KNOWN.contains(&name.as_str()) && name != "reject_limit" {
+            return placed(err("42601", format!("option \"{name}\" not recognized")), place);
+        }
+        if seen.contains(&name) {
+            return placed(err("42601", "conflicting or redundant options".to_string()), place);
+        }
+        let text = |v: &Given| match v {
+            Given::Text(s) => Ok(s.clone()),
+            Given::Columns(Picked::All) => Ok("*".to_string()),
+            Given::Columns(Picked::Some(names)) => Ok(names.join(".")),
+            _ => err("42601", format!("{name} requires a parameter")),
+        };
+        let columns = |v: Given| match v {
+            Given::Columns(picked) => Ok(picked),
+            _ => placed(err("22023", format!("argument to option \"{name}\" must be a list of column names")), place),
+        };
+        match name.as_str() {
+            "format" => match text(&value)?.as_str() {
+                "csv" => o.is_csv = true,
+                "text" => {}
+                "binary" => o.is_binary = true,
+                other => return placed(err("22023", format!("COPY format \"{other}\" not recognized")), place),
+            },
+            "freeze" | "header" => {
+                let word = if value == Given::Nothing { "true".to_string() } else { text(&value)?.to_ascii_lowercase() };
+                let is_on = match word.as_str() {
+                    "true" | "on" | "1" => true,
+                    "false" | "off" | "0" => false,
+                    "match" if name == "header" => {
+                        if !is_in {
+                            return refuse("0A000", "cannot use \"match\" with HEADER in COPY TO".to_string());
+                        }
+                        o.matches = true;
+                        true
+                    }
+                    _ => return refuse("42601", format!("{name} requires a Boolean value{}", if name == "header" { " or \"match\"" } else { "" })),
+                };
+                if name == "header" {
+                    o.header = is_on;
+                } else {
+                    o.freezes = is_on;
+                }
+            }
+            "delimiter" => delimiter = Some(text(&value)?),
+            "null" => null = Some(text(&value)?),
+            "default" => o.default = Some(text(&value)?),
+            "quote" => quote = Some(text(&value)?),
+            "escape" => escape = Some(text(&value)?),
+            "force_quote" => o.force_quote = columns(value)?,
+            "force_not_null" => o.force_not_null = columns(value)?,
+            "force_null" => o.force_null = columns(value)?,
+            "convert_selectively" => {
+                columns(value)?;
+            }
+            "encoding" => {
+                let name = text(&value)?;
+                match name.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+                    "utf8" | "unicode" | "sqlascii" => {}
+                    "latin1" | "iso88591" => o.is_latin1 = true,
+                    _ => return crate::types::unsupported(&format!("the encoding \"{name}\"")),
+                }
+            }
+            "on_error" => {
+                if !is_in {
+                    return placed(err("22023", "COPY ON_ERROR cannot be used with COPY TO".to_string()), place);
+                }
+                match text(&value)?.as_str() {
+                    "stop" => {}
+                    "ignore" => o.ignore = true,
+                    other => return placed(err("22023", format!("COPY ON_ERROR \"{other}\" not recognized")), place),
+                }
+            }
+            "log_verbosity" => {
+                o.talk = match text(&value)?.as_str() {
+                    "silent" => -1,
+                    "default" => 0,
+                    "verbose" => 1,
+                    other => return placed(err("22023", format!("COPY LOG_VERBOSITY \"{other}\" not recognized")), place),
+                }
+            }
+            _ => {
+                let Ok(limit) = text(&value)?.parse::<i64>() else { return refuse("42601", "reject_limit requires a numeric value".to_string()) };
+                if limit <= 0 {
+                    return refuse("22023", format!("REJECT_LIMIT ({limit}) must be greater than zero"));
+                }
+                o.limit = limit;
+            }
+        }
+        seen.push(name);
+    }
+    if o.is_binary {
+        for (name, is_given) in [("DELIMITER", delimiter.is_some()), ("NULL", null.is_some()), ("DEFAULT", o.default.is_some())] {
+            if is_given {
+                return refuse("42601", format!("cannot specify {name} in BINARY mode"));
+            }
+        }
+    }
+    let one = |s: &str, what: &str| match s.as_bytes() {
+        &[b] => Ok(b),
+        _ => err("0A000", format!("COPY {what} must be a single one-byte character")),
+    };
+    let has_end = |s: &str| s.contains(['\r', '\n']);
+    o.delimiter = one(delimiter.as_deref().unwrap_or(if o.is_csv { "," } else { "\t" }), "delimiter")?;
+    o.null = null.unwrap_or_else(|| if o.is_csv { String::new() } else { "\\N".to_string() });
+    let is_delimiter = o.delimiter as char;
+    if has_end(&is_delimiter.to_string()) {
+        return refuse("22023", "COPY delimiter cannot be newline or carriage return".to_string());
+    }
+    if has_end(&o.null) {
+        return refuse("22023", "COPY null representation cannot use newline or carriage return".to_string());
+    }
+    if o.default.as_deref().is_some_and(has_end) {
+        return refuse("22023", "COPY default representation cannot use newline or carriage return".to_string());
+    }
+    if !o.is_csv && (matches!(is_delimiter, '\\' | '.') || is_delimiter.is_ascii_lowercase() || is_delimiter.is_ascii_digit()) {
+        return refuse("22023", format!("COPY delimiter cannot be \"{is_delimiter}\""));
+    }
+    if o.is_binary && o.header {
+        return refuse("0A000", "cannot specify HEADER in BINARY mode".to_string());
+    }
+    if !o.is_csv {
+        let forced = [("QUOTE", quote.is_some()), ("ESCAPE", escape.is_some()), ("FORCE_QUOTE", o.force_quote != Picked::None), ("FORCE_NOT_NULL", o.force_not_null != Picked::None), ("FORCE_NULL", o.force_null != Picked::None)];
+        for (name, is_given) in forced {
+            if is_given {
+                return refuse("0A000", format!("COPY {name} requires CSV mode"));
+            }
+        }
+    }
+    o.quote = b'"';
+    if o.is_csv {
+        o.quote = one(quote.as_deref().unwrap_or("\""), "quote")?;
+        if o.quote == o.delimiter {
+            return refuse("22023", "COPY delimiter and quote must be different".to_string());
+        }
+    }
+    o.escape = match &escape {
+        Some(escape) => one(escape, "escape")?,
+        None => o.quote,
+    };
+    if is_in && o.force_quote != Picked::None {
+        return refuse("0A000", "COPY FORCE_QUOTE cannot be used with COPY FROM".to_string());
+    }
+    for (name, is_given) in [("FORCE_NOT_NULL", o.force_not_null != Picked::None), ("FORCE_NULL", o.force_null != Picked::None)] {
+        if !is_in && is_given {
+            return refuse("22023", format!("COPY {name} cannot be used with COPY TO"));
+        }
+    }
+    let quote = o.quote as char;
+    let clash = |s: &str, name: &str, code: &'static str| -> Res<()> {
+        if s.contains(is_delimiter) {
+            return err(code, format!("COPY delimiter character must not appear in the {name} specification"));
+        }
+        if o.is_csv && s.contains(quote) {
+            return err(code, format!("CSV quote character must not appear in the {name} specification"));
+        }
+        Ok(())
+    };
+    clash(&o.null, "NULL", "22023")?;
+    if !is_in && o.freezes {
+        return refuse("22023", "COPY FREEZE cannot be used with COPY TO".to_string());
+    }
+    if let Some(default) = &o.default {
+        if !is_in {
+            return refuse("0A000", "COPY DEFAULT cannot be used with COPY TO".to_string());
+        }
+        clash(default, "DEFAULT", "0A000")?;
+        if *default == o.null {
+            return refuse("0A000", "NULL specification and DEFAULT specification cannot be the same".to_string());
+        }
+    }
+    if o.is_binary && o.ignore {
+        return refuse("42601", "only ON_ERROR STOP is allowed in BINARY mode".to_string());
+    }
+    if o.limit > 0 && !o.ignore {
+        return refuse("22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE".to_string());
+    }
+    Ok(o)
+}
+
+impl CopyOptions {
+    /// The options for rows of these columns.
+    pub fn for_columns(&self, names: &[String]) -> Res<CopyOptions> {
+        let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        Ok(CopyOptions { quoted: self.force_quote.among(&names, "FORCE_QUOTE")?, ..self.clone() })
+    }
+}
+
+impl Picked {
+    /// Whether each of the copied columns is among them.
+    fn among(&self, names: &[&str], what: &str) -> Res<Vec<bool>> {
+        match self {
+            Picked::None => Ok(Vec::new()),
+            Picked::All => Ok(names.iter().map(|_| true).collect()),
+            Picked::Some(list) => {
+                if let Some(other) = list.iter().find(|n| !names.contains(&n.as_str())) {
+                    return err("42P10", format!("{what} column \"{other}\" not referenced by COPY"));
+                }
+                Ok(names.iter().map(|n| list.iter().any(|l| l == n)).collect())
+            }
+        }
+    }
+}
+
+/// Bytes of LATIN1 as UTF-8.
+fn from_latin1(data: &[u8]) -> Vec<u8> {
+    data.iter().map(|b| *b as char).collect::<String>().into_bytes()
+}
+
+/// Text as LATIN1.
+fn to_latin1(data: &[u8]) -> Res<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    for c in String::from_utf8_lossy(data).chars() {
+        let Ok(b) = u8::try_from(c as u32) else {
+            let bytes: Vec<String> = c.to_string().bytes().map(|b| format!("0x{b:02x}")).collect();
+            return err("22P05", format!("character with byte sequence {} in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"", bytes.join(" ")));
+        };
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// Where `COPY FROM` gets its data.
+pub trait Feed {
+    /// Tells the client to begin, with this many columns.
+    fn start(&mut self, width: usize, is_binary: bool) -> Res<()>;
+    /// The next piece, or None after the last one.
+    fn next(&mut self) -> Res<Option<Vec<u8>>>;
+}
+
+/// A file on the server. Few roles may name one.
+#[derive(Drop)]
+pub struct FileFeed(File);
+
+fn may_use_files(what: &str) -> Res<()> {
+    let (role, name) = if what == "to" { (4570, "pg_write_server_files") } else { (4569, "pg_read_server_files") };
+    if roles::has_rights_of(roles::current(), role) {
+        return Ok(());
+    }
+    let hint = "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
+    let refused = crate::types::err_detail("42501", format!("permission denied to COPY {what} a file"), format!("Only roles with privileges of the \"{name}\" role may COPY {what} a file."));
+    refused.map_err(|mut e: Box<crate::types::PgErr>| {
+        e.hint = Some(hint.to_string());
+        e
+    })
+}
+
+impl FileFeed {
+    #[unconfined]
+    pub fn open(name: &str) -> Res<FileFeed> {
+        may_use_files("from")?;
+        match File::open(name) {
+            Ok(f) => Ok(FileFeed(f)),
+            Err(e) => crate::types::err_hint(
+                "58P01",
+                format!("could not open file \"{name}\" for reading: {}", crate::system::os_error(&e)),
+                "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy.",
+            ),
+        }
+    }
+}
+
+impl Feed for FileFeed {
+    fn start(&mut self, _: usize, _: bool) -> Res<()> {
+        Ok(())
+    }
+
+    #[unconfined]
+    fn next(&mut self) -> Res<Option<Vec<u8>>> {
+        let mut piece = vec![0; 1 << 16];
+        match self.0.read(&mut piece) {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                piece.truncate(n);
+                Ok(Some(piece))
+            }
+            Err(e) => err("58030", format!("could not read from COPY file: {}", crate::system::os_error(&e))),
+        }
+    }
+}
+
+/// Rows that go to a file.
+#[derive(Drop)]
+pub struct FileRows<'a> {
+    file: File,
+    out: Vec<u8>,
+    tys: &'a [Ty],
+    options: &'a CopyOptions,
+}
+
+impl<'a> FileRows<'a> {
+    #[unconfined]
+    pub fn create(name: &str, names: &[String], tys: &'a [Ty], options: &'a CopyOptions) -> Res<FileRows<'a>> {
+        may_use_files("to")?;
+        if !name.starts_with('/') {
+            return err("42602", "relative path not allowed for COPY to file".to_string());
+        }
+        match File::create(name) {
+            Ok(file) => {
+                let mut out = Vec::new();
+                if options.is_binary {
+                    out.extend_from_slice(BINARY_HEAD);
+                } else if options.header {
+                    put_header(&mut out, names, options);
+                }
+                Ok(FileRows { file, out, tys, options })
+            }
+            Err(e) => crate::types::err_hint(
+                "58P01",
+                format!("could not open file \"{name}\" for writing: {}", crate::system::os_error(&e)),
+                "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy.",
+            ),
+        }
+    }
+
+    pub fn end(&mut self) -> Res<()> {
+        if self.options.is_binary {
+            self.out.extend_from_slice(&[255, 255]);
+        }
+        self.flush()
+    }
+
+    #[unconfined]
+    fn flush(&mut self) -> Res<()> {
+        if let Err(e) = self.file.write_all(&self.out) {
+            return err("58030", format!("could not write to COPY file: {}", crate::system::os_error(&e)));
+        }
+        self.out.clear();
+        Ok(())
+    }
+}
+
+impl Output for FileRows<'_> {
+    fn row(&mut self, row: &Row) -> Res<bool> {
+        if self.options.is_binary {
+            put_binary(&mut self.out, row, self.tys)?;
+        } else {
+            put_line(&mut self.out, row, self.tys, self.options)?;
+        }
+        if self.out.len() > 1 << 16 {
+            self.flush()?;
+        }
+        Ok(true)
+    }
+
+    fn restart(&mut self) {
+        // shortcut: rows that were written before a restart stay. Only a query that locks rows starts again.
+        self.out.clear();
+    }
+}
+
+/// Reads lines into rows of a table.
+#[derive(Drop)]
+struct Reader<'a> {
+    table: &'a Table,
+    targets: Vec<usize>,
+    /// What the other columns get.
+    defaults: Vec<(usize, X)>,
+    /// What the default's mark stands for in each of the columns.
+    marked: Vec<Option<X>>,
+    options: &'a CopyOptions,
+    not_null: Vec<bool>,
+    null: Vec<bool>,
+    filter: Option<X>,
+    is_view: bool,
+    c: Ctx<'a>,
+    line: usize,
+    /// The column of the line whose value couldn't be read, and that value, if such lines are passed over.
+    bad: RefCell<Option<(usize, String)>>,
+    skipped: i64,
+    /// What to tell of the lines that were passed over.
+    told: Vec<Box<PgErr>>,
+}
+
+/// Adds what was being copied to an error's context.
+fn during(mut e: Box<PgErr>, what: String) -> Box<PgErr> {
+    if !e.inner.as_ref().is_some_and(|i| i.context.last().is_some_and(|c| c.starts_with("COPY "))) {
+        e.inner().context.push(what);
+    }
+    e
+}
+
+/// As much of some data as a message shows.
+fn shortened(data: &[u8]) -> String {
+    let text = String::from_utf8_lossy(data);
+    if text.len() <= 100 {
+        return text.to_string();
+    }
+    let mut end = 100;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", crate::safe::text_part(&text, 0, end))
+}
+
+impl Reader<'_> {
+    fn text<'b>(&self, field: &'b [u8]) -> Res<&'b str> {
+        match std::str::from_utf8(field) {
+            Ok(t) => Ok(t),
+            Err(_) => err("22021", "invalid byte sequence for encoding \"UTF8\"".to_string()),
+        }
+    }
+
+    fn name(&self, target: usize) -> &str {
+        &at(&self.table.columns, target).name
+    }
+
+    /// An error with the column's value that it is about.
+    fn of_column(&self, e: Box<PgErr>, target: usize, value: &[u8]) -> Box<PgErr> {
+        during(e, format!("COPY {}, line {}, column {}: \"{}\"", self.table.name, self.line, self.name(target), shortened(value)))
+    }
+
+    fn of_line(&self, e: Box<PgErr>, line: &[u8]) -> Box<PgErr> {
+        during(e, format!("COPY {}, line {}: \"{}\"", self.table.name, self.line, shortened(line)))
+    }
+
+    /// Reads a value. `raw` is how it was written, if without quotes, by which nulls and defaults are known.
+    fn put(&self, row: &mut [Val<'static>], column: usize, raw: Option<&[u8]>, field: &[u8]) -> Res<()> {
+        let Some(&target) = self.targets.get(column) else {
+            return err("22P04", "extra data after last expected column".to_string());
+        };
+        let null = self.options.null.as_bytes();
+        let is_null = match raw {
+            Some(raw) => raw == null && self.not_null.get(column) != Some(&true),
+            None => self.null.get(column) == Some(&true) && field == null,
+        };
+        if self.options.ignore && self.bad.borrow().is_some() {
+            return Ok(());
+        }
+        if is_null {
+            return match self.take_null(target) {
+                Err(_) if self.options.ignore => {
+                    *self.bad.borrow_mut() = Some((target, String::new()));
+                    Ok(())
+                }
+                Err(e) => Err(during(e, format!("COPY {}, line {}, column {}: null input", self.table.name, self.line, self.name(target)))),
+                Ok(()) => Ok(()),
+            };
+        }
+        if let (Some(mark), Some(raw)) = (&self.options.default, raw) {
+            if raw == mark.as_bytes() {
+                let Some(x) = at(&self.marked, column) else {
+                    return crate::types::err_detail("22P04", "unexpected default marker in COPY data".to_string(), format!("Column \"{}\" has no default value.", self.name(target)));
+                };
+                *at_mut(row, target) = eval(x, &NO_ROW, &self.c)?.owned();
+                return Ok(());
+            }
+        }
+        match self.text(field).and_then(|text| parse(text, *at(&self.table.tys, target))) {
+            Ok(v) => *at_mut(row, target) = v,
+            Err(_) if self.options.ignore => *self.bad.borrow_mut() = Some((target, shortened(field))),
+            Err(e) => return Err(self.of_column(e, target, field)),
+        }
+        Ok(())
+    }
+
+    /// A null may not be one of a domain's values.
+    fn take_null(&self, target: usize) -> Res<()> {
+        if let Ty::Domain(oid) = *at(&self.table.tys, target) { crate::domain::check(oid, &Val::Null) } else { Ok(()) }
+    }
+
+    /// Checks the names in the first line.
+    fn check_header(&self, line: &[u8]) -> Res<()> {
+        let mut got: Vec<(bool, String)> = Vec::new();
+        let null = self.options.null.as_bytes();
+        self.cut(line, |_, raw, field| {
+            got.push((raw == Some(null), String::from_utf8_lossy(field).to_string()));
+            Ok(())
+        })?;
+        if got.len() != self.targets.len() {
+            return err("22P04", format!("wrong number of fields in header line: got {}, expected {}", got.len(), self.targets.len()));
+        }
+        for (i, ((is_null, name), target)) in got.iter().zip(&self.targets).enumerate() {
+            let expected = self.name(*target);
+            if *is_null || name != expected {
+                let shown = if *is_null { format!("null value (\"{}\")", self.options.null) } else { format!("\"{name}\"") };
+                return err("22P04", format!("column name mismatch in header line field {}: got {shown}, expected \"{expected}\"", i + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts a line that is passed over, and tells of it.
+    fn skip(&mut self, target: usize, value: String) -> Res<()> {
+        self.skipped += 1;
+        let limit = self.options.limit;
+        if limit > 0 && self.skipped > limit {
+            let too_many = err("22P02", format!("skipped more than REJECT_LIMIT ({limit}) rows due to data type incompatibility"));
+            return too_many.map_err(|e| self.of_column(e, target, value.as_bytes()));
+        }
+        if self.options.talk > 0 {
+            let msg = format!("skipping row due to data type incompatibility at line {} for column \"{}\": \"{value}\"", self.line, self.name(target));
+            if let Err(e) = err::<()>("00000", msg) {
+                self.told.push(during(e, format!("COPY {}", self.table.name)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a row is wanted.
+    fn wants(&self, row: &[Val<'static>]) -> Res<bool> {
+        match &self.filter {
+            Some(x) => crate::eval::is_true(x, &Row::Vals(row), &self.c),
+            None => Ok(true),
+        }
+    }
+
+    fn blank(&self) -> Vec<Val<'static>> {
+        self.table.tys.iter().map(|_| Val::Null).collect()
+    }
+
+    /// A row with what the columns get that don't come with the data. Only one that is fine takes a sequence's number.
+    fn filled(&self, mut row: Vec<Val<'static>>) -> Res<Vec<Val<'static>>> {
+        for (i, x) in &self.defaults {
+            *at_mut(&mut row, *i) = eval(x, &NO_ROW, &self.c)?.owned();
+        }
+        Ok(row)
+    }
+
+    /// Reads a row in the binary form off the front of the data. None if it isn't all there, and Some(None) at the
+    /// end of all rows.
+    fn read_binary(&self, data: &mut &[u8]) -> Res<Option<Option<Vec<Val<'static>>>>> {
+        let mut rest = *data;
+        let Some(count) = take(&mut rest, 2) else { return Ok(None) };
+        if count == [255, 255] {
+            return Ok(Some(None));
+        }
+        let count = (*at(count, 0) as usize) << 8 | *at(count, 1) as usize;
+        if count != self.targets.len() {
+            return err("22P04", format!("row field count is {count}, expected {}", self.targets.len()));
+        }
+        let mut fields = Vec::new();
+        for _ in 0..count {
+            let Some(size) = take(&mut rest, 4) else { return Ok(None) };
+            let size = size.iter().fold(0u32, |n, b| n << 8 | *b as u32);
+            if size == u32::MAX {
+                fields.push(None);
+                continue;
+            }
+            if size >= 1 << 30 {
+                return err("22P04", "invalid field size".to_string());
+            }
+            let Some(field) = take(&mut rest, size as usize) else { return Ok(None) };
+            fields.push(Some(field));
+        }
+        let mut row = self.blank();
+        for (target, field) in self.targets.iter().zip(fields) {
+            match field {
+                Some(field) => *at_mut(&mut row, *target) = read_binary(field, *at(&self.table.tys, *target))?,
+                None => self.take_null(*target)?,
+            }
+        }
+        *data = rest;
+        Ok(Some(Some(self.filled(row)?)))
+    }
+
+    /// Reads a line. Gives none if it is passed over.
+    fn read(&mut self, line: &[u8]) -> Res<Option<Vec<Val<'static>>>> {
+        let mut row = self.blank();
+        let count = if self.targets.is_empty() && line.is_empty() { 0 } else { self.cut(line, |column, raw, field| self.put(&mut row, column, raw, field))? };
+        if let Some((target, value)) = self.bad.take() {
+            self.skip(target, value)?;
+            return Ok(None);
+        }
+        match self.targets.get(count) {
+            Some(&missing) => err("22P04", format!("missing data for column \"{}\"", self.name(missing))),
+            None => Ok(Some(self.filled(row)?)),
+        }
+    }
+
+    /// Cuts a line into its values. Gives how many there are.
+    fn cut(&self, line: &[u8], put: impl FnMut(usize, Option<&[u8]>, &[u8]) -> Res<()> + Drop) -> Res<usize> {
+        if self.options.is_csv { self.cut_csv(line, put) } else { self.cut_text(line, put) }
+    }
+
+    fn cut_text(&self, line: &[u8], mut put: impl FnMut(usize, Option<&[u8]>, &[u8]) -> Res<()> + Drop) -> Res<usize> {
+        let (mut column, mut start, mut i, mut has_escape) = (0, 0, 0, false);
+        loop {
+            if i < line.len() && *at(line, i) != self.options.delimiter {
+                let is_escape = *at(line, i) == b'\\';
+                has_escape |= is_escape;
+                if is_escape && line.get(i + 1) == Some(&b'.') {
+                    let odd = err("22P04", "end-of-copy marker is not alone on its line".to_string());
+                    return odd.map_err(|e| during(e, format!("COPY {}, line {}", self.table.name, self.line)));
+                }
+                i += if is_escape && i + 1 < line.len() { 2 } else { 1 };
+                continue;
+            }
+            let field = part(line, start, i);
+            if has_escape {
+                put(column, Some(field), &unescape(field))?;
+            } else {
+                put(column, Some(field), field)?;
+            }
+            column += 1;
+            if i >= line.len() {
+                return Ok(column);
+            }
+            i += 1;
+            start = i;
+            has_escape = false;
+        }
+    }
+
+    fn cut_csv(&self, line: &[u8], mut put: impl FnMut(usize, Option<&[u8]>, &[u8]) -> Res<()> + Drop) -> Res<usize> {
+        let o = self.options;
+        let (mut column, mut i) = (0, 0);
+        loop {
+            let (mut field, mut was_quoted, mut in_quote) = (Vec::new(), false, false);
+            while i < line.len() {
+                let b = *at(line, i);
+                let next = line.get(i + 1).copied();
+                if in_quote {
+                    if b == o.escape && next.is_some_and(|n| n == o.quote || n == o.escape) {
+                        field.push(next.unwrap_or(b));
+                        i += 1;
+                    } else if b == o.quote {
+                        in_quote = false;
+                    } else {
+                        field.push(b);
+                    }
+                } else if b == o.quote {
+                    (in_quote, was_quoted) = (true, true);
+                } else if b == o.delimiter {
+                    break;
+                } else {
+                    field.push(b);
+                }
+                i += 1;
+            }
+            if in_quote {
+                return err("22P04", "unterminated CSV quoted field".to_string());
+            }
+            put(column, if was_quoted { None } else { Some(&field) }, &field)?;
+            column += 1;
+            if i >= line.len() {
+                return Ok(column);
+            }
+            i += 1;
+        }
+    }
+}
+
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    // The value of up to so many digits from a place.
+    let digits = |from: usize, most: usize, base: u32| {
+        let found = part(field, from, field.len()).iter().take(most).map_while(|b| (*b as char).to_digit(base)).collect::<Vec<_>>();
+        (found.len(), found.iter().fold(0, |n, d| n * base + d))
+    };
+    while i < field.len() {
+        let b = *at(field, i);
+        i += 1;
+        if b != b'\\' || i >= field.len() {
+            out.push(b);
+            continue;
+        }
+        let b = *at(field, i);
+        i += 1;
+        out.push(match b {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'0'..=b'7' => {
+                let (len, n) = digits(i - 1, 3, 8);
+                i += len - 1;
+                (n & 255) as u8
+            }
+            b'x' => {
+                let (len, n) = digits(i, 2, 16);
+                i += len;
+                if len == 0 { b'x' } else { n as u8 }
+            }
+            other => other,
+        });
+    }
+    out
+}
+
+/// Cuts the data into lines. In CSV, a line's end may be inside of quotes.
+#[derive(Drop)]
+struct Lines {
+    rest: Vec<u8>,
+    in_quote: bool,
+    /// How much of the rest was looked at.
+    seen: usize,
+}
+
+impl Lines {
+    /// Where the next line ends.
+    fn end(&mut self, data: &[u8], from: usize, o: &CopyOptions) -> Option<usize> {
+        if !o.is_csv {
+            return part(data, from, data.len()).iter().position(|b| *b == b'\n').map(|n| from + n);
+        }
+        let mut i = from + self.seen;
+        while i < data.len() {
+            let b = *at(data, i);
+            if self.in_quote && b == o.escape && o.escape != o.quote {
+                i += 1;
+            } else if b == o.quote {
+                self.in_quote = !self.in_quote;
+            } else if b == b'\n' && !self.in_quote {
+                self.seen = 0;
+                return Some(i);
+            }
+            i += 1;
+        }
+        self.seen = i - from;
+        None
+    }
+}
+
+fn read_tuples(reader: &mut Reader, modify: &Modify, store: &Store, writer: &Writer, feed: &mut dyn Feed) -> Res<usize> {
+    let me = crate::peers::me();
+    let (mut rest, mut has_head, mut is_done, mut count) = (Vec::new(), false, false, 0);
+    while let Some(piece) = feed.next()? {
+        me.check()?;
+        rest.extend_from_slice(&piece);
+        let mut data: &[u8] = &rest;
+        if !has_head {
+            // The mark, flags, and a part that may be passed over, with its size.
+            let Some(size) = data.get(15..19) else { continue };
+            if !data.starts_with(part(BINARY_HEAD, 0, 11)) {
+                return err("22P04", "COPY file signature not recognized".to_string());
+            }
+            if data.get(11..13) != Some(&[0, 0]) {
+                return err("22P04", "unrecognized critical flags in COPY file header".to_string());
+            }
+            let size = size.iter().fold(0, |n, b| n << 8 | *b as usize);
+            let Some(after) = data.get(19 + size..) else { continue };
+            data = after;
+            has_head = true;
+        }
+        while !is_done {
+            match reader.read_binary(&mut data)? {
+                None => break,
+                Some(None) => is_done = true,
+                Some(Some(row)) => {
+                    reader.line += 1;
+                    if reader.wants(&row)? {
+                        let added = store.add(modify, row, writer);
+                        count += added.map_err(|e| during(e, format!("COPY {}, line {}", reader.table.name, reader.line)))? as usize;
+                    }
+                }
+            }
+        }
+        rest = if is_done { Vec::new() } else { data.to_vec() };
+    }
+    // The end's mark may be missing, but no part of a row may be left.
+    if !has_head || !is_done && !rest.is_empty() {
+        return err("22P04", "unexpected EOF in COPY data".to_string());
+    }
+    Ok(count)
+}
+
+fn read_lines(reader: &mut Reader, modify: &Modify, store: &Store, writer: &Writer, feed: &mut dyn Feed) -> Res<usize> {
+    let options = reader.options;
+    let mut lines = Lines { rest: Vec::new(), in_quote: false, seen: 0 };
+    let me = crate::peers::me();
+    let (mut count, mut is_done) = (0, false);
+    loop {
+        let piece = feed.next()?;
+        let piece = if options.is_latin1 { piece.map(|p| from_latin1(&p)) } else { piece };
+        let is_last = piece.is_none();
+        me.check()?;
+        let mut data = std::mem::take(&mut lines.rest);
+        match piece {
+            // Most pieces are whole lines.
+            Some(piece) if data.is_empty() => data = piece,
+            Some(piece) => data.extend_from_slice(&piece),
+            None if data.is_empty() => return Ok(count),
+            None => data.push(b'\n'),
+        }
+        let mut from = 0;
+        while let Some(end) = lines.end(&data, from, options) {
+            let line = part(&data, from, end);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            from = end + 1;
+            reader.line += 1;
+            is_done |= !options.is_csv && line == b"\\.";
+            if is_done {
+                continue;
+            }
+            if options.header && reader.line == 1 {
+                if options.matches {
+                    reader.check_header(line).map_err(|e| reader.of_line(e, line))?;
+                }
+                continue;
+            }
+            match reader.read(line) {
+                Ok(Some(row)) => {
+                    if reader.wants(&row).map_err(|e| reader.of_line(e, line))? {
+                        let added = if reader.is_view { store.instead(INSERT, None, Some(row)).map(|r| r.is_some()) } else { store.add(modify, row, writer) };
+                        count += added.map_err(|e| {
+                            // PostgreSQL has let go of the line by the time it looks at the indexes, except with triggers.
+                            let is_late = matches!(e.code, "23505" | "23P01") && !store.has_before(INSERT);
+                            if is_late { during(e, format!("COPY {}, line {}", reader.table.name, reader.line)) } else { reader.of_line(e, line) }
+                        })? as usize;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Err(reader.of_line(e, line)),
+            }
+        }
+        if is_last {
+            if from < data.len() && !is_done {
+                reader.line += 1;
+                return err("22P04", "unterminated CSV quoted field".to_string()).map_err(|e| reader.of_line(e, part(&data, from, data.len())));
+            }
+            return Ok(count);
+        }
+        lines.rest = part(&data, from, data.len()).to_vec();
+    }
+}
+
+impl Session {
+    /// Gives how many rows came.
+    pub fn copy_in(&mut self, name: &Name, columns: &[String], options: &CopyOptions, filter: Option<&Expr>, feed: &mut dyn Feed) -> Res<usize> {
+        self.check_writable("COPY FROM")?;
+        let mut view = None;
+        if let Ok(crate::db::Relation::View(v)) = self.db.relation(name) {
+            if self.db.triggers_of(v.id).iter().any(|t| t.timing == b'i' && t.events & INSERT != 0) {
+                view = Some(Arc::new(v.form()));
+            }
+        }
+        if let (None, Ok(crate::db::Relation::View(v))) = (&view, self.db.relation(name)) {
+            return crate::types::err_hint("42809", format!("cannot copy to view \"{}\"", v.name), "To enable copying to a view, provide an INSTEAD OF INSERT trigger.");
+        }
+        let is_view = view.is_some();
+        let table = match view {
+            Some(form) => form,
+            None => self.lock_named(name, false)?,
+        };
+        if table.view.is_some() {
+            return err("42809", format!("cannot copy to materialized view \"{}\"", table.name));
+        }
+        if options.freezes && table.kin.split.is_some() {
+            return err("0A000", "cannot perform COPY FREEZE on a partitioned table".to_string());
+        }
+        let mut targets = Vec::new();
+        for c in columns {
+            let i = table.find_column(c)?;
+            if at(&table.columns, i).is_generated {
+                return err_detail("42P10", format!("column \"{c}\" is a generated column"), "Generated columns cannot be used in COPY.".to_string());
+            }
+            if targets.contains(&i) {
+                return err("42701", format!("column \"{c}\" specified more than once"));
+            }
+            targets.push(i);
+        }
+        if columns.is_empty() {
+            targets = (0..table.columns.len()).filter(|i| !at(&table.columns, *i).is_generated).collect();
+        }
+        roles::check_use(&roles::Use { id: table.id, right: b'a', role: 0, columns: targets.iter().map(|t| crate::safe::len32(*t) + 1).collect() })?;
+        if crate::policy::check_active(&table, 0)? {
+            return crate::types::err_hint("0A000", "COPY FROM not supported with row-level security".to_string(), "Use INSERT statements instead.");
+        }
+        let mut defaults = Vec::new();
+        for (i, c) in table.columns.iter().enumerate() {
+            if !targets.contains(&i) && !c.is_generated && (c.default.is_some() || c.identity.is_some() || matches!(c.ty, Ty::Domain(_))) {
+                defaults.push((i, Binder::new(self.db, Vec::new()).default_of(&table, i)?));
+            }
+        }
+        let names: Vec<&str> = targets.iter().map(|t| at(&table.columns, *t).name.as_str()).collect();
+        let not_null = options.force_not_null.among(&names, "FORCE_NOT_NULL")?;
+        let null = options.force_null.among(&names, "FORCE_NULL")?;
+        let mut marked = Vec::new();
+        if options.default.is_some() {
+            for &t in &targets {
+                let c = at(&table.columns, t);
+                let has_default = c.default.is_some() || c.identity.is_some() || matches!(c.ty, Ty::Domain(_));
+                marked.push(if has_default { Some(Binder::new(self.db, Vec::new()).default_of(&table, t)?) } else { None });
+            }
+        }
+        let filter = match filter {
+            Some(e) => {
+                let x = self.db.bind_row(&table, e, "COPY FROM WHERE conditions")?;
+                let mut used = Vec::new();
+                crate::expr::columns_of(&x, &mut used);
+                if let Some(c) = used.iter().filter_map(|c| table.columns.get(*c)).find(|c| c.is_generated) {
+                    let detail = format!("Column \"{}\" is a generated column.", c.name);
+                    return err_detail("42P10", "generated columns are not supported in COPY FROM WHERE conditions".to_string(), detail);
+                }
+                Some(x)
+            }
+            None => None,
+        };
+        let modify = Modify::copy_to(self.db, &table, Rules::of(self.db, &table)?)?;
+        let writer = self.writer();
+        let mut env = self.env();
+        feed.start(targets.len(), options.is_binary)?;
+        let mut told = Vec::new();
+        let count = self.lend(|| -> Res<usize> {
+            let c = Ctx { env: &env, vars: &[] };
+            let mut reader = Reader { table: &table, targets, defaults, marked, options, not_null, null, filter, is_view, c, line: 0, bad: RefCell::new(None), skipped: 0, told: Vec::new() };
+            let store = Store::of(&modify, &c);
+            store.begin(INSERT, &[])?;
+            let count = if options.is_binary { read_tuples(&mut reader, &modify, &store, &writer, feed) } else { read_lines(&mut reader, &modify, &store, &writer, feed) };
+            told = std::mem::take(&mut reader.told);
+            let count = count?;
+            store.finish(INSERT, &[])?;
+            if reader.skipped > 0 && options.talk >= 0 {
+                let what = if reader.skipped == 1 { "1 row was".to_string() } else { format!("{} rows were", reader.skipped) };
+                told.extend(err::<()>("00000", format!("{what} skipped due to data type incompatibility")).err());
+            }
+            Ok(count)
+        });
+        for e in told {
+            self.tell_all("NOTICE", Err(e));
+        }
+        for (severity, text) in std::mem::take(&mut *env.notices.lock()) {
+            self.tell(severity, "00000", text);
+        }
+        let count = count?;
+        env.writer = Some(self.writer());
+        let db = self.db;
+        let waiting = self.lend(|| settle(db, &env, false))?;
+        self.txn().later.extend(waiting);
+        Ok(count)
+    }
+
+    /// Copies from or to a file on the server. Gives none if the statement isn't about one.
+    pub fn copy_file(&mut self, stmt: &Stmt) -> Res<Option<usize>> {
+        match stmt {
+            Stmt::CopyIn { table, columns, options, filter } => match &options.file {
+                Some(name) => self.copy_in(table, columns, options, filter.as_ref(), &mut FileFeed::open(name)?).map(Some),
+                None => Ok(None),
+            },
+            Stmt::CopyOut { table, columns, query, options } => {
+                let Some(name) = &options.file else { return Ok(None) };
+                let plan = self.copy_plan(table.as_ref(), columns, query.as_deref())?;
+                let options = options.for_columns(&plan.names)?;
+                let mut rows = FileRows::create(name, &plan.names, &plan.tys, &options)?;
+                let tag = self.run(&plan, Vec::new(), &mut rows)?;
+                rows.end()?;
+                Ok(tag.rsplit(' ').next().and_then(|n| n.parse().ok()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The plan whose rows `COPY TO` sends.
+    pub fn copy_plan(&mut self, table: Option<&Name>, columns: &[String], query: Option<&Stmt>) -> Res<Arc<Compiled>> {
+        if let Some(query) = query {
+            return self.fresh_plan(query, &[], None);
+        }
+        let Some(name) = table else { return err("XX000", "nothing to copy".to_string()) };
+        let relation = self.db.relation(name)?;
+        if let (false, crate::db::Relation::Table(t)) = (settings::current().row_security, &relation) {
+            // This comes before the policies' complaint.
+            let used = t.columns.iter().enumerate().filter(|(_, c)| columns.is_empty() && !c.is_generated || columns.contains(&c.name));
+            roles::check_use(&roles::Use { id: t.id, right: b'r', role: 0, columns: used.map(|(i, _)| crate::safe::len32(i) + 1).collect() })?;
+        }
+        let columns = match relation {
+            crate::db::Relation::View(v) => {
+                return crate::types::err_hint("42809", format!("cannot copy from view \"{}\"", v.name), "Try the COPY (SELECT ...) TO variant.");
+            }
+            crate::db::Relation::Table(t) if t.kin.split.is_some() => {
+                return crate::types::err_hint("42809", format!("cannot copy from partitioned table \"{}\"", t.name), "Try the COPY (SELECT ...) TO variant.");
+            }
+            crate::db::Relation::Table(t) if columns.is_empty() => t.columns.iter().filter(|c| !c.is_generated).map(|c| c.name.clone()).collect(),
+            crate::db::Relation::Table(t) => {
+                for name in columns {
+                    if at(&t.columns, t.find_column(name)?).is_generated {
+                        return err_detail("42P10", format!("column \"{name}\" is a generated column"), "Generated columns cannot be used in COPY.".to_string());
+                    }
+                }
+                columns.to_vec()
+            }
+            _ => columns.to_vec(),
+        };
+        let shown: Vec<String> = columns.iter().map(|c| quote_name(c)).collect();
+        let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", quote_name(s)));
+        let list = if shown.is_empty() { "*".to_string() } else { shown.join(", ") };
+        match crate::sql::parse(&format!("select {list} from only {schema}{}", quote_name(&name.name)))?.first() {
+            Some(stmt) => self.fresh_plan(stmt, &[], None),
+            None => err("XX000", "nothing to copy".to_string()),
+        }
+    }
+}
+
+/// What data in the binary form begins with: a mark, no flags, and nothing more.
+pub const BINARY_HEAD: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+
+fn take<'a>(data: &mut &'a [u8], size: usize) -> Option<&'a [u8]> {
+    let (head, rest) = data.split_at_checked(size)?;
+    *data = rest;
+    Some(head)
+}
+
+/// Appends a row in the binary form.
+pub fn put_binary(out: &mut Vec<u8>, row: &Row, tys: &[Ty]) -> Res<()> {
+    out.extend_from_slice(&len16(tys.len()).to_be_bytes());
+    for (i, ty) in tys.iter().enumerate() {
+        put_binary_value(out, &row.get(i), *ty)?;
+    }
+    Ok(())
+}
+
+/// Appends a value after its size.
+pub fn put_binary_value(out: &mut Vec<u8>, v: &Val, ty: Ty) -> Res<()> {
+    let from = out.len();
+    if v.is_null() {
+        out.extend_from_slice(&[255; 4]);
+        return Ok(());
+    }
+    out.extend_from_slice(&[0; 4]);
+    show_binary(v, ty, out)?;
+    let size = len32(out.len() - from - 4);
+    crate::safe::put_at(out, from, &size.to_be_bytes());
+    Ok(())
+}
+
+/// Appends a row as a line.
+pub fn put_line(out: &mut Vec<u8>, row: &Row, tys: &[Ty], o: &CopyOptions) -> Res<()> {
+    let begin = out.len();
+    let mut field = Vec::new();
+    for (i, ty) in tys.iter().enumerate() {
+        if i > 0 {
+            out.push(o.delimiter);
+        }
+        let v = row.get(i);
+        if v.is_null() {
+            out.extend_from_slice(o.null.as_bytes());
+            continue;
+        }
+        field.clear();
+        show(&v, *ty, &mut field);
+        put_field(out, &field, o, tys.len() == 1, o.quoted.get(i) == Some(&true));
+    }
+    out.push(b'\n');
+    if o.is_latin1 {
+        let line = to_latin1(part(out, begin, out.len()))?;
+        out.truncate(begin);
+        out.extend_from_slice(&line);
+    }
+    Ok(())
+}
+
+/// Appends the names of the columns as a line.
+pub fn put_header(out: &mut Vec<u8>, names: &[String], o: &CopyOptions) {
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(o.delimiter);
+        }
+        put_field(out, name.as_bytes(), o, names.len() == 1, false);
+    }
+    out.push(b'\n');
+}
+
+fn put_field(out: &mut Vec<u8>, field: &[u8], o: &CopyOptions, is_alone: bool, is_forced: bool) {
+    if !o.is_csv {
+        for b in field {
+            let letter = match *b {
+                b'\\' => b'\\',
+                b'\n' => b'n',
+                b'\r' => b'r',
+                b'\t' => b't',
+                8 => b'b',
+                12 => b'f',
+                11 => b'v',
+                b if b == o.delimiter => b,
+                b => {
+                    out.push(b);
+                    continue;
+                }
+            };
+            out.extend_from_slice(&[b'\\', letter]);
+        }
+        return;
+    }
+    let is_special = |b: &u8| *b == o.delimiter || *b == o.quote || *b == b'\n' || *b == b'\r';
+    if !(is_forced || field == o.null.as_bytes() || field.iter().any(is_special) || is_alone && field == b"\\.") {
+        out.extend_from_slice(field);
+        return;
+    }
+    out.push(o.quote);
+    for b in field {
+        if *b == o.quote || *b == o.escape {
+            out.push(o.escape);
+        }
+        out.push(*b);
+    }
+    out.push(o.quote);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(is_csv: bool) -> CopyOptions {
+        let given = if is_csv { vec![("format".to_string(), Given::Text("csv".to_string()), 0)] } else { Vec::new() };
+        options_of(given, false).unwrap()
+    }
+
+    #[test]
+    fn lines() {
+        assert_eq!(unescape(b"a\\tb\\\\c\\101\\x41\\N"), b"a\tb\\cAAN");
+        let row = [Val::text("a\tb".to_string()), Val::Null, Val::text(String::new())];
+        let mut out = Vec::new();
+        put_line(&mut out, &Row::Vals(&row), &[Ty::Text; 3], &options(false)).unwrap();
+        assert_eq!(out, b"a\\tb\t\\N\t\n");
+        let row = [Val::text("a \"b\", c".to_string()), Val::Null, Val::text(String::new())];
+        out.clear();
+        put_line(&mut out, &Row::Vals(&row), &[Ty::Text; 3], &options(true)).unwrap();
+        assert_eq!(out, b"\"a \"\"b\"\", c\",,\"\"\n");
+        // A line's end inside of quotes, over two pieces.
+        let mut lines = Lines { rest: Vec::new(), in_quote: false, seen: 0 };
+        let me = crate::peers::me();
+        assert_eq!(lines.end(b"1,\"a\nb", 0, &options(true)), None);
+        assert_eq!(lines.end(b"1,\"a\nb\"\n2", 0, &options(true)), Some(7));
+        assert_eq!(lines.end(b"1,\"a\nb\"\n2", 8, &options(true)), None);
+    }
+}

@@ -1,0 +1,401 @@
+//! Rows that a statement keeps in files of its own, once they take too much memory.
+
+use crate::batch::threads;
+use crate::numeric::Big;
+use crate::eval::Row;
+use crate::plan::SortKey;
+use crate::safe::{at as item, len32, part};
+use crate::types::{Dec, List, Res, Val, err, unpack_interval, unpack_list};
+use crate::wal::{u32_at, u64_at};
+use std::borrow::Cow;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+/// How many bytes one sort or hash table may take before it goes to files.
+pub fn room() -> usize {
+    crate::store::get().map_or(usize::MAX, |s| (s.limit / 16).max(1 << 20))
+}
+
+/// About how much memory a row takes.
+pub fn weight(row: &[Val]) -> usize {
+    let text = |v: &Val| match v {
+        Val::Text(t) | Val::Fold(t) => t.len(),
+        Val::Bytes(b) => b.len(),
+        Val::List(l) => l.vals.len() * 40 + 80,
+        _ => 0,
+    };
+    32 + row.iter().map(|v| 32 + text(v)).sum::<usize>()
+}
+
+fn io<T>(result: std::io::Result<T>) -> Res<T> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => err("58030", format!("could not use a temporary file: {e}")),
+    }
+}
+
+/// A file without a name, which goes away with the statement.
+#[unconfined]
+fn temporary() -> Res<File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = format!("{}/temp.{}", crate::db::the().folder, NEXT.fetch_add(1, Ordering::Relaxed));
+    let file = io(OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path))?;
+    io(fs::remove_file(&path))?;
+    Ok(file)
+}
+
+const BUFFER: usize = 1 << 18;
+
+/// Records in a file: each one's length, and its bytes.
+#[derive(Default, Drop)]
+struct Records {
+    file: Option<File>,
+    buffer: Vec<u8>,
+    len: u64,
+}
+
+impl Records {
+    fn push(&mut self, parts: [&[u8]; 2]) -> Res<()> {
+        self.buffer.extend_from_slice(&len32(parts[0].len() + parts[1].len()).to_le_bytes());
+        parts.iter().for_each(|p| self.buffer.extend_from_slice(p));
+        if self.buffer.len() >= BUFFER { self.flush() } else { Ok(()) }
+    }
+
+    #[unconfined]
+    fn flush(&mut self) -> Res<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        if self.file.is_none() {
+            self.file = Some(temporary()?);
+        }
+        if let Some(file) = &mut self.file {
+            io(file.write_all(&self.buffer))?;
+        }
+        self.len += self.buffer.len() as u64;
+        self.buffer.clear();
+        Ok(())
+    }
+}
+
+/// Reads records from the first on.
+#[derive(Drop)]
+struct Reader {
+    records: Records,
+    /// Up to where the file has been read, and the part of the buffer that hasn't been given.
+    read: u64,
+    from: usize,
+}
+
+impl Reader {
+    fn new(mut records: Records) -> Res<Reader> {
+        records.flush()?;
+        Ok(Reader { read: 0, records, from: 0 })
+    }
+
+    /// The next record's place in the buffer.
+    #[unconfined]
+    fn next(&mut self) -> Res<Option<(usize, usize)>> {
+        loop {
+            let have = self.records.buffer.len() - self.from;
+            let need = if have >= 4 { 4 + u32_at(&self.records.buffer, self.from) as usize } else { 4 };
+            if have >= need {
+                let start = self.from + 4;
+                self.from += need;
+                return Ok(Some((start, self.from)));
+            }
+            if self.read == self.records.len {
+                return Ok(None);
+            }
+            self.records.buffer.drain(..self.from);
+            self.from = 0;
+            let more = (BUFFER.max(need) as u64).min(self.records.len - self.read) as usize;
+            let old = self.records.buffer.len();
+            self.records.buffer.resize(old + more, 0);
+            if let Some(file) = &self.records.file {
+                io(file.read_exact_at(&mut self.records.buffer[old..], self.read))?;
+            }
+            self.read += more as u64;
+        }
+    }
+
+    fn bytes(&self, place: (usize, usize)) -> &[u8] {
+        part(&self.records.buffer, place.0, place.1)
+    }
+}
+
+/// Reads a value that `Val::pack` wrote, and moves on to after it.
+pub fn unpack<'a>(b: &'a [u8], from: &mut usize) -> Val<'a> {
+    let (kind, len) = (*item(b, *from), u32_at(b, *from + 1) as usize);
+    let bytes = part(b, *from + 5, *from + 5 + len);
+    *from += 5 + len;
+    let int = |b: &[u8]| u64_at(b, 0).cast_signed();
+    match kind {
+        1 => Val::Bool(*item(bytes, 0) != 0),
+        2 => Val::Int(int(bytes)),
+        3 => Val::Float(f64::from_bits(u64_at(bytes, 0))),
+        4 => {
+            let mut wide = [0; 16];
+            wide.copy_from_slice(part(bytes, 0, 16));
+            Val::Num(Dec { v: i128::from_le_bytes(wide), scale: *item(bytes, 16) as u32 })
+        }
+        5 => Val::Text(String::from_utf8_lossy(bytes)),
+        12 => Val::Fold(String::from_utf8_lossy(bytes)),
+        6 => Val::Date(int(bytes)),
+        7 => Val::Time(int(bytes)),
+        8 => Val::Interval(unpack_interval(bytes)),
+        9 => Val::Bytes(Cow::Borrowed(bytes)),
+        11 => Val::Big(Arc::new(Big::unpack(bytes))),
+        10 => Val::List(Arc::<List>::new(unpack_list(bytes))),
+        _ => Val::Null,
+    }
+}
+
+/// Reads the values that were packed one after another.
+pub fn unpack_row(bytes: &[u8]) -> Vec<Val<'_>> {
+    let (mut at, mut out) = (0, Vec::with_capacity(8));
+    while at < bytes.len() {
+        out.push(unpack(bytes, &mut at));
+    }
+    out
+}
+
+/// Rows in a file, in the order that they came.
+#[derive(Default, Drop)]
+pub struct Rows {
+    records: Records,
+    bytes: Vec<u8>,
+}
+
+impl Rows {
+    pub fn push(&mut self, row: &Row) -> Res<()> {
+        self.bytes.clear();
+        for i in 0..row.width() {
+            row.get(i).pack(&mut self.bytes);
+        }
+        self.records.push([&self.bytes, &[]])
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.len == 0 && self.records.buffer.is_empty()
+    }
+
+    /// Makes them ready to be read more than once.
+    pub fn keep(self) -> Res<Kept> {
+        let Rows { records, .. } = self;
+        Ok(Kept { reader: Reader::new(records)? })
+    }
+
+    /// Gives all rows to `sink`, unless it says to stop.
+    pub fn give(self, sink: &mut dyn FnMut(&Row) -> Res<bool>) -> Res<bool> {
+        self.keep()?.read(sink)
+    }
+}
+
+#[derive(Drop)]
+pub struct Kept {
+    reader: Reader,
+}
+
+impl Kept {
+    /// Gives all rows to `sink`, unless it says to stop.
+    pub fn read(&mut self, sink: &mut dyn FnMut(&Row) -> Res<bool>) -> Res<bool> {
+        let reader = &mut self.reader;
+        reader.records.buffer.clear();
+        (reader.read, reader.from) = (0, 0);
+        while let Some(place) = reader.next()? {
+            if !sink(&Row::Vals(&unpack_row(reader.bytes(place))))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+const PARTS: usize = 16;
+
+/// Rows in several files by a hash of their keys, so that each file's rows can be worked on by themselves.
+#[derive(Drop)]
+pub struct Parts {
+    pub parts: Vec<Rows>,
+    /// How often the rows have been split already. Each time, another part of the hash says where a row goes.
+    pub level: u32,
+}
+
+/// Rows whose keys are the same can't be split further.
+pub const MOST_LEVELS: u32 = 6;
+
+impl Parts {
+    pub fn new(level: u32) -> Parts {
+        let mut parts = Vec::new();
+        parts.resize_with(PARTS, Rows::default);
+        Parts { parts, level }
+    }
+
+    pub fn push(&mut self, hash: u64, row: &Row) -> Res<()> {
+        let i = (hash >> (self.level * 4)) as usize % PARTS;
+        match self.parts.get_mut(i) {
+            Some(rows) => rows.push(row),
+            None => Ok(()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.iter().all(|p| p.is_empty())
+    }
+}
+
+/// A row to sort: the start of its key, which decides most comparisons, and where the key and the rest are.
+#[derive(Clone, Copy)]
+struct Entry {
+    first: u128,
+    at: u64,
+    key: u32,
+    rest: u32,
+}
+
+/// Sorts byte strings that each have something with them. Those with the same key stay in the order that they came.
+#[derive(Drop)]
+pub struct Sorter {
+    data: Vec<u8>,
+    entries: Vec<Entry>,
+    runs: Vec<Records>,
+    room: usize,
+}
+
+impl Sorter {
+    pub fn new(room: usize) -> Sorter {
+        Sorter { data: Vec::new(), entries: Vec::new(), runs: Vec::new(), room }
+    }
+
+    /// Adds what `write` puts after the data: first the key, whose end it gives, and then the rest.
+    pub fn push(&mut self, write: impl FnOnce(&mut Vec<u8>) -> usize + Drop) -> Res<()> {
+        let at = self.data.len();
+        let end = write(&mut self.data);
+        let mut first = [0; 16];
+        let len = (end - at).min(16);
+        first.get_mut(..len).into_iter().for_each(|f| f.copy_from_slice(part(&self.data, at, at + len)));
+        let entry = Entry { first: u128::from_be_bytes(first), at: at as u64, key: len32(end - at), rest: len32(self.data.len() - end) };
+        self.entries.push(entry);
+        if self.data.len() + self.entries.len() * size_of::<Entry>() > self.room {
+            self.sort();
+            let mut run = Records::default();
+            for e in &self.entries {
+                let at = e.at as usize;
+                run.push([&e.key.to_le_bytes(), part(&self.data, at, at + (e.key + e.rest) as usize)])?;
+            }
+            run.flush()?;
+            self.runs.push(run);
+            self.data.clear();
+            self.entries.clear();
+        }
+        Ok(())
+    }
+
+    fn sort(&mut self) {
+        let data = &self.data;
+        let key = |e: &Entry| part(data, e.at as usize, e.at as usize + e.key as usize);
+        let order = |a: &Entry, b: &Entry| a.first.cmp(&b.first).then_with(|| key(a).cmp(key(b)));
+        // Threads sort parts, and then merge them two by two.
+        let mut size = self.entries.len().div_ceil(threads());
+        while size > 10_000 && size < self.entries.len() {
+            thread::scope(|s| {
+                for part in self.entries.chunks_mut(size) {
+                    s.spawn(|| part.sort_by(order));
+                }
+            });
+            size *= 2;
+        }
+        self.entries.sort_by(order);
+    }
+
+    /// Gives all in order, each key and what came with it, unless `sink` says to stop.
+    pub fn give(mut self, sink: &mut dyn FnMut(&[u8], &[u8]) -> Res<bool>) -> Res<bool> {
+        self.sort();
+        let Sorter { data, entries, runs, .. } = self;
+        let mut readers = Vec::new();
+        for run in runs {
+            readers.push(Reader::new(run)?);
+        }
+        // The next of each run, the first one last. What is left in memory counts as the last run.
+        let mut heads: Vec<(usize, (usize, usize))> = Vec::new();
+        let mut left = entries.iter();
+        let mut in_memory = left.next();
+        let key = |readers: &[Reader], head: &(usize, (usize, usize))| {
+            let bytes = item(readers, head.0).bytes(head.1);
+            (4, 4 + u32_at(bytes, 0) as usize)
+        };
+        let place = |readers: &[Reader], heads: &[(usize, (usize, usize))], new: &(usize, (usize, usize))| {
+            let (from, to) = key(readers, new);
+            let own = part(item(readers, new.0).bytes(new.1), from, to);
+            heads.partition_point(|h| {
+                let (from, to) = key(readers, h);
+                (part(item(readers, h.0).bytes(h.1), from, to), h.0) > (own, new.0)
+            })
+        };
+        for i in 0..readers.len() {
+            let Some(reader) = readers.get_mut(i) else { continue };
+            if let Some(found) = reader.next()? {
+                let new = (i, found);
+                heads.insert(place(&readers, &heads, &new), new);
+            }
+        }
+        loop {
+            let own = in_memory.map(|e| {
+                let at = e.at as usize;
+                (part(&data, at, at + e.key as usize), part(&data, at + e.key as usize, at + (e.key + e.rest) as usize))
+            });
+            let Some(head) = heads.last().copied() else {
+                let Some((key, rest)) = own else { return Ok(true) };
+                if !sink(key, rest)? {
+                    return Ok(false);
+                }
+                in_memory = left.next();
+                continue;
+            };
+            let bytes = item(&readers, head.0).bytes(head.1);
+            let (from, to) = key(&readers, &head);
+            let first = part(bytes, from, to);
+            if let Some((key, rest)) = own {
+                if key < first {
+                    if !sink(key, rest)? {
+                        return Ok(false);
+                    }
+                    in_memory = left.next();
+                    continue;
+                }
+            }
+            if !sink(first, part(bytes, to, bytes.len()))? {
+                return Ok(false);
+            }
+            heads.pop();
+            let Some(reader) = readers.get_mut(head.0) else { continue };
+            if let Some(found) = reader.next()? {
+                let new = (head.0, found);
+                heads.insert(place(&readers, &heads, &new), new);
+            }
+        }
+    }
+}
+
+/// Writes a row's sort key, whose bytes sort as the row does.
+pub fn sort_key(row: &Row, keys: &[SortKey], out: &mut Vec<u8>) {
+    for k in keys {
+        put_key(&row.get(k.column), k.desc, k.nulls_first, out);
+    }
+}
+
+pub fn put_key(v: &Val, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
+    if v.is_null() {
+        return out.push(if nulls_first { 0 } else { 0xff });
+    }
+    let start = out.len();
+    v.sort_key(out);
+    if desc {
+        out.iter_mut().skip(start).for_each(|b| *b = !*b);
+    }
+}

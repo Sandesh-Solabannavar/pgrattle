@@ -1,0 +1,1570 @@
+//! Functions about the database and the session, by the names that PostgreSQL's catalog has for their code.
+
+use crate::numeric::Number;
+use crate::ast::Action;
+use crate::catalog::{self, PG_CATALOG, format_type, quote_name, reg_name};
+use crate::datetime::Interval;
+use crate::db::{self, Object, Sequence};
+use crate::deparse::{pretty, show_as};
+use crate::eval::{CallInfo, Ctx, F};
+use crate::funcs::{R, SetFn, flag, float, has, int, list, num, say, text, text_list, truth, ty, words};
+use crate::heap::{Foreign, Index, Right, Table};
+use crate::peers;
+use crate::roles;
+use crate::safe::{part, at, low32, text_part};
+use crate::settings;
+use crate::system;
+use crate::things::Sort;
+use crate::types::{Dec, List, Res, Ty, Val, cast, err, err_detail, unsupported};
+use crate::wal;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// An argument that is an oid.
+fn oid(v: &[Val], i: usize) -> u32 {
+    low32(int(v, i).cast_unsigned())
+}
+
+fn maybe(s: Option<String>) -> R {
+    Ok(s.map_or(Val::Null, Val::text))
+}
+
+fn to_reg(kind: u32, name: &str) -> R {
+    // A number isn't a name, except where these functions take it for one.
+    match catalog::reg_named(kind, name) {
+        Ok(oid) if oid != 0 => num(oid as i64),
+        _ => Ok(Val::Null),
+    }
+}
+
+thread_local! {
+    /// The last number that this session had of each sequence, and which sequence was last.
+    static DRAWN: RefCell<(HashMap<u32, i64>, Option<u32>)> = RefCell::new((HashMap::new(), None));
+}
+
+pub fn forget_drawn() {
+    DRAWN.with(|d| *d.borrow_mut() = (HashMap::new(), None));
+}
+
+/// How many numbers a record of the log covers.
+const AHEAD: i64 = 32;
+
+fn sequence(id: u32) -> Res<Arc<Sequence>> {
+    match db::the().object(id) {
+        Some(Object::Sequence(s)) => Ok(s),
+        Some(_) => err("42809", format!("\"{}\" is not a sequence", reg_name(2205, id))),
+        None => err("42P01", format!("relation with OID {id} does not exist")),
+    }
+}
+
+/// Fails unless the current role may see where a sequence is.
+fn may_read(s: &db::Sequence) -> Res<()> {
+    let role = roles::current();
+    if roles::may(role, s.owner, &s.rights, b'r') || roles::may(role, s.owner, &s.rights, b'U') {
+        return Ok(());
+    }
+    err("42501", format!("permission denied for sequence {}", s.name))
+}
+
+pub fn next_value(id: u32, is_trusted: bool) -> Res<i64> {
+    let s = sequence(id)?;
+    let role = roles::current();
+    if !is_trusted && !roles::may(role, s.owner, &s.rights, b'U') && !roles::may(role, s.owner, &s.rights, b'w') {
+        return err("42501", format!("permission denied for sequence {}", s.name));
+    }
+    if !is_trusted {
+        may_draw(&s, "nextval()")?;
+    }
+    let mut state = s.state.0.lock();
+    let (last, is_called, ahead) = *state;
+    let step = |n: i64| match n.checked_add(s.step) {
+        Some(n) if n >= s.min && n <= s.max => Some(n),
+        _ => None,
+    };
+    let next = if !is_called {
+        last
+    } else {
+        match step(last) {
+            Some(n) => n,
+            None if s.cycles => if s.step > 0 { s.min } else { s.max },
+            None if s.step > 0 => return err("2200H", format!("nextval: reached maximum value of sequence \"{}\" ({})", s.name, s.max)),
+            None => return err("2200H", format!("nextval: reached minimum value of sequence \"{}\" ({})", s.name, s.min)),
+        }
+    };
+    let mut ahead = ahead - 1;
+    if ahead < 0 || !is_called || step(last).is_none() {
+        ahead = AHEAD;
+        let covered = next.saturating_add(s.step.saturating_mul(AHEAD)).clamp(s.min, s.max);
+        if !s.is_temporary {
+            db::the().storage.wal.append(wal::SEQUENCE, 0, id, &[covered.cast_unsigned(), 1], &[])?;
+        }
+    }
+    *state = (next, true, ahead);
+    drop(state);
+    DRAWN.with(|d| {
+        let mut d = d.borrow_mut();
+        d.0.insert(id, next);
+        d.1 = Some(id);
+    });
+    Ok(next)
+}
+
+/// Fails in a read-only transaction, which may only change temporary sequences.
+fn may_draw(s: &Arc<Sequence>, what: &str) -> Res<()> {
+    if settings::current().is_locked && !db::the().is_temporary(&Object::Sequence(s.clone())) {
+        return err("25006", format!("cannot execute {what} in a read-only transaction"));
+    }
+    Ok(())
+}
+
+pub fn set_value(id: u32, n: i64, is_called: bool) -> Res<()> {
+    let s = sequence(id)?;
+    if !roles::may(roles::current(), s.owner, &s.rights, b'w') {
+        return err("42501", format!("permission denied for sequence {}", s.name));
+    }
+    may_draw(&s, "setval()")?;
+    if n < s.min || n > s.max {
+        return err("22003", format!("setval: value {n} is out of bounds for sequence \"{}\" ({}..{})", s.name, s.min, s.max));
+    }
+    let mut state = s.state.0.lock();
+    if !s.is_temporary {
+        db::the().storage.wal.append(wal::SEQUENCE, 0, id, &[n.cast_unsigned(), is_called as u64], &[])?;
+    }
+    *state = (n, is_called, 0);
+    drop(state);
+    if is_called {
+        DRAWN.with(|d| d.borrow_mut().0.insert(id, n));
+    }
+    Ok(())
+}
+
+// Definitions as SQL.
+
+fn names(table: &Table, columns: &[usize]) -> String {
+    columns.iter().map(|c| quote_name(&at(&table.columns, *c).name)).collect::<Vec<_>>().join(", ")
+}
+
+fn key_names(table: &Table, columns: &[usize], is_period: bool) -> String {
+    match columns.split_last() {
+        Some((last, rest)) if is_period => format!("{}, PERIOD {}", names(table, rest), names(table, &[*last])),
+        _ => names(table, columns),
+    }
+}
+
+fn exclusion_definition(table: &Table, index: &Index) -> String {
+    let keys: Vec<String> = index.operators.iter().enumerate().map(|(i, op)| {
+        format!("{}{} WITH {}", index_key(table, index, i), index.shown.get(i).map_or("", order_of), catalog::operator_by(*op).map_or("", |o| o.name))
+    }).collect();
+    let mut out = format!("EXCLUDE USING {} ({})", index.method, keys.join(", "));
+    if !index.include.is_empty() {
+        out.push_str(&format!(" INCLUDE ({})", names(table, &index.include)));
+    }
+    if let Some(filter) = &index.filter {
+        out.push_str(&format!(" WHERE ({})", show_as(filter, Some(Ty::Bool), &table.columns)));
+    }
+    out.push_str(if index.is_deferred { " DEFERRABLE INITIALLY DEFERRED" } else if index.is_deferrable { " DEFERRABLE" } else { "" });
+    out
+}
+
+fn order_of(key: &crate::heap::IndexKey) -> &'static str {
+    match (key.desc, key.nulls_first) {
+        (false, false) => "",
+        (false, true) => " NULLS FIRST",
+        (true, true) => " DESC",
+        (true, false) => " DESC NULLS LAST",
+    }
+}
+
+/// The operator class of an index's column, if it isn't the type's own.
+fn shown_class(key: &crate::heap::IndexKey, method: &str) -> String {
+    if key.options.is_empty() && (key.class == 0 || crate::classes::is_usual(key.class)) {
+        return String::new();
+    }
+    let class = if key.class == 0 { crate::system::class_of(key.ty.base(), method) } else { key.class };
+    let name = crate::things::shown(crate::things::Sort::Class, class).unwrap_or_default();
+    if key.options.is_empty() { format!(" {name}") } else { format!(" {name} ({})", key.options) }
+}
+
+pub fn index_key(table: &Table, index: &Index, i: usize) -> String {
+    let text = match index.keys.get(i) {
+        Some(x) => show_as(x, index.shown.get(i).map(|s| s.ty), &table.columns),
+        None => return String::new(),
+    };
+    // A function call needs no parentheses, and other expressions do.
+    let is_simple = matches!(index.keys.get(i), Some(crate::expr::X::Col(_))) || matches!(index.keys.get(i), Some(crate::expr::X::Call(info, _)) if catalog::operator_of(info.proc).is_none());
+    if is_simple { text } else { format!("({text})") }
+}
+
+/// The pretty form of a definition, in which only the keys and the condition have expressions.
+fn pretty_index(text: String) -> String {
+    let Some((head, rest)) = text.split_once(" USING ") else { return text };
+    let (keys, filter) = match rest.split_once(" WHERE ") {
+        Some((keys, filter)) => (keys, format!(" WHERE {}", pretty(filter))),
+        None => (rest, String::new()),
+    };
+    format!("{head} USING {}{filter}", crate::deparse::pretty_keys(keys))
+}
+
+fn pretty_constraint(text: String) -> String {
+    let Some(rest) = text.strip_prefix("CHECK (") else { return text };
+    let end = [" NOT VALID", " NOT ENFORCED", " NO INHERIT NOT VALID", " NO INHERIT NOT ENFORCED", " NO INHERIT"].into_iter().filter(|e| rest.ends_with(e)).max_by_key(|e| e.len()).unwrap_or("");
+    let rest = rest.strip_suffix(end).unwrap_or(rest);
+    format!("CHECK ({}){end}", pretty(rest.strip_suffix(')').unwrap_or(rest)))
+}
+
+pub fn index_definition(table: &Table, index: &Index) -> String {
+    let keys: Vec<String> = index.shown.iter().enumerate().map(|(i, key)| format!("{}{}{}", index_key(table, index, i), shown_class(key, &index.method), order_of(key))).collect();
+    let schema = catalog::schema_name(table.schema).unwrap_or_default();
+    let mut out = format!(
+        "CREATE {}INDEX {} ON {}{}.{} USING {} ({})",
+        if index.is_unique { "UNIQUE " } else { "" },
+        quote_name(&index.name),
+        if table.kin.split.is_some() { "ONLY " } else { "" },
+        quote_name(&schema),
+        quote_name(&table.name),
+        index.method,
+        keys.join(", ")
+    );
+    if !index.include.is_empty() {
+        out.push_str(&format!(" INCLUDE ({})", names(table, &index.include)));
+    }
+    if index.nulls_equal {
+        out.push_str(" NULLS NOT DISTINCT");
+    }
+    if let Some(filter) = &index.filter {
+        out.push_str(&format!(" WHERE {}", show_as(filter, Some(Ty::Bool), &table.columns)));
+    }
+    out
+}
+
+pub fn foreign_definition(table: &Table, f: &Foreign) -> String {
+    let (shown, columns) = match db::the().table_by_id(f.target) {
+        Some(t) => (reg_name(2205, f.target), key_names(&t, &f.targets, f.is_period)),
+        None => (f.target.to_string(), String::new()),
+    };
+    let mut out = format!("FOREIGN KEY ({}) REFERENCES {shown}({columns})", key_names(table, &f.columns, f.is_period));
+    if f.is_full {
+        out.push_str(" MATCH FULL");
+    }
+    let action = |word: &str, a: Action| match a {
+        Action::Nothing => String::new(),
+        Action::Restrict => format!(" ON {word} RESTRICT"),
+        Action::Cascade => format!(" ON {word} CASCADE"),
+        Action::SetNull => format!(" ON {word} SET NULL"),
+        Action::SetDefault => format!(" ON {word} SET DEFAULT"),
+    };
+    out.push_str(&action("UPDATE", f.on_update));
+    out.push_str(&action("DELETE", f.on_delete));
+    if !f.only.is_empty() {
+        out.push_str(&format!(" ({})", names(table, &f.only)));
+    }
+    if f.is_deferrable {
+        out.push_str(" DEFERRABLE");
+    }
+    if f.is_deferred {
+        out.push_str(" INITIALLY DEFERRED");
+    }
+    if !f.is_enforced {
+        out.push_str(" NOT ENFORCED");
+    } else if !f.is_valid {
+        out.push_str(" NOT VALID");
+    }
+    out
+}
+
+/// A check's condition in PostgreSQL's words.
+pub fn check_text(table: &Table, text: &str) -> String {
+    let columns: Vec<(String, Ty)> = table.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+    match db::the().bind_over(&table.name, &columns, text) {
+        Ok((x, _)) => show_as(&x, Some(Ty::Bool), &table.columns),
+        Err(_) => text.to_string(),
+    }
+}
+
+pub fn default_text(table: &Table, column: usize) -> Option<String> {
+    let c = table.columns.get(column)?;
+    let text = c.default.as_ref()?;
+    let columns: Vec<(String, Ty)> = table.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+    Some(match db::the().bind_over(&table.name, &columns, text) {
+        Ok((x, ty)) => show_as(&x, Some(if ty == Ty::Unknown || ty == Ty::Text && c.ty.is_text() { c.ty.plain() } else { ty }), &table.columns),
+        Err(_) => text.clone(),
+    })
+}
+
+/// The partitions of a table or of an index that is split.
+fn parts_of(id: u32) -> Option<Vec<u32>> {
+    let db = db::the();
+    if let Some(t) = db.table_by_id(id) {
+        return t.kin.split.as_ref().map(|_| crate::family::children(db, &t).iter().map(|c| c.id).collect());
+    }
+    let (t, _) = db.index_by_id(id)?;
+    t.kin.split.as_ref().map(|_| crate::family::children(db, &t).iter().flat_map(|c| c.indexes.iter().filter(|i| i.parent == id).map(|i| i.id).collect::<Vec<_>>()).collect())
+}
+
+/// Whether a relation goes with partitions, and it and what is above it.
+fn kin_of(id: u32) -> Option<(bool, Vec<u32>)> {
+    let db = db::the();
+    let mut out = vec![id];
+    if let Some(t) = db.table_by_id(id) {
+        let is_part = t.kin.bound.is_some();
+        if is_part {
+            out.extend(crate::family::above(db, &t).iter().map(|t| t.id));
+        }
+        return Some((is_part || t.kin.split.is_some(), out));
+    }
+    let (t, mut i) = db.index_by_id(id)?;
+    let is_part = i.parent != 0 || t.kin.split.is_some();
+    while let Some((_, above)) = db.index_by_id(i.parent) {
+        out.push(above.id);
+        i = above;
+    }
+    Some((is_part, out))
+}
+
+/// Whether a row's keys belong to a partition of a table that is split by hash.
+fn hash_fits(v: &[Val]) -> R {
+    if v.iter().take(3).any(|v| v.is_null()) {
+        return truth(false);
+    }
+    let (modulus, remainder) = (int(v, 1), int(v, 2));
+    let bad = |msg: String| err("22023", msg);
+    let Some(t) = db::the().table_by_id(oid(v, 0)) else { return bad("could not open relation".to_string()) };
+    let Some(split) = t.kin.split.as_ref().filter(|s| s.is_hash()) else { return bad(format!("\"{}\" is not a hash partitioned table", t.name)) };
+    if modulus <= 0 {
+        return bad("modulus for hash partition must be an integer value greater than zero".to_string());
+    }
+    if remainder < 0 {
+        return bad("remainder for hash partition must be an integer value greater than or equal to zero".to_string());
+    }
+    if remainder >= modulus {
+        return bad("remainder for hash partition must be less than modulus".to_string());
+    }
+    let values: Vec<Val> = match v.get(3) {
+        Some(Val::List(list)) if v.len() == 4 && split.keys.len() != 1 => list.vals.clone(),
+        _ => v.iter().skip(3).cloned().collect(),
+    };
+    if values.len() != split.keys.len() {
+        return bad(format!("number of partitioning columns ({}) does not match number of partition keys provided ({})", split.keys.len(), values.len()));
+    }
+    truth(split.hash(&values).checked_rem(modulus.cast_unsigned()) == Some(remainder.cast_unsigned()))
+}
+
+pub fn constraint_definition(id: u32) -> Option<String> {
+    for table in db::the().tables() {
+        if let Some(index) = table.indexes.iter().find(|i| i.constraint == id) {
+            if !index.operators.is_empty() && !index.is_temporal {
+                return Some(exclusion_definition(&table, index));
+            }
+            let kind = if index.is_primary { "PRIMARY KEY" } else { "UNIQUE" };
+            let nulls = if index.nulls_equal { " NULLS NOT DISTINCT" } else { "" };
+            let keys: Vec<String> = (0..index.keys.len()).map(|i| index_key(&table, index, i)).collect();
+            let nulls_end = if index.is_temporal { " WITHOUT OVERLAPS" } else { "" };
+            let include = if index.include.is_empty() { String::new() } else { format!(" INCLUDE ({})", names(&table, &index.include)) };
+            let rest = if index.is_deferred { " DEFERRABLE INITIALLY DEFERRED" } else if index.is_deferrable { " DEFERRABLE" } else { "" };
+            return Some(format!("{kind}{nulls} ({}{nulls_end}){include}{rest}", keys.join(", ")));
+        }
+        if let Some(c) = table.checks.iter().find(|c| c.id == id) {
+            let rest = if !c.is_enforced { " NOT ENFORCED" } else if c.is_valid { "" } else { " NOT VALID" };
+            return Some(format!("CHECK ({}){}{rest}", check_text(&table, &c.text), if c.no_inherit { " NO INHERIT" } else { "" }));
+        }
+        if let Some(f) = table.foreigns.iter().find(|f| f.id == id) {
+            return Some(foreign_definition(&table, f));
+        }
+        if let Some(i) = system::not_null_column(&table, id) {
+            let c = at(&table.columns, i);
+            return Some(format!("NOT NULL {}{}{}", quote_name(&c.name), if c.rule.no_inherit { " NO INHERIT" } else { "" }, if c.rule.is_invalid { " NOT VALID" } else { "" }));
+        }
+    }
+    for o in db::the().all() {
+        if let Object::Domain(d) = o {
+            if let Some(c) = d.checks.iter().find(|c| c.id == id) {
+                return Some(crate::domain::definition(&d, c));
+            }
+            if d.not_null.is_some() && system::domain_not_null_oid(d.id) == id {
+                return Some("NOT NULL".to_string());
+            }
+        }
+    }
+    None
+}
+
+fn view_text(id: u32) -> Option<String> {
+    let text = match db::the().object(id) {
+        Some(Object::View(v)) => v.text.clone(),
+        Some(Object::Table(t)) => t.view.as_ref()?.0.clone(),
+        _ => match catalog::system_rel(id)?.query.as_ref() {
+            Some(q) => q.clone(),
+            None => return None,
+        },
+    };
+    let text = text.trim().trim_end_matches(';');
+    Some(format!(" {text};"))
+}
+
+// Rights.
+
+fn letter(word: &str) -> Option<u8> {
+    Some(match word {
+        "SELECT" => b'r',
+        "INSERT" => b'a',
+        "UPDATE" => b'w',
+        "DELETE" => b'd',
+        "TRUNCATE" => b'D',
+        "REFERENCES" => b'x',
+        "TRIGGER" => b't',
+        "MAINTAIN" => b'm',
+        "USAGE" => b'U',
+        "CREATE" => b'C',
+        "CONNECT" => b'c',
+        "TEMP" | "TEMPORARY" => b'T',
+        "EXECUTE" => b'X',
+        "SET" => b's',
+        "ALTER SYSTEM" => b'A',
+        _ => return None,
+    })
+}
+
+pub const LETTERS: [(u8, &str); 15] = [
+    (b'a', "INSERT"), (b'r', "SELECT"), (b'w', "UPDATE"), (b'd', "DELETE"), (b'D', "TRUNCATE"), (b'x', "REFERENCES"), (b't', "TRIGGER"), (b'X', "EXECUTE"), (b'U', "USAGE"),
+    (b'C', "CREATE"), (b'T', "TEMPORARY"), (b'c', "CONNECT"), (b's', "SET"), (b'A', "ALTER SYSTEM"), (b'm', "MAINTAIN"),
+];
+
+fn role_arg(v: &[Val], i: usize) -> Res<u32> {
+    match v.get(i) {
+        Some(Val::Text(name)) if &**name == "public" => Ok(0),
+        Some(Val::Text(name)) => Ok(roles::needed(name)?.id),
+        _ => Ok(oid(v, i)),
+    }
+}
+
+fn letters_of(word: &str) -> String {
+    word.trim().to_ascii_uppercase()
+}
+
+/// The names of a dotted one. If it isn't `strict`, anything may follow them.
+fn identifiers(whole: &str, strict: bool) -> Res<Vec<String>> {
+    let msg = || format!("string is not a valid identifier: \"{whole}\"");
+    let refuse = |detail: &str| err_detail("22023", msg(), detail.to_string());
+    let trim = |s: &'_ str| -> usize { s.len() - s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']).len() };
+    let is_start = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
+    let mut out = Vec::new();
+    let mut at = trim(whole);
+    loop {
+        let rest = whole.get(at..).unwrap_or("");
+        let mut name = String::new();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let mut chars = quoted.char_indices().peekable();
+            let end = loop {
+                match chars.next() {
+                    Some((_, '"')) if chars.peek().is_some_and(|c| c.1 == '"') => {
+                        chars.next();
+                        name.push('"');
+                    }
+                    Some((i, '"')) => break i,
+                    Some((_, c)) => name.push(c),
+                    None => return refuse("String has unclosed double quotes."),
+                }
+            };
+            if name.is_empty() {
+                return refuse("Quoted identifier must not be empty.");
+            }
+            at += end + 2;
+        } else if rest.starts_with(is_start) {
+            let raw: String = rest.chars().take_while(|c| is_start(*c) || c.is_ascii_digit() || *c == '$').collect();
+            at += raw.len();
+            name = raw.to_ascii_lowercase();
+        } else if rest.starts_with('.') {
+            return refuse("No valid identifier before \".\".");
+        } else if !out.is_empty() {
+            return refuse("No valid identifier after \".\".");
+        } else {
+            return err("22023", msg());
+        }
+        out.push(name);
+        at += trim(whole.get(at..).unwrap_or(""));
+        match whole.get(at..).and_then(|s| s.chars().next()) {
+            Some('.') => at += 1 + trim(whole.get(at + 1..).unwrap_or("")),
+            Some(_) if strict => return err("22023", msg()),
+            _ => return Ok(out),
+        }
+    }
+}
+
+/// Answers `has_x_privilege([role,] thing [, column], privilege)`.
+fn privilege<'a>(info: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
+    let is_column = info.name == "has_column_privilege";
+    let is_any = info.name == "has_any_column_privilege";
+    let (role, first) = if v.len() > 2 + is_column as usize { (role_arg(v, 0)?, 1) } else { (roles::current(), 0) };
+    let kind = info.name.trim_start_matches("has_").trim_end_matches("_privilege");
+    let known: &[u8] = match kind {
+        "table" => b"rawdDxtm",
+        "column" | "any_column" => b"rawx",
+        "sequence" => b"rwU",
+        "schema" => b"UC",
+        "database" => b"CcT",
+        "function" => b"X",
+        "type" | "language" | "server" | "foreign_data_wrapper" => b"U",
+        "tablespace" => b"C",
+        _ => b"sA",
+    };
+    let mut letters = Vec::new();
+    let words = text(v, v.len() - 1).to_string();
+    for word in words.split(',') {
+        let word = word.trim();
+        let upper = word.to_ascii_uppercase();
+        let (name, with_option) = match upper.split_once(" WITH GRANT OPTION") {
+            Some((name, _)) => (name.to_string(), true),
+            None => (upper, false),
+        };
+        match letter(&name) {
+            Some(l) if known.contains(&l) => letters.push((l, with_option)),
+            _ => return err("22023", format!("unrecognized privilege type: \"{word}\"")),
+        }
+    }
+    let named = |reg: u32| -> Res<u32> {
+        match v.get(first) {
+            Some(Val::Text(name)) => catalog::reg_named(reg, name),
+            _ => Ok(oid(v, first)),
+        }
+    };
+    let is_super = db::the().role(role).is_some_and(|r| r.is_super);
+    let id = match kind {
+        "sequence" => {
+            let id = named(2205)?;
+            if !matches!(db::the().object(id), Some(Object::Sequence(_)) | None) || catalog::system_rel(id).is_some() {
+                return err("42809", format!("\"{}\" is not a sequence", reg_name(2205, id)));
+            }
+            id
+        }
+        "table" | "any_column" | "column" => named(2205)?,
+        "schema" => match v.get(first) {
+            Some(Val::Text(name)) => match catalog::schema_oid(name) {
+                Some(id) => id,
+                None => return err("3F000", format!("schema \"{name}\" does not exist")),
+            },
+            _ => oid(v, first),
+        },
+        "database" => return truth(letters.iter().any(|l| roles::may_database(role, l.0))),
+        "function" => named(2202)?,
+        "type" => named(2206)?,
+        "language" => return truth(true),
+        _ => return truth(is_super),
+    };
+    let any = |owner: u32, rights: &Option<Vec<Right>>| truth(letters.iter().any(|l| if l.1 { roles::may_give(role, owner, rights, l.0) } else { roles::may(role, owner, rights, l.0) }));
+    if is_column || is_any {
+        let (owner, rights, names): (u32, _, Vec<String>) = match db::the().object(id) {
+            Some(Object::Table(t)) => (t.owner, t.rights.clone(), t.columns.iter().map(|c| c.name.clone()).collect()),
+            Some(Object::View(t)) => (t.owner, t.rights.clone(), t.columns.iter().map(|c| c.0.clone()).collect()),
+            Some(_) => return Ok(Val::Null),
+            None => match catalog::system_rel(id) {
+                Some(rel) => (db::FIRST_ROLE, None, rel.columns.iter().map(|c| c.0.clone()).collect()),
+                None => return Ok(Val::Null),
+            },
+        };
+        let mut columns = Vec::new();
+        if is_column {
+            let found = match v.get(first + 1) {
+                Some(Val::Text(name)) => match names.iter().position(|n| n == &**name) {
+                    Some(i) => i + 1,
+                    None => return err("42703", format!("column \"{name}\" of relation \"{}\" does not exist", reg_name(2205, id))),
+                },
+                _ => int(v, first + 1) as usize,
+            };
+            if found == 0 || found > names.len() {
+                return Ok(Val::Null);
+            }
+            columns.push(crate::safe::len32(found));
+        }
+        if matches!(any(owner, &rights), Ok(Val::Bool(true))) {
+            return truth(true);
+        }
+        if db::the().object(id).is_none() {
+            return truth(is_super || letters.contains(&(b'r', false)) && !matches!(id, 1260 | 1418));
+        }
+        let rights: Vec<Right> = rights.unwrap_or_default();
+        return truth(letters.iter().any(|l| {
+            let some: Vec<Right> = rights.iter().filter(|r| r.can_grant || !l.1).cloned().collect();
+            roles::may_columns(role, &some, l.0, &columns)
+        }));
+    }
+    match db::the().object(id) {
+        Some(Object::Table(t)) => any(t.owner, &t.rights),
+        Some(Object::View(t)) => any(t.owner, &t.rights),
+        Some(Object::Sequence(t)) => any(t.owner, &t.rights),
+        Some(Object::Function(f)) if f.rights.is_some() => any(f.owner, &f.rights),
+        _ if kind == "function" => truth(true),
+        Some(o) if kind == "type" => match (o.owned(), o.rights()) {
+            (Some((owner, _)), Some(rights)) => any(owner, &Some(rights.clone())),
+            _ => truth(true),
+        },
+        None if kind == "type" => if catalog::type_row(id).is_some() { truth(true) } else { Ok(Val::Null) },
+        // Everyone may use the schema `public`.
+        Some(Object::Schema(s)) => {
+            if s.id == catalog::PUBLIC && s.rights.is_none() && letters.contains(&(b'U', false)) {
+                return truth(true);
+            }
+            any(s.owner, &s.rights)
+        }
+        _ if catalog::system_rel(id).is_some() => truth(is_super || letters.contains(&(b'r', false)) && !matches!(id, 1260 | 1418)),
+        _ if kind == "schema" && matches!(id, PG_CATALOG | catalog::INFORMATION_SCHEMA) => truth(is_super || letters.contains(&(b'U', false))),
+        _ => Ok(Val::Null),
+    }
+}
+
+/// Whether a function's name and arguments mean it, with the schemas that are searched.
+pub fn is_first(f: &db::Function) -> bool {
+    // The system's come first.
+    catalog::procs_in(None, &f.name).iter().find(|p| p.args == f.proc.args).is_some_and(|p| p.oid == f.id)
+}
+
+fn is_visible(kind: u32, id: u32) -> Option<bool> {
+    match kind {
+        2205 => {
+            if let Some(rel) = catalog::system_rel(id) {
+                return Some(rel.schema == PG_CATALOG);
+            }
+            if id < db::FIRST_OID {
+                return Some(true);
+            }
+            let name = match db::the().object(id.saturating_sub(2)) {
+                Some(Object::Composite(c)) => db::the().shown_name(c.schema, &c.name),
+                _ => db::the().relation_name(id)?,
+            };
+            // A shown name has its schema only if it is needed.
+            Some(!catalog::split_name(&name).is_some_and(|p| p.len() > 1))
+        }
+        2206 => {
+            if let Some(t) = catalog::type_row(id) {
+                return Some(t.schema == PG_CATALOG);
+            }
+            Some(!catalog::split_name(db::the().type_name(id)?.trim_end_matches("[]")).is_some_and(|p| p.len() > 1))
+        }
+        2202 => match db::the().function(id) {
+            Some(f) => Some(is_first(&f)),
+            None => catalog::proc(id).map(|p| p.schema == PG_CATALOG),
+        },
+        _ => Some(true),
+    }
+}
+
+pub fn pretty_size(size: &Number) -> Res<String> {
+    let units = ["bytes", "kB", "MB", "GB", "TB", "PB"];
+    let (mut n, mut unit) = (size.clone(), 0);
+    if n.abs().order(&Number::from(10 * 1024)).is_lt() {
+        return Ok(format!("{} bytes", n.show()));
+    }
+    // One bit more is kept until the end, to round by.
+    n = n.div_whole(&Number::from(512))?;
+    unit += 1;
+    while n.abs().order(&Number::from(20 * 1024 - 1)).is_ge() && unit < 5 {
+        n = n.div_whole(&Number::from(1024))?;
+        unit += 1;
+    }
+    let half = n.add(&Number::from(if n.sign() < 0 { -1 } else { 1 }))?.div_whole(&Number::from(2))?;
+    Ok(format!("{} {}", half.show(), *at(&units, unit)))
+}
+
+fn size_bytes(size: &str) -> Res<i64> {
+    let text = size.trim_matches(|c: char| c.is_ascii_whitespace());
+    let digits = |from: usize| from + part(text.as_bytes(), from, text.len()).iter().take_while(|b| b.is_ascii_digit()).count();
+    let is = |i: usize, set: &[u8]| text.as_bytes().get(i).is_some_and(|b| set.contains(b));
+    let start = is(0, b"+-") as usize;
+    let mut end = digits(start);
+    let mut has_digits = end > start;
+    if is(end, b".") {
+        let last = digits(end + 1);
+        has_digits |= last > end + 1;
+        end = last;
+    }
+    if !has_digits {
+        return err("22023", format!("invalid size: \"{size}\""));
+    }
+    if is(end, b"eE") {
+        let from = end + 1 + is(end + 1, b"+-") as usize;
+        if digits(from) > from {
+            end = digits(from);
+        }
+    }
+    let number = text_part(text, 0, end);
+    let n = Number::read(number, number)?;
+    let unit = text_part(text, end, text.len()).trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let power = match unit.to_ascii_lowercase().as_str() {
+        "" | "bytes" | "b" => 0,
+        "kb" => 10,
+        "mb" => 20,
+        "gb" => 30,
+        "tb" => 40,
+        "pb" => 50,
+        _ => {
+            let hint = "Valid units are \"bytes\", \"B\", \"kB\", \"MB\", \"GB\", \"TB\", and \"PB\".";
+            return crate::types::err_hint("22023", format!("invalid size: \"{size}\""), hint).map_err(|e| crate::types::PgErr { detail: Some(format!("Invalid size unit: \"{unit}\".")), ..*e }.into());
+        }
+    };
+    match n.mul(&Number::from(1i64 << power))?.to_int() {
+        Some(n) => Ok(n),
+        None => crate::types::out_of_range(Ty::Int8),
+    }
+}
+
+/// The bytes of a relation's pages, or of its indexes too.
+fn size_of(id: u32, with_indexes: bool) -> Option<i64> {
+    let table = match db::the().table_by_id(id) {
+        Some(t) => t,
+        None => {
+            if let Some((_, index)) = db::the().index_by_id(id) {
+                return Some(index.tree.size() as i64);
+            }
+            return if db::the().object(id).is_some() || catalog::system_rel(id).is_some() { Some(8192) } else { None };
+        }
+    };
+    let mut size = table.heap.page_count() as i64 * 8192;
+    if with_indexes {
+        size += table.indexes.iter().map(|i| i.tree.size() as i64).sum::<i64>();
+    }
+    Some(size)
+}
+
+/// A comment, or the description that the system comes with.
+fn description(class: u32, object: u32, column: u32) -> Option<String> {
+    if let Some(c) = db::the().comment(class, object, column) {
+        return Some(c.text.clone());
+    }
+    system::described(object, class, column)
+}
+
+fn lock_key(i: &CallInfo, v: &[Val]) -> (i64, bool) {
+    if i.args.len() == 2 { (int(v, 0) << 32 | int(v, 1) & 0xffff_ffff, true) } else { (int(v, 0), false) }
+}
+
+fn sleep(us: i64) -> R {
+    let end = crate::session::now().saturating_add(us);
+    loop {
+        peers::me().check()?;
+        let left = end - crate::session::now();
+        if left <= 0 {
+            return say("");
+        }
+        std::thread::sleep(Duration::from_micros(left.min(20_000).unsigned_abs()));
+    }
+}
+
+pub fn find(src: &str) -> Option<F> {
+    let f: F = match src {
+        // The session.
+        "current_user" => |_, c, _| say(&c.env.settings.user),
+        "session_user" => |_, c, _| say(&c.env.settings.login),
+        "system_user" => |_, _, _| Ok(Val::Null),
+        "current_database" => |_, c, _| say(&c.env.settings.database),
+        "current_schema" => |_, _, _| maybe(catalog::search_path().into_iter().find(|s| *s != PG_CATALOG).and_then(catalog::schema_name)),
+        "current_schemas" => |_, _, v| {
+            let with_implicit = flag(v, 0);
+            let mut path = catalog::search_path();
+            if with_implicit && !path.contains(&PG_CATALOG) {
+                path.insert(0, PG_CATALOG);
+            }
+            Ok(List::array(Ty::Name, path.into_iter().filter_map(catalog::schema_name).map(Val::text).collect()))
+        },
+        "current_query" => |_, _, _| say(peers::me().doing.lock().query.clone()),
+        "pgsql_version" => |_, _, _| say(crate::VERSION),
+        "pg_backend_pid" => |_, _, _| num(peers::me().pid as i64),
+        "pg_postmaster_start_time" | "pg_conf_load_time" => |_, _, _| Ok(Val::Time(db::the().started)),
+        "pg_is_in_recovery" | "pg_is_wal_replay_paused" | "pg_jit_available" | "pg_numa_available" => |_, _, _| truth(false),
+        "pg_cancel_backend" | "pg_terminate_backend" => |i, _, v| {
+            let me = roles::current();
+            let pid = oid(v, 0);
+            if let Some(peer) = peers::all().into_iter().find(|p| p.pid == pid) {
+                let (word, what) = if i.name == "pg_cancel_backend" { ("cancel query", "query is being canceled") } else { ("terminate process", "process is being terminated") };
+                let refuse = |detail: String| err_detail("42501", format!("permission denied to {word}"), detail);
+                if !roles::is_superuser(&c_user()) {
+                    if roles::is_superuser(&peer.user) {
+                        let word = if word == "cancel query" { "cancel queries" } else { "terminate processes" };
+                        return refuse(format!("Only roles with the SUPERUSER attribute may {word} of roles with the SUPERUSER attribute."));
+                    }
+                    if !roles::oid_of(&peer.user).is_some_and(|of| roles::is_member(me, of)) && !roles::is_member(me, 4200) {
+                        let word = if word == "cancel query" { "cancel this query" } else { "terminate this process" };
+                        return refuse(format!("Only roles with privileges of the role whose {what} or with privileges of the \"pg_signal_backend\" role may {word}."));
+                    }
+                }
+            }
+            truth(peers::stop(pid, if i.name == "pg_cancel_backend" { 1 } else { 2 }))
+        },
+        "pg_reload_conf" => |_, _, _| {
+            if !roles::is_superuser(&c_user()) {
+                return err("42501", "permission denied for function pg_reload_conf".to_string());
+            }
+            if let Some(Err(e)) = crate::db::get().map(|db| crate::tls::load(&db.folder)) {
+                eprintln!("LOG: {e}");
+            }
+            truth(true)
+        },
+        "pg_rotate_logfile" => |_, _, _| truth(true),
+        "show_config_by_name" | "show_config_by_name_missing_ok" => |_, _, v| match settings::current().get(text(v, 0)) {
+            Some(value) => say(value),
+            None if flag(v, 1) => Ok(Val::Null),
+            None => err("42704", format!("unrecognized configuration parameter \"{}\"", text(v, 0))),
+        },
+        "set_config_by_name" => |_, _, v| {
+            crate::session::set(text(v, 0), if has(v, 1) { Some(text(v, 1)) } else { None }, flag(v, 2))?;
+            maybe(settings::current().get(text(v, 0)))
+        },
+        "pg_settings_get_flags" => |_, _, v| Ok(if catalog::setting(text(v, 0)).is_some() { text_list(Vec::new()) } else { Val::Null }),
+        "pg_sleep" => |_, _, v| sleep((float(v, 0) * 1e6).clamp(0.0, 9e18) as i64),
+        "pg_sleep_for" => |_, _, v| match v.first() {
+            Some(Val::Interval(i)) => sleep(i64::try_from(i.span()).unwrap_or(i64::MAX)),
+            _ => sleep(0),
+        },
+        "pg_sleep_until" => |_, _, v| sleep(int(v, 0).saturating_sub(crate::session::now())),
+        "pg_current_xact_id" | "pg_current_xact_id_if_assigned" => |i, c, _| match &c.env.writer {
+            Some(w) => Ok(Val::Num(Dec::int(w.own.xid() as i64))),
+            None if i.name.ends_with("assigned") => Ok(Val::Null),
+            None => Ok(Val::Num(Dec::int(c.env.snap.next() as i64))),
+        },
+        "pg_current_snapshot" => |_, c, _| say(c.env.snap.show()),
+        // As the numbers go around, their difference has a sign.
+        "xid_age" => |_, c, v| match crate::funcs::text(v, 0).parse::<u32>() {
+            Ok(xid @ 3..) => Ok(Val::Int(low32(c.env.snap.next()).wrapping_sub(xid).cast_signed() as i64)),
+            _ => Ok(Val::Int(i32::MAX as i64)),
+        },
+        "pg_xact_status" => |_, c, v| {
+            let xid = u64::try_from(crate::numeric::Number::of(at(v, 0)).to_int().unwrap_or(i64::MAX)).unwrap_or(0);
+            let next = c.env.snap.next().max(c.env.writer.as_ref().map_or(0, |w| w.own.newest() + 1));
+            if xid >= next {
+                return err("22023", format!("transaction ID {xid} is in the future"));
+            }
+            let txns = &db::the().storage.txns;
+            // Older ones may be forgotten.
+            match xid {
+                0 => Ok(Val::Null),
+                1 | 2 => say("committed"),
+                _ if xid < txns.oldest() && !txns.is_committed(xid) && !txns.is_aborted(xid) => Ok(Val::Null),
+                _ if txns.is_committed(xid) => say("committed"),
+                _ if txns.is_aborted(xid) => say("aborted"),
+                _ => say("in progress"),
+            }
+        },
+        "pg_notify" => |_, _, v| {
+            if !(1..64).contains(&text(v, 0).len()) {
+                return err("22023", if has(v, 0) && !text(v, 0).is_empty() { "channel name too long".to_string() } else { "channel name cannot be empty".to_string() });
+            }
+            crate::session::note_notify(text(v, 0), text(v, 1));
+            say("")
+        },
+        "pg_notification_queue_usage" => |_, _, _| Ok(Val::Float(0.0)),
+        "pg_trigger_depth" => |_, _, _| num(crate::interp::depth()),
+        "pg_export_snapshot" => |_, _, _| unsupported("exporting snapshots"),
+        "row_security_active" | "row_security_active_name" => |_, _, v| {
+            let id = match v.first() {
+                Some(Val::Int(id)) => *id,
+                _ => match to_reg(2205, text(v, 0))? {
+                    Val::Int(id) => id,
+                    _ => return err("42P01", format!("relation \"{}\" does not exist", text(v, 0))),
+                },
+            };
+            let table = db::the().table_by_id(id as u32);
+            truth(table.is_some_and(|t| crate::policy::is_active(&t)))
+        },
+        "inet_client_addr" | "inet_server_addr" | "inet_client_port" | "inet_server_port" => |_, _, _| Ok(Val::Null),
+        // Advisory locks.
+        "pg_advisory_lock_int8" | "pg_advisory_lock_int4" | "pg_advisory_lock_shared_int8" | "pg_advisory_lock_shared_int4" | "pg_advisory_xact_lock_int8" | "pg_advisory_xact_lock_int4"
+        | "pg_advisory_xact_lock_shared_int8" | "pg_advisory_xact_lock_shared_int4" => |i, _, v| {
+            peers::lock(lock_key(i, v), i.name.ends_with("shared"), i.name.contains("xact"), true)?;
+            say("")
+        },
+        "pg_try_advisory_lock_int8" | "pg_try_advisory_lock_int4" | "pg_try_advisory_lock_shared_int8" | "pg_try_advisory_lock_shared_int4" | "pg_try_advisory_xact_lock_int8"
+        | "pg_try_advisory_xact_lock_int4" | "pg_try_advisory_xact_lock_shared_int8" | "pg_try_advisory_xact_lock_shared_int4" => |i, _, v| {
+            truth(peers::lock(lock_key(i, v), i.name.ends_with("shared"), i.name.contains("xact"), false)?)
+        },
+        "pg_advisory_unlock_int8" | "pg_advisory_unlock_int4" | "pg_advisory_unlock_shared_int8" | "pg_advisory_unlock_shared_int4" => |i, _, v| {
+            let is_shared = i.name.ends_with("shared");
+            let had = peers::unlock(lock_key(i, v), is_shared);
+            if !had {
+                crate::session::tell("WARNING", "01000", format!("you don't own a lock of type {}", if is_shared { "ShareLock" } else { "ExclusiveLock" }));
+            }
+            truth(had)
+        },
+        "pg_advisory_unlock_all" => |_, _, _| {
+            peers::unlock_all(peers::me().pid, false);
+            say("")
+        },
+        // Encodings.
+        "getdatabaseencoding" | "pg_client_encoding" => |_, _, _| say("UTF8"),
+        "PG_encoding_to_char" => |_, _, v| say(crate::rare::ENCODINGS.get(int(v, 0) as usize).copied().unwrap_or("")),
+        "PG_char_to_encoding" => |_, _, v| num(crate::rare::encoding(text(v, 0)).map_or(-1, |n| n as i64)),
+        "pg_encoding_max_length_sql" => |_, _, _| num(4),
+        "pg_collation_for" => |i, _, _| if ty(i, 0).is_text() { say("\"default\"") } else { Ok(Val::Null) },
+        "pg_collation_actual_version" | "pg_database_collation_actual_version" | "icu_unicode_version" => |_, _, _| Ok(Val::Null),
+        // Types and names.
+        "pg_typeof" => |i, _, _| num(ty(i, 0).oid() as i64),
+        "pg_basetype" => |_, _, v| {
+            let of = oid(v, 0);
+            match Ty::from_oid(of) {
+                ty @ Ty::Domain(_) => num(ty.base().oid() as i64),
+                _ if catalog::type_row(of).is_some() => num(of as i64),
+                _ => Ok(Val::Null),
+            }
+        },
+        "format_type" => |_, _, v| if has(v, 0) && has(v, 1) && int(v, 1) < 0 && matches!(oid(v, 0), 1042 | 1014) {
+            // Only a character type that is said to have no length is shown as this.
+            say(if oid(v, 0) == 1042 { "bpchar" } else { "bpchar[]" })
+        } else if has(v, 0) { say(format_type(oid(v, 0), if has(v, 1) { int(v, 1) as i32 } else { -1 })) } else { Ok(Val::Null) },
+        "to_regclass" => |_, _, v| to_reg(2205, text(v, 0)),
+        "to_regtype" => |_, _, v| to_reg(2206, text(v, 0)),
+        "to_regnamespace" => |_, _, v| to_reg(4089, text(v, 0)),
+        "to_regrole" => |_, _, v| to_reg(4096, text(v, 0)),
+        "to_regproc" => |_, _, v| to_reg(24, text(v, 0)),
+        "to_regprocedure" => |_, _, v| to_reg(2202, text(v, 0)),
+        "to_regoper" => |_, _, v| to_reg(2203, text(v, 0)),
+        "to_regoperator" => |_, _, v| to_reg(2204, text(v, 0)),
+        "to_regcollation" => |_, _, v| to_reg(4191, text(v, 0)),
+        "to_regtypemod" => |_, _, v| Ok(crate::sql::parse_type(text(v, 0)).map_or(Val::Null, |t| Val::Int(t.typmod() as i64))),
+        "text_regclass" => |_, _, v| num(catalog::reg_named(2205, text(v, 0))? as i64),
+        "nameconcatoid" => |_, _, v| {
+            let tail = format!("_{}", int(v, 1));
+            say(format!("{}{tail}", catalog::head(text(v, 0), 63 - tail.len())))
+        },
+        "oidvectortypes" => |_, _, v| {
+            let all = list(v, 0).map_or(Vec::new(), |l| l.vals.iter().map(|t| if let Val::Int(n) = t { format_type(low32(n.cast_unsigned()), -1) } else { String::new() }).collect());
+            say(all.join(", "))
+        },
+        "parse_ident" => |_, _, v| Ok(text_list(identifiers(text(v, 0), v.len() < 2 || flag(v, 1))?.into_iter().map(Val::text).collect())),
+        "pg_get_userbyid" => |_, _, v| say(roles::name_of(oid(v, 0)).unwrap_or(format!("unknown (OID={})", oid(v, 0)))),
+        "pg_table_is_visible" => |_, _, v| Ok(is_visible(2205, oid(v, 0)).map_or(Val::Null, Val::Bool)),
+        "pg_type_is_visible" => |_, _, v| Ok(is_visible(2206, oid(v, 0)).map_or(Val::Null, Val::Bool)),
+        "pg_function_is_visible" => |_, _, v| Ok(is_visible(2202, oid(v, 0)).map_or(Val::Null, Val::Bool)),
+        "pg_collation_is_visible" => |_, _, _| truth(true),
+        "pg_operator_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Operator, oid(v, 0))),
+        "pg_opclass_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Class, oid(v, 0))),
+        "pg_opfamily_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Family, oid(v, 0))),
+        "pg_conversion_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Conversion, oid(v, 0))),
+        "pg_statistics_obj_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Statistics, oid(v, 0))),
+        "pg_ts_config_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Configuration, oid(v, 0))),
+        "pg_ts_dict_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Dictionary, oid(v, 0))),
+        "pg_ts_parser_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Parser, oid(v, 0))),
+        "pg_ts_template_is_visible" => |_, _, v| Ok(crate::things::is_visible(Sort::Template, oid(v, 0))),
+        "pg_my_temp_schema" => |_, c, _| num(c.env.settings.temporary as i64),
+        "pg_is_other_temp_schema" => |_, c, v| truth(catalog::schema_name(oid(v, 0)).is_some_and(|n| n.starts_with("pg_temp_")) && oid(v, 0) != c.env.settings.temporary),
+        // Definitions.
+        "pg_get_expr" => |_, _, v| say(text(v, 0)),
+        "pg_get_expr_ext" => |_, _, v| say(if matches!(v.get(2), Some(Val::Bool(true))) { pretty(text(v, 0)) } else { text(v, 0).to_string() }),
+        "pg_get_indexdef" => |_, _, v| maybe(db::the().index_by_id(oid(v, 0)).map(|(t, i)| index_definition(&t, &i)).or_else(|| system::index_definition(oid(v, 0)))),
+        "pg_get_indexdef_ext" => |_, _, v| {
+            let n = int(v, 1);
+            let Some((t, i)) = db::the().index_by_id(oid(v, 0)) else {
+                return maybe(if n == 0 { system::index_definition(oid(v, 0)) } else { system::index_column(oid(v, 0), n as usize) });
+            };
+            if n == 0 {
+                let whole = index_definition(&t, &i);
+                return say(if matches!(v.get(2), Some(Val::Bool(true))) { pretty_index(whole.replacen(&format!("{}.{} USING ", quote_name(&catalog::schema_name(t.schema).unwrap_or_default()), quote_name(&t.name)), &format!("{} USING ", reg_name(2205, t.id)), 1)) } else { whole });
+            }
+            let k = n as usize - 1;
+            if k < i.keys.len() {
+                let key = index_key(&t, &i, k);
+                return say(if matches!(v.get(2), Some(Val::Bool(true))) && key.starts_with("((") { format!("({})", pretty(&key)) } else { key });
+            }
+            maybe(i.include.get(k - i.keys.len()).map(|c| quote_name(&at(&t.columns, *c).name)))
+        },
+        "pg_input_is_valid" => |_, _, v| truth(as_input(v)?.is_ok()),
+        "pg_get_constraintdef" => |_, _, v| maybe(constraint_definition(oid(v, 0))),
+        "pg_get_constraintdef_ext" => |_, _, v| maybe(constraint_definition(oid(v, 0)).map(|d| if matches!(v.get(1), Some(Val::Bool(true))) { pretty_constraint(d) } else { d })),
+        "pg_get_viewdef" | "pg_get_viewdef_ext" | "pg_get_viewdef_wrap" => |_, _, v| maybe(view_text(oid(v, 0))),
+        "pg_get_viewdef_name" | "pg_get_viewdef_name_ext" => |_, _, v| maybe(view_text(catalog::reg_named(2205, text(v, 0))?)),
+        "pg_get_partkeydef" => |_, _, v| maybe(db::the().table_by_id(oid(v, 0)).and_then(|t| t.kin.split.as_ref().map(|s| s.show()))),
+        "pg_get_partition_constraintdef" => |_, _, v| maybe(match db::the().table_by_id(oid(v, 0)) {
+            Some(t) => crate::family::show_constraint(db::the(), &t)?,
+            None => None,
+        }),
+        "satisfies_hash_partition" => |_, _, v| hash_fits(v),
+        "pg_partition_root" => |_, _, v| Ok(kin_of(oid(v, 0)).filter(|k| k.0).map_or(Val::Null, |k| Val::Int(k.1.last().copied().unwrap_or(0) as i64))),
+        "pg_get_statisticsobjdef" => |_, _, v| maybe(crate::rare::statistics_definition(oid(v, 0), false)),
+        "pg_get_statisticsobjdef_columns" => |_, _, v| maybe(crate::rare::statistics_definition(oid(v, 0), true)),
+        "pg_get_statisticsobjdef_expressions" => |_, _, v| Ok(crate::rare::statistics_expressions(oid(v, 0))),
+        "pg_get_ruledef" | "pg_get_ruledef_ext" => |_, _, v| maybe(match db::the().object(oid(v, 0)) {
+            Some(Object::Rewrite(r)) => Some(crate::rules::definition(&r, matches!(v.get(1), Some(Val::Bool(true))))),
+            _ => None,
+        }),
+        "pg_get_function_sqlbody" | "pg_get_function_arg_default" | "pg_get_acl" => |_, _, _| Ok(Val::Null),
+        "pg_get_triggerdef" | "pg_get_triggerdef_ext" => |_, _, v| maybe(match db::the().object(oid(v, 0)) {
+            Some(Object::Trigger(t)) => crate::routine::trigger_definition(&t, matches!(v.get(1), Some(Val::Bool(true)))),
+            _ => None,
+        }),
+        "pg_get_function_result" => |_, _, v| maybe(match db::the().function(oid(v, 0)) {
+            Some(f) => crate::routine::shown_result(&f),
+            None => catalog::proc(oid(v, 0)).map(|p| {
+            let one = if p.outs.len() > 1 {
+                format!("TABLE({})", p.outs.iter().map(|o| format!("{} {}", quote_name(&o.0), format_type(o.1, -1))).collect::<Vec<_>>().join(", "))
+            } else {
+                format_type(p.ret, -1)
+            };
+            if p.gives_set && p.outs.len() < 2 { format!("SETOF {one}") } else { one }
+            }),
+        }),
+        "pg_get_function_arguments" | "pg_get_function_identity_arguments" => |i, _, v| maybe(match db::the().function(oid(v, 0)) {
+            Some(f) => Some(crate::routine::shown_args(&f, i.name == "pg_get_function_arguments")),
+            None => catalog::proc(oid(v, 0)).map(|p| {
+            p.args.iter().enumerate().map(|(i, a)| {
+                let name = p.arg_names.get(i).filter(|n| !n.is_empty()).map_or(String::new(), |n| format!("{} ", quote_name(n)));
+                let word = if p.variadic != 0 && i + 1 == p.args.len() { "VARIADIC " } else { "" };
+                format!("{word}{name}{}", format_type(*a, -1))
+            }).collect::<Vec<_>>().join(", ")
+            }),
+        }),
+        "pg_get_functiondef" => |_, _, v| maybe(match db::the().function(oid(v, 0)) {
+            Some(f) if f.agg.is_some() => return err("42809", format!("\"{}\" is an aggregate function", f.name)),
+            Some(f) => Some(crate::routine::definition(&f)),
+            None => catalog::proc(oid(v, 0)).map(|p| format!("CREATE OR REPLACE FUNCTION pg_catalog.{}\n LANGUAGE internal\nAS $function${}$function$\n", reg_name(2202, p.oid), p.src)),
+        }),
+        "pg_get_serial_sequence" => |_, _, v| {
+            let id = catalog::reg_named(2205, text(v, 0))?;
+            let Some(table) = db::the().table_by_id(id) else { return err("42P01", format!("relation \"{}\" does not exist", text(v, 0))) };
+            let column = table.find_column(text(v, 1))?;
+            let found = db::the().all().into_iter().find_map(|o| match o {
+                Object::Sequence(s) if s.part_of.is_some_and(|p| p.0 == id && p.1 == column) => Some(s),
+                _ => None,
+            });
+            maybe(found.map(|s| format!("{}.{}", quote_name(&catalog::schema_name(s.schema).unwrap_or_default()), quote_name(&s.name))))
+        },
+        "obj_description" => |i, _, v| {
+            let class = if i.args.len() > 1 { catalog::reg_named(2205, &format!("pg_catalog.{}", quote_name(text(v, 1)))).unwrap_or(0) } else { 0 };
+            maybe(description(class, oid(v, 0), 0))
+        },
+        "shobj_description" => |_, _, v| maybe(description(catalog::reg_named(2205, &format!("pg_catalog.{}", quote_name(text(v, 1)))).unwrap_or(0), oid(v, 0), 0)),
+        "col_description" => |_, _, v| maybe(description(1259, oid(v, 0), oid(v, 1))),
+        "pg_describe_object" => |_, _, v| {
+            let id = oid(v, 1);
+            let sub = int(v, 2);
+            maybe(match oid(v, 0) {
+                1259 if sub > 0 => Some(format!("column {sub} of {}", reg_name(2205, id))),
+                1259 => Some(format!("{} {}", system::kind_word(id), reg_name(2205, id))),
+                1247 => Some(format!("type {}", format_type(id, -1))),
+                1255 => Some(format!("function {}", reg_name(2202, id))),
+                2615 => catalog::schema_name(id).map(|n| format!("schema {}", quote_name(&n))),
+                1260 => roles::name_of(id).map(|n| format!("role {n}")),
+                _ => None,
+            })
+        },
+        // Rights.
+        src if src.starts_with("has_") && src.contains("_privilege_") && !src.starts_with("has_large") => privilege,
+        src if src.starts_with("pg_has_role_") => |i, _, v| {
+            let (role, first) = if i.args.len() > 2 { (role_arg(v, 0)?, 1) } else { (roles::current(), 0) };
+            let of = role_arg(v, first)?;
+            truth(db::the().role(role).is_some_and(|r| r.is_super) || match letters_of(text(v, first + 1)).as_str() {
+                "MEMBER" => roles::is_linked(role, of),
+                "SET" => roles::can_be(role, of),
+                m if m.ends_with("OPTION") => roles::is_admin(role, of),
+                _ => roles::is_member(role, of),
+            })
+        },
+        "aclcontains" => |_, _, v| truth(words(v, 0).into_iter().flatten().any(|w| w == text(v, 1))),
+        "acldefault_sql" => |_, _, v| {
+            let owner = roles::name_of(oid(v, 1)).unwrap_or_default();
+            let owner = quote_name(&owner);
+            let (public, own) = match text(v, 0) {
+                "r" => ("", "arwdDxtm"),
+                "s" => ("", "rwU"),
+                "d" => ("Tc", "CTc"),
+                "f" => ("X", "X"),
+                "l" | "T" => ("U", "U"),
+                "n" => ("", "UC"),
+                "t" => ("", "C"),
+                "p" => ("", "sA"),
+                "F" | "S" => ("", "U"),
+                "L" => ("", "rw"),
+                "c" => return Ok(List::array(Ty::Other(1033), Vec::new())),
+                c => return err("XX000", format!("unrecognized object type abbreviation: {c}")),
+            };
+            let mut out = Vec::new();
+            if !public.is_empty() {
+                out.push(Val::text(format!("={public}/{owner}")));
+            }
+            out.push(Val::text(format!("{owner}={own}/{owner}")));
+            Ok(List::array(Ty::Other(1033), out))
+        },
+        // Sizes and files.
+        "pg_relation_size" | "pg_table_size" => |i, _, v| {
+            if i.args.len() > 1 && text(v, 1) != "main" && i.name == "pg_relation_size" {
+                return num(0);
+            }
+            Ok(size_of(oid(v, 0), false).map_or(Val::Null, Val::Int))
+        },
+        "pg_total_relation_size" => |_, _, v| Ok(size_of(oid(v, 0), true).map_or(Val::Null, Val::Int)),
+        "pg_indexes_size" => |_, _, v| Ok(size_of(oid(v, 0), true).zip(size_of(oid(v, 0), false)).map_or(Val::Null, |(a, b)| Val::Int(a - b))),
+        "pg_database_size_name" | "pg_database_size_oid" | "pg_tablespace_size_name" | "pg_tablespace_size_oid" => |_, _, _| {
+            num(db::the().tables().iter().filter_map(|t| size_of(t.id, true)).sum::<i64>() + 7_000_000)
+        },
+        "pg_size_pretty" | "pg_size_pretty_numeric" => |_, _, v| say(pretty_size(&crate::funcs::dec(v, 0))?),
+        "pg_size_bytes" => |_, _, v| num(size_bytes(text(v, 0))?),
+        "pg_column_size" => |_, _, v| {
+            let mut out = Vec::new();
+            at(v, 0).pack(&mut out);
+            num(out.len() as i64)
+        },
+        "pg_column_compression" | "pg_column_toast_chunk_id" | "pg_tablespace_location" | "pg_filenode_relation" => |i, _, _| if i.name == "pg_tablespace_location" { say("") } else { Ok(Val::Null) },
+        "pg_relation_filenode" => |_, _, v| num(int(v, 0)),
+        "pg_relation_filepath" => |_, _, v| say(format!("base/5/{}", int(v, 0))),
+        "pg_relation_is_updatable" => |_, _, v| num(crate::view::updatable(db::the(), oid(v, 0), None, matches!(v.get(1), Some(Val::Bool(true))))),
+        "pg_column_is_updatable" => |_, _, v| {
+            let Some(column) = v.get(1).and_then(|n| if let Val::Int(n) = n { usize::try_from(*n - 1).ok() } else { None }) else { return truth(false) };
+            // It counts if rows can be both updated and deleted.
+            truth(crate::view::updatable(db::the(), oid(v, 0), Some(column), matches!(v.get(2), Some(Val::Bool(true)))) & 20 == 20)
+        },
+        "pg_relation_is_publishable" => |_, _, v| truth(db::the().table_by_id(oid(v, 0)).is_some()),
+        // Those that are made have been checked.
+        "amvalidate" => |_, _, _| truth(true),
+        "indexam_property" | "pg_indexam_has_property" => |_, _, v| truth(matches!(text(v, 1), "can_order" | "can_unique" | "can_multi_col" | "can_include")),
+        "pg_index_has_property" => |_, _, v| truth(matches!(text(v, 1), "clusterable" | "index_scan" | "bitmap_scan" | "backward_scan")),
+        "pg_index_column_has_property" => |_, _, v| {
+            let Some((_, index)) = db::the().index_by_id(oid(v, 0)) else { return Ok(Val::Null) };
+            let Some(key) = index.shown.get(int(v, 1).max(1) as usize - 1) else { return truth(false) };
+            truth(match text(v, 2) {
+                "asc" => !key.desc,
+                "desc" => key.desc,
+                "nulls_first" => key.nulls_first,
+                "nulls_last" => !key.nulls_first,
+                "orderable" | "returnable" | "search_array" | "search_nulls" => true,
+                _ => false,
+            })
+        },
+        // Sequences.
+        "nextval_oid" => |_, _, v| num(next_value(oid(v, 0), v.len() > 1)?),
+        "currval_oid" => |_, _, v| {
+            let s = sequence(oid(v, 0))?;
+            may_read(&s)?;
+            match DRAWN.with(|d| d.borrow().0.get(&s.id).copied()) {
+                Some(n) => num(n),
+                None => err("55000", format!("currval of sequence \"{}\" is not yet defined in this session", s.name)),
+            }
+        },
+        "lastval" => |_, _, _| {
+            let last = DRAWN.with(|d| {
+                let d = d.borrow();
+                d.1.and_then(|id| d.0.get(&id).map(|n| (id, *n)))
+            });
+            match last {
+                Some((id, n)) => {
+                    may_read(&*sequence(id)?)?;
+                    num(n)
+                }
+                None => err("55000", "lastval is not yet defined in this session".to_string()),
+            }
+        },
+        "setval_oid" | "setval3_oid" => |_, _, v| {
+            set_value(oid(v, 0), int(v, 1), v.len() < 3 || flag(v, 2))?;
+            num(int(v, 1))
+        },
+        "pg_sequence_last_value" => |_, _, v| {
+            let state = *sequence(oid(v, 0))?.state.0.lock();
+            Ok(if state.1 { Val::Int(state.0) } else { Val::Null })
+        },
+        "pg_sequence_parameters" => |_, _, v| {
+            let s = sequence(oid(v, 0))?;
+            let vals = vec![Val::Int(s.start), Val::Int(s.min), Val::Int(s.max), Val::Int(s.step), Val::Bool(s.cycles), Val::Int(s.cache), Val::Int(s.ty.oid() as i64)];
+            Ok(List::row(vec![Ty::Int8, Ty::Int8, Ty::Int8, Ty::Int8, Ty::Bool, Ty::Int8, Ty::Oid], vals))
+        },
+        "pg_get_sequence_data" => |_, _, v| {
+            let state = *sequence(oid(v, 0))?.state.0.lock();
+            Ok(List::row(vec![Ty::Int8, Ty::Bool], vec![Val::Int(state.0), Val::Bool(state.1)]))
+        },
+        // What the views of `information_schema` need.
+        "_pg_truetypid" => |_, _, v| Ok(record_field(v, 0, "atttypid", 1249)),
+        "_pg_truetypmod" => |_, _, v| Ok(record_field(v, 0, "atttypmod", 1249)),
+        "_pg_char_max_length" => |_, _, v| Ok(match (int(v, 0), int(v, 1)) {
+            (_, -1) => Val::Null,
+            (1042 | 1043, n) => Val::Int(n - 4),
+            (1560 | 1562, n) => Val::Int(n),
+            _ => Val::Null,
+        }),
+        "_pg_char_octet_length" => |_, _, v| Ok(match (int(v, 0), int(v, 1)) {
+            (25 | 1042 | 1043, -1) => Val::Int(1 << 30),
+            (1042 | 1043, n) => Val::Int((n - 4) * 4),
+            _ => Val::Null,
+        }),
+        "_pg_numeric_precision" => |_, _, v| Ok(match (int(v, 0), int(v, 1)) {
+            (21, _) => Val::Int(16),
+            (23, _) => Val::Int(32),
+            (20, _) => Val::Int(64),
+            (1700, n) if n != -1 => Val::Int(n - 4 >> 16 & 0xffff),
+            (700, _) => Val::Int(24),
+            (701, _) => Val::Int(53),
+            _ => Val::Null,
+        }),
+        "_pg_numeric_precision_radix" => |_, _, v| Ok(match int(v, 0) {
+            20 | 21 | 23 | 700 | 701 => Val::Int(2),
+            1700 => Val::Int(10),
+            _ => Val::Null,
+        }),
+        "_pg_numeric_scale" => |_, _, v| Ok(match (int(v, 0), int(v, 1)) {
+            (20 | 21 | 23, _) => Val::Int(0),
+            (1700, n) if n != -1 => Val::Int((n - 4 & 0x7ff ^ 1024) - 1024),
+            _ => Val::Null,
+        }),
+        "_pg_datetime_precision" => |_, _, v| Ok(match (int(v, 0), int(v, 1)) {
+            (1082, _) => Val::Int(0),
+            (1083 | 1114 | 1184 | 1266, n) => Val::Int(if n < 0 { 6 } else { n }),
+            (1186, n) => Val::Int(if n < 0 || n & 0xffff == 0xffff { 6 } else { n & 0xffff }),
+            _ => Val::Null,
+        }),
+        "_pg_interval_type" => |_, _, _| Ok(Val::Null),
+        "_pg_index_position" => |_, _, v| {
+            let Some((t, i)) = db::the().index_by_id(oid(v, 0)) else { return Ok(Val::Null) };
+            let _ = t;
+            Ok(i.columns().iter().position(|c| *c as i64 + 1 == int(v, 1)).map_or(Val::Null, |p| Val::Int(p as i64 + 1)))
+        },
+        // Statistics that nothing collects are 0, or not known.
+        src if src.starts_with("pg_stat_get_") || src.starts_with("pg_stat_reset") || src == "pg_stat_clear_snapshot" || src == "pg_stat_force_next_flush" || src == "pg_stat_have_stats" => |i, _, v| match i.name {
+            "pg_stat_get_live_tuples" => num(db::the().table_by_id(oid(v, 0)).map_or(0, |t| t.heap.row_count() as i64)),
+            "pg_stat_get_numscans" => {
+                let count = |h: &crate::heap::Heap| num(h.scans.load(Ordering::Relaxed).cast_signed());
+                match (db::the().table_by_id(oid(v, 0)), db::the().index_by_id(oid(v, 0))) {
+                    (Some(t), _) => count(&t.heap),
+                    (_, Some((_, i))) => count(&i.tree.heap),
+                    _ => num(0),
+                }
+            }
+            "pg_stat_get_dead_tuples" => num(db::the().table_by_id(oid(v, 0)).map_or(0, |t| t.heap.dead.load(Ordering::Relaxed) as i64)),
+            "pg_stat_get_tuples_inserted" | "pg_stat_get_tuples_updated" | "pg_stat_get_tuples_deleted" | "pg_stat_get_tuples_hot_updated" => {
+                let what = match i.name {
+                    "pg_stat_get_tuples_inserted" => 0,
+                    "pg_stat_get_tuples_updated" => 1,
+                    "pg_stat_get_tuples_deleted" => 2,
+                    _ => 3,
+                };
+                num(db::the().table_by_id(oid(v, 0)).map_or(0, |t| t.heap.tallied(what)))
+            }
+            "pg_stat_get_db_numbackends" => num(peers::all().len() as i64),
+            "pg_stat_reset_shared" => match v.first() {
+                Some(Val::Text(what)) if !matches!(&**what, "archiver" | "bgwriter" | "checkpointer" | "io" | "recovery_prefetch" | "slru" | "wal") => {
+                    let hint = "Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"recovery_prefetch\", \"slru\", or \"wal\".";
+                    crate::types::err_hint("22023", format!("unrecognized reset target: \"{what}\""), hint)
+                }
+                _ => Ok(Val::Null),
+            },
+            "pg_stat_have_stats" => match text(v, 0) {
+                "database" => truth(oid(v, 1) == crate::system::DATABASE),
+                "relation" => truth(db::the().object(low32(int(v, 2).cast_unsigned())).is_some()),
+                "archiver" | "bgwriter" | "checkpointer" | "io" | "slru" | "wal" => truth(true),
+                "function" | "replslot" | "subscription" | "backend" => truth(false),
+                kind => err("22023", format!("invalid statistics kind: \"{kind}\"")),
+            },
+            _ if i.ret.is_int() => num(0),
+            _ if i.ret == Ty::Float8 => Ok(Val::Float(0.0)),
+            _ => Ok(Val::Null),
+        },
+        "hashtext" => |_, _, v| num(hash_text(text(v, 0))),
+        "hashtextextended" => |_, _, v| num(hash_text_extended(text(v, 0), int(v, 1))),
+        _ => return None,
+    };
+    Some(f)
+}
+
+fn c_user() -> String {
+    settings::current().user.clone()
+}
+
+/// A field of a row that is one of a system table's.
+/// Reads a text as of a type that is named. The outer error is for what isn't about the text.
+fn as_input(v: &[Val]) -> Res<Res<()>> {
+    let ty = crate::sql::parse_type(text(v, 1))?;
+    match crate::types::cast(Val::Text(text(v, 0).into()), Ty::Text, ty, false) {
+        Ok(_) => Ok(Ok(())),
+        // A condition of a domain that fails to give an answer is no fault of the text.
+        Err(e) if matches!(e.code, "22012" | "0A000" | "42883") => Err(e),
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+fn record_field(v: &[Val], i: usize, name: &str, rel: u32) -> Val<'static> {
+    let Some(place) = catalog::system_rel(rel).and_then(|r| r.columns.iter().position(|c| c.0 == name)) else { return Val::Null };
+    list(v, i).and_then(|l| l.vals.get(place).cloned()).unwrap_or(Val::Null)
+}
+
+pub fn hash_text(t: &str) -> i64 {
+    low32(hash_bytes(t.as_bytes(), 0) >> 32).cast_signed() as i64
+}
+
+pub fn hash_text_extended(t: &str, seed: i64) -> i64 {
+    hash_bytes(t.as_bytes(), seed.cast_unsigned()).cast_signed()
+}
+
+/// PostgreSQL's hash of bytes, whose upper half is that of 32 bits.
+pub fn hash_bytes(k: &[u8], seed: u64) -> u64 {
+    let start = 0x9e37_79b9u32.wrapping_add(low32(k.len() as u64)).wrapping_add(3_923_095);
+    let (mut a, mut b, mut c) = (start, start, start);
+    fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+        *a = a.wrapping_sub(*c) ^ c.rotate_left(4);
+        *c = c.wrapping_add(*b);
+        *b = b.wrapping_sub(*a) ^ a.rotate_left(6);
+        *a = a.wrapping_add(*c);
+        *c = c.wrapping_sub(*b) ^ b.rotate_left(8);
+        *b = b.wrapping_add(*a);
+        *a = a.wrapping_sub(*c) ^ c.rotate_left(16);
+        *c = c.wrapping_add(*b);
+        *b = b.wrapping_sub(*a) ^ a.rotate_left(19);
+        *a = a.wrapping_add(*c);
+        *c = c.wrapping_sub(*b) ^ b.rotate_left(4);
+        *b = b.wrapping_add(*a);
+    }
+    if seed != 0 {
+        a = a.wrapping_add(low32(seed >> 32));
+        b = b.wrapping_add(low32(seed));
+        mix(&mut a, &mut b, &mut c);
+    }
+    let word = |i: usize| (0..4).fold(0u32, |n, j| n | (k.get(i + j).copied().unwrap_or(0) as u32) << (8 * j));
+    let mut i = 0;
+    while k.len() - i >= 12 {
+        a = a.wrapping_add(word(i));
+        b = b.wrapping_add(word(i + 4));
+        c = c.wrapping_add(word(i + 8));
+        mix(&mut a, &mut b, &mut c);
+        i += 12;
+    }
+    a = a.wrapping_add(word(i));
+    b = b.wrapping_add(word(i + 4));
+    // The lowest byte of the last word is kept for the length.
+    c = c.wrapping_add(word(i + 8) << 8);
+    c = (c ^ b).wrapping_sub(b.rotate_left(14));
+    a = (a ^ c).wrapping_sub(c.rotate_left(11));
+    b = (b ^ a).wrapping_sub(a.rotate_left(25));
+    c = (c ^ b).wrapping_sub(b.rotate_left(16));
+    a = (a ^ c).wrapping_sub(c.rotate_left(4));
+    b = (b ^ a).wrapping_sub(a.rotate_left(14));
+    c = (c ^ b).wrapping_sub(b.rotate_left(24));
+    if seed == 0 { (c as u64) << 32 | c as u64 } else { (b as u64) << 32 | c as u64 }
+}
+
+pub fn find_set(src: &str) -> Option<crate::funcs::SetF> {
+    let f: SetFn = match src {
+        "aclexplode" => |_, _, v, emit| {
+            for item in words(v, 0).into_iter().flatten() {
+                let Some((grantee, rest)) = item.rsplit_once('=') else { continue };
+                let Some((letters, grantor)) = rest.split_once('/') else { continue };
+                let id = |name: &str| roles::oid_of(name.trim_matches('"')).unwrap_or(0) as i64;
+                let mut chars = letters.chars().peekable();
+                while let Some(c) = chars.next() {
+                    let can_grant = chars.peek() == Some(&'*');
+                    if can_grant {
+                        chars.next();
+                    }
+                    let Some((_, word)) = LETTERS.iter().find(|l| l.0 as char == c) else { continue };
+                    let row = vec![Val::Int(id(grantor)), Val::Int(id(grantee)), Val::text(word.to_string()), Val::Bool(can_grant)];
+                    if !emit(row)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        },
+        "pg_options_to_table" => |_, _, v, emit| {
+            for option in words(v, 0).into_iter().flatten() {
+                let (name, value) = option.split_once('=').unwrap_or((&option, ""));
+                if !emit(vec![Val::text(name.to_string()), Val::text(value.to_string())])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_input_error_info" => |_, _, v, emit| {
+            let Err(e) = as_input(v)? else {
+                return emit(vec![Val::Null; 4]);
+            };
+            let maybe = |t: Option<String>| t.map_or(Val::Null, Val::text);
+            emit(vec![Val::text(e.msg.clone()), maybe(e.detail.clone()), maybe(e.hint.clone()), Val::text(e.code.to_string())])
+        },
+        "pg_get_keywords" => |s, _, _, emit| {
+            for f in catalog::lines(catalog::KEYWORDS) {
+                let row = (0..s.columns.len()).map(|i| f.get(i).map_or(Val::Null, |t| Val::text(t.to_string()))).collect();
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "show_all_settings" => |s, _, _, emit| {
+            for row in system::settings_rows(&s.columns)? {
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_timezone_names" => |_, _, _, emit| {
+            let now = crate::session::now();
+            for name in settings::zone_names() {
+                let Some(zone) = settings::zone_named(&name) else { continue };
+                let (offset, short) = zone.at(now);
+                let row = vec![Val::text(name), Val::text(short), Val::Interval(Interval { months: 0, days: 0, us: offset * 1_000_000 }), Val::Bool(zone.is_summer(now))];
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_stat_get_activity" => |s, _, v, emit| {
+            for peer in peers::all() {
+                if has(v, 0) && int(v, 0) != peer.pid as i64 {
+                    continue;
+                }
+                let doing = peer.doing.lock().clone();
+                let time = |t: i64| if t == 0 { Val::Null } else { Val::Time(t) };
+                let row = s.columns.iter().map(|(name, _)| match name.as_str() {
+                    "datid" => Val::Int(5),
+                    "pid" => Val::Int(peer.pid as i64),
+                    "usesysid" => Val::Int(roles::oid_of(&peer.user).unwrap_or(0) as i64),
+                    "application_name" => Val::text(doing.app.clone()),
+                    "state" => Val::text(doing.state.to_string()),
+                    "query" => Val::text(doing.query.clone()),
+                    "xact_start" => time(doing.xact_start),
+                    "query_start" => time(doing.query_start),
+                    "backend_start" => Val::Time(peer.started),
+                    "state_change" => time(doing.state_change),
+                    "wait_event_type" if doing.state != "active" => Val::text("Client".to_string()),
+                    "wait_event" if doing.state != "active" => Val::text("ClientRead".to_string()),
+                    "client_port" => Val::Int(peer.address.rsplit_once(':').and_then(|a| a.1.parse().ok()).unwrap_or(-1)),
+                    "ssl" => Val::Bool(peer.has_tls),
+                    "sslversion" if peer.has_tls => Val::text("TLSv1.3".to_string()),
+                    "sslcipher" if peer.has_tls => Val::text("TLS_CHACHA20_POLY1305_SHA256".to_string()),
+                    "sslbits" if peer.has_tls => Val::Int(256),
+                    "backend_type" => Val::text("client backend".to_string()),
+                    _ => Val::Null,
+                }).collect();
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_lock_status" => |s, _, _, emit| {
+            for peer in peers::all() {
+                let tables = peer.tables.lock().clone();
+                for (id, strength) in tables {
+                    let row = s.columns.iter().map(|(name, _)| match name.as_str() {
+                        "locktype" => Val::text("relation".to_string()),
+                        "database" => Val::Int(5),
+                        "relation" => Val::Int(id as i64),
+                        "pid" => Val::Int(peer.pid as i64),
+                        "mode" => {
+                            // As `AccessShareLock` for `access share`.
+                            let words = crate::sql::LOCK_MODES.get(usize::from(strength).saturating_sub(1)).copied().unwrap_or_default();
+                            let words = words.split(' ').map(|w| w.get(..1).unwrap_or_default().to_uppercase() + w.get(1..).unwrap_or_default());
+                            Val::text(words.collect::<String>() + "Lock")
+                        }
+                        "granted" => Val::Bool(true),
+                        "fastpath" => Val::Bool(false),
+                        "virtualtransaction" => Val::text(format!("{}/0", peer.pid)),
+                        _ => Val::Null,
+                    }).collect();
+                    if !emit(row)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            for (key, is_pair, pid, is_shared) in peers::held() {
+                let row = s.columns.iter().map(|(name, _)| match name.as_str() {
+                    "locktype" => Val::text("advisory".to_string()),
+                    "database" => Val::Int(5),
+                    "classid" => Val::Int(key >> 32 & 0xffff_ffff),
+                    "objid" => Val::Int(key & 0xffff_ffff),
+                    "objsubid" => Val::Int(1 + is_pair as i64),
+                    "pid" => Val::Int(pid as i64),
+                    "mode" => Val::text(if is_shared { "ShareLock" } else { "ExclusiveLock" }.to_string()),
+                    "granted" => Val::Bool(true),
+                    "fastpath" => Val::Bool(false),
+                    "virtualtransaction" => Val::text(format!("{pid}/0")),
+                    _ => Val::Null,
+                }).collect();
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_listening_channels" => |_, _, _, emit| {
+            let all = peers::me().channels.lock().clone();
+            crate::funcs::each(all.into_iter().map(Val::text).collect(), emit)
+        },
+        "pg_cursor" => |_, _, _, emit| {
+            for row in crate::session::cursor_rows() {
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_prepared_statement" => |_, _, _, emit| {
+            for row in crate::session::prepared_rows() {
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_partition_ancestors" => |_, _, v, emit| {
+            let all = kin_of(oid(v, 0)).filter(|k| k.0).map_or(Vec::new(), |k| k.1);
+            crate::funcs::each(all.into_iter().map(|id| Val::Int(id as i64)).collect(), emit)
+        },
+        "pg_partition_tree" => |_, _, v, emit| {
+            let root = oid(v, 0);
+            if !kin_of(root).is_some_and(|k| k.0) {
+                return Ok(true);
+            }
+            let mut all = vec![(root, 0)];
+            let mut i = 0;
+            while let Some((id, level)) = all.get(i).copied() {
+                i += 1;
+                let below = parts_of(id);
+                let above = kin_of(id).and_then(|k| k.1.get(1).copied()).map_or(Val::Null, |p| Val::Int(p as i64));
+                if !emit(vec![Val::Int(id as i64), above, Val::Bool(below.is_none()), Val::Int(level)])? {
+                    return Ok(false);
+                }
+                all.extend(below.unwrap_or_default().into_iter().map(|id| (id, level + 1)));
+            }
+            Ok(true)
+        },
+        "pg_get_publication_tables" => |_, _, v, emit| {
+            let names: Vec<String> = words(v, 0).into_iter().flatten().collect();
+            for row in crate::rare::publication_tables(&names)? {
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_available_extensions" | "pg_available_extension_versions" => |set, _, _, emit| {
+            for row in crate::ext::available(set.info.name.ends_with("versions")) {
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        // There is nothing that these could list.
+        "pg_prepared_xact" | "pg_hba_file_rules" | "pg_mcv_list_items" | "pg_ident_file_mappings" | "show_all_file_settings" | "pg_config"
+        | "pg_get_replication_slots" | "pg_get_backend_memory_contexts" | "pg_get_shmem_allocations" | "pg_get_shmem_allocations_numa"
+        | "pg_show_replication_origin_status" | "pg_timezone_abbrevs_abbrevs" | "pg_timezone_abbrevs_zone" | "pg_get_wait_events" | "pg_get_aios" | "pg_tablespace_databases"
+        | "pg_get_multixact_members" | "pg_get_loaded_modules" | "pg_blocking_pids" => |_, _, _, _| Ok(true),
+        src if src.starts_with("pg_stat_get_") => |_, _, _, _| Ok(true),
+        _ => return None,
+    };
+    Some(crate::funcs::SetF(f))
+}
+
+/// A value as another type, for rows that are put together from text.
+pub fn typed(value: &str, ty: Ty) -> R {
+    Ok(cast(Val::text(value.to_string()), Ty::Unknown, ty, true)?.owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_hashes() {
+        for (n, shown) in [(10, "10 bytes"), (10_239, "10239 bytes"), (10_240, "10 kB"), (1_000_000, "977 kB"), (1_000_000_000, "954 MB"), (-1_000_000, "-977 kB")] {
+            assert_eq!(pretty_size(&Number::from(n)).unwrap(), shown);
+        }
+        let hash = |s: &str| low32(hash_bytes(s.as_bytes(), 0) >> 32).cast_signed();
+        assert_eq!((hash("hello world"), hash("a"), hash("the quick brown fox jumps")), (1_021_725_223, 1_075_015_857, 84_238_858));
+    }
+}

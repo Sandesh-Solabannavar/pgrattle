@@ -1,0 +1,1984 @@
+//! Text search: `tsvector` and `tsquery`, how they match, and how well.
+//!
+//! Both are kept as bytes that sort as PostgreSQL sorts the values. A vector is how much room PostgreSQL would need,
+//! how many words there are, and each word: a byte that is 0 if it has positions, the word and a zero, and then the
+//! number of positions and the positions themselves, all bits flipped. A query is the number of its nodes, the room,
+//! and the nodes from the root on, the right one before the left one, with the weights of its words at the end.
+
+use crate::eval::F;
+use crate::funcs::{R, float, int, list, num, say, text, truth, words};
+use crate::safe::{at, at_mut, len16, len32, part, text_part};
+use crate::tsdict::{self, Config};
+use crate::types::{List, Res, Ty, Val, err};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+pub const VECTOR: u32 = 3614;
+pub const QUERY: u32 = 3615;
+
+/// The highest position, which also stands for all after it.
+pub const LAST: u16 = 16383;
+/// How long a word may be, plus one.
+pub const LONGEST: usize = 2048;
+/// How long all words may be.
+pub const ROOM: usize = 1 << 20;
+/// How many positions of one word are kept.
+const MOST: usize = 256;
+/// How deep a query may be.
+const DEEPEST: usize = 5000;
+
+// Vectors.
+
+/// A word of a vector. A position is kept with its weight, from 0 for `D` to 3 for `A`, in the lowest two bits.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Word<'a> {
+    pub word: &'a str,
+    spots: &'a [u8],
+}
+
+impl Word<'_> {
+    pub fn count(&self) -> usize {
+        self.spots.len() / 2
+    }
+
+    pub fn spots(&self) -> Vec<u16> {
+        self.spots.chunks_exact(2).map(|b| !u16::from_be_bytes([*at(b, 0), *at(b, 1)])).collect()
+    }
+}
+
+/// A word and its positions, as `Word` has them, or none.
+pub type Entry = (String, Vec<u16>);
+
+fn even(n: usize) -> usize {
+    n + (n & 1)
+}
+
+/// Makes a vector of words that are in order and different.
+pub fn pack(words: &[Entry]) -> Val<'static> {
+    let mut out = vec![0; 8];
+    let mut room = 0;
+    for (word, spots) in words {
+        out.push(spots.is_empty() as u8);
+        out.extend_from_slice(word.as_bytes());
+        out.push(0);
+        room += word.len();
+        if !spots.is_empty() {
+            room = even(room) + 2 + 2 * spots.len();
+            out.extend_from_slice(&(!len16(spots.len())).to_be_bytes());
+            for s in spots {
+                out.extend_from_slice(&(!s).to_be_bytes());
+            }
+        }
+    }
+    crate::safe::put_at(&mut out, 0, &len32(8 + 4 * words.len() + room).to_be_bytes());
+    crate::safe::put_at(&mut out, 4, &len32(words.len()).to_be_bytes());
+    Val::Bytes(Cow::Owned(out))
+}
+
+fn number(b: &[u8], i: usize) -> usize {
+    u32::from_be_bytes([*at(b, i), *at(b, i + 1), *at(b, i + 2), *at(b, i + 3)]) as usize
+}
+
+pub fn unpack(b: &[u8]) -> Vec<Word<'_>> {
+    let count = if b.len() < 8 { 0 } else { number(b, 4) };
+    let mut out = Vec::with_capacity(count);
+    let mut i = 8;
+    for _ in 0..count {
+        let has_spots = *at(b, i) == 0;
+        let len = part(b, i + 1, b.len()).iter().position(|c| *c == 0).unwrap_or(0);
+        let word = std::str::from_utf8(part(b, i + 1, i + 1 + len)).unwrap_or_default();
+        i += len + 2;
+        let mut spots: &[u8] = &[];
+        if has_spots {
+            let n = !u16::from_be_bytes([*at(b, i), *at(b, i + 1)]) as usize;
+            spots = part(b, i + 2, i + 2 + 2 * n);
+            i += 2 + 2 * n;
+        }
+        out.push(Word { word, spots });
+    }
+    out
+}
+
+pub fn spot(place: usize, weight: u16) -> u16 {
+    (place.min(LAST as usize) as u16) << 2 | weight
+}
+
+/// Sorts words, and joins the positions of those that are the same.
+fn gather(mut all: Vec<Entry>) -> Vec<Entry> {
+    all.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut out: Vec<Entry> = Vec::new();
+    for (word, mut spots) in all {
+        match out.last_mut() {
+            Some(last) if last.0 == word => last.1.append(&mut spots),
+            _ => out.push((word, spots)),
+        }
+    }
+    for (_, spots) in &mut out {
+        spots.sort();
+        let mut kept: Vec<u16> = Vec::with_capacity(spots.len());
+        for s in spots.iter() {
+            let count = kept.len();
+            match kept.last_mut() {
+                // The highest weight of a position stays.
+                Some(last) if *last >> 2 == *s >> 2 => *last = *s,
+                Some(last) if *last >> 2 == LAST || count == MOST => break,
+                _ => kept.push(*s),
+            }
+        }
+        *spots = kept;
+    }
+    out
+}
+
+fn too_long(room: usize) -> Res<()> {
+    if room > ROOM {
+        return err("54000", format!("string is too long for tsvector ({room} bytes, max {ROOM} bytes)"));
+    }
+    Ok(())
+}
+
+/// How many bytes the words and positions need.
+pub fn room(words: &[Entry]) -> usize {
+    words.iter().fold(0, |n, (w, s)| if s.is_empty() { n + w.len() } else { even(n + w.len()) + 2 + 2 * s.len() })
+}
+
+pub fn read_vector(s: &str) -> R {
+    let mut reader = Reader { all: s, i: 0, is_query: false, is_web: false };
+    let mut all: Vec<Entry> = Vec::new();
+    while let Some((word, spots)) = reader.next()? {
+        if word.len() >= LONGEST {
+            return err("54000", format!("word is too long ({} bytes, max {} bytes)", word.len(), LONGEST - 1));
+        }
+        all.push((word, spots));
+    }
+    too_long(all.iter().map(|w| w.0.len()).sum())?;
+    let all = gather(all);
+    too_long(room(&all))?;
+    Ok(pack(&all))
+}
+
+fn quote(word: &str, out: &mut String) {
+    out.push('\'');
+    for c in word.chars() {
+        if matches!(c, '\'' | '\\') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+}
+
+fn weight_name(spot: u16) -> &'static str {
+    match spot & 3 {
+        3 => "A",
+        2 => "B",
+        1 => "C",
+        _ => "D",
+    }
+}
+
+fn show_vector(b: &[u8]) -> String {
+    let mut out = String::new();
+    for w in unpack(b) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        quote(w.word, &mut out);
+        for (i, s) in w.spots().iter().enumerate() {
+            out.push(if i == 0 { ':' } else { ',' });
+            out.push_str(&(s >> 2).to_string());
+            if s & 3 != 0 {
+                out.push_str(weight_name(*s));
+            }
+        }
+    }
+    out
+}
+
+// Reading words, in vectors and in queries.
+
+#[derive(Drop)]
+struct Reader<'t> {
+    all: &'t str,
+    i: usize,
+    /// Whether operators end a word, and positions aren't read.
+    is_query: bool,
+    /// Whether quotes and backslashes are nothing special.
+    is_web: bool,
+}
+
+fn is_operator(c: char) -> bool {
+    matches!(c, '!' | '&' | '|' | '(' | ')')
+}
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> Option<char> {
+        self.all.get(self.i..).and_then(|s| s.chars().next())
+    }
+
+    fn step(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.i += c.len_utf8();
+        Some(c)
+    }
+
+    fn wrong<T>(&self) -> Res<T> {
+        err("42601", format!("syntax error in {}: \"{}\"", if self.is_query { "tsquery" } else { "tsvector" }, self.all))
+    }
+
+    fn escaped(&mut self) -> Res<char> {
+        match self.step() {
+            Some(c) => Ok(c),
+            None => err("42601", format!("there is no escaped character: \"{}\"", self.all)),
+        }
+    }
+
+    /// The next word and its positions, if there is one.
+    fn next(&mut self) -> Res<Option<Entry>> {
+        while self.peek().is_some_and(is_space) {
+            self.step();
+        }
+        let Some(first) = self.peek() else { return Ok(None) };
+        let mut word = String::new();
+        if first == '\'' && !self.is_web {
+            self.step();
+            loop {
+                match self.step() {
+                    None => return self.wrong(),
+                    Some('\\') => word.push(self.escaped()?),
+                    Some('\'') if self.peek() == Some('\'') => {
+                        self.step();
+                        word.push('\'');
+                    }
+                    Some('\'') => break,
+                    Some(c) => word.push(c),
+                }
+            }
+            if word.is_empty() {
+                return self.wrong();
+            }
+        } else {
+            let ends = |c: char, me: &Self| is_space(c) || c == ':' || (me.is_query && is_operator(c)) || (me.is_web && c == '"');
+            if ends(first, self) && first != ':' {
+                return self.wrong();
+            }
+            // A word may begin with a colon, but not only have one.
+            let mut is_first = true;
+            while let Some(c) = self.peek() {
+                if ends(c, self) && !(is_first && c == ':') {
+                    break;
+                }
+                is_first = false;
+                self.step();
+                word.push(if c == '\\' && !self.is_web { self.escaped()? } else { c });
+            }
+        }
+        if self.is_query || self.peek() != Some(':') {
+            return Ok(Some((word, Vec::new())));
+        }
+        self.step();
+        let mut spots = Vec::new();
+        loop {
+            let from = self.i;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.step();
+            }
+            if from == self.i {
+                return self.wrong();
+            }
+            let place = text_part(self.all, from, self.i).parse::<usize>().unwrap_or(LAST as usize);
+            if place == 0 {
+                return err("42601", format!("wrong position info in tsvector: \"{}\"", self.all));
+            }
+            let mut weight = 0;
+            loop {
+                let new = match self.peek() {
+                    Some('a' | 'A' | '*') => 3,
+                    Some('b' | 'B') => 2,
+                    Some('c' | 'C') => 1,
+                    Some('d' | 'D') => 0,
+                    Some(c) if c.is_ascii_digit() => {
+                        self.step();
+                        continue;
+                    }
+                    _ => break,
+                };
+                if weight != 0 {
+                    return self.wrong();
+                }
+                weight = new;
+                self.step();
+            }
+            spots.push(spot(place, weight));
+            match self.peek() {
+                Some(',') => {
+                    self.step();
+                }
+                None => return Ok(Some((word, spots))),
+                Some(c) if is_space(c) => return Ok(Some((word, spots))),
+                Some(_) => return self.wrong(),
+            }
+        }
+    }
+}
+
+// Queries.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Not,
+    And,
+    Or,
+    /// One after the other, at this distance.
+    Phrase(u16),
+}
+
+impl Op {
+    fn rank(self) -> u8 {
+        match self {
+            Op::Or => 1,
+            Op::And => 2,
+            Op::Phrase(_) => 3,
+            Op::Not => 4,
+        }
+    }
+
+    /// PostgreSQL's number for it.
+    fn code(self) -> u8 {
+        match self {
+            Op::Not => 1,
+            Op::And => 2,
+            Op::Or => 3,
+            Op::Phrase(_) => 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Leaf {
+    pub word: String,
+    /// The weights that count, as bits from 1 for `D` to 8 for `A`, or 0 for all.
+    pub weights: u8,
+    pub is_prefix: bool,
+    /// Its number among the query's words.
+    pub id: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Node {
+    Leaf(Leaf),
+    /// A word that isn't searched for.
+    Stop,
+    /// `Not` has one part, and the others two, the left one first. Only in between are there more.
+    Join(Op, Vec<Node>),
+}
+
+/// A checksum that is only for the order of queries, and mixes up two directions as PostgreSQL does.
+fn checksum(word: &str) -> i32 {
+    let mut crc = u32::MAX;
+    for b in word.bytes() {
+        let mut x = crc >> 24 ^ b as u32;
+        for _ in 0..8 {
+            x = x >> 1 ^ if x & 1 == 1 { 0xedb8_8320 } else { 0 };
+        }
+        crc = x ^ crc << 8;
+    }
+    i32::from_ne_bytes((!crc).to_ne_bytes())
+}
+
+fn too_deep<T>() -> Res<T> {
+    err("54001", "stack depth limit exceeded".to_string())
+}
+
+impl Node {
+    fn write(&self, out: &mut Vec<u8>, flags: &mut Vec<u8>, sums: &mut (usize, usize), depth: usize) -> Res<()> {
+        if depth > DEEPEST {
+            return too_deep();
+        }
+        sums.0 += 1;
+        match self {
+            Node::Leaf(l) => {
+                out.push(1);
+                out.extend_from_slice(&(u32::from_ne_bytes((!checksum(&l.word)).to_ne_bytes()) ^ 1 << 31).to_be_bytes());
+                out.extend_from_slice(l.word.as_bytes());
+                out.push(0);
+                flags.push(l.weights | (l.is_prefix as u8) << 4);
+                sums.1 += l.word.len() + 1;
+            }
+            Node::Stop => crate::safe::bug("a stop word in a finished query"),
+            Node::Join(op, kids) => {
+                out.push(0);
+                out.push(!op.code());
+                for k in kids.iter().rev() {
+                    k.write(out, flags, sums, depth + 1)?;
+                }
+                if let Op::Phrase(n) = op {
+                    out.extend_from_slice(&(!n).to_be_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(b: &[u8], i: &mut usize, count: &mut usize) -> Node {
+        let is_leaf = *at(b, *i) == 1;
+        *i += 1;
+        if is_leaf {
+            *i += 4;
+            let len = part(b, *i, b.len()).iter().position(|c| *c == 0).unwrap_or(0);
+            let word = String::from_utf8_lossy(part(b, *i, *i + len)).into_owned();
+            *i += len + 1;
+            *count += 1;
+            return Node::Leaf(Leaf { word, weights: 0, is_prefix: false, id: *count - 1 });
+        }
+        let code = !*at(b, *i);
+        *i += 1;
+        let first = Node::read(b, i, count);
+        if code == 1 {
+            return Node::Join(Op::Not, vec![first]);
+        }
+        let second = Node::read(b, i, count);
+        let op = match code {
+            2 => Op::And,
+            3 => Op::Or,
+            _ => {
+                *i += 2;
+                Op::Phrase(!u16::from_be_bytes([*at(b, *i - 2), *at(b, *i - 1)]))
+            }
+        };
+        Node::Join(op, vec![second, first])
+    }
+
+    fn flag(&mut self, flags: &[u8]) {
+        match self {
+            Node::Leaf(l) => {
+                let f = *at(flags, l.id);
+                (l.weights, l.is_prefix) = (f & 15, f & 16 != 0);
+            }
+            Node::Stop => {}
+            Node::Join(_, kids) => kids.iter_mut().for_each(|k| k.flag(flags)),
+        }
+    }
+
+    /// The words, from left to right.
+    fn leaves<'n>(&'n self, out: &mut Vec<&'n Leaf>) {
+        match self {
+            Node::Leaf(l) => out.push(l),
+            Node::Stop => {}
+            Node::Join(_, kids) => kids.iter().for_each(|k| k.leaves(out)),
+        }
+    }
+
+    fn show(&self, out: &mut String, around: u8, is_right_of_phrase: bool) {
+        match self {
+            Node::Stop => {}
+            Node::Leaf(l) => {
+                quote(&l.word, out);
+                if l.weights != 0 || l.is_prefix {
+                    out.push(':');
+                }
+                for (is_on, c) in [(l.is_prefix, '*'), (l.weights & 8 != 0, 'A'), (l.weights & 4 != 0, 'B'), (l.weights & 2 != 0, 'C'), (l.weights & 1 != 0, 'D')] {
+                    if is_on {
+                        out.push(c);
+                    }
+                }
+            }
+            Node::Join(op, kids) => {
+                let rank = op.rank();
+                let is_phrase = matches!(op, Op::Phrase(_));
+                let needs_braces = rank < around || (is_phrase && is_right_of_phrase);
+                if needs_braces {
+                    out.push_str("( ");
+                }
+                if *op == Op::Not {
+                    out.push('!');
+                }
+                for (i, k) in kids.iter().enumerate() {
+                    if i > 0 {
+                        match op {
+                            Op::Or => out.push_str(" | "),
+                            Op::Phrase(1) => out.push_str(" <-> "),
+                            Op::Phrase(n) => out.push_str(&format!(" <{n}> ")),
+                            _ => out.push_str(" & "),
+                        }
+                    }
+                    k.show(out, rank, is_phrase && i > 0);
+                }
+                if needs_braces {
+                    out.push_str(" )");
+                }
+            }
+        }
+    }
+
+    /// The order that `ts_rewrite` puts parts into. It takes no notice of weights.
+    fn order(&self, other: &Node) -> Ordering {
+        match (self, other) {
+            (Node::Leaf(a), Node::Leaf(b)) => checksum(&b.word).cmp(&checksum(&a.word)).then_with(|| a.word.as_bytes().cmp(b.word.as_bytes())),
+            (Node::Join(a, x), Node::Join(b, y)) => b.code().cmp(&a.code()).then_with(|| y.len().cmp(&x.len())).then_with(|| {
+                let parts = x.iter().zip(y).map(|(x, y)| x.order(y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
+                parts.then_with(|| match (a, b) {
+                    (Op::Phrase(a), Op::Phrase(b)) => b.cmp(a),
+                    _ => Ordering::Equal,
+                })
+            }),
+            (Node::Join(..), _) => Ordering::Less,
+            (_, Node::Join(..)) => Ordering::Greater,
+            _ => Ordering::Equal,
+        }
+    }
+
+    /// Has the right part before the left one, or takes that back. That is how PostgreSQL rewrites queries.
+    fn turned(self) -> Node {
+        let Node::Join(op, kids) = self else { return self };
+        Node::Join(op, kids.into_iter().rev().map(Node::turned).collect())
+    }
+
+    /// Joins what is under the same `&` or `|`.
+    fn flat(self) -> Node {
+        let Node::Join(op, kids) = self else { return self };
+        let mut out = Vec::new();
+        for k in kids {
+            match k.flat() {
+                Node::Join(of, mut more) if of == op && matches!(op, Op::And | Op::Or) => out.append(&mut more),
+                k => out.push(k),
+            }
+        }
+        Node::Join(op, out)
+    }
+
+    fn sort(&mut self) {
+        if let Node::Join(op, kids) = self {
+            kids.iter_mut().for_each(Node::sort);
+            if !matches!(op, Op::Phrase(_)) {
+                kids.sort_by(|a, b| a.order(b));
+            }
+        }
+    }
+
+    /// Takes `flat` back.
+    fn paired(self) -> Node {
+        let Node::Join(op, kids) = self else { return self };
+        let mut kids: Vec<Node> = kids.into_iter().map(Node::paired).collect();
+        while kids.len() > 2 {
+            let second = kids.remove(1);
+            let first = std::mem::replace(at_mut(&mut kids, 0), Node::Stop);
+            *at_mut(&mut kids, 0) = Node::Join(op, vec![first, second]);
+            // The last one comes to the front, as it does in PostgreSQL.
+            if let Some(last) = kids.pop() {
+                kids.insert(1, last);
+            }
+        }
+        Node::Join(op, kids)
+    }
+}
+
+pub fn pack_query(root: Option<&Node>) -> R {
+    let (mut out, mut flags, mut sums) = (vec![0; 8], Vec::new(), (0, 0));
+    if let Some(root) = root {
+        root.write(&mut out, &mut flags, &mut sums, 1)?;
+    }
+    if sums.1 > ROOM {
+        return err("54000", "tsquery is too large".to_string());
+    }
+    out.extend_from_slice(&flags);
+    crate::safe::put_at(&mut out, 0, &len32(sums.0).to_be_bytes());
+    crate::safe::put_at(&mut out, 4, &len32(8 + 12 * sums.0 + sums.1).to_be_bytes());
+    Ok(Val::Bytes(Cow::Owned(out)))
+}
+
+pub fn unpack_query(b: &[u8]) -> Option<Node> {
+    if b.len() <= 8 {
+        return None;
+    }
+    let (mut i, mut count) = (8, 0);
+    let mut root = Node::read(b, &mut i, &mut count);
+    root.flag(part(b, i, b.len()));
+    Some(root)
+}
+
+/// How a query is written.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    Standard,
+    /// All of it is one text.
+    Plain,
+    /// As for search engines.
+    Web,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Waits {
+    First,
+    Operand,
+    Operator,
+}
+
+#[derive(Drop)]
+enum Token {
+    End,
+    Word(String, u8, bool),
+    Op(Op),
+    Open,
+    Close,
+    Stop,
+}
+
+#[derive(Drop)]
+struct Parser<'t, 'c> {
+    reader: Reader<'t>,
+    style: Style,
+    waits: Waits,
+    open: usize,
+    /// Splits words further, if there is one, and what joins the parts.
+    config: Option<(&'c Config, Op)>,
+    /// What is read, the latest last, and how deep each is.
+    done: Vec<(Node, usize)>,
+}
+
+impl Parser<'_, '_> {
+    fn push(&mut self, node: Node) {
+        self.done.push((node, 1));
+    }
+
+    fn join(&mut self, op: Op) -> Res<()> {
+        let right = self.done.pop();
+        let left = if op == Op::Not { None } else { self.done.pop() };
+        let depth = 1 + right.as_ref().map_or(0, |r| r.1).max(left.as_ref().map_or(0, |l| l.1));
+        if depth > DEEPEST {
+            return too_deep();
+        }
+        let kids = match (op, left, right) {
+            (Op::Not, _, Some(r)) => vec![r.0],
+            (_, Some(l), Some(r)) => vec![l.0, r.0],
+            _ => return err("XX000", "malformed tsquery: operand not found".to_string()),
+        };
+        self.done.push((Node::Join(op, kids), depth));
+        Ok(())
+    }
+
+    fn token(&mut self) -> Res<Token> {
+        if self.style == Style::Plain {
+            let all = self.reader.all;
+            if self.reader.i >= all.len() {
+                return Ok(Token::End);
+            }
+            self.reader.i = all.len();
+            return Ok(Token::Word(all.to_string(), 0, false));
+        }
+        let is_web = self.style == Style::Web;
+        loop {
+            let c = self.reader.peek();
+            if self.waits != Waits::Operator {
+                match c {
+                    Some('!') if !is_web => {
+                        self.reader.step();
+                        self.waits = Waits::Operand;
+                        return Ok(Token::Op(Op::Not));
+                    }
+                    Some('-') if is_web => {
+                        self.reader.step();
+                        self.waits = Waits::Operand;
+                        return Ok(Token::Op(Op::Not));
+                    }
+                    Some('(') if !is_web => {
+                        self.reader.step();
+                        self.waits = Waits::Operand;
+                        self.open += 1;
+                        return Ok(Token::Open);
+                    }
+                    Some(':') if !is_web => return self.reader.wrong(),
+                    Some('"') if is_web => {
+                        self.reader.step();
+                        let from = self.reader.i;
+                        while self.reader.peek().is_some_and(|c| c != '"') {
+                            self.reader.step();
+                        }
+                        let word = text_part(self.reader.all, from, self.reader.i).to_string();
+                        self.reader.step();
+                        self.waits = Waits::Operator;
+                        return Ok(Token::Word(word, 0, false));
+                    }
+                    Some(c) if is_web && is_operator(c) => {
+                        self.reader.step();
+                        self.waits = Waits::Operand;
+                        continue;
+                    }
+                    Some(c) if is_space(c) => {}
+                    _ => {
+                        if let Some((word, _)) = self.reader.next()? {
+                            let (weights, is_prefix) = if is_web { (0, false) } else { self.modifiers() };
+                            self.waits = Waits::Operator;
+                            return Ok(Token::Word(word, weights, is_prefix));
+                        }
+                        if self.waits == Waits::First {
+                            return Ok(Token::End);
+                        }
+                        if is_web {
+                            return Ok(Token::Stop);
+                        }
+                        return err("42601", format!("no operand in tsquery: \"{}\"", self.reader.all));
+                    }
+                }
+            } else {
+                match c {
+                    None if self.open > 0 => return self.reader.wrong(),
+                    None => return Ok(Token::End),
+                    Some(c) if is_space(c) => {}
+                    Some(_) if is_web => {
+                        self.waits = Waits::Operand;
+                        if self.is_or() {
+                            self.reader.i += 2;
+                            return Ok(Token::Op(Op::Or));
+                        }
+                        if c.is_some_and(is_operator) {
+                            self.waits = Waits::Operator;
+                        } else {
+                            return Ok(Token::Op(Op::And));
+                        }
+                    }
+                    Some(c @ ('&' | '|')) => {
+                        self.reader.step();
+                        self.waits = Waits::Operand;
+                        return Ok(Token::Op(if c == '&' { Op::And } else { Op::Or }));
+                    }
+                    Some('<') => {
+                        let n = self.distance()?;
+                        self.waits = Waits::Operand;
+                        return Ok(Token::Op(Op::Phrase(n)));
+                    }
+                    Some(')') if self.open > 0 => {
+                        self.reader.step();
+                        self.open -= 1;
+                        return Ok(Token::Close);
+                    }
+                    Some(_) => return self.reader.wrong(),
+                }
+            }
+            self.reader.step();
+        }
+    }
+
+    /// Whether the word `or` comes next, and something after it.
+    fn is_or(&self) -> bool {
+        let rest = text_part(self.reader.all, self.reader.i, self.reader.all.len());
+        let Some(word) = rest.get(..2) else { return false };
+        let after = text_part(rest, 2, rest.len());
+        word.eq_ignore_ascii_case("or") && after.chars().next().is_some_and(|c| !matches!(c, '-' | '_') && !c.is_alphanumeric())
+            // The character right after it counts for nothing.
+            && after.chars().skip(1).any(|c| !is_space(c))
+    }
+
+    fn distance(&mut self) -> Res<u16> {
+        self.reader.step();
+        let mut n = 1;
+        if self.reader.peek() == Some('-') {
+            self.reader.step();
+        } else {
+            let from = self.reader.i;
+            while self.reader.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.reader.step();
+            }
+            if from == self.reader.i {
+                return self.reader.wrong();
+            }
+            n = check_distance(text_part(self.reader.all, from, self.reader.i).parse::<i64>().unwrap_or(i64::MAX))?;
+        }
+        if self.reader.step() != Some('>') {
+            return self.reader.wrong();
+        }
+        // The end of the text after it leaves it without a meaning.
+        if self.reader.peek().is_none() {
+            return self.reader.wrong();
+        }
+        Ok(n)
+    }
+
+    fn modifiers(&mut self) -> (u8, bool) {
+        let (mut weights, mut is_prefix) = (0, false);
+        if self.reader.peek() == Some(':') {
+            self.reader.step();
+            while let Some(c) = self.reader.peek() {
+                match c {
+                    'a' | 'A' => weights |= 8,
+                    'b' | 'B' => weights |= 4,
+                    'c' | 'C' => weights |= 2,
+                    'd' | 'D' => weights |= 1,
+                    '*' => is_prefix = true,
+                    _ => break,
+                }
+                self.reader.step();
+            }
+        }
+        (weights, is_prefix)
+    }
+
+    fn word(&mut self, word: String, weights: u8, is_prefix: bool) -> Res<()> {
+        let Some((config, op)) = self.config else {
+            return self.leaf(word, weights, is_prefix);
+        };
+        let found = tsdict::parse(config, &word)?;
+        if found.is_empty() {
+            self.push(Node::Stop);
+            return Ok(());
+        }
+        // The words of one place that are of one variant belong together, and other variants are other ways.
+        let (mut last, mut places, mut i) = (0, 0, 0);
+        while i < found.len() {
+            let place = at(&found, i).place;
+            if last > 0 {
+                for _ in last + 1..place {
+                    self.push(Node::Stop);
+                    if places > 0 {
+                        self.join(one_on(op))?;
+                    }
+                    places += 1;
+                }
+            }
+            last = place;
+            let mut variants = 0;
+            while i < found.len() && at(&found, i).place == place {
+                let variant = at(&found, i).variant;
+                let mut count = 0;
+                while i < found.len() && at(&found, i).place == place && at(&found, i).variant == variant {
+                    let w = at(&found, i);
+                    self.leaf(w.word.clone(), weights, is_prefix || w.is_prefix)?;
+                    if count > 0 {
+                        self.join(Op::And)?;
+                    }
+                    count += 1;
+                    i += 1;
+                }
+                if variants > 0 {
+                    self.join(Op::Or)?;
+                }
+                variants += 1;
+            }
+            if places > 0 {
+                self.join(one_on(op))?;
+            }
+            places += 1;
+        }
+        Ok(())
+    }
+
+    fn leaf(&mut self, word: String, weights: u8, is_prefix: bool) -> Res<()> {
+        if word.len() >= LONGEST {
+            return err("54000", format!("word is too long in tsquery: \"{}\"", self.reader.all));
+        }
+        self.push(Node::Leaf(Leaf { word, weights, is_prefix, id: 0 }));
+        Ok(())
+    }
+
+    /// Reads up to the end, or to the brace that closes.
+    fn run(&mut self, depth: usize) -> Res<()> {
+        if depth > DEEPEST {
+            return too_deep();
+        }
+        let mut waiting: Vec<Op> = Vec::new();
+        loop {
+            let token = self.token()?;
+            match token {
+                Token::Word(word, weights, is_prefix) => self.word(word, weights, is_prefix)?,
+                Token::Op(op) => {
+                    while let Some(last) = waiting.last().copied() {
+                        if op.rank() > last.rank() || (op == Op::Not && op.rank() >= last.rank()) {
+                            break;
+                        }
+                        waiting.pop();
+                        self.join(last)?;
+                    }
+                    if waiting.len() == 32 {
+                        return err("XX000", "tsquery stack too small".to_string());
+                    }
+                    waiting.push(op);
+                }
+                Token::Open => self.run(depth + 1)?,
+                Token::Stop | Token::Close | Token::End => {
+                    if matches!(token, Token::Stop) {
+                        self.push(Node::Stop);
+                    }
+                    while let Some(op) = waiting.pop() {
+                        self.join(op)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn one_on(op: Op) -> Op {
+    if matches!(op, Op::Phrase(_)) { Op::Phrase(1) } else { op }
+}
+
+fn check_distance(n: i64) -> Res<u16> {
+    // The highest one is a position more than there can be, but PostgreSQL takes it.
+    match u16::try_from(n) {
+        Ok(n) if n <= LAST + 1 => Ok(n),
+        _ => err("22023", "distance in phrase operator must be an integer value between zero and 16384 inclusive".to_string()),
+    }
+}
+
+/// Takes the words that aren't searched for out. The numbers are by how much phrases grow at the left and at the right.
+fn without_stops(node: Node) -> (Option<Node>, usize, usize) {
+    match node {
+        Node::Leaf(_) => (Some(node), 0, 0),
+        Node::Stop => (None, 0, 0),
+        Node::Join(Op::Not, kids) => {
+            let Some(kid) = kids.into_iter().next() else { return (None, 0, 0) };
+            let (kid, l, r) = without_stops(kid);
+            (kid.map(|k| Node::Join(Op::Not, vec![k])), l, r)
+        }
+        Node::Join(op, kids) => {
+            let mut kids = kids.into_iter();
+            let (Some(left), Some(right)) = (kids.next(), kids.next()) else { return (None, 0, 0) };
+            let ((left, ll, lr), (right, rl, rr)) = (without_stops(left), without_stops(right));
+            let far = if let Op::Phrase(n) = op { Some(n as usize) } else { None };
+            match (left, right, far) {
+                (None, None, Some(n)) => (None, ll + n + rl, ll + n + rl),
+                (None, None, None) => (None, ll.max(rl), ll.max(rl)),
+                (None, right, Some(n)) => (right, ll + n + rl, rr),
+                (None, right, None) => (right, rl, rr),
+                (left, None, Some(n)) => (left, ll, lr + n + rr),
+                (left, None, None) => (left, ll, lr),
+                (Some(left), Some(right), Some(n)) => (Some(Node::Join(Op::Phrase(u16::try_from(n + lr + rl).unwrap_or(u16::MAX)), vec![left, right])), ll, rr),
+                (Some(left), Some(right), None) => (Some(Node::Join(op, vec![left, right])), 0, 0),
+            }
+        }
+    }
+}
+
+pub fn read_query(s: &str, style: Style, config: Option<(&Config, Op)>) -> R {
+    let reader = Reader { all: s, i: 0, is_query: true, is_web: style == Style::Web };
+    let mut p = Parser { reader, style, waits: Waits::First, open: 0, config, done: Vec::new() };
+    p.run(0)?;
+    let Some((root, _)) = p.done.pop() else {
+        crate::session::tell("NOTICE", "00000", format!("text-search query doesn't contain lexemes: \"{s}\""));
+        return pack_query(None);
+    };
+    if !p.done.is_empty() {
+        return err("XX000", "malformed tsquery: extra nodes".to_string());
+    }
+    let (root, _, _) = without_stops(root);
+    if root.is_none() {
+        crate::session::tell("NOTICE", "00000", "text-search query contains only stop words or doesn't contain lexemes, ignored".to_string());
+    }
+    pack_query(root.as_ref())
+}
+
+fn show_query(b: &[u8]) -> String {
+    let mut out = String::new();
+    if let Some(root) = unpack_query(b) {
+        root.show(&mut out, 0, false);
+    }
+    out
+}
+
+/// The part of a query that an index could find rows by.
+fn without_not(node: Node) -> Option<Node> {
+    match node {
+        Node::Join(Op::Not, _) | Node::Stop => None,
+        Node::Leaf(_) => Some(node),
+        Node::Join(op, kids) => {
+            let mut kids: Vec<Option<Node>> = kids.into_iter().map(without_not).collect();
+            let (right, left) = (kids.pop()?, kids.pop()?);
+            match (left, right) {
+                (Some(left), Some(right)) => Some(Node::Join(op, vec![left, right])),
+                _ if op == Op::Or => None,
+                (left, right) => left.or(right),
+            }
+        }
+    }
+}
+
+// Rewriting queries.
+
+/// What `ts_rewrite` puts in stays as it is, until the next rule.
+#[derive(Clone, Drop)]
+enum Tree {
+    New(Node),
+    Old(Op, Vec<Tree>),
+    Leaf(Node),
+}
+
+impl Tree {
+    fn of(node: Node) -> Tree {
+        match node {
+            Node::Join(op, kids) => Tree::Old(op, kids.into_iter().map(Tree::of).collect()),
+            leaf => Tree::Leaf(leaf),
+        }
+    }
+
+    fn node(self) -> Node {
+        match self {
+            Tree::New(n) | Tree::Leaf(n) => n,
+            Tree::Old(op, kids) => Node::Join(op, kids.into_iter().map(Tree::node).collect()),
+        }
+    }
+
+    fn replaced(self, from: &Node, to: Option<&Node>) -> Option<Tree> {
+        let Tree::Old(op, mut kids) = self else {
+            return match self {
+                Tree::Leaf(n) if n.order(from).is_eq() => to.map(|n| Tree::New(n.clone())),
+                tree => Some(tree),
+            };
+        };
+        if let Node::Join(of, wanted) = from {
+            if of.code() == op.code() && kids.len() == wanted.len() {
+                if Tree::Old(op, kids.clone()).node().order(from).is_eq() {
+                    return to.map(|n| Tree::New(n.clone()));
+                }
+            } else if of.code() == op.code() && kids.len() > wanted.len() {
+                // Both are in order.
+                let mut found = vec![false; kids.len()];
+                let (mut i, mut j) = (0, 0);
+                while let (Some(kid), Some(want)) = (kids.get(i), wanted.get(j)) {
+                    match kid.clone().node().order(want) {
+                        Ordering::Equal => {
+                            *at_mut(&mut found, i) = true;
+                            (i, j) = (i + 1, j + 1);
+                        }
+                        Ordering::Less => i += 1,
+                        Ordering::Greater => break,
+                    }
+                }
+                if j == wanted.len() {
+                    let mut rest: Vec<Tree> = kids.into_iter().zip(found).filter(|(_, f)| !f).map(|(k, _)| k).collect();
+                    if let Some(n) = to {
+                        let mut n = n.clone();
+                        n.sort();
+                        rest.push(Tree::New(n));
+                    }
+                    rest.sort_by(|a, b| a.clone().node().order(&b.clone().node()));
+                    kids = rest;
+                }
+            }
+        }
+        let mut kids: Vec<Tree> = kids.into_iter().filter_map(|k| k.replaced(from, to)).collect();
+        match kids.len() {
+            0 => None,
+            1 if op != Op::Not => kids.pop(),
+            _ => Some(Tree::Old(op, kids)),
+        }
+    }
+}
+
+fn sorted(node: Node) -> Node {
+    let mut node = node.flat();
+    node.sort();
+    node
+}
+
+/// Replaces parts by rules, each of which is what to look for, and what to put there.
+/// If the rules are a table's, all is put in order after each.
+fn rewritten(query: &[u8], rules: Vec<(Option<Node>, Option<Node>)>, is_table: bool) -> R {
+    let Some(root) = unpack_query(query) else { return pack_query(None) };
+    let mut root = Some(sorted(root.turned()));
+    for (from, to) in rules {
+        let (Some(old), Some(from)) = (root.clone(), from) else { continue };
+        let to = to.map(Node::turned);
+        root = Tree::of(old).replaced(&sorted(from.turned()), to.as_ref()).map(Tree::node);
+        if is_table {
+            root = root.map(sorted);
+        }
+    }
+    pack_query(root.map(|r| r.paired().turned()).as_ref())
+}
+
+// Matching.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Found {
+    No,
+    /// There are no positions to know it by.
+    Maybe,
+    Yes,
+}
+
+/// Where something was found. The positions are those of its last word, and `width` is how far before it began.
+#[derive(Clone, Default, Debug, PartialEq, Drop)]
+pub struct Places {
+    pub at: Vec<i32>,
+    pub is_not: bool,
+    pub width: i32,
+}
+
+/// What a query's words are looked up in.
+pub trait Look {
+    /// Whether a word is there, and if the places are wanted, where.
+    fn look(&self, leaf: &Leaf, wants: Option<&mut Places>) -> Found;
+}
+
+impl Look for &[Word<'_>] {
+    fn look(&self, leaf: &Leaf, mut wants: Option<&mut Places>) -> Found {
+        let first = self.partition_point(|w| w.word.as_bytes() < leaf.word.as_bytes());
+        let mut out = Found::No;
+        for w in part(self, first, self.len()) {
+            if if leaf.is_prefix { !w.word.starts_with(&leaf.word) } else { w.word != leaf.word } {
+                break;
+            }
+            let found = if w.spots.is_empty() {
+                if wants.is_some() { Found::Maybe } else { Found::Yes }
+            } else if leaf.weights == 0 && wants.is_none() {
+                Found::Yes
+            } else {
+                let fits = |s: &u16| leaf.weights == 0 || leaf.weights & 1 << (s & 3) != 0;
+                let spots = w.spots();
+                if let Some(p) = &mut wants {
+                    p.at.extend(spots.iter().filter(|s| fits(s)).map(|s| (s >> 2) as i32));
+                }
+                if spots.iter().any(fits) { Found::Yes } else { Found::No }
+            };
+            match (found, &mut wants) {
+                (Found::Yes, None) => return Found::Yes,
+                (Found::Maybe, Some(p)) => {
+                    p.at.clear();
+                    return Found::Maybe;
+                }
+                (Found::Yes, _) => out = Found::Yes,
+                _ => {}
+            }
+            if !leaf.is_prefix {
+                break;
+            }
+        }
+        if let (true, Some(p)) = (leaf.is_prefix, wants) {
+            p.at.sort();
+            p.at.dedup();
+        }
+        out
+    }
+}
+
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
+const BOTH: u8 = 4;
+
+/// Joins two lists of positions: those that are only in the left or right one, or in both.
+fn merge(left: &Places, right: &Places, which: u8, by_left: i32, by_right: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    loop {
+        let l = left.at.get(i).map(|p| p + by_left);
+        let r = right.at.get(j).map(|p| p + by_right);
+        let (place, is_wanted) = match (l, r) {
+            (None, None) => break,
+            (Some(l), r) if r.is_none_or(|r| l < r) => {
+                i += 1;
+                (l, which & LEFT != 0)
+            }
+            (l, Some(r)) if l != Some(r) => {
+                j += 1;
+                (r, which & RIGHT != 0)
+            }
+            (l, _) => {
+                (i, j) = (i + 1, j + 1);
+                (l.unwrap_or(0), which & BOTH != 0)
+            }
+        };
+        if is_wanted && place > 0 {
+            out.push(place);
+        }
+    }
+    out
+}
+
+/// Where a phrase is.
+fn phrase(node: &Node, look: &impl Look) -> (Found, Places) {
+    let mut p = Places::default();
+    let (op, kids) = match node {
+        Node::Stop => return (Found::No, p),
+        Node::Leaf(l) => {
+            let found = look.look(l, Some(&mut p));
+            return (found, p);
+        }
+        Node::Join(op, kids) => (*op, kids),
+    };
+    let (found, left) = phrase(at(kids, 0), look);
+    if op == Op::Not {
+        return match found {
+            Found::Maybe => (Found::Maybe, p),
+            Found::No => (Found::Yes, Places { is_not: true, ..p }),
+            Found::Yes if !left.at.is_empty() => (Found::Yes, Places { is_not: !left.is_not, ..left }),
+            Found::Yes => (Found::No, p),
+        };
+    }
+    if found == Found::No && op != Op::Or {
+        return (Found::No, p);
+    }
+    let (found_right, right) = phrase(at(kids, 1), look);
+    if (found_right == Found::No && op != Op::Or) || (found == Found::No && found_right == Found::No) {
+        return (Found::No, p);
+    }
+    if found == Found::Maybe || found_right == Found::Maybe {
+        return (Found::Maybe, p);
+    }
+    let left = if found == Found::No { Places::default() } else { left };
+    let right = if found_right == Found::No { Places::default() } else { right };
+    let (by_left, by_right);
+    if let Op::Phrase(n) = op {
+        (by_left, by_right) = (n as i32 + right.width, 0);
+        p.width = n as i32 + left.width + right.width;
+    } else {
+        p.width = left.width.max(right.width);
+        (by_left, by_right) = (p.width - left.width, p.width - right.width);
+    }
+    let which = match (op, left.is_not, right.is_not) {
+        (Op::Or, true, true) => BOTH,
+        (Op::Or, true, false) => LEFT,
+        (Op::Or, false, true) => RIGHT,
+        (Op::Or, ..) | (_, true, true) => LEFT | RIGHT | BOTH,
+        (_, true, false) => RIGHT,
+        (_, false, true) => LEFT,
+        _ => BOTH,
+    };
+    p.at = merge(&left, &right, which, by_left, by_right);
+    p.is_not = if op == Op::Or { left.is_not || right.is_not } else { left.is_not && right.is_not };
+    let is_found = p.is_not || !p.at.is_empty();
+    (if is_found { Found::Yes } else { Found::No }, p)
+}
+
+pub fn run(node: &Node, look: &impl Look) -> Found {
+    match node {
+        Node::Stop => Found::No,
+        Node::Leaf(l) => look.look(l, None),
+        // Without positions a phrase is never found.
+        Node::Join(Op::Phrase(_), _) => if phrase(node, look).0 == Found::Yes { Found::Yes } else { Found::No },
+        Node::Join(op, kids) => {
+            let first = run(at(kids, 0), look);
+            match (op, first) {
+                (Op::Not, Found::No) => Found::Yes,
+                (Op::Not, Found::Yes) => Found::No,
+                (Op::Not, Found::Maybe) => Found::Maybe,
+                (Op::And, Found::No) => Found::No,
+                (Op::Or, Found::Yes) => Found::Yes,
+                (op, first) => match (op, run(at(kids, 1), look)) {
+                    (Op::Or, Found::No) | (Op::And, Found::Yes) => first,
+                    (_, second) => second,
+                },
+            }
+        }
+    }
+}
+
+/// All places that make the query true, for `ts_headline`.
+pub fn places(node: &Node, look: &impl Look) -> Option<Vec<Places>> {
+    match node {
+        Node::Stop => None,
+        Node::Leaf(l) => {
+            let mut p = Places::default();
+            (look.look(l, Some(&mut p)) == Found::Yes).then(|| vec![p])
+        }
+        Node::Join(Op::Not, kids) => match places(at(kids, 0), look) {
+            None => Some(Vec::new()),
+            Some(_) => None,
+        },
+        Node::Join(Op::And, kids) => {
+            let mut left = places(at(kids, 0), look)?;
+            left.extend(places(at(kids, 1), look)?);
+            Some(left)
+        }
+        Node::Join(Op::Or, kids) => match (places(at(kids, 0), look), places(at(kids, 1), look)) {
+            (None, None) => None,
+            (left, right) => {
+                let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
+                if left.is_empty() || right.is_empty() {
+                    return Some(if left.is_empty() { right } else { left });
+                }
+                let mut out = Vec::new();
+                for l in &left {
+                    for r in &right {
+                        out.push(Places { at: merge(l, r, LEFT | RIGHT | BOTH, 0, 0), is_not: false, width: l.width.max(r.width) });
+                    }
+                }
+                Some(out)
+            }
+        },
+        Node::Join(Op::Phrase(_), _) => {
+            let (found, p) = phrase(node, look);
+            (found == Found::Yes).then(|| if p.is_not { Vec::new() } else { vec![p] })
+        }
+    }
+}
+
+pub fn is_match(vector: &[u8], query: &[u8]) -> bool {
+    // One word is the usual case.
+    match unpack_query(query) {
+        Some(root) => run(&root, &unpack(vector).as_slice()) != Found::No,
+        None => false,
+    }
+}
+
+// How well a query fits.
+
+const WEIGHTS: [f32; 4] = [0.1, 0.2, 0.4, 1.0];
+
+// Every number here is finite and none is divided by zero, so plain arithmetic is fine.
+
+fn near(distance: i32) -> f32 {
+    if distance > 100 {
+        return 1e-30;
+    }
+    (1.0 / (1.005 + 0.05 * (distance as f32 as f64 / 1.5 - 2.0).exp())) as f32
+}
+
+fn length(words: &[Word]) -> usize {
+    words.iter().map(|w| w.count().max(1)).sum()
+}
+
+/// The words of the vector that one of the query stands for.
+fn entries<'w, 'a>(words: &'w [Word<'a>], leaf: &Leaf) -> &'w [Word<'a>] {
+    let from = words.partition_point(|w| w.word.as_bytes() < leaf.word.as_bytes());
+    let rest = part(words, from, words.len());
+    let n = rest.iter().take_while(|w| if leaf.is_prefix { w.word.starts_with(&leaf.word) } else { w.word == leaf.word }).count();
+    part(rest, 0, if leaf.is_prefix { n } else { n.min(1) })
+}
+
+fn weight(w: &[f32; 4], spot: u16) -> f32 {
+    *at(w, (spot & 3) as usize)
+}
+
+fn rank_all(w: &[f32; 4], words: &[Word], leaves: &[&Leaf]) -> f32 {
+    let mut out: f32 = -1.0;
+    let mut seen: Vec<Option<(Vec<u16>, bool)>> = vec![None; leaves.len()];
+    for (i, leaf) in leaves.iter().enumerate() {
+        for word in entries(words, leaf) {
+            let is_null = word.spots.is_empty();
+            let mine = if is_null { vec![LAST << 2] } else { word.spots() };
+            for (others, other_null) in part(&seen, 0, i).iter().flatten() {
+                for a in &mine {
+                    for b in others {
+                        let mut distance = ((a >> 2) as i32 - (b >> 2) as i32).abs();
+                        if distance == 0 && !is_null && !other_null {
+                            continue;
+                        }
+                        if distance == 0 {
+                            distance = LAST as i32 + 1;
+                        }
+                        let now = ((weight(w, *a) * weight(w, *b) * near(distance)) as f64).sqrt() as f32;
+                        out = if out < 0.0 { now } else { (1.0 - (1.0 - out as f64) * (1.0 - now as f64)) as f32 };
+                    }
+                }
+            }
+            *at_mut(&mut seen, i) = Some((mine, is_null));
+        }
+    }
+    out
+}
+
+fn rank_any(w: &[f32; 4], words: &[Word], leaves: &[&Leaf]) -> f32 {
+    let mut out: f32 = 0.0;
+    for leaf in leaves {
+        for word in entries(words, leaf) {
+            let spots = if word.spots.is_empty() { vec![0] } else { word.spots() };
+            let (mut sum, mut best, mut best_at): (f32, f32, usize) = (0.0, -1.0, 0);
+            for (j, s) in spots.iter().enumerate() {
+                let this = weight(w, *s);
+                sum += this / ((j + 1) * (j + 1)) as f32;
+                if this > best {
+                    (best, best_at) = (this, j);
+                }
+            }
+            let part = best + sum - best / ((best_at + 1) * (best_at + 1)) as f32;
+            out = (out as f64 + part as f64 / 1.64493406685) as f32;
+        }
+    }
+    if leaves.is_empty() { out } else { out / leaves.len() as f32 }
+}
+
+fn rank(w: &[f32; 4], vector: &[u8], query: &[u8], method: i64) -> f32 {
+    let words = unpack(vector);
+    let Some(root) = unpack_query(query).filter(|_| !words.is_empty()) else { return 0.0 };
+    let mut leaves = Vec::new();
+    root.leaves(&mut leaves);
+    // PostgreSQL has them from right to left. Of two that are the same word, one counts.
+    leaves.reverse();
+    leaves.sort_by(|a, b| a.word.as_bytes().cmp(b.word.as_bytes()));
+    leaves.dedup_by(|a, b| a.word == b.word);
+    let needs_all = matches!(root, Node::Join(Op::And | Op::Phrase(_), _)) && leaves.len() > 1;
+    let mut out = if needs_all { rank_all(w, &words, &leaves) } else { rank_any(w, &words, &leaves) };
+    if out < 0.0 {
+        out = 1e-20;
+    }
+    let log2 = |n: usize| (n as f64 + 1.0).ln() / 2f64.ln();
+    if method & 1 != 0 {
+        out = (out as f64 / log2(length(&words))) as f32;
+    }
+    if method & 2 != 0 {
+        out /= length(&words) as f32;
+    }
+    if method & 8 != 0 {
+        out /= words.len() as f32;
+    }
+    if method & 16 != 0 {
+        out = (out as f64 / log2(words.len())) as f32;
+    }
+    if method & 32 != 0 {
+        out /= out + 1.0;
+    }
+    out
+}
+
+/// A position, and the words of the query that are there.
+#[derive(Drop)]
+struct Spot {
+    at: u16,
+    ids: Vec<usize>,
+}
+
+/// The words of a query that some positions have.
+#[derive(Drop)]
+struct Cover {
+    /// By the word's number.
+    found: Vec<Vec<i32>>,
+}
+
+impl Look for Cover {
+    fn look(&self, leaf: &Leaf, wants: Option<&mut Places>) -> Found {
+        let all = at(&self.found, leaf.id);
+        if all.is_empty() {
+            return Found::No;
+        }
+        if let Some(p) = wants {
+            p.at = all.clone();
+            p.at.sort();
+        }
+        Found::Yes
+    }
+}
+
+impl Cover {
+    fn add(&mut self, spot: &Spot) {
+        for id in &spot.ids {
+            let all = at_mut(&mut self.found, *id);
+            let place = (spot.at >> 2) as i32;
+            if all.last() != Some(&place) {
+                all.push(place);
+            }
+        }
+    }
+
+    /// The next part of the document that fits, from `from` on: its first and last item, and where to go on.
+    fn next(&mut self, root: &Node, spots: &[Spot], mut from: usize) -> Option<(usize, usize, usize)> {
+        loop {
+            self.found.iter_mut().for_each(Vec::clear);
+            let mut end = from;
+            loop {
+                self.add(spots.get(end)?);
+                if run(root, self) != Found::No {
+                    break;
+                }
+                end += 1;
+            }
+            // The highest position has to be more than nothing.
+            if at(spots, end).at >> 2 == 0 {
+                return None;
+            }
+            self.found.iter_mut().for_each(Vec::clear);
+            let mut i = end + 1;
+            while i > from {
+                i -= 1;
+                self.add(at(spots, i));
+                if run(root, self) != Found::No {
+                    if at(spots, i).at >> 2 <= at(spots, end).at >> 2 {
+                        return Some((i, end, i + 1));
+                    }
+                    break;
+                }
+            }
+            from += 1;
+        }
+    }
+}
+
+fn rank_cover(w: &[f32; 4], vector: &[u8], query: &[u8], method: i64) -> f32 {
+    let words = unpack(vector);
+    let Some(root) = unpack_query(query) else { return 0.0 };
+    let mut leaves = Vec::new();
+    root.leaves(&mut leaves);
+    // Each position of each word, with the word of the query that it is for.
+    let mut all: Vec<(u16, usize, usize)> = Vec::new();
+    for leaf in &leaves {
+        let found = entries(&words, leaf);
+        let Some(first) = found.first() else { continue };
+        let from = words.iter().position(|w| w.word == first.word).unwrap_or(0);
+        for (i, word) in found.iter().enumerate() {
+            let fits = |s: &u16| leaf.weights == 0 || leaf.weights & 1 << (s & 3) != 0;
+            all.extend(word.spots().into_iter().filter(fits).map(|s| (s, from + i, leaf.id)));
+        }
+    }
+    if all.is_empty() {
+        return 0.0;
+    }
+    all.sort();
+    let mut spots: Vec<Spot> = Vec::new();
+    let mut last = None;
+    for (at, word, id) in all {
+        match spots.last_mut() {
+            Some(s) if last == Some((at, word)) => s.ids.push(id),
+            _ => spots.push(Spot { at, ids: vec![id] }),
+        }
+        last = Some((at, word));
+    }
+    let mut cover = Cover { found: vec![Vec::new(); leaves.len()] };
+    let (mut sum, mut near, mut last, mut count, mut from) = (0f64, 0f64, 0f64, 0, 0);
+    while let Some((begin, end, next)) = cover.next(&root, &spots, from) {
+        from = next;
+        let weights: f64 = part(&spots, begin, end + 1).iter().map(|s| 1.0 / weight(w, s.at) as f64).sum();
+        let (p, q) = ((at(&spots, begin).at >> 2) as i64, (at(&spots, end).at >> 2) as i64);
+        let items = (end - begin) as i64;
+        let noise = if q - p < items { items / 2 } else { q - p - items };
+        // A weight of zero makes the sum infinite, and the part nothing.
+        let part = if weights.is_finite() { (items + 1) as f64 / weights } else { 0.0 };
+        sum += part / (1 + noise) as f64;
+        let middle = (p + q) as f64 / 2.0;
+        if count > 0 && middle > last {
+            near += 1.0 / (middle - last);
+        }
+        last = middle;
+        count += 1;
+    }
+    if method & 1 != 0 {
+        sum /= (length(&words) as f64 + 1.0).ln();
+    }
+    if method & 2 != 0 {
+        sum /= length(&words) as f64;
+    }
+    if method & 4 != 0 && count > 0 && near > 0.0 {
+        sum /= count as f64 / near;
+    }
+    if method & 8 != 0 {
+        sum /= words.len() as f64;
+    }
+    if method & 16 != 0 {
+        sum /= (words.len() as f64 + 1.0).ln() / 2f64.ln();
+    }
+    if method & 32 != 0 {
+        sum /= sum + 1.0;
+    }
+    sum as f32
+}
+
+fn weights(v: &[Val]) -> Res<[f32; 4]> {
+    let Some(l) = list(v, 0) else { return Ok(WEIGHTS) };
+    if l.dims.len() != 1 {
+        return err("2202E", "array of weight must be one-dimensional".to_string());
+    }
+    if l.vals.len() < 4 {
+        return err("2202E", "array of weight is too short".to_string());
+    }
+    if l.vals.iter().any(|v| v.is_null()) {
+        return err("22004", "array of weight must not contain nulls".to_string());
+    }
+    let mut out = WEIGHTS;
+    for (i, w) in out.iter_mut().enumerate() {
+        let given = float(&l.vals, i);
+        if given >= 0.0 {
+            *w = given as f32;
+        }
+        if *w > 1.0 {
+            return err("22023", "weight out of range".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn ranked<'v>(v: &'v [Val<'v>], f: fn(&[f32; 4], &[u8], &[u8], i64) -> f32) -> R {
+    let from = matches!(v.first(), Some(Val::List(_))) as usize;
+    Ok(Val::Float(f(&weights(v)?, raw(v, from), raw(v, from + 1), if v.len() > from + 2 { int(v, from + 2) } else { 0 }) as f64))
+}
+
+// Functions and operators.
+
+pub fn raw<'v>(v: &'v [Val], i: usize) -> &'v [u8] {
+    match v.get(i) {
+        Some(Val::Bytes(b)) => b,
+        _ => &[],
+    }
+}
+
+fn weight_of(name: &str) -> Res<u16> {
+    match name {
+        "A" | "a" => Ok(3),
+        "B" | "b" => Ok(2),
+        "C" | "c" => Ok(1),
+        "D" | "d" => Ok(0),
+        _ => err("22023", format!("unrecognized weight: \"{name}\"")),
+    }
+}
+
+fn owned(b: &[u8]) -> Vec<Entry> {
+    unpack(b).iter().map(|w| (w.word.to_string(), w.spots())).collect()
+}
+
+/// Gives some words another weight.
+fn weigh(b: &[u8], name: &str, fits: impl Fn(&str) -> bool + Drop) -> R {
+    let weight = weight_of(name)?;
+    let mut all = owned(b);
+    for (word, spots) in &mut all {
+        if fits(word) {
+            spots.iter_mut().for_each(|s| *s = *s & !3 | weight);
+        }
+    }
+    Ok(pack(&all))
+}
+
+fn concat(a: &[u8], b: &[u8]) -> R {
+    let mut out = owned(a);
+    let far = out.iter().flat_map(|w| w.1.iter()).map(|s| (s >> 2) as usize).max().unwrap_or(0);
+    for (word, spots) in owned(b) {
+        let i = out.partition_point(|w| w.0.as_bytes() < word.as_bytes());
+        if out.get(i).is_none_or(|w| w.0 != word) {
+            out.insert(i, (word, Vec::new()));
+        }
+        let mine = &mut at_mut(&mut out, i).1;
+        for s in spots {
+            if mine.len() >= MOST - 1 || mine.last().is_some_and(|l| l >> 2 == LAST) {
+                break;
+            }
+            mine.push(spot((s >> 2) as usize + far, s & 3));
+        }
+    }
+    too_long(room(&out))?;
+    Ok(pack(&out))
+}
+
+fn joined(a: &[u8], b: &[u8], op: Op) -> R {
+    match (unpack_query(a), unpack_query(b)) {
+        (Some(a), Some(b)) => pack_query(Some(&Node::Join(op, vec![a, b]))),
+        (a, b) => pack_query(a.or(b).as_ref()),
+    }
+}
+
+fn query_words(b: &[u8]) -> Vec<String> {
+    let root = unpack_query(b);
+    let mut leaves = Vec::new();
+    if let Some(root) = &root {
+        root.leaves(&mut leaves);
+    }
+    let mut out: Vec<String> = leaves.iter().map(|l| l.word.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn has_words(big: &[u8], small: &[u8]) -> R {
+    let all = query_words(big);
+    truth(query_words(small).iter().all(|w| all.binary_search(w).is_ok()))
+}
+
+pub fn texts(all: Vec<String>) -> Val<'static> {
+    List::array(Ty::Text, all.into_iter().map(Val::text).collect())
+}
+
+/// The rows of `unnest(tsvector)`.
+pub fn rows(b: &[u8]) -> Vec<Vec<Val<'static>>> {
+    let mut out = Vec::new();
+    for w in unpack(b) {
+        let spots = w.spots();
+        let (mut places, mut weights) = (Val::Null, Val::Null);
+        if !spots.is_empty() {
+            places = List::array(Ty::Int2, spots.iter().map(|s| Val::Int((s >> 2) as i64)).collect());
+            weights = texts(spots.iter().map(|s| weight_name(*s).to_string()).collect());
+        }
+        out.push(vec![Val::text(w.word.to_string()), places, weights]);
+    }
+    out
+}
+
+/// The rows of `ts_stat`: each word, how many vectors have it, and how often it is in them.
+pub fn statistics(vectors: &[Val], weights: &str) -> Vec<Vec<Val<'static>>> {
+    let mut mask = 0;
+    for c in weights.chars() {
+        if let Ok(w) = weight_of(&c.to_string()) {
+            mask |= 1u16 << w;
+        }
+    }
+    let mut all: std::collections::BTreeMap<String, (i64, i64)> = std::collections::BTreeMap::new();
+    for i in 0..vectors.len() {
+        for w in unpack(raw(vectors, i)) {
+            let n = match (mask, w.count()) {
+                (0, n) => n.max(1),
+                _ => w.spots().iter().filter(|s| mask & 1 << (**s & 3) != 0).count(),
+            };
+            if n > 0 {
+                let entry = all.entry(w.word.to_string()).or_default();
+                entry.0 += 1;
+                entry.1 += n as i64;
+            }
+        }
+    }
+    all.into_iter().map(|(word, (docs, times))| vec![Val::text(word), Val::Int(docs), Val::Int(times)]).collect()
+}
+
+pub fn read(s: &str, oid: u32) -> R {
+    if oid == VECTOR { read_vector(s) } else { read_query(s, Style::Standard, None) }
+}
+
+pub fn show(b: &[u8], oid: u32) -> String {
+    if oid == VECTOR { show_vector(b) } else { show_query(b) }
+}
+
+pub fn find(src: &str) -> Option<F> {
+    let f: F = match src {
+        "tsvector_strip" => |_, _, v| Ok(pack(&unpack(raw(v, 0)).iter().map(|w| (w.word.to_string(), Vec::new())).collect::<Vec<_>>())),
+        "tsvector_length" => |_, _, v| num(unpack(raw(v, 0)).len() as i64),
+        "tsvector_setweight" => |_, _, v| weigh(raw(v, 0), text(v, 1), |_| true),
+        "tsvector_setweight_by_filter" => |_, _, v| {
+            let some: Vec<String> = words(v, 2).into_iter().flatten().collect();
+            weigh(raw(v, 0), text(v, 1), |w| some.iter().any(|s| s == w))
+        },
+        "tsvector_concat" => |_, _, v| concat(raw(v, 0), raw(v, 1)),
+        "tsvector_delete_str" | "tsvector_delete_arr" => |_, _, v| {
+            let some: Vec<String> = if matches!(v.get(1), Some(Val::List(_))) { words(v, 1).into_iter().flatten().collect() } else { vec![text(v, 1).to_string()] };
+            let mut all = owned(raw(v, 0));
+            all.retain(|w| !some.contains(&w.0));
+            Ok(pack(&all))
+        },
+        "tsvector_to_array" => |_, _, v| Ok(texts(unpack(raw(v, 0)).iter().map(|w| w.word.to_string()).collect())),
+        "array_to_tsvector" => |_, _, v| {
+            let mut all = Vec::new();
+            for word in words(v, 0) {
+                match word {
+                    None => return err("22004", "lexeme array may not contain nulls".to_string()),
+                    Some(w) if w.is_empty() => return err("2200F", "lexeme array may not contain empty strings".to_string()),
+                    Some(w) if w.len() >= LONGEST => return err("54000", format!("word is too long ({} bytes, max {} bytes)", w.len(), LONGEST - 1)),
+                    Some(w) => all.push((w, Vec::new())),
+                }
+            }
+            let all = gather(all);
+            too_long(room(&all))?;
+            Ok(pack(&all))
+        },
+        "tsvector_filter" => |_, _, v| {
+            let mut mask = 0;
+            for w in words(v, 1) {
+                match w {
+                    None => return err("22004", "weight array may not contain nulls".to_string()),
+                    Some(w) => mask |= 1u16 << weight_of(&w)?,
+                }
+            }
+            let mut all = owned(raw(v, 0));
+            all.iter_mut().for_each(|w| w.1.retain(|s| mask & 1 << (s & 3) != 0));
+            all.retain(|w| !w.1.is_empty());
+            Ok(pack(&all))
+        },
+        "ts_match_vq" => |_, _, v| truth(is_match(raw(v, 0), raw(v, 1))),
+        "ts_match_qv" => |_, _, v| truth(is_match(raw(v, 1), raw(v, 0))),
+        "ts_match_tt" | "ts_match_tq" => |_, _, v| {
+            let config = tsdict::current()?;
+            let vector = [tsdict::to_vector(&config, text(v, 0))?];
+            let query = match v.get(1) {
+                Some(Val::Text(t)) => [read_query(t, Style::Plain, Some((&config, Op::And)))?],
+                _ => [Val::Bytes(Cow::Owned(raw(v, 1).to_vec()))],
+            };
+            truth(is_match(raw(&vector, 0), raw(&query, 0)))
+        },
+        "tsquery_and" => |_, _, v| joined(raw(v, 0), raw(v, 1), Op::And),
+        "tsquery_or" => |_, _, v| joined(raw(v, 0), raw(v, 1), Op::Or),
+        "tsquery_phrase" => |_, _, v| joined(raw(v, 0), raw(v, 1), Op::Phrase(1)),
+        "tsquery_phrase_distance" => |_, _, v| joined(raw(v, 0), raw(v, 1), Op::Phrase(check_distance(int(v, 2))?)),
+        "tsquery_not" => |_, _, v| pack_query(unpack_query(raw(v, 0)).map(|q| Node::Join(Op::Not, vec![q])).as_ref()),
+        "tsquery_numnode" => |_, _, v| num(number(raw(v, 0), 0) as i64),
+        "tsquerytree" => |_, _, v| {
+            let Some(root) = unpack_query(raw(v, 0)) else { return say("") };
+            let Some(root) = without_not(root) else { return say("T") };
+            let mut out = String::new();
+            root.show(&mut out, 0, false);
+            say(out)
+        },
+        "tsquery_rewrite" => |_, _, v| match unpack_query(raw(v, 1)) {
+            None => Ok(at(v, 0).owned()),
+            from => rewritten(raw(v, 0), vec![(from, unpack_query(raw(v, 2)))], false),
+        },
+        "tsquery_rewrite_query" => {
+            crate::session::needs_session();
+            |_, _, v| {
+            if unpack_query(raw(v, 0)).is_none() {
+                return pack_query(None);
+            }
+            let (tys, rows) = crate::session::query(text(v, 1))?;
+            if tys != [Ty::Other(QUERY), Ty::Other(QUERY)] {
+                return err("22023", "ts_rewrite query must return two tsquery columns".to_string());
+            }
+            let rules = rows.iter().filter(|r| !r.iter().any(|v| v.is_null())).map(|r| (unpack_query(raw(r, 0)), unpack_query(raw(r, 1))));
+            rewritten(raw(v, 0), rules.collect(), true)
+            }
+        }
+        "tsq_mcontains" => |_, _, v| has_words(raw(v, 0), raw(v, 1)),
+        "tsq_mcontained" => |_, _, v| has_words(raw(v, 1), raw(v, 0)),
+        "ts_rank_wttf" | "ts_rank_wtt" | "ts_rank_ttf" | "ts_rank_tt" => |_, _, v| ranked(v, rank),
+        "ts_rankcd_wttf" | "ts_rankcd_wtt" | "ts_rankcd_ttf" | "ts_rankcd_tt" => |_, _, v| ranked(v, rank_cover),
+        _ => return tsdict::find(src),
+    };
+    Some(f)
+}
+
+pub fn send(b: &[u8], oid: u32, out: &mut Vec<u8>) {
+    if oid == VECTOR {
+        let all = unpack(b);
+        out.extend_from_slice(&len32(all.len()).to_be_bytes());
+        for w in all {
+            out.extend_from_slice(w.word.as_bytes());
+            out.push(0);
+            let spots = w.spots();
+            out.extend_from_slice(&len16(spots.len()).to_be_bytes());
+            for s in spots {
+                out.extend_from_slice(&((s & 3) << 14 | s >> 2).to_be_bytes());
+            }
+        }
+        return;
+    }
+    out.extend_from_slice(part(b, 0, 4.min(b.len())));
+    if let Some(root) = unpack_query(b) {
+        send_node(&root, out);
+    }
+}
+
+fn send_node(node: &Node, out: &mut Vec<u8>) {
+    match node {
+        Node::Stop => {}
+        Node::Leaf(l) => {
+            out.extend_from_slice(&[1, l.weights, l.is_prefix as u8]);
+            out.extend_from_slice(l.word.as_bytes());
+            out.push(0);
+        }
+        Node::Join(op, kids) => {
+            out.extend_from_slice(&[2, op.code()]);
+            if let Op::Phrase(n) = op {
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+            kids.iter().rev().for_each(|k| send_node(k, out));
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Bytes<'b>(&'b [u8]);
+
+impl<'b> Bytes<'b> {
+    fn take(&mut self, n: usize) -> Option<&'b [u8]> {
+        let (now, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(now)
+    }
+
+    fn short(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn word(&mut self) -> Option<String> {
+        let len = self.0.iter().position(|b| *b == 0)?;
+        let word = String::from_utf8(self.take(len)?.to_vec()).ok()?;
+        self.take(1)?;
+        Some(word)
+    }
+
+    fn node(&mut self, depth: usize) -> Option<Node> {
+        if depth > DEEPEST {
+            return None;
+        }
+        match self.take(2)? {
+            [1, weights] => {
+                let is_prefix = *at(self.take(1)?, 0) != 0;
+                let word = self.word()?;
+                (*weights < 16 && word.len() < LONGEST).then(|| Node::Leaf(Leaf { word, weights: *weights, is_prefix, id: 0 }))
+            }
+            [2, code] => {
+                let op = match code {
+                    1 => Op::Not,
+                    2 => Op::And,
+                    3 => Op::Or,
+                    4 => Op::Phrase(self.short()?),
+                    _ => return None,
+                };
+                let right = self.node(depth + 1)?;
+                if op == Op::Not {
+                    return Some(Node::Join(op, vec![right]));
+                }
+                let left = self.node(depth + 1)?;
+                Some(Node::Join(op, vec![left, right]))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Reads what `send` wrote.
+pub fn receive(b: &[u8], oid: u32) -> Option<Val<'static>> {
+    let mut b = Bytes(b);
+    let count = u32::from_be_bytes(b.take(4)?.try_into().ok()?);
+    let out = if oid == VECTOR {
+        let mut all = Vec::new();
+        for _ in 0..count {
+            let word = b.word().filter(|w| !w.is_empty() && w.len() < LONGEST)?;
+            let n = b.short()?;
+            let mut spots = Vec::new();
+            for _ in 0..n {
+                let s = b.short()?;
+                spots.push((s & LAST) << 2 | s >> 14);
+            }
+            all.push((word, spots));
+        }
+        let all = gather(all);
+        too_long(room(&all)).ok()?;
+        pack(&all)
+    } else {
+        let root = if count == 0 { None } else { Some(b.node(1)?) };
+        pack_query(root.as_ref()).ok()?
+    };
+    b.0.is_empty().then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vector(s: &str) -> String {
+        match read_vector(s) {
+            Ok(v) => show(raw(&[v], 0), VECTOR),
+            Err(e) => e.msg.clone(),
+        }
+    }
+
+    fn query(s: &str) -> String {
+        match read(s, QUERY) {
+            Ok(v) => show(raw(&[v], 0), QUERY),
+            Err(e) => e.msg.clone(),
+        }
+    }
+
+    fn fits(v: &str, q: &str) -> bool {
+        match (read_vector(v), read(q, QUERY)) {
+            (Ok(v), Ok(q)) => is_match(raw(&[v], 0), raw(&[q], 0)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn vectors_and_queries_are_read_and_shown() {
+        assert_eq!(vector("b a 'a b':1,2B a:3A,3"), "'a':3A 'a b':1,2B 'b'");
+        assert_eq!(vector("a:0"), "wrong position info in tsvector: \"a:0\"");
+        assert_eq!(query("a & !b|c:*A <2> d"), "'a' & !'b' | 'c':*A <2> 'd'");
+        assert_eq!(query("a & (b | c) <-> d"), "'a' & ( 'b' | 'c' ) <-> 'd'");
+        assert_eq!(query("a &"), "no operand in tsquery: \"a &\"");
+        assert_eq!(query("(a"), "syntax error in tsquery: \"(a\"");
+    }
+
+    #[test]
+    fn phrases_match_by_position() {
+        assert!(fits("a:1 b:2", "a <-> b"));
+        assert!(!fits("a:1 b:3", "a <-> b"));
+        assert!(fits("a:1 b:3", "a <2> b"));
+        assert!(fits("a:1 b:3 abc:2", "ab:* <-> b"));
+        assert!(!fits("a:1 b:2", "!a <-> b"));
+        assert!(fits("a:1A b:2", "a:A & !c"));
+        assert!(!fits("a:1A b:2", "a:B"));
+        assert!(!fits("a b", "a <-> c"));
+    }
+}

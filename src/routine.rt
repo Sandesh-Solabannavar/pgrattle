@@ -1,0 +1,983 @@
+//! Functions, procedures and triggers: how they are made, called and shown.
+
+use crate::ast::{Call, Kind, Name, RoutineDef, RoutineOptions, TriggerDef};
+use crate::catalog::{self, Proc, quote_name};
+use crate::db::{self, Function, Object, Relation, Trigger, schema_for};
+use crate::deparse::show_x;
+use crate::eval::{CallInfo, Ctx, Env, NO_ROW, eval};
+use crate::expr::{SetCall, X, columns_of};
+use crate::funcs::Emit;
+use crate::heap::{Column, Right, Table};
+use crate::interp::{self, Gave, Want, real_type};
+use crate::locals::Locals;
+use crate::modify::{DELETE, Event, INSERT, TRUNCATE, UPDATE, bind_when};
+use crate::plan::Binder;
+use crate::roles;
+use crate::safe::at;
+use crate::session::{self, Session};
+use crate::settings;
+use crate::types::{List, Res, Ty, Val, err, err_detail, err_hint, placed, unsupported};
+use std::sync::Arc;
+
+pub const TRIGGER: Ty = Ty::Other(2279);
+
+pub static NO_PROC: &Proc = &Proc {
+    oid: 0,
+    name: "",
+    schema: 0,
+    variadic: 0,
+    kind: b'f',
+    is_strict: false,
+    gives_set: false,
+    volatile: b'v',
+    defaults: 0,
+    ret: 0,
+    args: Vec::new(),
+    outs: Vec::new(),
+    arg_names: Vec::new(),
+    src: "",
+};
+
+fn is_in(mode: u8) -> bool {
+    !matches!(mode, b'o' | b't')
+}
+
+/// What the code of a function that PostgreSQL has in C begins with here, so that it isn't taken for one of the server's own.
+pub const OUTSIDE: &str = "$libdir/";
+
+/// What calls of a function are bound by. It stays for as long as the server runs, like those of the system's own.
+pub fn proc_of(f: &Function) -> &'static Proc {
+    let ins = || f.args.iter().filter(|a| is_in(a.mode));
+    catalog::keep_proc(Proc {
+        oid: f.id,
+        name: catalog::keep_text(&f.name),
+        schema: f.schema,
+        variadic: ins().find(|a| a.mode == b'v').map_or(0, |a| match a.ty.oid() {
+            2277 => 2283,
+            5078 => 5077,
+            2276 => 2276,
+            _ => a.ty.elem().map_or(0, |e| e.oid()),
+        }),
+        kind: if f.agg.is_some() { b'a' } else if f.is_procedure { b'p' } else { b'f' },
+        is_strict: f.is_strict,
+        gives_set: f.gives_set,
+        volatile: f.volatile,
+        defaults: ins().filter(|a| a.default.is_some()).count(),
+        ret: f.ret.oid(),
+        args: ins().map(|a| a.ty.oid()).collect(),
+        outs: f.args.iter().filter(|a| matches!(a.mode, b'o' | b'b' | b't')).map(|a| (a.name.clone(), a.ty.oid())).collect(),
+        arg_names: ins().map(|a| a.name.clone()).collect(),
+        src: match f.language.as_str() {
+            "internal" => catalog::keep_text(&f.body),
+            "c" => catalog::keep_text(&format!("{OUTSIDE}{}", f.body)),
+            _ => "",
+        },
+    })
+}
+
+/// A function's name as messages have it, with its schema if that is needed.
+pub fn shown_name(f: &Function, with_args: bool) -> String {
+    let name = if !db::is_storing() && crate::info::is_first(f) {
+        quote_name(&f.name)
+    } else {
+        format!("{}.{}", quote_name(&catalog::schema_name(f.schema).unwrap_or_default()), quote_name(&f.name))
+    };
+    if !with_args {
+        return name;
+    }
+    let args: Vec<String> = f.args.iter().filter(|a| is_in(a.mode)).map(|a| a.ty.plain().name()).collect();
+    format!("{name}({})", args.join(","))
+}
+
+/// A function's name without its schema.
+fn bare_name(f: &Function) -> String {
+    let args: Vec<String> = f.args.iter().filter(|a| is_in(a.mode)).map(|a| a.ty.plain().name()).collect();
+    format!("{}({})", f.name, args.join(", "))
+}
+
+/// The columns that a call with arguments of some types gives.
+pub fn want(f: &Function, actual: &[Ty], ret: Ty) -> Want {
+    let outs: Vec<(String, Ty)> = f.args.iter().filter(|a| matches!(a.mode, b'o' | b'b' | b't')).enumerate().map(|(i, a)| {
+        (if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() }, real_type(f, a.ty, actual))
+    }).collect();
+    let ret = real_type(f, ret, actual);
+    let columns = match ret {
+        _ if !outs.is_empty() => outs,
+        Ty::Record(oid) => catalog::row_columns(oid).unwrap_or_default(),
+        ret => vec![(f.name.clone(), ret)],
+    };
+    Want { ret, columns }
+}
+
+fn function(oid: u32) -> Res<Arc<Function>> {
+    match db::the().function(oid) {
+        Some(f) => Ok(f),
+        None => err("42883", format!("function with OID {oid} does not exist")),
+    }
+}
+
+/// Calls a function that a user wrote, from an expression.
+pub fn call<'a>(info: &CallInfo, c: &Ctx<'a>, v: &[Val<'a>]) -> Res<Val<'static>> {
+    let f = function(info.proc)?;
+    let args = v.iter().map(|v| v.owned()).collect();
+    let want = want(&f, &info.args, info.ret);
+    let fixed = if f.volatile == b'v' { None } else { Some(c.env.snap.clone()) };
+    session::borrow(|s| interp::invoke(s, &f, args, &info.args, want, fixed, true)).map(|gave| gave.value)
+}
+
+/// Calls one for its rows. One that doesn't give a set gives one row.
+pub fn call_set<'a>(set: &SetCall, c: &Ctx<'a>, v: &[Val<'a>], emit: Emit) -> Res<bool> {
+    let info = &set.info;
+    let f = function(info.proc)?;
+    let mut want = want(&f, &info.args, info.ret);
+    let is_whole = matches!(want.ret, Ty::Record(_)) && matches!(set.columns.as_slice(), [(_, Ty::Record(_))]) && want.columns.len() != 1;
+    if !is_whole && (want.columns.is_empty() || want.columns.len() == set.columns.len()) {
+        want.columns = set.columns.clone();
+    }
+    let tys: Vec<Ty> = want.columns.iter().map(|c| c.1).collect();
+    let gave = if f.is_strict && v.iter().any(|v| v.is_null()) {
+        Gave { value: Val::Null, rows: Vec::new(), outs: Vec::new() }
+    } else {
+        let args = v.iter().map(|v| v.owned()).collect();
+        let fixed = if f.volatile == b'v' { None } else { Some(c.env.snap.clone()) };
+        session::borrow(|s| interp::invoke(s, &f, args, &info.args, want.clone(), fixed, true))?
+    };
+    if !f.gives_set {
+        return match gave.value {
+            v if set.columns.len() == 1 && (is_whole || !matches!(want.ret, Ty::Record(_))) => emit(vec![v]),
+            Val::List(l) => emit(l.vals.clone()),
+            _ => emit(set.columns.iter().map(|_| Val::Null).collect()),
+        };
+    }
+    for row in gave.rows {
+        if !emit(if is_whole { vec![List::row(tys.clone(), row)] } else { row })? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// Procedures.
+
+/// The procedure that a call means, and which of the call's arguments are only for its results.
+fn procedure(call: &Call) -> Res<(Arc<Function>, Vec<usize>)> {
+    let name = Name { schema: call.schema.clone(), name: call.name.clone(), at: call.at, only: false };
+    catalog::check_schema(call.schema.as_deref())?;
+    let all = db::the().functions_named(call.schema.as_deref(), &call.name);
+    for f in all.iter().filter(|f| f.is_procedure) {
+        let place = |i: usize| match call.names.get(i) {
+            Some(Some(name)) => f.args.iter().position(|a| a.name == *name),
+            _ => Some(i),
+        };
+        let places: Vec<Option<usize>> = (0..call.args.len()).map(place).collect();
+        let is_given = |i: usize| places.contains(&Some(i));
+        let has_all = f.args.iter().enumerate().all(|(i, a)| is_given(i) || a.default.is_some() || a.mode == b'v');
+        let is_long = f.args.last().is_some_and(|a| a.mode == b'v');
+        if has_all && places.iter().all(|p| p.is_some_and(|p| p < f.args.len() || is_long)) {
+            let outs = places.iter().enumerate().filter(|(_, p)| p.is_some_and(|p| f.args.get(p).is_some_and(|a| a.mode == b'o'))).map(|p| p.0).collect();
+            return Ok((f.clone(), outs));
+        }
+    }
+    if let Some(f) = all.iter().find(|f| !f.is_procedure) {
+        return placed(err_hint("42809", format!("{} is not a procedure", bare_name(f)), "To call a function, use SELECT."), call.at);
+    }
+    let mut b = Binder::new(db::the(), Vec::new());
+    let mut tys = Vec::new();
+    for e in &call.args {
+        tys.push(b.bind_alone(e).map_or("unknown".to_string(), |x| x.1.name()));
+    }
+    let hint = "No procedure matches the given name and argument types. You might need to add explicit type casts.";
+    placed(err_hint("42883", format!("procedure {}({}) does not exist", name.show(), tys.join(", ")), hint), call.at)
+}
+
+/// The columns that a `CALL` gives.
+pub fn outs_of(call: &Call) -> Res<Vec<(String, Ty)>> {
+    let f = procedure(call)?.0;
+    let has_outs = f.args.iter().any(|a| matches!(a.mode, b'o' | b'b'));
+    Ok(if has_outs { want(&f, &[], f.ret).columns } else { Vec::new() })
+}
+
+pub fn call_procedure(s: &mut Session, call: &Call, locals: Option<(Locals, Vec<Val<'static>>)>) -> Res<Vec<Val<'static>>> {
+    Ok(call_with(s, call, locals)?.1)
+}
+
+/// Calls a procedure, maybe with variables among its arguments. Gives its results, and before that for each of them the
+/// place of its argument, its name and its type.
+#[allow(clippy::type_complexity)]
+pub fn call_with(s: &mut Session, call: &Call, locals: Option<(Locals, Vec<Val<'static>>)>) -> Res<(Vec<(usize, String, Ty)>, Vec<Val<'static>>)> {
+    let (f, outs) = procedure(call)?;
+    let mut plain = call.clone();
+    let mut i = 0;
+    plain.args.retain(|_| {
+        i += 1;
+        !outs.contains(&(i - 1))
+    });
+    i = 0;
+    plain.names.retain(|_| {
+        i += 1;
+        !outs.contains(&(i - 1))
+    });
+    let (locals, vals) = match locals {
+        Some((locals, vals)) => (Some(locals), vals),
+        None => (None, Vec::new()),
+    };
+    let mut b = Binder::new(s.db, Vec::new());
+    b.locals = locals;
+    let bound = match b.resolve(&plain, &mut Default::default())? {
+        Ok((args, chosen)) => b.call(chosen, args, call.at)?,
+        Err(tys) => {
+            let tys: Vec<String> = tys.iter().map(|t| t.name()).collect();
+            let hint = "No procedure matches the given name and argument types. You might need to add explicit type casts.";
+            return placed(err_hint("42883", format!("procedure {}({}) does not exist", call.name, tys.join(", ")), hint), call.at);
+        }
+    };
+    let (X::Call(info, args), _) = bound else { return unsupported("this CALL") };
+    for u in &b.uses {
+        roles::check_use(u)?;
+    }
+    roles::check(info.proc, b'X', 0)?;
+    let used = b.locals.map_or(Vec::new(), |l| l.used);
+    let params = used.iter().map(|(slot, field)| match (at(&vals, *slot), field) {
+        (v, None) => v.clone(),
+        (Val::List(l), Some(i)) => l.vals.get(*i).cloned().unwrap_or(Val::Null),
+        _ => Val::Null,
+    }).collect();
+    let (snap, is_kept) = s.snapshot();
+    let env = Env::new(params, snap, s.began, 0, None);
+    let given = s.lend(|| -> Res<Vec<Val<'static>>> {
+        let mut out = Vec::new();
+        for x in &args {
+            out.push(eval(x, &NO_ROW, &Ctx { env: &env, vars: &[] })?.owned());
+        }
+        Ok(out)
+    });
+    s.unsee(is_kept);
+    let f = function(info.proc)?;
+    let want = want(&f, &info.args, f.ret);
+    let mut columns: Vec<(usize, String, Ty)> = Vec::new();
+    for ((place, arg), (name, ty)) in f.args.iter().enumerate().filter(|(_, a)| matches!(a.mode, b'o' | b'b')).zip(&want.columns) {
+        let given = call.names.iter().position(|n| n.as_ref().is_some_and(|n| *n == arg.name)).unwrap_or(place);
+        columns.push((given, name.clone(), *ty));
+    }
+    let is_atomic = if s.depth > 0 { s.is_atomic } else { s.is_explicit() };
+    // One with settings of its own can't end the transaction, since those would end too.
+    let is_atomic = is_atomic || f.is_definer || !f.settings.is_empty();
+    let gave = interp::invoke(s, &f, given?, &info.args, want, None, is_atomic)?;
+    Ok((columns, gave.outs))
+}
+
+pub fn run_block(s: &mut Session, language: &str, body: &str) -> Res<()> {
+    match language {
+        "plpgsql" => {
+            s.txn();
+            interp::run_block(s, body)
+        }
+        "sql" | "c" | "internal" => err("0A000", format!("language \"{language}\" does not support inline code execution")),
+        other => err("42704", format!("language \"{other}\" does not exist")),
+    }
+}
+
+// Definitions.
+
+/// Whether a type stands for others.
+pub fn is_any(ty: Ty) -> bool {
+    matches!(ty.oid(), 2283 | 2776 | 3500 | 5077 | 2277 | 5078 | 3831 | 4537 | 5079 | 5080 | 4538)
+}
+
+fn apply(f: &mut Function, o: &RoutineOptions) {
+    f.volatile = o.volatile.unwrap_or(f.volatile);
+    f.is_strict = o.is_strict.unwrap_or(f.is_strict);
+    f.is_definer = o.is_definer.unwrap_or(f.is_definer);
+    f.is_leakproof = o.is_leakproof.unwrap_or(f.is_leakproof);
+    f.parallel = o.parallel.unwrap_or(f.parallel);
+    f.cost = o.cost.unwrap_or(f.cost);
+    f.rows = o.rows.unwrap_or(f.rows);
+    for (name, value) in &o.settings {
+        f.settings.retain(|s| !name.is_empty() && s.0 != *name);
+        if let Some(value) = value {
+            f.settings.push((name.clone(), value.clone()));
+        }
+    }
+}
+
+impl Session {
+    pub fn create_routine(&mut self, d: &RoutineDef) -> Res<String> {
+        let word = if d.is_procedure { "procedure" } else { "function" };
+        let tag = format!("CREATE {}", word.to_ascii_uppercase());
+        self.check_writable(&tag)?;
+        let schema = self.schema_to(d.name.schema.as_deref())?;
+        self.may_create(schema)?;
+        let bad = |msg: &str| err("42P13", msg.to_string());
+        let o = &d.options;
+        let language = match &o.language {
+            Some(l) => l.to_ascii_lowercase(),
+            None if o.is_bare => "sql".to_string(),
+            None => return bad("no language specified"),
+        };
+        match language.as_str() {
+            "sql" | "plpgsql" => {}
+            "internal" => {
+                if !roles::is_superuser(&settings::current().user) {
+                    return err("42501", "permission denied for language internal".to_string());
+                }
+            }
+            "c" if crate::ext::is_creating() => {}
+            "c" if !roles::is_superuser(&settings::current().user) => return err("42501", "permission denied for language c".to_string()),
+            // Its results depend on the query, so that its users make functions of their own of it.
+            "c" if o.body.as_ref().is_some_and(|b| b.trim_start_matches(OUTSIDE) == "tablefunc") && crate::tablefunc::find_set(o.symbol.as_deref().unwrap_or(&d.name.name)).is_some() => {}
+            "c" => return unsupported(&format!("a {word} in the language {language}")),
+            _ => return err_hint("42704", format!("language \"{language}\" does not exist"), "Use CREATE EXTENSION to load the language into the database."),
+        }
+        let Some(body) = &o.body else { return bad("no function body specified") };
+        if o.symbol.is_some() && language != "c" {
+            return bad(&format!("only one AS item needed for language \"{language}\""));
+        }
+        let body = &match (language.as_str(), crate::ext::now_made()) {
+            ("c", Some(ext)) => format!("{ext}/{body}"),
+            ("c", None) => format!("tablefunc/{}", o.symbol.as_ref().unwrap_or(&d.name.name)),
+            _ => body.clone(),
+        };
+        if language == "internal" && !catalog::has_source(body) {
+            return err("42883", format!("there is no built-in function named \"{body}\""));
+        }
+        let mut has_default = false;
+        for (i, a) in d.args.iter().enumerate() {
+            crate::roles::check_type(a.ty)?;
+            if !a.name.is_empty() && d.args.iter().take(i).any(|b| b.name == a.name && (is_in(b.mode) == is_in(a.mode) || a.mode == b'b' || b.mode == b'b')) {
+                return bad(&format!("parameter name \"{}\" used more than once", a.name));
+            }
+            if is_in(a.mode) {
+                if has_default && a.default.is_none() {
+                    return bad("input parameters after one with a default value must also have defaults");
+                }
+                has_default |= a.default.is_some();
+            } else if a.default.is_some() {
+                return bad("only input parameters can have default values");
+            }
+            if a.mode == b'v' && !matches!(a.ty, Ty::Array(_)) && !matches!(a.ty.oid(), 2277 | 5078 | 2276) {
+                return bad("VARIADIC parameter must be an array");
+            }
+        }
+        let outs: Vec<Ty> = d.args.iter().filter(|a| matches!(a.mode, b'o' | b'b' | b't')).map(|a| a.ty).collect();
+        let of_outs = match outs.as_slice() {
+            [] => None,
+            [one] if !d.is_procedure => Some(*one),
+            _ => Some(Ty::Record(2249)),
+        };
+        let ret = match (d.ret, of_outs) {
+            _ if d.is_procedure => of_outs.unwrap_or(Ty::Void),
+            (Some(ret), Some(outs)) if ret.oid() != outs.oid() => return bad(&format!("function result type must be {} because of OUT parameters", outs.name())),
+            (Some(ret), _) => ret,
+            (None, Some(outs)) => outs,
+            (None, None) => return bad("function result type must be specified"),
+        };
+        let ins: Vec<u32> = d.args.iter().filter(|a| is_in(a.mode)).map(|a| a.ty.oid()).collect();
+        for ty in outs.iter().chain([&ret]).filter(|t| is_any(**t)) {
+            if let Some(detail) = crate::aggregate::open_problem(*ty, &ins) {
+                return err_detail("42P13", "cannot determine result data type".to_string(), detail);
+            }
+        }
+        if ret == TRIGGER {
+            if d.args.iter().any(|_| true) {
+                let hint = "The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.";
+                return err_hint("42P13", "trigger functions cannot have declared arguments".to_string(), hint);
+            }
+            if language == "sql" {
+                return bad("SQL functions cannot return type trigger");
+            }
+        }
+        let old = self.replaced(d, schema, ret, if d.is_procedure { Kind::Procedure } else { Kind::Function })?;
+        let mut f = Function {
+            id: old.as_ref().map_or_else(|| self.db.new_oids(1), |f| f.id),
+            schema,
+            name: d.name.name.clone(),
+            owner: old.as_ref().map_or_else(|| self.user(), |f| f.owner),
+            rights: old.as_ref().and_then(|f| f.rights.clone()),
+            language,
+            body: body.clone(),
+            is_bare: o.is_bare,
+            is_procedure: d.is_procedure,
+            args: d.args.clone(),
+            ret,
+            gives_set: d.gives_set,
+            volatile: b'v',
+            is_strict: false,
+            is_definer: false,
+            is_leakproof: false,
+            parallel: b'u',
+            cost: 100.0,
+            rows: if d.gives_set { 1000.0 } else { 0.0 },
+            settings: Vec::new(),
+            agg: None,
+            proc: NO_PROC,
+        };
+        apply(&mut f, o);
+        f.proc = proc_of(&f);
+        let f = Arc::new(f);
+        if old.is_some() { self.store(Object::Function(f.clone()))? } else { self.add(Object::Function(f.clone()))? }
+        if settings::current().get("check_function_bodies").is_none_or(|v| v != "off") {
+            let doing = settings::current();
+            for (name, value) in &f.settings {
+                if name == "search_path" {
+                    session::set(name, Some(value), false)?;
+                }
+            }
+            let result = interp::check(self, &f);
+            settings::enter(doing);
+            if let Err(mut e) = result {
+                let has_place = e.at > 0;
+                if let Some(inner) = e.inner.take() {
+                    // A statement of it couldn't be bound. Its place is in that statement.
+                    if inner.at > 0 {
+                        e.at = f.body.find(&inner.query).map_or(0, |i| i + inner.at);
+                    }
+                }
+                let had_place = has_place || e.at > 0;
+                let mut e = interp::at_source(self, e, &f.body, &f.name);
+                if f.language == "sql" && !had_place {
+                    e.inner().context.push(format!("SQL function \"{}\"", f.name));
+                }
+                return Err(e);
+            }
+        }
+        Ok(tag)
+    }
+
+    /// The routine that a new one replaces, if there is one and that may be.
+    pub fn replaced(&self, d: &RoutineDef, schema: u32, ret: Ty, kind: Kind) -> Res<Option<Arc<Function>>> {
+        let ins: Vec<u32> = d.args.iter().filter(|a| is_in(a.mode)).map(|a| a.ty.oid()).collect();
+        let schema_name = catalog::schema_name(schema).unwrap_or_default();
+        let old = self.db.functions_named(Some(&schema_name), &d.name.name).into_iter().find(|f| f.proc.args == ins);
+        let word = crate::ddl::kind_name(kind);
+        let word = if word == "aggregate" { "function" } else { word };
+        if let Some(old) = &old {
+            if !d.or_replace {
+                return err("42723", format!("function \"{}\" already exists with same argument types", d.name.name));
+            }
+            roles::check_owner(old.owner, word, &old.name)?;
+            if old.word() != crate::ddl::kind_name(kind) {
+                let kind = match old.word() {
+                    "aggregate" => "an aggregate function",
+                    "procedure" => "a procedure",
+                    _ => "a function",
+                };
+                return err_detail("42809", "cannot change routine kind".to_string(), format!("\"{}\" is {kind}.", old.name));
+            }
+            let hint = format!("Use DROP {} {} first.", old.word().to_ascii_uppercase(), shown_name(old, true));
+            if old.ret.oid() != ret.oid() || old.gives_set != d.gives_set {
+                return err_hint("42P13", if d.is_procedure { "cannot change whether a procedure has output parameters" } else { "cannot change return type of existing function" }.to_string(), &hint);
+            }
+            let columns = |args: &[crate::ast::Arg]| -> Vec<(String, u32)> { args.iter().filter(|a| matches!(a.mode, b'o' | b'b' | b't')).map(|a| (a.name.clone(), a.ty.oid())).collect() };
+            if ret == Ty::Record(2249) && columns(&old.args) != columns(&d.args) {
+                let mut e = err_detail("42P13", "cannot change return type of existing function".to_string(), "Row type defined by OUT parameters is different.".to_string());
+                if let Err(e) = &mut e {
+                    e.hint = Some(hint);
+                }
+                return e;
+            }
+            let names = |args: &[crate::ast::Arg]| -> Vec<(String, bool)> { args.iter().filter(|a| is_in(a.mode)).map(|a| (a.name.clone(), a.default.is_some())).collect() };
+            for ((old_name, had_default), (new_name, has_default)) in names(&old.args).into_iter().zip(names(&d.args)) {
+                if !old_name.is_empty() && old_name != new_name {
+                    return err_hint("42P13", format!("cannot change name of input parameter \"{old_name}\""), &hint);
+                }
+                if had_default && !has_default {
+                    return err_hint("42P13", "cannot remove parameter defaults from existing function".to_string(), &hint);
+                }
+            }
+        }
+        Ok(old)
+    }
+
+    /// Finds a function by its name, and maybe its arguments' types.
+    pub fn routine_named(&self, name: &Name, kind: Kind) -> Res<Arc<Function>> {
+        let (bare, given) = name.signature();
+        let word = match kind {
+            Kind::Procedure => "procedure",
+            Kind::Routine => "routine",
+            Kind::Aggregate => "aggregate",
+            _ => "function",
+        };
+        let shown = match &name.schema {
+            Some(schema) => format!("{schema}.{bare}"),
+            None => bare.to_string(),
+        };
+        catalog::check_schema(name.schema.as_deref())?;
+        if name.schema.as_deref().is_some_and(|s| catalog::schema_oid(s).is_none()) {
+            return err("3F000", format!("schema \"{}\" does not exist", name.schema.as_deref().unwrap_or("")));
+        }
+        let fits = |f: &Arc<Function>| match kind {
+            Kind::Function => !f.is_procedure,
+            Kind::Procedure => f.is_procedure,
+            Kind::Aggregate => f.agg.is_some(),
+            _ => true,
+        };
+        let mut all = self.db.functions_named(name.schema.as_deref(), bare);
+        if let Some(tys) = &given {
+            all.retain(|f| f.proc.args == *tys || f.is_procedure && f.args.iter().map(|a| a.ty.oid()).eq(tys.iter().copied()));
+            let named: Vec<String> = tys.iter().map(|t| Ty::from_oid(*t).name()).collect();
+            let shown = format!("{shown}({})", if kind == Kind::Aggregate && named.is_empty() { "*".to_string() } else { named.join(", ") });
+            return match all.into_iter().next() {
+                Some(f) if fits(&f) => Ok(f),
+                Some(f) if kind == Kind::Aggregate => err("42809", format!("function {} is not an aggregate", bare_name(&f))),
+                Some(f) => err("42809", format!("{} is not a {word}", bare_name(&f))),
+                None if catalog::procs_in(name.schema.as_deref(), bare).iter().any(|p| p.args == *tys) => {
+                    err("2BP01", format!("cannot drop {word} {shown} because it is required by the database system"))
+                }
+                None => err("42883", format!("{word} {shown} does not exist")),
+            };
+        }
+        all.retain(fits);
+        match all.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => err("42883", format!("could not find a{} {word} named \"{shown}\"", if kind == Kind::Aggregate { "n" } else { "" })),
+            _ => err_hint("42725", format!("{word} name \"{shown}\" is not unique"), &format!("Specify the argument list to select the {word} unambiguously.")),
+        }
+    }
+
+    pub fn alter_routine(&mut self, name: &Name, options: &RoutineOptions) -> Res<String> {
+        self.check_writable("ALTER FUNCTION")?;
+        let old = self.routine_named(name, Kind::Routine)?;
+        roles::check_owner(old.owner, old.word(), &old.name)?;
+        if old.agg.is_some() {
+            return err("42809", format!("\"{}\" is an aggregate function", old.name));
+        }
+        let mut f = Function::clone(&old);
+        apply(&mut f, options);
+        f.proc = proc_of(&f);
+        let tag = if f.is_procedure { "ALTER PROCEDURE" } else { "ALTER FUNCTION" };
+        self.store(Object::Function(Arc::new(f)))?;
+        Ok(tag.to_string())
+    }
+
+    /// Changes a function's name, schema or owner.
+    pub fn change_routine(&mut self, old: &Arc<Function>, change: &dyn Fn(&mut Function)) -> Res<()> {
+        roles::check_owner(old.owner, "function", &old.name)?;
+        let mut f = Function::clone(old);
+        change(&mut f);
+        if f.name != old.name || f.schema != old.schema {
+            let schema = catalog::schema_name(f.schema).unwrap_or_default();
+            if self.db.functions_named(Some(&schema), &f.name).iter().any(|o| o.proc.args == old.proc.args) {
+                return err("42723", format!("function {} already exists in schema \"{schema}\"", bare_name(&f)));
+            }
+        }
+        f.proc = proc_of(&f);
+        self.store(Object::Function(Arc::new(f)))
+    }
+
+    // Triggers.
+
+    pub fn create_trigger(&mut self, d: &TriggerDef) -> Res<String> {
+        self.check_writable("CREATE TRIGGER")?;
+        let table = match self.db.relation(&d.table)? {
+            Relation::Table(_) => self.lock_named(&d.table, true)?,
+            Relation::View(v) => {
+                let msg = format!("\"{}\" is a view", v.name);
+                if d.timing != b'i' && d.for_row {
+                    return err_detail("42809", msg, "Views cannot have row-level BEFORE or AFTER triggers.".to_string());
+                }
+                if d.events & TRUNCATE != 0 {
+                    return err_detail("42809", msg, "Views cannot have TRUNCATE triggers.".to_string());
+                }
+                if d.old_table.is_some() || d.new_table.is_some() {
+                    return err_detail("42809", msg, "Triggers on views cannot have transition tables.".to_string());
+                }
+                Arc::new(v.form())
+            }
+            _ => return err("42809", format!("relation \"{}\" cannot have triggers", d.table.name)),
+        };
+        let bad = |msg: &str| err("0A000", msg.to_string());
+        if table.view.is_some() {
+            return err_detail("42809", format!("relation \"{}\" cannot have triggers", table.name), "This operation is not supported for materialized views.".to_string());
+        }
+        if !roles::may(self.user(), table.owner, &table.rights, b't') {
+            return err("42501", format!("permission denied for table {}", table.name));
+        }
+        let is_view = matches!(self.db.object(table.id), Some(Object::View(_)));
+        if d.timing == b'i' && is_view {
+            for (is_wrong, what) in [
+                (!d.for_row, "INSTEAD OF triggers must be FOR EACH ROW"),
+                (d.when.is_some(), "INSTEAD OF triggers cannot have WHEN conditions"),
+                (!d.columns.is_empty(), "INSTEAD OF triggers cannot have column lists"),
+            ] {
+                if is_wrong {
+                    return bad(what);
+                }
+            }
+        }
+        if d.timing == b'i' && !is_view {
+            return err_detail("42809", format!("\"{}\" is a table", table.name), "Tables cannot have INSTEAD OF triggers.".to_string());
+        }
+        if table.kin.split.is_some() && d.for_row && (d.old_table.is_some() || d.new_table.is_some()) {
+            let detail = "ROW triggers with transition tables are not supported on partitioned tables.".to_string();
+            return err_detail("0A000", format!("\"{}\" is a partitioned table", table.name), detail);
+        }
+        if table.kin.bound.is_some() && d.for_row && (d.old_table.is_some() || d.new_table.is_some()) {
+            return bad("ROW triggers with transition tables are not supported on partitions");
+        }
+        if !table.kin.parents.is_empty() && d.for_row && (d.old_table.is_some() || d.new_table.is_some()) {
+            return bad("ROW triggers with transition tables are not supported on inheritance children");
+        }
+        if d.events & TRUNCATE != 0 && d.for_row {
+            return bad("TRUNCATE FOR EACH ROW triggers are not supported");
+        }
+        if d.old_table.is_some() || d.new_table.is_some() {
+            let msg = |m: &str| err("42P17", m.to_string());
+            if d.timing != b'a' {
+                return msg("transition table name can only be specified for an AFTER trigger");
+            }
+            if d.events & TRUNCATE != 0 {
+                return msg("TRUNCATE triggers with transition tables are not supported");
+            }
+            if d.events.count_ones() > 1 {
+                return bad("transition tables cannot be specified for triggers with more than one event");
+            }
+            if !d.columns.is_empty() {
+                return bad("transition tables cannot be specified for triggers with column lists");
+            }
+            if d.new_table.is_some() && d.events & DELETE != 0 {
+                return msg("NEW TABLE can only be specified for an INSERT or UPDATE trigger");
+            }
+            if d.old_table.is_some() && d.events & INSERT != 0 {
+                return msg("OLD TABLE can only be specified for a DELETE or UPDATE trigger");
+            }
+            if d.old_table == d.new_table {
+                return msg("OLD TABLE name and NEW TABLE name cannot be the same");
+            }
+        }
+        let mut columns = Vec::new();
+        for name in &d.columns {
+            let i = table.find_column(name)?;
+            if columns.contains(&i) {
+                return err("42701", format!("column \"{name}\" specified more than once"));
+            }
+            columns.push(i);
+        }
+        catalog::check_schema(d.function.schema.as_deref())?;
+        let all = self.db.functions_named(d.function.schema.as_deref(), &d.function.name);
+        let function = match all.iter().find(|f| f.proc.args.is_empty() && !f.is_procedure) {
+            Some(f) => {
+                if f.ret != TRIGGER {
+                    return err("42P17", format!("function {} must return type trigger", f.name));
+                }
+                roles::check(f.id, b'X', 0)?;
+                f.id
+            }
+            None => match catalog::procs_in(d.function.schema.as_deref(), &d.function.name).iter().find(|p| p.args.is_empty()) {
+                Some(p) if interp::is_native_trigger(p.oid) => p.oid,
+                Some(p) if Ty::from_oid(p.ret) != TRIGGER => return err("42P17", format!("function {} must return type trigger", p.name)),
+                Some(_) => return unsupported(&format!("a trigger with the function {}", d.function.name)),
+                None => return err("42883", format!("function {}() does not exist", d.function.show())),
+            },
+        };
+        let when = match &d.when {
+            Some(text) => Some(self.trigger_condition(d, &table, text)?),
+            None => None,
+        };
+        let old = self.db.triggers_of(table.id).into_iter().find(|t| t.name == d.name);
+        if let Some(old) = &old {
+            if !d.or_replace {
+                return err("42710", format!("trigger \"{}\" for relation \"{}\" already exists", d.name, table.name));
+            }
+            if old.is_constraint || d.is_constraint {
+                return err("42710", format!("trigger \"{}\" for relation \"{}\" is a constraint trigger", d.name, table.name));
+            }
+        }
+        let new = Trigger {
+            id: old.as_ref().map_or_else(|| self.db.new_oids(1), |t| t.id),
+            table: table.id,
+            name: d.name.clone(),
+            function,
+            timing: d.timing,
+            events: d.events,
+            columns,
+            for_row: d.for_row,
+            when,
+            args: d.args.clone(),
+            old_table: d.old_table.clone(),
+            new_table: d.new_table.clone(),
+            is_constraint: d.is_constraint,
+            is_deferrable: d.is_deferrable,
+            is_deferred: d.is_deferred,
+            enabled: b'O',
+            parent: 0,
+        };
+        let id = new.id;
+        let new = Object::Trigger(Arc::new(new));
+        if old.is_some() { self.store(new)? } else { self.add(new)? }
+        self.spread_trigger(table.id, id)?;
+        Ok("CREATE TRIGGER".to_string())
+    }
+
+    /// The columns of its table that a trigger can't do without.
+    pub fn trigger_columns(&self, table: &Table, t: &Trigger) -> Res<Vec<usize>> {
+        let mut used = Vec::new();
+        if let Some(text) = &t.when {
+            let width = table.columns.len();
+            columns_of(&whole_rows(&bind_when(self.db, table, text)?, width)?, &mut used);
+            used.retain(|c| *c < 2 * width);
+            used.iter_mut().for_each(|c| *c %= width.max(1));
+        }
+        used.extend(&t.columns);
+        Ok(used)
+    }
+
+    /// Checks a trigger's condition, and writes it as PostgreSQL shows it.
+    fn trigger_condition(&self, d: &TriggerDef, table: &Table, text: &str) -> Res<String> {
+        let bad = |msg: &str| err("42P17", msg.to_string());
+        let x = bind_when(self.db, table, text)?;
+        let mut used = Vec::new();
+        columns_of(&x, &mut used);
+        let width = table.columns.len();
+        if !used.is_empty() && !d.for_row {
+            return bad("statement trigger's WHEN condition cannot reference column values");
+        }
+        if used.iter().any(|c| *c < width) && d.events & INSERT != 0 {
+            return bad("INSERT trigger's WHEN condition cannot reference OLD values");
+        }
+        if used.iter().any(|c| *c >= width) && d.events & DELETE != 0 {
+            return bad("DELETE trigger's WHEN condition cannot reference NEW values");
+        }
+        let is_early = |c: &usize| *c >= width && table.columns.get(*c - width).is_some_and(|c| c.is_generated);
+        if d.timing == b'b' && used.iter().any(is_early) {
+            return bad("BEFORE trigger's WHEN condition cannot reference NEW generated columns");
+        }
+        shown_condition(&x, table)
+    }
+
+    /// Writes the conditions of a table's triggers again after one of its columns got another name.
+    pub fn rename_in_triggers(&mut self, old: &Table, new: &Table) -> Res<()> {
+        for t in self.db.triggers_of(old.id) {
+            if let Some(text) = &t.when {
+                let when = Some(shown_condition(&bind_when(self.db, old, text)?, new)?);
+                self.store(Object::Trigger(Arc::new(Trigger { when, ..Trigger::clone(&t) })))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn trigger_named(&self, table: &Name, name: &str) -> Res<Option<Arc<Trigger>>> {
+        let id = match self.db.relation(table)? {
+            Relation::View(v) => v.id,
+            _ => self.db.table(table)?.id,
+        };
+        Ok(self.db.triggers_of(id).into_iter().find(|t| t.name == name))
+    }
+
+    /// Turns some of a table's triggers on or off.
+    /// `ALL` includes the system's own, which check foreign keys.
+    pub fn set_fires(&mut self, table: &Table, name: Option<&str>, enabled: u8, is_all: bool) -> Res<()> {
+        if is_all {
+            if (!table.foreigns.is_empty() || !self.db.referrers(table.id).is_empty()) && !roles::is_superuser(&settings::current().user) {
+                return err("42501", format!("permission denied: the triggers of foreign keys of \"{}\" are system triggers", table.name));
+            }
+            if table.skips_foreigns != (enabled == b'D') {
+                self.store_table(Table { skips_foreigns: enabled == b'D', ..table.clone() })?;
+            }
+        }
+        let all = self.db.triggers_of(table.id);
+        if let Some(name) = name {
+            if !all.iter().any(|t| t.name == name) {
+                return err("42704", format!("trigger \"{name}\" for table \"{}\" does not exist", table.name));
+            }
+        }
+        for t in all.iter().filter(|t| name.is_none_or(|n| n == t.name)) {
+            self.store(Object::Trigger(Arc::new(Trigger { enabled, ..Trigger::clone(t) })))?;
+        }
+        Ok(())
+    }
+
+    /// Fires the triggers for `TRUNCATE`.
+    pub fn fire_truncate(&mut self, table: &Arc<Table>, timing: u8) -> Res<()> {
+        for trigger in self.db.triggers_of(table.id) {
+            if trigger.timing == timing && trigger.events & TRUNCATE != 0 && is_active(trigger.enabled) {
+                interp::fire_in(self, &Event { trigger, table: table.clone(), kind: TRUNCATE, old: None, new: None, moved: None })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The condition of a trigger with one column for each whole row, which come after those of both rows.
+fn whole_rows(x: &X, width: usize) -> Res<X> {
+    crate::expr::rewrite(x, &mut |x| {
+        let X::Row(_, items) = x else { return Ok(None) };
+        let starts_at = |from: usize| items.len() == width && items.iter().enumerate().all(|(i, x)| matches!(x, X::Col(c) if *c == from + i));
+        Ok([0, 1].into_iter().find(|n| starts_at(n * width)).map(|n| X::Col(2 * width + n)))
+    })
+}
+
+/// A trigger's condition as PostgreSQL shows it.
+fn shown_condition(x: &X, table: &Table) -> Res<String> {
+    let mut columns: Vec<Column> = Vec::new();
+    for row in ["old", "new"] {
+        for c in &table.columns {
+            // The mark keeps the name from being quoted as a whole.
+            columns.push(Column { name: format!("\u{1}{row}.{}", quote_name(&c.name)), ..c.clone() });
+        }
+    }
+    for row in ["old", "new"] {
+        columns.push(Column::new(format!("\u{1}{row}.*"), Ty::Record(2249)));
+    }
+    // Whole rows stay so, whatever columns the table gets.
+    let shown = show_x(&whole_rows(x, table.columns.len())?, &columns);
+    Ok(if shown.starts_with('(') && shown.ends_with(')') { shown } else { format!("({shown})") })
+}
+
+/// Whether what is switched on so has an effect in the session now.
+pub fn is_active(enabled: u8) -> bool {
+    enabled == b'A' || enabled == if crate::settings::current().is_replica { b'R' } else { b'O' }
+}
+
+// How they are shown.
+
+pub fn shown_args(f: &Function, with_defaults: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for a in f.args.iter().filter(|a| a.mode != b't') {
+        let mut one = match a.mode {
+            b'o' => "OUT ",
+            b'b' => "INOUT ",
+            b'v' => "VARIADIC ",
+            _ if f.is_procedure => "IN ",
+            _ => "",
+        }.to_string();
+        if !a.name.is_empty() {
+            one.push_str(&quote_name(&a.name));
+            one.push(' ');
+        }
+        one.push_str(&a.ty.plain().name());
+        if let (Some(text), true) = (&a.default, with_defaults) {
+            one.push_str(&format!(" DEFAULT {text}"));
+        }
+        out.push(one);
+    }
+    if let Some(a) = f.agg.as_ref().filter(|a| a.kind != b'n') {
+        // One that takes any number of values stands on both sides.
+        let ordered = if a.direct < out.len() { out.split_off(a.direct) } else { out.last().cloned().into_iter().collect() };
+        let direct = out.join(", ");
+        return format!("{direct}{}ORDER BY {}", if direct.is_empty() { "" } else { " " }, ordered.join(", "));
+    }
+    out.join(", ")
+}
+
+pub fn shown_result(f: &Function) -> Option<String> {
+    if f.is_procedure {
+        return None;
+    }
+    let columns: Vec<String> = f.args.iter().filter(|a| a.mode == b't').map(|a| format!("{} {}", quote_name(&a.name), a.ty.plain().name())).collect();
+    if !columns.is_empty() {
+        return Some(format!("TABLE({})", columns.join(", ")));
+    }
+    let ret = f.ret.plain().name();
+    Some(if f.gives_set { format!("SETOF {ret}") } else { ret })
+}
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+pub fn definition(f: &Function) -> String {
+    let word = if f.is_procedure { "PROCEDURE" } else { "FUNCTION" };
+    let schema = catalog::schema_name(f.schema).unwrap_or_default();
+    let mut out = format!("CREATE OR REPLACE {word} {}.{}({})\n", quote_name(&schema), quote_name(&f.name), shown_args(f, true));
+    if let Some(ret) = shown_result(f) {
+        out.push_str(&format!(" RETURNS {ret}\n"));
+    }
+    out.push_str(&format!(" LANGUAGE {}\n", quote_name(&f.language)));
+    let mut options = String::new();
+    options.push_str(match f.volatile {
+        b'i' => " IMMUTABLE",
+        b's' => " STABLE",
+        _ => "",
+    });
+    options.push_str(match f.parallel {
+        b's' => " PARALLEL SAFE",
+        b'r' => " PARALLEL RESTRICTED",
+        _ => "",
+    });
+    for (is_on, text) in [(f.is_strict, " STRICT"), (f.is_definer, " SECURITY DEFINER"), (f.is_leakproof, " LEAKPROOF")] {
+        if is_on {
+            options.push_str(text);
+        }
+    }
+    if f.cost != 100.0 {
+        options.push_str(&format!(" COST {}", f.cost));
+    }
+    if f.gives_set && f.rows != 1000.0 {
+        options.push_str(&format!(" ROWS {}", f.rows));
+    }
+    if !options.is_empty() {
+        out.push_str(&options);
+        out.push('\n');
+    }
+    for (name, value) in &f.settings {
+        let shown = if name == "search_path" {
+            let names: Vec<String> = value.split(',').map(|n| quoted(n.trim().trim_matches('"'))).collect();
+            names.join(", ")
+        } else {
+            quoted(value)
+        };
+        out.push_str(&format!(" SET {} TO {shown}\n", quote_name(name)));
+    }
+    if f.is_bare {
+        out.push_str(&f.body);
+        out.push('\n');
+        return out;
+    }
+    let mut mark = format!("${}", word.to_ascii_lowercase());
+    while f.body.contains(&mark) {
+        mark.push('x');
+    }
+    match f.linked() {
+        Some((library, symbol)) => out.push_str(&format!("AS '{OUTSIDE}{library}', {mark}${symbol}{mark}$\n")),
+        None => out.push_str(&format!("AS {mark}${}{mark}$\n", f.body)),
+    }
+    out
+}
+
+pub fn trigger_definition(t: &Trigger, is_pretty: bool) -> Option<String> {
+    let db = db::get()?;
+    let table = db.form(t.table)?;
+    let mut out = format!("CREATE {}TRIGGER {} ", if t.is_constraint { "CONSTRAINT " } else { "" }, quote_name(&t.name));
+    out.push_str(match t.timing {
+        b'b' => "BEFORE",
+        b'a' => "AFTER",
+        _ => "INSTEAD OF",
+    });
+    let mut events = Vec::new();
+    for (bit, word) in [(INSERT, "INSERT"), (DELETE, "DELETE"), (UPDATE, "UPDATE"), (TRUNCATE, "TRUNCATE")] {
+        if t.events & bit != 0 {
+            let mut one = word.to_string();
+            if bit == UPDATE && !t.columns.is_empty() {
+                let names: Vec<String> = t.columns.iter().filter_map(|c| table.columns.get(*c)).map(|c| quote_name(&c.name)).collect();
+                one.push_str(&format!(" OF {}", names.join(", ")));
+            }
+            events.push(one);
+        }
+    }
+    let shown = if is_pretty {
+        db.shown_name(table.schema, &table.name)
+    } else {
+        format!("{}.{}", quote_name(&catalog::schema_name(table.schema).unwrap_or_default()), quote_name(&table.name))
+    };
+    out.push_str(&format!(" {} ON {shown} ", events.join(" OR ")));
+    if t.is_constraint {
+        out.push_str(&format!("{}DEFERRABLE INITIALLY {} ", if t.is_deferrable { "" } else { "NOT " }, if t.is_deferred { "DEFERRED" } else { "IMMEDIATE" }));
+    }
+    if t.old_table.is_some() || t.new_table.is_some() {
+        out.push_str("REFERENCING ");
+        for (word, name) in [("OLD", &t.old_table), ("NEW", &t.new_table)] {
+            if let Some(name) = name {
+                out.push_str(&format!("{word} TABLE AS {} ", quote_name(name)));
+            }
+        }
+    }
+    out.push_str(if t.for_row { "FOR EACH ROW " } else { "FOR EACH STATEMENT " });
+    if let Some(when) = &t.when {
+        out.push_str(&if is_pretty { format!("WHEN {when} ") } else { format!("WHEN ({when}) ") });
+    }
+    let args: Vec<String> = t.args.iter().map(|a| quoted(a)).collect();
+    let system = || catalog::proc(t.function).map_or(String::new(), |p| p.name.to_string());
+    let f = db.function(t.function).map_or_else(system, |f| shown_name(&f, false));
+    out.push_str(&format!("EXECUTE FUNCTION {f}({})", args.join(", ")));
+    Some(out)
+}
