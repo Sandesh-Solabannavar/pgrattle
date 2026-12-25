@@ -35,3 +35,13 @@ select tableoid::regclass, * from ag_h order by a;
 select * from ag_u;
 \d ag_d
 select * from ag_d order by a;
+select datname, pg_get_userbyid(datdba), shobj_description(oid, 'pg_database') from pg_database order by 1;
+select has_database_privilege('keeper', 'target', 'create');
+\c target
+show work_mem;
+select count(*), max(id), count(distinct m) from noted;
+select plain(n) from noted n where length(note) = 9 and m = 'sad' and note like 'o%';
+select * from noted where id = 2500;
+\c source
+select count(*), max(id), count(distinct m) from noted;
+\c postgres

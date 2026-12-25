@@ -4,7 +4,9 @@
 R=/postgres/src/test/regress; O=/out/regress; export PG_ABS_SRCDIR=$R PG_LIBDIR=/none PG_DLSUFFIX=.so PG_ABS_BUILDDIR=/tmp
 export PGOPTIONS="-c intervalstyle=postgres_verbose" PGTZ=America/Los_Angeles PGDATESTYLE="Postgres, MDY" LC_MESSAGES=C
 mkdir /tmp/d /tmp/results; ulimit -c 0; needs="test_setup create_misc create_table create_index create_view"; log=$(mktemp $O/log.XXXX)
-up() { /server -D /tmp/d -p 5504 2>> $log & for i in $(seq 100); do psql -h 127.0.0.1 -p 5504 -U postgres -c 'select 1' > /dev/null 2>&1 && return; sleep .05; done; echo "it does not start"; tail -n 3 $log; rm -rf /tmp/d; mkdir /tmp/d; }
+# After a crash it is there already.
+make() { createdb -h 127.0.0.1 -p 5504 -U postgres -T template0 regression 2> /dev/null; }
+up() { /server -D /tmp/d -p 5504 2>> $log & for i in $(seq 100); do psql -h 127.0.0.1 -p 5504 -U postgres -c 'select 1' > /dev/null 2>&1 && { make; return; }; sleep .05; done; echo "it does not start"; tail -n 3 $log; rm -rf /tmp/d; mkdir /tmp/d; }
 one() {
   s=$(date +%s%N)
   timeout ${T:-9} psql -X -a -q -h 127.0.0.1 -p 5504 -U postgres -d regression -v HIDE_TABLEAM=on -v HIDE_TOAST_COMPRESSION=on < $R/sql/$1.sql > $2 2>&1; r=$?
