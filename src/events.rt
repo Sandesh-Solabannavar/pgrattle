@@ -1,0 +1,778 @@
+//! Event triggers: functions that are called when a statement changes the catalog, and what they can ask about it.
+
+use crate::address::{self, Address};
+use crate::ast::{Alter, Kind, Name, Stmt};
+use crate::catalog;
+use crate::ddl::{Dependent, kind_name};
+use crate::db::{self, Object};
+use crate::heap::Table;
+use crate::interp;
+use crate::rare::Rare;
+use crate::roles;
+use crate::safe::at;
+use crate::session::Session;
+use crate::settings;
+use crate::system;
+use crate::things::{Sort, Thing};
+use crate::types::{Res, Ty, Val, err, err_hint};
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The type that their functions return.
+pub const EVENT_TRIGGER: Ty = Ty::Other(3838);
+
+/// Whether anyone has made one. Most never do, and needn't look for them.
+pub static HAS_EVENTS: AtomicBool = AtomicBool::new(false);
+
+/// All that statements call themselves, whether event triggers can be about it, and whether it may write tables anew.
+const TAGS: &str = include_str!("catalog/tags.tsv");
+
+const RELATION: u32 = 1259;
+const TYPE: u32 = 1247;
+const CONSTRAINT: u32 = 2606;
+const DEFAULT: u32 = 2604;
+
+/// Something that a statement has done: to what, or only to what kind of objects.
+#[derive(Clone, Drop)]
+struct Command {
+    tag: String,
+    object: (u32, u32, u32),
+    kind: Option<String>,
+    is_in_extension: bool,
+}
+
+/// What a statement has dropped, as it was called before.
+#[derive(Clone, Drop)]
+struct Gone {
+    object: (u32, u32, u32),
+    /// Whether the statement named it, and whether it went along with something that it needed without being a part of it.
+    is_original: bool,
+    is_normal: bool,
+    schema: Option<String>,
+    address: Address,
+}
+
+/// A statement that runs.
+#[derive(Default, Drop)]
+struct Level {
+    tag: String,
+    commands: Vec<Command>,
+    /// The objects that it made or changed, and whether they are new.
+    touched: Vec<(Object, bool)>,
+    /// Indexes that it made for themselves.
+    indexes: Vec<u32>,
+    /// The latest first, but each group in its order, so there is a place where the next one goes.
+    gone: Vec<Gone>,
+    place: usize,
+    /// Whether what goes now does so with something else, or isn't to be told at all.
+    is_cascade: bool,
+    is_hushed: bool,
+    is_dropping: bool,
+    /// The table that is about to be written anew, and why.
+    rewrite: Option<(u32, i64)>,
+}
+
+thread_local! {
+    static LEVELS: RefCell<Vec<Level>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Does something with the statement that runs, if event triggers want to know of it.
+fn level<T: Drop>(f: impl FnOnce(&mut Level) -> T + Drop) -> Option<T> {
+    LEVELS.with(|l| l.borrow_mut().last_mut().map(f))
+}
+
+pub fn is_watching() -> bool {
+    LEVELS.with(|l| !l.borrow().is_empty())
+}
+
+pub fn touch(o: &Object, is_new: bool) {
+    level(|l| l.touched.push((o.clone(), is_new)));
+}
+
+/// Notes a command that has no statement of its own.
+pub fn note(tag: &str, object: (u32, u32, u32)) {
+    level(|l| l.commands.push(Command { tag: tag.to_string(), object, kind: None, is_in_extension: crate::ext::is_creating() }));
+}
+
+/// Whether to keep silent about what is removed from now on.
+pub fn hush(is_hushed: bool) {
+    level(|l| l.is_hushed = is_hushed);
+}
+
+/// Whether what goes from now on goes with something else.
+pub fn cascade(is_cascade: bool) {
+    level(|l| l.is_cascade = is_cascade);
+}
+
+fn of_database(db: &db::Db, event: &str) -> Vec<Arc<Thing>> {
+    let mut out = Vec::new();
+    for o in db.all() {
+        if let Object::Thing(t) = o {
+            if t.sort == Sort::EventTrigger && (event.is_empty() || t.part("evtevent") == event) {
+                out.push(t);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn has_login(database: u32) -> bool {
+    HAS_EVENTS.load(Ordering::Relaxed) && db::cluster().is_some_and(|c| !of_database(c.content(database), "login").is_empty())
+}
+
+// What a statement is and does.
+
+/// What a statement calls itself, if event triggers can be about it.
+fn tag_of(stmt: &Stmt) -> Option<String> {
+    let of = |verb: &str, kind: Kind| format!("{verb} {}", kind_name(kind).to_ascii_uppercase());
+    let tag = match stmt {
+        Stmt::CreateRoutine(d) => if d.is_procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }.to_string(),
+        Stmt::CreateAggregate(_) => "CREATE AGGREGATE".to_string(),
+        Stmt::AlterRoutine { .. } => "ALTER FUNCTION".to_string(),
+        Stmt::CreateTrigger(_) => "CREATE TRIGGER".to_string(),
+        Stmt::CreateRule(_) => "CREATE RULE".to_string(),
+        Stmt::CreatePolicy(_) => "CREATE POLICY".to_string(),
+        Stmt::AlterPolicy(_) => "ALTER POLICY".to_string(),
+        Stmt::CreateTable(c) => if c.source.is_some() || c.executed.is_some() { "CREATE TABLE AS" } else { "CREATE TABLE" }.to_string(),
+        Stmt::CreateIndex(_) => "CREATE INDEX".to_string(),
+        Stmt::CreateView { is_materialized, .. } => if *is_materialized { "CREATE MATERIALIZED VIEW" } else { "CREATE VIEW" }.to_string(),
+        Stmt::Refresh(..) => "REFRESH MATERIALIZED VIEW".to_string(),
+        Stmt::CreateSequence { .. } => "CREATE SEQUENCE".to_string(),
+        Stmt::AlterSequence { .. } => "ALTER SEQUENCE".to_string(),
+        Stmt::CreateSchema { .. } => "CREATE SCHEMA".to_string(),
+        Stmt::CreateEnum { .. } | Stmt::CreateComposite { .. } | Stmt::CreateRange { .. } => "CREATE TYPE".to_string(),
+        Stmt::CreateDomain { .. } => "CREATE DOMAIN".to_string(),
+        Stmt::AlterType { .. } | Stmt::AddLabel { .. } => "ALTER TYPE".to_string(),
+        Stmt::AlterDomain { .. } => "ALTER DOMAIN".to_string(),
+        Stmt::Define { sort, .. } => of("CREATE", Kind::Thing(*sort)),
+        Stmt::AlterOperator(..) => "ALTER OPERATOR".to_string(),
+        Stmt::AlterDictionary(..) => "ALTER TEXT SEARCH DICTIONARY".to_string(),
+        Stmt::AlterMapping(..) => "ALTER TEXT SEARCH CONFIGURATION".to_string(),
+        Stmt::Reindex(..) => "REINDEX".to_string(),
+        Stmt::DropOwned(..) => "DROP OWNED".to_string(),
+        Stmt::AlterTable { kind, .. } | Stmt::Rename { kind, .. } => of("ALTER", *kind),
+        Stmt::Drop { kind, .. } => of("DROP", *kind),
+        Stmt::Comment { kind: Kind::Role | Kind::Database | Kind::Thing(Sort::EventTrigger), .. } => return None,
+        Stmt::Comment { .. } => "COMMENT".to_string(),
+        Stmt::Grant(g) if g.kind == Kind::Database => return None,
+        Stmt::Grant(g) => if g.is_grant { "GRANT" } else { "REVOKE" }.to_string(),
+        Stmt::Rare(rare) => match &**rare {
+            Rare::BaseType(_) => "CREATE TYPE",
+            Rare::Family(..) => "CREATE OPERATOR FAMILY",
+            Rare::Class { .. } => "CREATE OPERATOR CLASS",
+            Rare::AlterFamily { .. } => "ALTER OPERATOR FAMILY",
+            Rare::Statistics { .. } => "CREATE STATISTICS",
+            Rare::AlterStatistics { .. } => "ALTER STATISTICS",
+            Rare::Publication { .. } => "CREATE PUBLICATION",
+            Rare::AlterPublication { .. } => "ALTER PUBLICATION",
+            Rare::DefaultRights { .. } => "ALTER DEFAULT PRIVILEGES",
+            Rare::Conversion { .. } => "CREATE CONVERSION",
+            Rare::Cast { .. } => "CREATE CAST",
+            Rare::Extension { .. } => "CREATE EXTENSION",
+            Rare::UpdateExtension(..) => "ALTER EXTENSION",
+            Rare::CreateDatabase(..) | Rare::AlterDatabase(..) | Rare::DropDatabase(..) | Rare::EventTrigger { .. } | Rare::EnableEvent(..) => return None,
+        }
+        .to_string(),
+        _ => return None,
+    };
+    flags_of(&tag).filter(|f| f.0).map(|_| tag)
+}
+
+/// Whether event triggers can be about a tag, and whether that may write tables anew. None if there is no such tag.
+fn flags_of(tag: &str) -> Option<(bool, bool)> {
+    TAGS.lines().map(|l| l.split('\t').collect::<Vec<_>>()).find(|f| *at(f, 0) == tag).map(|f| (*at(&f, 1) == "t", *at(&f, 2) == "t"))
+}
+
+/// The system table of what a tag is about.
+fn class_of(tag: &str) -> u32 {
+    let word = tag.split_once(' ').map_or("", |t| t.1);
+    match word {
+        "FUNCTION" | "PROCEDURE" | "AGGREGATE" | "ROUTINE" => 1255,
+        "TYPE" | "DOMAIN" => TYPE,
+        "TRIGGER" => 2620,
+        "RULE" => 2618,
+        "POLICY" => 3256,
+        "SCHEMA" => 2615,
+        "TABLE" | "TABLE AS" | "VIEW" | "MATERIALIZED VIEW" | "SEQUENCE" | "INDEX" => RELATION,
+        word => Sort::of_word(&word.to_ascii_lowercase()).map_or(0, |s| s.class().0),
+    }
+}
+
+impl Session {
+    /// Runs a statement and tells the event triggers.
+    pub fn with_events<T: Drop>(&mut self, stmt: &Stmt, go: impl FnOnce(&mut Session) -> Res<T> + Drop) -> Res<T> {
+        if !HAS_EVENTS.load(Ordering::Relaxed) || settings::current().get("event_triggers").as_deref() == Some("off") {
+            return go(self);
+        }
+        let Some(tag) = tag_of(stmt) else { return go(self) };
+        if of_database(self.db, "").is_empty() {
+            return go(self);
+        }
+        LEVELS.with(|l| l.borrow_mut().push(Level { tag: tag.clone(), ..Level::default() }));
+        let result = self.watched(go);
+        LEVELS.with(|l| l.borrow_mut().pop());
+        result
+    }
+
+    fn watched<T: Drop>(&mut self, go: impl FnOnce(&mut Session) -> Res<T> + Drop) -> Res<T> {
+        self.fire_events("ddl_command_start")?;
+        let result = go(self)?;
+        if level(|l| !l.gone.is_empty()) == Some(true) {
+            level(|l| l.is_dropping = true);
+            self.fire_events("sql_drop")?;
+            level(|l| l.is_dropping = false);
+        }
+        self.fire_events("ddl_command_end")?;
+        Ok(result)
+    }
+
+    /// Calls the functions that wait for an event of the statement that runs, by their triggers' names.
+    fn fire_events(&mut self, event: &str) -> Res<()> {
+        let tag = level(|l| l.tag.clone()).unwrap_or("LOGIN".to_string());
+        for t in of_database(self.db, event) {
+            let tags = t.part("evttags");
+            let is_on = crate::routine::is_active(t.part("evtenabled").bytes().next().unwrap_or(b'O'));
+            if is_on && (tags.is_empty() || tags.contains(&format!("\"{tag}\""))) {
+                self.txn();
+                interp::fire_event(self, t.part("evtfoid").parse().unwrap_or(0), event, &tag)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls those that wait for a session to start.
+    pub fn greet_events(&mut self) -> Res<()> {
+        if !has_login(self.db.id) || settings::current().get("event_triggers").as_deref() == Some("off") {
+            return Ok(());
+        }
+        let result = self.fire_events("login");
+        self.end(result.is_ok())?;
+        result
+    }
+
+    /// The object that a statement changes, as far as it can be told before it does.
+    fn event_target(&self, stmt: &Stmt) -> Option<(u32, u32, u32)> {
+        let relation = |name: &Name| self.db.relation_oid(name.schema.as_deref(), &name.name).map(|id| (RELATION, id, 0));
+        let ty = |name: &Name| catalog::type_named(name.schema.as_deref(), &name.name).map(|t| (TYPE, t.oid(), 0));
+        let thing = |sort: Sort, name: &Name| crate::things::needed(sort, name).ok().map(|id| (sort.class().0, id, 0));
+        match stmt {
+            Stmt::AlterTable { kind, name, .. } | Stmt::Rename { kind, name, .. } => match kind {
+                Kind::Table | Kind::Index | Kind::View | Kind::MaterializedView | Kind::Sequence => relation(name),
+                Kind::Type | Kind::Domain => ty(name),
+                Kind::Schema => catalog::schema_oid(&name.name).map(|id| (2615, id, 0)),
+                Kind::Thing(Sort::Large) => name.name.parse().ok().map(|id| (crate::large::PIECES, id, 0)),
+                Kind::Thing(sort) => thing(*sort, name),
+                kind if kind.is_routine() => self.routine_named(name, *kind).ok().map(|f| (1255, f.id, 0)),
+                _ => None,
+            },
+            Stmt::AlterRoutine { name, .. } => self.routine_named(name, Kind::Routine).ok().map(|f| (1255, f.id, 0)),
+            Stmt::Refresh(name, _, _) | Stmt::AlterSequence { name, .. } => relation(name),
+            Stmt::AddLabel { name, .. } | Stmt::AlterDomain { name, .. } => ty(name),
+            // The changes are to the relation that lists its columns.
+            Stmt::AlterType { name, .. } => ty(name).map(|t| if matches!(self.db.object(t.1), Some(Object::Composite(_))) { (RELATION, t.1 + 2, 0) } else { t }),
+            Stmt::AlterOperator(name, _) => thing(Sort::Operator, name),
+            Stmt::AlterDictionary(name, _) => thing(Sort::Dictionary, name),
+            Stmt::AlterMapping(name, _) => thing(Sort::Configuration, name),
+            Stmt::Rare(rare) => match &**rare {
+                Rare::AlterFamily { name, method, .. } => thing(Sort::Family, &crate::classes::key(name, method)),
+                Rare::AlterStatistics { name, .. } => thing(Sort::Statistics, name),
+                Rare::UpdateExtension(name, _) => thing(Sort::Extension, &Name::plain(name)),
+                Rare::AlterPublication { name, options, .. } if !options.is_empty() => thing(Sort::Publication, &Name::plain(name)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn define(&mut self, stmt: &Stmt) -> Res<String> {
+        if !is_watching() {
+            return self.define_only(stmt);
+        }
+        let target = self.event_target(stmt);
+        let marks = level(|l| (l.touched.len(), l.commands.len(), l.indexes.len())).unwrap_or_default();
+        let tag = self.define_only(stmt)?;
+        self.gather(stmt, target, marks);
+        Ok(tag)
+    }
+
+    /// Notes what a statement has done, as the commands that PostgreSQL makes of it.
+    fn gather(&mut self, stmt: &Stmt, target: Option<(u32, u32, u32)>, marks: (usize, usize, usize)) {
+        let Some(tag) = tag_of(stmt) else { return };
+        let touched: Vec<(Object, bool)> = level(|l| l.touched.get(marks.0..).map_or(Vec::new(), |t| t.to_vec())).unwrap_or_default();
+        let index = level(|l| l.indexes.get(marks.2).copied()).flatten();
+        let key = |o: &Object| (system::class_of_object(o), o.id(), 0);
+        let new_sequences: Vec<u32> = touched.iter().filter(|t| t.1 && matches!(t.0, Object::Sequence(_))).map(|t| t.0.id()).collect();
+        let class = class_of(&tag);
+        let first = touched.iter().map(|t| key(&t.0)).find(|k| k.0 == class);
+        let mut out: Vec<(&str, (u32, u32, u32))> = Vec::new();
+        let mut kind = None;
+        match stmt {
+            Stmt::CreateTable(c) => {
+                let made = touched.iter().find_map(|t| if let (Object::Table(t), true) = t { self.db.table_by_id(t.id) } else { None });
+                let Some(t) = made else { return };
+                out.extend(new_sequences.iter().map(|s| ("CREATE SEQUENCE", (RELATION, *s, 0))));
+                out.push((tag.as_str(), (RELATION, t.id, 0)));
+                let mut own: Vec<u32> = t.indexes.iter().filter(|i| i.parent == 0).map(|i| i.id).collect();
+                own.sort();
+                out.extend(own.into_iter().map(|i| ("CREATE INDEX", (RELATION, i, 0))));
+                if c.source.is_none() && t.foreigns.iter().any(|f| f.parent == 0) {
+                    out.push(("ALTER TABLE", (RELATION, t.id, 0)));
+                }
+                out.extend(new_sequences.iter().map(|s| ("ALTER SEQUENCE", (RELATION, *s, 0))));
+            }
+            Stmt::CreateIndex(_) => out.extend(index.map(|i| (tag.as_str(), (RELATION, i, 0)))),
+            Stmt::AlterTable { kind: Kind::Table | Kind::View | Kind::Index | Kind::MaterializedView, actions, .. } => {
+                let changes = actions.iter().any(|a| matches!(a, Alter::Type(..) | Alter::SetIdentity(..)));
+                let old = touched.iter().filter(|t| changes && !t.1 && matches!(t.0, Object::Sequence(_))).map(|t| key(&t.0));
+                // One that is gone by now has been dropped by a later action.
+                out.extend(old.filter(|o| self.db.object(o.1).is_some()).map(|o| ("ALTER SEQUENCE", o)));
+                out.extend(new_sequences.iter().map(|s| ("CREATE SEQUENCE", (RELATION, *s, 0))));
+                if let Some((class, id, _)) = target {
+                    let column = |name: &str| self.db.form(id).and_then(|t| t.columns.iter().position(|c| c.name == name)).map_or(0, |i| i as u32 + 1);
+                    out.push((tag.as_str(), (class, id, if let [Alter::RenameColumn(_, to)] = actions.as_slice() { column(to) } else { 0 })));
+                }
+                out.extend(new_sequences.iter().map(|s| ("ALTER SEQUENCE", (RELATION, *s, 0))));
+            }
+            Stmt::Comment { .. } => {
+                let said = touched.iter().find_map(|t| if let Object::Comment(c) = &t.0 { Some((c.class, c.object, c.column)) } else { None });
+                out.extend(said.map(|o| (tag.as_str(), o)));
+            }
+            Stmt::Grant(g) => kind = Some(kind_name(g.kind).to_ascii_uppercase()),
+            Stmt::Rare(rare) => match &**rare {
+                Rare::DefaultRights { grant, .. } => kind = Some(format!("{}S", kind_name(grant.kind).to_ascii_uppercase())),
+                Rare::Class { .. } => {
+                    for (o, _) in touched.iter().filter(|t| t.1) {
+                        match o {
+                            Object::Thing(t) if t.sort == Sort::Family => out.push(("CREATE OPERATOR FAMILY", key(o))),
+                            Object::Thing(t) if t.sort == Sort::Class => out.push((tag.as_str(), key(o))),
+                            _ => {}
+                        }
+                    }
+                }
+                Rare::AlterPublication { .. } if target.is_none() => {
+                    let is_member = |o: &Object| matches!(o, Object::Thing(t) if matches!(t.sort, Sort::PublishedTable | Sort::PublishedSchema));
+                    out.extend(touched.iter().filter(|t| t.1 && is_member(&t.0)).map(|t| (tag.as_str(), key(&t.0))));
+                }
+                _ => out.extend(target.or(first).map(|o| (tag.as_str(), o))),
+            },
+            Stmt::Drop { .. } | Stmt::DropOwned(..) => {}
+            _ => out.extend(target.or(first).map(|o| (tag.as_str(), o))),
+        }
+        let is_in_extension = crate::ext::is_creating();
+        let mut new: Vec<Command> = out.into_iter().map(|(tag, object)| Command { tag: tag.to_string(), object, kind: None, is_in_extension }).collect();
+        if kind.is_some() {
+            new.push(Command { tag: tag.clone(), object: (0, 0, 0), kind, is_in_extension });
+        }
+        // A schema comes before what was made in it.
+        let place = |l: &Level| if matches!(stmt, Stmt::CreateSchema { .. }) { marks.1 } else { l.commands.len() };
+        level(|l| {
+            let place = place(l);
+            l.commands.splice(place..place, new);
+        });
+    }
+
+    // Tables that are written anew.
+
+    /// The tables that `ALTER TABLE` will write again, and the reasons.
+    pub fn rewrites(&self, t: &Arc<Table>, actions: &[Alter], only: bool) -> Vec<(u32, i64)> {
+        let mut why = 0;
+        for action in actions {
+            why |= match action {
+                Alter::Unlogged(is_on) if t.is_unlogged != *is_on => 1,
+                Alter::Add(def, _, _) => {
+                    let mut is_new = def.is_serial || matches!(def.generated, Some(crate::ast::Generated::Identity(..)));
+                    is_new |= matches!(&def.generated, Some(crate::ast::Generated::Stored(..))) && self.new_column(def).is_ok_and(|c| !c.is_virtual);
+                    if let Some((e, _)) = &def.default {
+                        is_new |= self.db.bind_new(&t.name, &[], e, "DEFAULT expressions").is_ok_and(|(x, _)| crate::expr::is_volatile(&x));
+                    }
+                    if is_new { 2 } else { 0 }
+                }
+                Alter::Type(name, to, using) => {
+                    let from = t.columns.iter().find(|c| c.name == *name).map_or(*to, |c| c.ty);
+                    let is_plain = using.as_ref().is_none_or(|e| matches!(e, crate::ast::Expr::Col(names, _) if names.last() == Some(name)));
+                    if is_plain && keeps_form(from, *to) { 0 } else { 4 }
+                }
+                _ => 0,
+            };
+        }
+        let below = if only { Vec::new() } else { crate::family::below(self.db, t) };
+        [t.clone()].iter().chain(&below).filter(|t| why != 0 && t.kin.split.is_none()).map(|t| (t.id, why)).collect()
+    }
+
+    /// Tells of one of them.
+    pub fn tell_rewrite(&mut self, table: u32, why: i64) -> Res<()> {
+        level(|l| l.rewrite = Some((table, why)));
+        let result = self.fire_events("table_rewrite");
+        level(|l| l.rewrite = None);
+        result
+    }
+
+    // What goes.
+
+    /// Notes something that goes.
+    fn lose(&self, object: (u32, u32, u32), is_original: bool, is_normal: bool) {
+        if matches!(object.0, 1260 | 1262 | 2609 | 3466) || level(|l| l.is_hushed) != Some(false) {
+            return;
+        }
+        let address = address::of(object.0, object.1, object.2);
+        // Another column has its number once a column is gone.
+        if level(|l| l.gone.iter().any(|g| g.object == object && g.address.identity == address.identity)) == Some(true) {
+            return;
+        }
+        // What belongs to a relation is in that one's schema.
+        let schema = match object.0 {
+            DEFAULT | 2620 | 3256 => address.names.first().cloned(),
+            _ if address.schema != 0 && address.schema == settings::current().temporary => Some("pg_temp".to_string()),
+            _ => catalog::schema_name(address.schema),
+        };
+        level(|l| {
+            l.gone.insert(l.place, Gone { object, is_original, is_normal, schema, address });
+            l.place += 1;
+        });
+    }
+
+    /// Notes what a changed table no longer has.
+    pub fn lose_parts(&self, old: &Object, new: &Object) {
+        let (Object::Table(old), Object::Table(new)) = (old, new) else { return };
+        let is_cascade = level(|l| {
+            l.place = 0;
+            l.is_cascade
+        }) == Some(true);
+        for i in new.indexes.iter().filter(|i| i.parent == 0 && !old.indexes.iter().any(|o| o.id == i.id)) {
+            level(|l| l.indexes.push(i.id));
+        }
+        // A column that has another name now isn't gone.
+        let gone: Vec<usize> = if new.columns.len() < old.columns.len() {
+            (0..old.columns.len()).filter(|i| !new.columns.iter().any(|c| c.name == at(&old.columns, *i).name)).collect()
+        } else {
+            Vec::new()
+        };
+        for i in &gone {
+            self.lose((RELATION, old.id, *i as u32 + 1), !is_cascade, is_cascade);
+        }
+        let is_first = gone.is_empty() && !is_cascade;
+        for (part, is_normal) in parts_of(old) {
+            let is_left = match part.0 {
+                Part::Default(i) => !gone.contains(&i) && (gone.is_empty() && new.columns.get(i).is_some_and(|c| c.default.is_some()) || !gone.is_empty()),
+                Part::NotNull(i) => !gone.contains(&i) && (gone.is_empty() && new.columns.get(i).is_some_and(|c| c.not_null) || !gone.is_empty()),
+                Part::Check => new.checks.iter().any(|c| c.id == part.1.1),
+                Part::Foreign => new.foreigns.iter().any(|f| f.id == part.1.1),
+                Part::Key(id) | Part::Index(id) => new.indexes.iter().any(|i| i.id == id),
+            };
+            if !is_left {
+                // An index goes with its constraint.
+                let is_own = is_first && !matches!(part.0, Part::Index(id) if old.indexes.iter().any(|i| i.id == id && i.constraint != 0));
+                self.lose(part.1, is_own, !is_own && is_normal);
+            }
+        }
+    }
+
+    /// Notes an object that is removed.
+    pub fn lose_object(&self, o: &Object) {
+        level(|l| l.place = 0);
+        let is_original = level(|l| l.is_cascade) == Some(false) && !matches!(o, Object::Sequence(_));
+        self.lose((system::class_of_object(o), o.id(), 0), is_original, false);
+    }
+
+    /// Notes all that will go with some objects: `objects` with those themselves, and parts of others. `told` are those that
+    /// aren't a part of what they go with.
+    pub fn lose_all(&self, ids: &[u32], objects: &[u32], others: &[Dependent], told: &[Dependent]) {
+        level(|l| l.place = 0);
+        let mut left: Vec<Object> = objects.iter().filter_map(|id| self.db.object(*id)).collect();
+        left.sort_by_key(|o| o.id());
+        for id in ids.iter().rev() {
+            self.lose_with(*id, ids, told, &mut left);
+        }
+        while let Some(id) = left.first().map(|o| o.id()) {
+            self.lose_with(id, ids, told, &mut left);
+        }
+        for d in others {
+            let is_normal = told.contains(d);
+            match d {
+                Dependent::Column(t, c) => self.lose((RELATION, *t, *c as u32 + 1), false, is_normal),
+                Dependent::Default(t, c) => self.lose((DEFAULT, system::default_oid(*t, *c), 0), false, is_normal),
+                Dependent::Check(_, id) | Dependent::Foreign(_, id) => self.lose((CONSTRAINT, *id, 0), false, is_normal),
+                Dependent::Index(_, id) => {
+                    let constraint = self.db.index_by_id(*id).map_or(0, |i| i.1.constraint);
+                    if constraint != 0 {
+                        self.lose((CONSTRAINT, constraint, 0), false, is_normal);
+                    }
+                    self.lose((RELATION, *id, 0), false, is_normal && constraint == 0);
+                }
+                Dependent::Object(_) => {}
+            }
+        }
+    }
+
+    /// Whether a policy's rule is about its table's values, by the names in it.
+    fn uses_columns(&self, table: u32, rule: &str) -> bool {
+        let words: Vec<&str> = rule.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+        self.db.table_by_id(table).is_some_and(|t| t.columns.iter().any(|c| words.contains(&c.name.as_str())))
+    }
+
+    /// An object, its parts, and then what goes with it, the oldest first.
+    fn lose_with(&self, id: u32, ids: &[u32], told: &[Dependent], left: &mut Vec<Object>) {
+        let Some(place) = left.iter().position(|o| o.id() == id) else { return };
+        let o = left.remove(place);
+        let is_original = ids.contains(&id);
+        let is_normal = told.contains(&Dependent::Object(id))
+            || o.schema().is_some_and(|s| ids.contains(&s))
+            || matches!(&o, Object::Policy(p) if [&p.using, &p.check].into_iter().flatten().any(|r| self.uses_columns(p.table, &r.text)));
+        self.lose((system::class_of_object(&o), id, 0), is_original, !is_original && is_normal);
+        let mut types = Vec::new();
+        match &o {
+            Object::Table(_) | Object::View(_) => types.extend([id + 1, id + 2]),
+            Object::Enum(_) | Object::Base(_) => types.push(id + 1),
+            Object::Composite(_) => {
+                self.lose((RELATION, id + 2, 0), false, false);
+                types.push(id + 1);
+            }
+            Object::Range(_) => types.extend([id + 1, id + 2, id + 3]),
+            Object::Domain(d) => {
+                self.lose((TYPE, id + 1, 0), false, false);
+                d.checks.iter().for_each(|c| self.lose((CONSTRAINT, c.id, 0), false, false));
+                if d.not_null.is_some() {
+                    self.lose((CONSTRAINT, system::domain_not_null_oid(id), 0), false, false);
+                }
+            }
+            _ => {}
+        }
+        // Those of `serial` columns are older than the table.
+        let own = |o: &Object| matches!(o, Object::Sequence(s) if s.part_of.is_some_and(|p| p.0 == id && !p.2));
+        while let Some(sequence) = left.iter().find(|o| own(o)).map(|o| o.id()) {
+            self.lose_with(sequence, ids, told, left);
+        }
+        for ty in types {
+            self.lose((TYPE, ty, 0), false, false);
+        }
+        let needs = match &o {
+            Object::View(v) => Some(v.needs.clone()),
+            Object::Table(t) => t.view.as_ref().map(|v| crate::plan::needs_of(self.db, &v.0)),
+            _ => None,
+        };
+        if let Some(needs) = needs {
+            let needs_gone = level(|l| l.gone.iter().any(|g| needs.contains(&g.object.1))) == Some(true);
+            self.lose((2618, system::rule_oid(id), 0), false, needs_gone);
+        }
+        if let Object::Table(t) = &o {
+            for (part, is_normal) in parts_of(t) {
+                self.lose(part.1, false, is_normal);
+            }
+            for d in told {
+                if let Dependent::Foreign(from, key) = d {
+                    if self.db.table_by_id(*from).is_some_and(|f| f.foreigns.iter().any(|f| f.id == *key && f.target == id)) {
+                        self.lose((CONSTRAINT, *key, 0), false, true);
+                    }
+                }
+            }
+        }
+        let belongs = |o: &Object| o.schema() == Some(id) || match o {
+            Object::Trigger(t) => t.table == id,
+            Object::Policy(p) => p.table == id,
+            Object::Rewrite(r) => r.table == id,
+            Object::Sequence(s) => s.part_of.is_some_and(|p| p.0 == id),
+            Object::Table(t) => t.kin.parents.contains(&id),
+            Object::View(v) => v.needs.contains(&id),
+            Object::Thing(t) => t.needs.contains(&id) || t.with.contains(&id),
+            _ => false,
+        };
+        // Tables come with the sequences of their identities, and partitions with what they are parts of.
+        let is_part = |o: &Object| match o {
+            Object::Sequence(s) => s.part_of.is_some_and(|p| p.2 && p.0 != id && left.iter().any(|t| t.id() == p.0)),
+            Object::Table(t) => t.kin.parents.iter().any(|p| *p != id && left.iter().any(|t| t.id() == *p)),
+            _ => false,
+        };
+        let next: Vec<u32> = left.iter().filter(|o| belongs(o) && !is_part(o)).map(|o| o.id()).collect();
+        for id in next {
+            self.lose_with(id, ids, told, left);
+        }
+    }
+
+    // Definitions.
+
+    pub fn create_event_trigger(&mut self, name: &str, event: &str, filters: &[(String, Vec<String>)], function: &Name) -> Res<String> {
+        self.check_writable("CREATE EVENT TRIGGER")?;
+        if !roles::is_superuser(&settings::current().user) {
+            return err_hint("42501", format!("permission denied to create event trigger \"{name}\""), "Must be superuser to create an event trigger.");
+        }
+        if !matches!(event, "ddl_command_start" | "ddl_command_end" | "sql_drop" | "login" | "table_rewrite") {
+            return err("42601", format!("unrecognized event name \"{event}\""));
+        }
+        for (i, (variable, _)) in filters.iter().enumerate() {
+            if variable != "tag" {
+                return err("42601", format!("unrecognized filter variable \"{variable}\""));
+            }
+            if i > 0 {
+                return err("42601", format!("filter variable \"{variable}\" specified more than once"));
+            }
+        }
+        let tags = filters.first().map(|f| &f.1);
+        if event == "login" && tags.is_some() {
+            return err("0A000", "tag filtering is not supported for login event triggers".to_string());
+        }
+        for tag in tags.into_iter().flatten() {
+            let refused = |what: &str| err("0A000", format!("{what} are not supported for {tag}"));
+            match flags_of(&tag.to_ascii_uppercase()) {
+                None => return err("42601", format!("filter value \"{tag}\" not recognized for filter variable \"tag\"")),
+                Some((_, false)) if event == "table_rewrite" => return refused("event triggers"),
+                Some((false, _)) => return refused("event triggers"),
+                Some(_) => {}
+            }
+        }
+        if self.db.thing_named(Sort::EventTrigger, 0, name).is_some() {
+            return err("42710", format!("event trigger \"{name}\" already exists"));
+        }
+        catalog::check_schema(function.schema.as_deref())?;
+        let Some(p) = catalog::procs_in(function.schema.as_deref(), &function.name).into_iter().find(|p| p.args.is_empty()) else {
+            return err("42883", format!("function {}() does not exist", function.show()));
+        };
+        if p.ret != EVENT_TRIGGER.oid() {
+            return err("42P17", format!("function {} must return type event_trigger", function.show()));
+        }
+        let mut parts = vec![("evtevent", event.to_string()), ("evtfoid", p.oid.to_string()), ("evtenabled", "O".to_string())];
+        if let Some(tags) = tags {
+            let tags: Vec<String> = tags.iter().map(|t| format!("\"{}\"", t.to_ascii_uppercase())).collect();
+            parts.push(("evttags", format!("{{{}}}", tags.join(","))));
+        }
+        self.add_thing(Sort::EventTrigger, 0, name.to_string(), parts, vec![p.oid], Vec::new())?;
+        Ok("CREATE EVENT TRIGGER".to_string())
+    }
+
+    pub fn enable_event(&mut self, name: &str, letter: u8) -> Res<String> {
+        self.check_writable("ALTER EVENT TRIGGER")?;
+        let mut new = Thing::clone(&*self.thing_of(Sort::EventTrigger, &Name::plain(name))?);
+        new.parts.iter_mut().filter(|p| p.0 == "evtenabled").for_each(|p| p.1 = (letter as char).to_string());
+        self.store(Object::Thing(Arc::new(new)))?;
+        Ok("ALTER EVENT TRIGGER".to_string())
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Part {
+    Default(usize),
+    Check,
+    NotNull(usize),
+    /// A constraint and the index that it is for, by that one's oid.
+    Key(u32),
+    Index(u32),
+    Foreign,
+}
+
+/// The defaults, constraints and indexes of a table, and whether each needs more of it than to belong to it.
+fn parts_of(t: &Table) -> Vec<((Part, (u32, u32, u32)), bool)> {
+    let mut out = Vec::new();
+    for (i, c) in t.columns.iter().enumerate() {
+        if let Some(text) = &c.default {
+            out.push(((Part::Default(i), (DEFAULT, system::default_oid(t.id, i), 0)), text.contains("::regclass")));
+        }
+    }
+    out.extend(t.checks.iter().map(|c| ((Part::Check, (CONSTRAINT, c.id, 0)), true)));
+    for (i, _) in t.columns.iter().enumerate().filter(|c| c.1.not_null) {
+        out.push(((Part::NotNull(i), (CONSTRAINT, system::not_null_oid(t.id, i), 0)), false));
+    }
+    let mut indexes = t.indexes.clone();
+    indexes.sort_by_key(|i| i.id);
+    for i in indexes {
+        if i.constraint != 0 {
+            out.push(((Part::Key(i.id), (CONSTRAINT, i.constraint, 0)), false));
+        }
+        out.push(((Part::Index(i.id), (RELATION, i.id, 0)), false));
+    }
+    out.extend(t.foreigns.iter().map(|f| ((Part::Foreign, (CONSTRAINT, f.id, 0)), false)));
+    out
+}
+
+/// Whether PostgreSQL takes the values of one type for those of another as they are.
+fn keeps_form(from: Ty, to: Ty) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (Ty::Varchar(a), Ty::Varchar(b)) => b == 0 || a > 0 && b >= a,
+        (Ty::Numeric(..), Ty::Numeric(..)) => {
+            // Digits may be added before the point.
+            let limits = |t: Ty| t.name().split_once('(').map(|l| l.1.trim_end_matches(')').split(',').map(|n| n.parse::<i64>().unwrap_or(0)).collect::<Vec<i64>>());
+            match (limits(from), limits(to)) {
+                (_, None) => true,
+                (Some(a), Some(b)) => a.get(1) == b.get(1) && a.first() <= b.first(),
+                (None, Some(_)) => false,
+            }
+        }
+        (Ty::Timestamp(_), Ty::Timestamptz(_)) | (Ty::Timestamptz(_), Ty::Timestamp(_)) => {
+            let zone = settings::current().get("TimeZone").unwrap_or_default().to_ascii_uppercase();
+            matches!(zone.as_str(), "UTC" | "GMT" | "0" | "ETC/UTC" | "<+00>-00" | "<+00>+00")
+        }
+        _ => catalog::is_same_form(from.oid(), to.oid()),
+    }
+}
+
+// What the functions can ask.
+
+fn outside<T: Drop>(function: &str, what: &str) -> Res<T> {
+    err("39P03", format!("{function}() can only be called in {what} event trigger function"))
+}
+
+fn maybe(text: &Option<String>) -> Val<'static> {
+    text.as_ref().map_or(Val::Null, |t| Val::text(t.clone()))
+}
+
+fn number(n: u32) -> Val<'static> {
+    Val::Int(n as i64)
+}
+
+/// The rows of `pg_event_trigger_dropped_objects`.
+pub fn gone_rows() -> Res<Vec<Vec<Val<'static>>>> {
+    let Some(gone) = level(|l| if l.is_dropping { Some(l.gone.clone()) } else { None }).flatten() else {
+        return outside("pg_event_trigger_dropped_objects", "a sql_drop");
+    };
+    let row = |g: Gone| {
+        let a = &g.address;
+        vec![
+            number(g.object.0),
+            number(g.object.1),
+            number(g.object.2),
+            Val::Bool(g.is_original),
+            Val::Bool(g.is_normal),
+            Val::Bool(g.schema.as_deref() == Some("pg_temp")),
+            Val::text(a.kind.clone()),
+            maybe(&g.schema),
+            maybe(&a.name.clone().filter(|_| g.object.2 == 0)),
+            maybe(&a.identity),
+            address::list(&a.names),
+            address::list(&a.args),
+        ]
+    };
+    Ok(gone.into_iter().map(row).collect())
+}
+
+/// Those of `pg_event_trigger_ddl_commands`.
+pub fn command_rows() -> Res<Vec<Vec<Val<'static>>>> {
+    let Some(commands) = level(|l| l.commands.clone()) else { return outside("pg_event_trigger_ddl_commands", "an") };
+    let mut out = Vec::new();
+    for c in commands {
+        let (class, id, sub) = c.object;
+        let tail = [Val::Bool(c.is_in_extension), Val::Null];
+        if c.kind.is_some() {
+            out.push([Val::Null, Val::Null, Val::Null, Val::text(c.tag.clone()), maybe(&c.kind), Val::Null, Val::Null].into_iter().chain(tail).collect());
+            continue;
+        }
+        let a = address::of(class, id, sub);
+        // Whatever has gone since isn't told.
+        if a.identity.is_none() {
+            continue;
+        }
+        let schema = if a.schema == 0 { None } else if a.schema == settings::current().temporary { Some("pg_temp".to_string()) } else { catalog::schema_name(a.schema) };
+        out.push([number(class), number(id), number(sub), Val::text(c.tag.clone()), Val::text(a.kind.clone()), maybe(&schema), maybe(&a.identity)].into_iter().chain(tail).collect());
+    }
+    Ok(out)
+}
+
+/// The table that is about to be written anew, and why. `function` asks for one of them.
+pub fn rewritten(function: &str) -> Res<(u32, i64)> {
+    match level(|l| l.rewrite).flatten() {
+        Some(r) => Ok(r),
+        None => outside(function, "a table_rewrite"),
+    }
+}
