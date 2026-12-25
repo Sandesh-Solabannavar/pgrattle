@@ -16,6 +16,6 @@ suites=${*:-expected compat concurrency limits login again prepared inverted spi
 for s in $suites; do while (( $(jobs -rp | wc -l) >= $(nproc) )); do wait -n; done; (suite "$s" > "$o/$s.txt" 2>&1; echo $? > "$o/$s.code") & done; wait
 for s in $suites; do
     echo "== $s: $([[ $(< "$o/$s.code") == 0 ]] && echo passed || echo FAILED)"; tail -n "${LINES_MAX:-6}" "$o/$s.txt" | sed 's/^/   /'
-    [[ $(< "$o/$s.code") == 0 ]] || failed=1
+    [[ $(< "$o/$s.code") == 0 ]] || { failed=1; echo "   What failed:"; grep -a -A 12 FAILED "$o/$s.txt" | head -n 80 | cut -c1-300 | sed 's/^/   /'; }
 done
 [[ $failed == 0 ]] && echo "All passed." || { echo "Some FAILED. run/out has all that each of them said."; exit 1; }
