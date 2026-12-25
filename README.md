@@ -66,7 +66,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 ## What it lacks
 
 - **Features:** replication, backups with `pg_basebackup`, parallel plans as PostgreSQL shows them, PL/Python and others, extensions written in C, and so `pgvector`, PostGIS and `pg_stat_statements`.
-- **Languages:** the default order of texts is by bytes. Other collations are ICU's and the C library's by name, worked out from Unicode's CLDR 46 for both. An index in one of them finds equal texts, but isn't used for ranges or sorting. Range types compare texts by bytes. There is no encoding but UTF-8.
+- **Languages:** a new server's own databases sort texts by bytes. `CREATE DATABASE … TEMPLATE template0 LOCALE 'en_US.UTF-8'`, or an ICU locale, gives one with another order. The orders come from Unicode's CLDR 46. For `en_US.UTF-8`, random texts of letters, digits and common signs sorted as with glibc 2.41, but currency signs next to other signs may not. Range types compare texts by bytes. There is no encoding but UTF-8.
 - **Definitions only:** foreign tables and subscriptions can be made and dumped, but give no rows. Tablespaces keep nothing apart.
 - **Accepted but without effect:** compression, most storage parameters, `UNLOGGED`. Virtual generated columns are stored.
 - **Indexes:** GiST, SP-GiST, BRIN and hash indexes are accepted. Conditions that only GiST or SP-GiST can answer read the whole table.
@@ -74,7 +74,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 - **Checkpoints** write each changed table's file as a whole.
 - **Own types** need input and output functions of a built-in type, since C can't be loaded. Own index methods can't be made.
 - **XML:** the default attributes of a document's own DTD aren't filled in.
-- **Upgrades:** version 0.2 can't read the data folder of 0.1. Move the data with `pg_dump`.
+- **Upgrades:** no version can read the data folder of an older one. Move the data with `pg_dump`.
 - **100 connections** at most, 100 prepared transactions, and no Unix sockets or client certificates.
 - **`EXPLAIN`** has PostgreSQL's form and estimates rows like it, but its costs are rough. `ANALYZE` runs only when someone asks for it, and joins are still ordered without its statistics.
 - **Slower than PostgreSQL**, by up to 3 times: `NOT EXISTS` between large tables, `percentile_cont` in groups, counts of a short index range, `INTERSECT`, `jsonb_to_record`, and sorts of wide rows.

@@ -1,0 +1,105 @@
+create database m1 template template0 locale_provider libc locale 'en_US.UTF-8';
+create database m2 template template0 locale_provider icu icu_locale 'tr' locale 'en_US.UTF-8';
+create database m3 template m1;
+create database m5 template template0 locale_provider builtin locale 'nope';
+create database m6 template template0 locale_provider libc icu_rules 'x' locale 'C';
+create database m7 template template0 locale_provider libc builtin_locale 'C' locale 'C';
+create database m8 template m2 icu_locale 'de';
+create database m9 template m2 locale_provider libc;
+\c m1
+create table t(id int, a text, v varchar(10), c char(5), n name);
+insert into t select i, x, x, x, x from unnest(array['apple','Banana','cherry','Éclair','eclair','ZOO','zoo','a b','ab','a-c','_x','10','9']) with ordinality u(x,i);
+select string_agg(a, ' ' order by a), string_agg(v, ' ' order by v), string_agg(rtrim(c), ' ' order by c), string_agg(n::text, ' ' order by n) from t;
+select a from t where a between 'a' and 'c' order by 1 desc;
+select a, row_number() over (order by a), first_value(a) over (order by a desc) from t order by id limit 5;
+select distinct a from t order by a limit 3;
+select distinct on (a) a, id from t order by a, id limit 3;
+select a from t union select 'Aa' order by 1 limit 5;
+select a from t union all select v from t order by a limit 5;
+select greatest('a','B'), least('a','B'), 'a' < 'B', 'a'::name < 'B'::name, 'a'::name < 'B'::text, 'a'::varchar < 'B', 'a'::char(3) < 'B';
+select row('a',1) < row('B',1), array['a'] < array['B'], (select max(x) from unnest(array['a','B']) x);
+select array_sort(array['b','A','a','B']);
+select lower('ÉA'), upper('éa'), initcap('éa bC'), lower('ÉA'::name::text);
+select 'É' ~ '\w', 'é' ilike 'É', 'É' ~* 'é';
+create table p(a text) partition by range (a);
+create table p1 partition of p for values from ('a') to ('m');
+create table p2 partition of p for values from ('m') to (maxvalue);
+insert into p values ('B'),('z'),('Lo'),('b');
+select tableoid::regclass, a from p order by a;
+select a from p where a < 'C' order by a;
+insert into p values ('1');
+create table bad partition of p for values from ('B') to ('c');
+create table k(a text check (a < 'Z'));
+insert into k values ('b'),('Y');
+insert into k values ('zz');
+create function f(x text, y text) returns bool language plpgsql as $$ begin return x < y; end $$;
+create function g(x text, y text) returns bool language sql as $$ select x < y $$;
+create function h(x name, y name) returns bool language plpgsql as $$ begin return x < y; end $$;
+select f('a','B'), g('a','B'), h('a','B');
+create unique index on t(a); create index on t(lower(a)); 
+set enable_seqscan = off;
+select a from t where a >= 'b' and a < 'f' order by a;
+select a from t where a = 'zoo'; select a from t where a like 'a%' order by a;
+select a from t order by a limit 3; select min(a), max(a) from t;
+select relname from pg_class where relname in ('t','T','p','k','P1') order by relname;
+create table "T"(a int); create table "a_b"(a int); create table ab(a int); create table "B"(a int);
+select relname from pg_class where relnamespace='public'::regnamespace and relkind='r' order by relname;
+select tablename from pg_tables where schemaname='public' order by tablename;
+select table_name from information_schema.tables where table_schema='public' order by table_name;
+select a, count(*) from (select a from t union all select upper(a) from t) x group by a order by a limit 6;
+select x.a, y.a from t x join t y on x.a < y.a where x.id < 3 and y.id < 6 order by 1, 2;
+select * from (values ('b'),('A'),('a')) v(x) order by x;
+select percentile_disc(0.5) within group (order by a) from t;
+select a from t order by a collate "C" limit 3;
+create view w as select a from t order by a limit 3; select * from w;
+select id from t where a > all (array['a','b']) order by id;
+select 'a' < any (array['B','C']);
+select 'b' in ('a','b'), 'a' is distinct from 'A';
+select pg_collation_for('a'::text), pg_collation_for('a'::name), pg_collation_for(relname::text) from pg_class limit 1;
+select collation for (current_user::text), current_user::text < 'Q';
+prepare q(text) as select a from t where a < $1 order by a; execute q('B');
+select datname, pg_database_collation_actual_version(oid) from pg_database where datname in ('m1','m2') order by 1;
+\d t
+\c m2
+select upper('i'), lower('I'), initcap('istanbul');
+select x from unnest(array['i','ı','j','h','I','ç','c','d']) x order by x;
+create table t(a text primary key); insert into t values('ı'),('i'); select * from t where a='i';
+\c m3
+select 'a' < 'B', datname, datcollate, datcollversion from pg_database where datname='m3';
+\c postgres
+drop database m1; drop database m2; drop database m3;
+create database m1 template template0 locale_provider libc locale 'en_US.UTF-8';
+\c m1
+create table t(id int, a text, v varchar(12), n name, c char(6));
+insert into t select i, x, x, x, x from (select i, (array['a','B','c','É','e','Z','z','_','-','0'])[i%10+1] || i/10 x from generate_series(0,2999) i) s;
+create index ta on t(a); create unique index tv on t(v, id); create index tn on t(n); create index tc on t(c); create index tp on t(a text_pattern_ops); create index tl on t(lower(a));
+analyze t;
+select a from t order by a limit 3; select a from t order by a desc limit 3; select min(a), max(a), min(n::text), max(n::text) from t;
+select id from t where v = 'B12' and id > 3; select id from t where v='É299';
+select a from t where a like 'B12%' order by a;
+select a from t where a > 'z29' order by a; select n from t where n > 'É29' order by n limit 4;
+select id from t where c = 'B12'; select c from t where c >= 'É29' and c < 'f' order by c limit 4;
+select id from t where a in ('B12','c13') order by 1; select id from t where a = any(array['B12','c13']) order by 1; select id from t where a='B12' or a='c13' order by 1;
+select id from t where lower(a) = 'É12' or lower(a)='é12'; select count(*) from t where lower(a) < 'c';
+select count(*) from t x join t y on x.a = y.a; select count(*) from t x join t y on x.a = y.v where x.id < 5;
+select count(*) from t x where exists (select 1 from t y where y.a = x.v and y.id < 50);
+create table u(k text primary key, w int);
+insert into u values('a',1),('B',2),('é',3);
+insert into u values('B',3); insert into u values('b',3);
+insert into u values('B',9) on conflict (k) do update set w = excluded.w returning *;
+insert into u values('B',9) on conflict on constraint u_pkey do nothing; insert into u values('B',9) on conflict do nothing;
+insert into u values('x',9) on conflict (k collate "C") do nothing;
+create table r(k text references u on update cascade on delete cascade); insert into r values('B'),('é'); insert into r values('A');
+update u set k='BB' where k='B'; delete from u where k='é'; select * from r; select * from u order by k;
+alter table u alter k type varchar(20); select * from u where k='BB'; select * from u order by k limit 1;
+alter table u add exclude (w with =, k with =); insert into u values('q',1),('Q',1); insert into u values('q',1);
+alter table u replica identity using index u_pkey;
+create table p(a text primary key, b int) partition by range(a); create table p1 partition of p for values from (minvalue) to ('m'); create table p2 partition of p for values from ('m') to (maxvalue);
+insert into p select a, id from t where id % 7 = 0 on conflict do nothing; select count(*) from p1; select * from p where a = 'É28'; select * from p where a > 'z2' order by a; select a from p order by a limit 3;
+merge into u using (values('BB',5),('new',6)) s(k,w) on u.k = s.k when matched then update set w=s.w when not matched then insert values(s.k,s.w); select * from u order by k;
+\d u
+\d t
+select a, row_number() over (partition by left(a,1) order by a desc) from t order by a limit 3;
+prepare q2(text) as select a from t where a > $1 order by a limit 2; execute q2('B12'); 
+\c postgres
+drop database m1;
