@@ -27,7 +27,7 @@ What to know first:
 | Faster than PostgreSQL 18.7 and pgrust 0.4 on one benchmark | `bench/all.sh run/pgrattle` | [the table below](#benchmark) |
 | But not on everything | `bench/wide.sh run/pgrattle` | [16 of 163 statements are slower than on PostgreSQL, by up to 3 times](results/wide.txt) |
 
-[VERIFY.md](VERIFY.md) goes through it step by step, and says what each check doesn't show. [GitHub's machines](../../actions/workflows/verify.yml) also run all but the benchmarks after each change.
+[VERIFY.md](VERIFY.md) goes through it step by step, and says what each check doesn't show. [GitHub's machines](../../actions/workflows/verify.yml) also run all but the benchmarks for each pull request, which has to pass.
 
 ## Start
 
