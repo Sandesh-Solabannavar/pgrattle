@@ -68,7 +68,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 - **Features:** replication, backups with `pg_basebackup`, parallel plans as PostgreSQL shows them, PL/Python and others, extensions written in C, and so `pgvector`, PostGIS and `pg_stat_statements`.
 - **Languages:** text sorts by bytes. There are only the collations `C`, `POSIX` and `C.UTF-8`, no ICU, and no encoding but UTF-8.
 - **Definitions only:** foreign tables and subscriptions can be made and dumped, but give no rows. Tablespaces keep nothing apart.
-- **Accepted but without effect:** compression, storage parameters, statistics targets, `UNLOGGED`. Virtual generated columns are stored.
+- **Accepted but without effect:** compression, most storage parameters, `UNLOGGED`. Virtual generated columns are stored.
 - **Indexes:** GiST, SP-GiST, BRIN and hash indexes are accepted. Conditions that only GiST or SP-GiST can answer read the whole table.
 - **Memory:** sorts, joins and grouping spill to disk. Not so a window function's partition, results of `WITH` and cursors, `array_agg` and the like, and about 280 bytes for each 8 KB page.
 - **Checkpoints** write each changed table's file as a whole.
@@ -76,7 +76,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 - **XML:** the default attributes of a document's own DTD aren't filled in.
 - **Upgrades:** version 0.2 can't read the data folder of 0.1. Move the data with `pg_dump`.
 - **100 connections** at most, 100 prepared transactions, and no Unix sockets or client certificates.
-- **`EXPLAIN`** has PostgreSQL's form, but its costs are rough.
+- **`EXPLAIN`** has PostgreSQL's form and estimates rows like it, but its costs are rough. `ANALYZE` runs only when someone asks for it, and joins are still ordered without its statistics.
 - **Slower than PostgreSQL**, by up to 3 times: `NOT EXISTS` between large tables, `percentile_cont` in groups, counts of a short index range, `INTERSECT`, `jsonb_to_record`, and sorts of wide rows.
 
 **Nothing is proved.** Native Rattle checks no index or overflow at run time and expects proofs instead. Here `src/safe.rt` checks each index at run time. `dev/checked.sh` builds a version that reports each overflow and lossy cast, and runs the tests on that.
