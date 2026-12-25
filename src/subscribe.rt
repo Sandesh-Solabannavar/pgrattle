@@ -1,0 +1,526 @@
+//! Subscriptions, as far as they are defined, and transforms.
+// shortcut: nothing ever connects to a publisher, so that a subscription gets no rows. That takes logical replication.
+
+use crate::aggregate::truth;
+use crate::ast::{DefArg, Name};
+use crate::catalog;
+use crate::classes::{self, type_object};
+use crate::db::{FIRST_ROLE, Object};
+use crate::foreign::{items, write_items};
+use crate::rare::Options;
+use crate::roles;
+use crate::safe::at;
+use crate::session::Session;
+use crate::settings;
+use crate::things::{Sort, Thing, find};
+use crate::types::{Res, Ty, err, err_detail, err_hint, show_string};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Drop)]
+pub enum Change {
+    Create { connection: String, publications: Vec<String>, options: Options },
+    Options(Options),
+    Enable(bool),
+    Connection(String),
+    /// `a` adds some, `d` drops them and `s` sets all.
+    Publications(u8, Vec<String>, Options),
+    Refresh(Options),
+    Skip(Options),
+}
+
+/// The options that go into columns of their own, with the column, its default and what may be said of it.
+const COLUMNS: [(&str, &str, &str); 10] = [
+    ("slot_name", "subslotname", ""),
+    ("synchronous_commit", "subsynccommit", "off"),
+    ("binary", "subbinary", "f"),
+    ("streaming", "substream", "p"),
+    ("two_phase", "subtwophasestate", "d"),
+    ("disable_on_error", "subdisableonerr", "f"),
+    ("password_required", "subpasswordrequired", "t"),
+    ("run_as_owner", "subrunasowner", "f"),
+    ("failover", "subfailover", "f"),
+    ("origin", "suborigin", "any"),
+];
+
+/// When the statistics of subscriptions were last reset.
+static RESETS: Mutex<Vec<(u32, i64)>> = Mutex::new(Vec::new());
+
+/// Resets those of one subscription, or of all.
+pub fn reset(id: Option<u32>) {
+    let mut all = RESETS.lock();
+    let ids: Vec<u32> = match id {
+        Some(id) => vec![id],
+        None => crate::db::the().all().iter().filter(|o| matches!(o, Object::Thing(t) if t.sort == Sort::Subscription)).map(|o| o.id()).collect(),
+    };
+    all.retain(|r| !ids.contains(&r.0));
+    all.extend(ids.into_iter().map(|id| (id, crate::session::now())));
+}
+
+pub fn last_reset(id: u32) -> Option<i64> {
+    RESETS.lock().iter().find(|r| r.0 == id).map(|r| r.1)
+}
+
+/// Options that have been read, by name.
+#[derive(Drop)]
+struct Read(Vec<(String, Option<String>)>);
+
+impl Read {
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|o| o.0 == name)
+    }
+
+    /// What was said of one. `slot_name` may be nothing.
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|o| o.0 == name).and_then(|o| o.1.as_deref())
+    }
+
+    fn is(&self, name: &str, default: bool) -> bool {
+        self.get(name).map_or(default, |v| v == "t")
+    }
+}
+
+/// The oid of a language.
+pub fn language_id(name: &str) -> Option<u32> {
+    catalog::lines(crate::system::source(2612)).into_iter().find(|f| *at(f, 1) == name).and_then(|f| at(&f, 0).parse().ok())
+}
+
+pub fn language_name(id: u32) -> String {
+    let id = id.to_string();
+    catalog::lines(crate::system::source(2612)).into_iter().find(|f| *at(f, 0) == id).map_or(String::new(), |f| at(&f, 1).to_string())
+}
+
+fn check_slot(name: &str) -> Res<()> {
+    let hint = "Replication slot names may only contain lower case letters, numbers, and the underscore character.";
+    if name.is_empty() {
+        return err("42602", "replication slot name \"\" is too short".to_string());
+    }
+    if name.len() > 63 {
+        return err("42622", format!("replication slot name \"{name}\" is too long"));
+    }
+    if !name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')) {
+        return err_hint("42602", format!("replication slot name \"{name}\" contains invalid character"), hint);
+    }
+    Ok(())
+}
+
+/// Reads options, of which only the ones in `known` may be there.
+fn read(options: &Options, known: &[&str]) -> Res<Read> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for (name, value) in options {
+        if !known.contains(&name.as_str()) {
+            return err("42601", format!("unrecognized subscription parameter: \"{name}\""));
+        }
+        if out.iter().any(|o| o.0 == *name) {
+            return err("42601", "conflicting or redundant options".to_string());
+        }
+        let text = || match value {
+            Some(v) => Ok(v.clone()),
+            None => err("42601", format!("{name} requires a parameter")),
+        };
+        let value = match name.as_str() {
+            "slot_name" => {
+                let slot = text()?;
+                if slot == "none" {
+                    None
+                } else {
+                    check_slot(&slot)?;
+                    Some(slot)
+                }
+            }
+            "synchronous_commit" => {
+                settings::Settings::clone(&settings::current()).set(name, Some(&text()?))?;
+                Some(text()?)
+            }
+            "streaming" => Some(match value.as_deref().unwrap_or("on").to_ascii_lowercase().as_str() {
+                "false" | "off" | "0" => "f".to_string(),
+                "true" | "on" | "1" => "t".to_string(),
+                "parallel" => "p".to_string(),
+                _ => return err("42601", "streaming requires a Boolean value or \"parallel\"".to_string()),
+            }),
+            "origin" => {
+                let origin = text()?;
+                if !matches!(origin.to_ascii_lowercase().as_str(), "any" | "none") {
+                    return err("22023", format!("unrecognized origin value: \"{origin}\""));
+                }
+                Some(origin)
+            }
+            "lsn" => {
+                let place = text()?;
+                if place == "none" {
+                    Some("0/0".to_string())
+                } else {
+                    let lsn = Ty::from_oid(crate::kinds::LSN);
+                    let place = show_string(&crate::info::typed(&place, lsn)?, lsn);
+                    if place == "0/0" {
+                        return err("22023", format!("invalid WAL location (LSN): {}", text()?));
+                    }
+                    Some(place)
+                }
+            }
+            _ => Some(if truth(name, &DefArg::Text(value.clone().unwrap_or("true".to_string())))? { "t" } else { "f" }.to_string()),
+        };
+        out.push((name.clone(), value));
+    }
+    Ok(Read(out))
+}
+
+/// Fails for options that contradict each other, as `CREATE SUBSCRIPTION` has them.
+fn check_together(o: &Read) -> Res<()> {
+    let refuse = |a: &str, b: &str| err("42601", format!("{a} and {b} are mutually exclusive options"));
+    let connects = o.is("connect", true);
+    if !connects {
+        for name in ["enabled", "create_slot", "copy_data"] {
+            if o.is(name, false) {
+                return refuse("connect = false", &format!("{name} = true"));
+            }
+        }
+    }
+    if o.has("slot_name") && o.get("slot_name").is_none() {
+        for name in ["enabled", "create_slot"] {
+            if o.is(name, connects) {
+                if o.has(name) {
+                    return refuse("slot_name = NONE", &format!("{name} = true"));
+                }
+                return err("42601", format!("subscription with slot_name = NONE must also set {name} = false"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The parts of a connection string, such as `host=example.com dbname='my db'`.
+fn read_connection(text: &str) -> Res<Vec<(String, String)>> {
+    const KNOWN: [&str; 54] = [
+        "service", "servicefile", "user", "password", "passfile", "channel_binding", "connect_timeout", "dbname", "host", "hostaddr", "port", "client_encoding", "options",
+        "application_name", "fallback_application_name", "keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout", "sslmode", "sslnegotiation",
+        "sslcompression", "sslcert", "sslkey", "sslcertmode", "sslpassword", "sslrootcert", "sslcrl", "sslcrldir", "sslsni", "requirepeer", "require_auth", "min_protocol_version",
+        "max_protocol_version", "ssl_min_protocol_version", "ssl_max_protocol_version", "gssencmode", "krbsrvname", "gsslib", "gssdelegation", "replication", "target_session_attrs",
+        "load_balance_hosts", "scram_client_key", "scram_server_key", "sslkeylogfile", "oauth_issuer", "oauth_client_id", "oauth_client_secret", "oauth_scope", "authtype", "tty", "requiressl",
+    ];
+    let bad = |what: String| err("42601", format!("invalid connection string syntax: {what}\n"));
+    for start in ["postgresql://", "postgres://"] {
+        if let Some(rest) = text.strip_prefix(start) {
+            // Only whether it has a password matters.
+            let user = rest.split(['/', '?']).next().and_then(|r| r.rsplit_once('@')).map_or("", |r| r.0);
+            let of_user = user.split_once(':').map(|p| ("password".to_string(), p.1.to_string()));
+            let others = rest.split_once('?').map_or("", |r| r.1).split('&').filter_map(|p| p.split_once('=')).map(|(a, b)| (a.to_string(), b.to_string()));
+            return Ok(of_user.into_iter().chain(others).collect());
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut chars = text.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+        if chars.peek().is_none() {
+            return Ok(out);
+        }
+        let mut name = String::new();
+        while let Some(c) = chars.next_if(|c| *c != '=' && !c.is_ascii_whitespace()) {
+            name.push(c);
+        }
+        while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+        if chars.next_if_eq(&'=').is_none() {
+            return bad(format!("missing \"=\" after \"{name}\" in connection info string"));
+        }
+        while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+        let is_quoted = chars.next_if_eq(&'\'').is_some();
+        let mut value = String::new();
+        loop {
+            match chars.next() {
+                Some('\\') => value.extend(chars.next()),
+                Some('\'') if is_quoted => break,
+                Some(c) if is_quoted || !c.is_ascii_whitespace() => value.push(c),
+                None if is_quoted => return bad("unterminated quoted string in connection info string".to_string()),
+                _ => break,
+            }
+        }
+        if !KNOWN.contains(&name.as_str()) {
+            return bad(format!("invalid connection option \"{name}\""));
+        }
+        out.push((name, value));
+    }
+}
+
+/// Why no publisher can be reached.
+fn no_way(connection: &str) -> String {
+    let port = read_connection(connection).ok().and_then(|c| c.into_iter().find(|p| p.0 == "port")).map_or(String::new(), |p| p.1);
+    if !port.is_empty() && !port.split(',').all(|p| p.is_empty() || p.trim().parse::<u16>().is_ok_and(|p| p > 0)) {
+        return format!("invalid port number: \"{port}\"");
+    }
+    "logical replication is not supported".to_string()
+}
+
+fn connect(name: &str, connection: &str) -> Res<()> {
+    err("08006", format!("subscription \"{name}\" could not connect to the publisher: {}", no_way(connection)))
+}
+
+fn check_twice(publications: &[String]) -> Res<()> {
+    match publications.iter().enumerate().find(|(i, p)| publications.iter().take(*i).any(|q| q == *p)) {
+        Some((_, p)) => err("42710", format!("publication name \"{p}\" used more than once")),
+        None => Ok(()),
+    }
+}
+
+/// Fails if whoever isn't a superuser would have the server log in elsewhere as itself.
+fn check_password(is_needed: bool) -> Res<()> {
+    if is_needed || roles::is_superuser(&settings::current().user) {
+        return Ok(());
+    }
+    let hint = "Subscriptions with the password_required option set to false may only be created or modified by the superuser.";
+    err_hint("42501", "password_required=false is superuser-only".to_string(), hint)
+}
+
+impl Session {
+    fn check_connection(&self, connection: &str, needs_password: bool) -> Res<()> {
+        let parts = read_connection(connection)?;
+        if needs_password && !parts.iter().any(|p| p.0 == "password" && !p.1.is_empty()) {
+            return err_detail("2F003", "password is required".to_string(), "Non-superusers must provide a password in the connection string.".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn change_subscription(&mut self, name: &str, change: &Change) -> Res<String> {
+        if let Change::Create { connection, publications, options } = change {
+            return self.create_subscription(name, connection, publications, options);
+        }
+        let tag = "ALTER SUBSCRIPTION".to_string();
+        self.check_writable(&tag)?;
+        let old = self.thing_of(Sort::Subscription, &Name::plain(name))?;
+        check_password(old.part("subpasswordrequired") == "t")?;
+        let is_enabled = old.part("subenabled") == "t";
+        let has_slot = !old.part("subslotname").is_empty();
+        let refused = |msg: String| err::<()>("55000", msg);
+        let mut new = Thing::clone(&old);
+        let mut set = |column: &str, value: Option<String>| {
+            new.parts.retain(|p| p.0 != column);
+            new.parts.extend(value.map(|v| (column.to_string(), v)));
+        };
+        let mut refreshes = false;
+        match change {
+            Change::Create { .. } => {}
+            Change::Options(options) => {
+                let o = read(options, &COLUMNS.map(|c| c.0))?;
+                if is_enabled && o.has("slot_name") && o.get("slot_name").is_none() {
+                    refused("cannot set slot_name = NONE for enabled subscription".to_string())?;
+                }
+                check_password(o.is("password_required", true))?;
+                for option in ["two_phase", "failover"] {
+                    if !o.has(option) {
+                        continue;
+                    }
+                    if is_enabled {
+                        refused(format!("cannot set option \"{option}\" for enabled subscription"))?;
+                    }
+                    // Two-phase commit is turned on only once the tables are copied, without the slot.
+                    if option == "two_phase" && o.is(option, false) {
+                        continue;
+                    }
+                    if !has_slot {
+                        refused(format!("cannot set option \"{option}\" for a subscription that does not have a slot name"))?;
+                    }
+                    self.outside(&format!("ALTER SUBSCRIPTION ... SET ({option})"))?;
+                    if option == "two_phase" && o.has("slot_name") {
+                        return err("42601", "\"slot_name\" and \"two_phase\" cannot be altered at the same time".to_string());
+                    }
+                    connect(name, old.part("subconninfo"))?;
+                }
+                for (option, column, _) in COLUMNS {
+                    if o.has(option) {
+                        set(column, if option == "two_phase" { Some("p".to_string()) } else { o.get(option).map(|v| v.to_string()) });
+                    }
+                }
+            }
+            Change::Enable(is_on) => {
+                if *is_on && !has_slot {
+                    refused("cannot enable subscription that does not have a slot name".to_string())?;
+                }
+                set("subenabled", Some(if *is_on { "t" } else { "f" }.to_string()));
+            }
+            Change::Connection(connection) => {
+                let owner_is_super = self.db.role(old.owner).is_some_and(|r| r.is_super);
+                self.check_connection(connection, old.part("subpasswordrequired") == "t" && !owner_is_super)?;
+                set("subconninfo", Some(connection.clone()));
+            }
+            Change::Publications(how, names, options) => {
+                let o = read(options, &["copy_data", "refresh"])?;
+                let mut all = items(old.part("subpublications"));
+                check_twice(names)?;
+                match how {
+                    b's' => all = names.clone(),
+                    how => {
+                        for p in names {
+                            match (how, all.iter().position(|a| a == p)) {
+                                (b'a', None) => all.push(p.clone()),
+                                (b'a', _) => return err("42710", format!("publication \"{p}\" is already in subscription \"{name}\"")),
+                                (_, Some(i)) => all.remove(i).clear(),
+                                _ => return err("42P17", format!("publication \"{p}\" is not in subscription \"{name}\"")),
+                            }
+                        }
+                        if all.is_empty() {
+                            return err("42P17", "cannot drop all the publications from a subscription".to_string());
+                        }
+                    }
+                }
+                set("subpublications", Some(write_items(&all)));
+                if o.is("refresh", true) {
+                    if !is_enabled {
+                        let hint = match how {
+                            b's' => "Use ALTER SUBSCRIPTION ... SET PUBLICATION ... WITH (refresh = false).",
+                            b'a' => "Use ALTER SUBSCRIPTION ... ADD PUBLICATION ... WITH (refresh = false) instead.",
+                            _ => "Use ALTER SUBSCRIPTION ... DROP PUBLICATION ... WITH (refresh = false) instead.",
+                        };
+                        return err_hint("55000", "ALTER SUBSCRIPTION with refresh is not allowed for disabled subscriptions".to_string(), hint);
+                    }
+                    self.outside("ALTER SUBSCRIPTION with refresh")?;
+                    refreshes = true;
+                }
+            }
+            Change::Refresh(options) => {
+                if !is_enabled {
+                    refused("ALTER SUBSCRIPTION ... REFRESH is not allowed for disabled subscriptions".to_string())?;
+                }
+                read(options, &["copy_data"])?;
+                self.outside("ALTER SUBSCRIPTION ... REFRESH")?;
+                refreshes = true;
+            }
+            Change::Skip(options) => {
+                let o = read(options, &["lsn"])?;
+                set("subskiplsn", o.get("lsn").map(|v| v.to_string()));
+            }
+        }
+        if refreshes {
+            connect(name, old.part("subconninfo"))?;
+        }
+        self.store(Object::Thing(Arc::new(new)))?;
+        Ok(tag)
+    }
+
+    fn create_subscription(&mut self, name: &str, connection: &str, publications: &[String], options: &Options) -> Res<String> {
+        let tag = "CREATE SUBSCRIPTION".to_string();
+        self.check_writable(&tag)?;
+        let known: Vec<&str> = COLUMNS.iter().map(|c| c.0).chain(["connect", "enabled", "create_slot", "copy_data"]).collect();
+        let o = read(options, &known)?;
+        check_together(&o)?;
+        let connects = o.is("connect", true);
+        if o.is("create_slot", connects) {
+            self.outside("CREATE SUBSCRIPTION ... WITH (create_slot = true)")?;
+        }
+        if !roles::has_rights_of(self.user(), roles::needed("pg_create_subscription")?.id) {
+            let detail = "Only roles with privileges of the \"pg_create_subscription\" role may create subscriptions.";
+            return err_detail("42501", "permission denied to create subscription".to_string(), detail.to_string());
+        }
+        roles::check(self.db.id, b'C', 0)?;
+        check_password(o.is("password_required", true))?;
+        if self.db.thing_named(Sort::Subscription, 0, name).is_some() {
+            return err("42710", format!("subscription \"{name}\" already exists"));
+        }
+        self.check_connection(connection, o.is("password_required", true) && !self.is_super())?;
+        check_twice(publications)?;
+        if connects {
+            connect(name, connection)?;
+        }
+        let mut parts = vec![
+            ("subdbid", self.db.id.to_string()),
+            ("subskiplsn", "0/0".to_string()),
+            ("subenabled", "f".to_string()),
+            ("subconninfo", connection.to_string()),
+            ("subpublications", write_items(publications)),
+        ];
+        for (option, column, default) in COLUMNS {
+            let value = match (option, o.get(option)) {
+                ("slot_name", None) if o.has(option) => continue,
+                ("slot_name", None) => name,
+                ("two_phase", Some("t")) => "p",
+                ("two_phase", _) => "d",
+                (_, value) => value.unwrap_or(default),
+            };
+            parts.push((column, value.to_string()));
+        }
+        self.add_thing(Sort::Subscription, 0, name.to_string(), parts, Vec::new(), Vec::new())?;
+        let hint = "To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.";
+        self.tell_all("WARNING", err_hint("01000", "subscription was created, but is not connected".to_string(), hint));
+        Ok(tag)
+    }
+
+    /// What it takes for a subscription to get another name or owner.
+    pub fn check_subscription(&self, t: &Thing) -> Res<()> {
+        check_password(t.part("subpasswordrequired") == "t")?;
+        roles::check(self.db.id, b'C', 0)
+    }
+
+    /// Fails if a subscription's slot would stay behind at the publisher.
+    pub fn check_slot_gone(&mut self, t: &Thing) -> Res<()> {
+        let slot = t.part("subslotname");
+        if slot.is_empty() {
+            return Ok(());
+        }
+        self.outside("DROP SUBSCRIPTION")?;
+        let msg = format!("could not connect to publisher when attempting to drop replication slot \"{slot}\": {}", no_way(t.part("subconninfo")));
+        err_hint("08006", msg, "Use ALTER SUBSCRIPTION ... DISABLE to disable the subscription, and then use ALTER SUBSCRIPTION ... SET (slot_name = NONE) to disassociate it from the slot.")
+    }
+
+    // Transforms. No language here uses them, and neither does PostgreSQL's SQL or PL/pgSQL.
+
+    pub fn create_transform(&mut self, ty: Ty, language: &str, from: Option<&Name>, to: Option<&Name>, or_replace: bool) -> Res<String> {
+        let tag = "CREATE TRANSFORM".to_string();
+        self.check_writable(&tag)?;
+        let shown = ty.name();
+        match ty {
+            _ if catalog::type_row(ty.oid()).is_some_and(|t| t.kind == b'p') => return err("42809", format!("data type {shown} is a pseudo-type")),
+            Ty::Domain(_) => return err("42809", format!("data type {shown} is a domain")),
+            _ => {}
+        }
+        let owner = self.db.object(type_object(ty.oid())).and_then(|o| o.owned().map(|o| o.0)).unwrap_or(FIRST_ROLE);
+        if !roles::has_rights_of(self.user(), owner) {
+            return err("42501", format!("must be owner of type {shown}"));
+        }
+        roles::check_type(ty)?;
+        let Some(of) = language_id(language) else { return err("42704", format!("language \"{language}\" does not exist")) };
+        let mut needs = vec![type_object(ty.oid())];
+        let bad = |msg: &str| err::<()>("42P17", msg.to_string());
+        let mut ids = [0, 0];
+        for ((name, id), is_from) in [from, to].into_iter().zip(&mut ids).zip([true, false]) {
+            let Some(name) = name else { continue };
+            let f = classes::function(name)?;
+            if let Some(own) = self.db.function(f.oid) {
+                roles::check_owner(own.owner, "function", &own.name)?;
+            } else if !self.is_super() {
+                return err("42501", format!("must be owner of function {}", f.name));
+            }
+            let problem = if is_from && f.ret != crate::things::INTERNAL {
+                "return data type of FROM SQL function must be internal"
+            } else if !is_from && f.ret != ty.oid() {
+                "return data type of TO SQL function must be the transform data type"
+            } else if f.volatile == b'v' {
+                "transform function must not be volatile"
+            } else if f.kind != b'f' {
+                "transform function must be a normal function"
+            } else if f.gives_set {
+                "transform function must not return a set"
+            } else if f.args.len() != 1 {
+                "transform function must take one argument"
+            } else if f.args.first() != Some(&crate::things::INTERNAL) {
+                "first argument of transform function must be type internal"
+            } else {
+                ""
+            };
+            if !problem.is_empty() {
+                bad(problem)?;
+            }
+            needs.push(f.oid);
+            *id = f.oid;
+        }
+        let name = format!("{}/{of}", ty.oid());
+        let [from, to] = ids.map(|id| id.to_string());
+        let parts = vec![("trftype", ty.oid().to_string()), ("trflang", of.to_string()), ("trffromsql", from), ("trftosql", to)];
+        match find(Sort::Transform, None, &name)?.and_then(|id| self.db.thing(id)) {
+            Some(_) if !or_replace => return err("42710", format!("transform for type {shown} language \"{language}\" already exists")),
+            Some(old) => {
+                let parts = parts.into_iter().map(|(n, v)| (n.to_string(), v)).collect();
+                self.store(Object::Thing(Arc::new(Thing { parts, needs: crate::things::users_only(needs), ..Thing::clone(&old) })))?;
+            }
+            None => self.add_thing(Sort::Transform, 0, name, parts, needs, Vec::new()).map(|_| ())?,
+        }
+        Ok(tag)
+    }
+}
