@@ -63,9 +63,11 @@ pub struct Slot {
     pub next: Tid,
     at: u32,
     len: u32,
+    /// Whether what replaces it has the same keys, so that foreign keys may go on relying on them.
+    keeps_key: bool,
 }
 
-const EMPTY: Slot = Slot { kind: Kind::Unused, xmin: 0, xmax: 0, next: NONE, at: 0, len: 0 };
+const EMPTY: Slot = Slot { kind: Kind::Unused, xmin: 0, xmax: 0, next: NONE, at: 0, len: 0, keeps_key: false };
 
 const PAGE: usize = 8192;
 /// What a version costs beside its row, which is about PostgreSQL's 24-byte header and 4-byte pointer.
@@ -99,6 +101,9 @@ const HAS_XMIN: u8 = 8;
 const HAS_XMAX: u8 = 16;
 const HAS_NEXT: u8 = 32;
 const IS_LONG: u8 = 64;
+const KEEPS_KEY: u8 = 128;
+/// The same in a record of the log, next to a place.
+const KEEPS: Tid = 1 << 63;
 const KINDS: [Kind; 5] = [Kind::Unused, Kind::Root, Kind::HeapOnly, Kind::Redirect, Kind::Dead];
 
 /// What the image of an index's page has for its number of slots.
@@ -186,6 +191,7 @@ impl Page {
             let start = out.len();
             out.push(0);
             if holds {
+                flags |= if s.keeps_key { KEEPS_KEY } else { 0 };
                 if s.len > 0xffff {
                     flags |= IS_LONG;
                     out.extend_from_slice(&s.len.to_le_bytes());
@@ -233,7 +239,7 @@ impl Page {
         for _ in 0..count {
             let flags = *image.get(at)?;
             at += 1;
-            let mut s = Slot { kind: *KINDS.get((flags & 7) as usize)?, at: start, ..EMPTY };
+            let mut s = Slot { kind: *KINDS.get((flags & 7) as usize)?, at: start, keeps_key: flags & KEEPS_KEY != 0, ..EMPTY };
             let holds = matches!(s.kind, Kind::Root | Kind::HeapOnly);
             if holds {
                 s.xmin = FROZEN;
@@ -335,7 +341,7 @@ impl Page {
     fn put(&mut self, slot: usize, kind: Kind, xid: u64, bytes: &[u8]) {
         let at = len32(self.data.len());
         self.data.extend_from_slice(bytes);
-        *at_mut(&mut self.slots, slot) = Slot { kind, xmin: xid, xmax: 0, next: NONE, at, len: len32(bytes.len()) };
+        *at_mut(&mut self.slots, slot) = Slot { kind, xmin: xid, xmax: 0, next: NONE, at, len: len32(bytes.len()), keeps_key: false };
         self.touch(xid);
     }
 
@@ -387,9 +393,9 @@ impl Page {
         self.chain(page, slot).into_iter().find(|at| is_live(item(&self.slots, *at))).map(|at| self.row(at))
     }
 
-    /// Whether others have changed one entry's rows, or any, and committed that after a snapshot.
-    pub fn has_news(&self, slot: Option<usize>, page: usize, txns: &Txns, snap: &Snapshot) -> bool {
-        let is_new = |xid: u64| xid > FROZEN && !snap.own.has(xid) && txns.is_committed(xid) && !txns.is_past(xid, snap);
+    /// Whether others have changed one entry's rows, or any, and committed that after a snapshot, or are about to.
+    pub fn has_news(&self, slot: Option<usize>, page: usize, txns: &Txns, snap: &Snapshot, soon: &Own) -> bool {
+        let is_new = |xid: u64| xid > FROZEN && !snap.own.has(xid) && (soon.has(xid) || txns.is_committed(xid) && !txns.is_past(xid, snap));
         let is_changed = |s: &Slot| matches!(s.kind, Kind::Root | Kind::HeapOnly) && (is_new(s.xmin) || s.xmax != 0 && is_new(s.xmax));
         match slot {
             None => !self.is_all_visible && self.newest >= snap.first() && self.slots.iter().any(is_changed),
@@ -912,7 +918,8 @@ impl Index {
             let bytes = |t: Tid| {
                 let page = table.heap.page(page_of(t));
                 let page = page.read();
-                let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+                // Nobody else has rows here that aren't committed, but for prepared transactions after a restart.
+                let is_live = |s: &Slot| !txns.is_aborted(s.xmin) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
                 page.chain(page_of(t), slot_of(t)).into_iter().find(|t| is_live(item(&page.slots, *t))).map(|t| page.row(t).to_vec())
             };
             let Some(row) = bytes(t) else { continue };
@@ -1164,6 +1171,29 @@ impl Guard {
         let state = self.lock.lock();
         if is_alone || state.is_exclusive { state.holders.iter().copied().filter(|&h| h != pid).collect() } else { Vec::new() }
     }
+
+    /// Gives one's lock to another.
+    pub fn hand_over(&self, pid: u32, to: u32) {
+        let mut state = self.lock.lock();
+        state.holders.iter_mut().filter(|h| **h == pid).for_each(|h| *h = to);
+    }
+
+    /// Takes a lock that was held before the server started.
+    pub fn take(&self, pid: u32, is_alone: bool) {
+        let mut state = self.lock.lock();
+        state.holders.push(pid);
+        state.is_exclusive |= is_alone;
+    }
+
+    pub fn leave(&self, pid: u32, is_alone: bool) {
+        let mut state = self.lock.lock();
+        if let Some(i) = state.holders.iter().position(|&h| h == pid) {
+            state.holders.swap_remove(i);
+        }
+        if is_alone {
+            state.is_exclusive = false;
+        }
+    }
 }
 
 impl std::fmt::Debug for Guard {
@@ -1332,10 +1362,10 @@ impl Heap {
     }
 
     /// Stores a new version that indexes will point to.
-    fn place(&self, db: &Storage, xid: u64, stripe: usize, bytes: &[u8]) -> Res<Tid> {
+    fn place(&self, db: &Storage, xid: u64, stripe: usize, bytes: &[u8], from: Tid) -> Res<Tid> {
         let put = |i: usize, page: &mut Page| {
             let new = tid(i, page.add(Kind::Root, xid, bytes));
-            self.log(db, page, wal::INSERT, xid, &[new], bytes)?;
+            if from == NONE { self.log(db, page, wal::INSERT, xid, &[new], bytes) } else { self.log(db, page, wal::MOVE, xid, &[new, from], bytes) }?;
             Ok(new)
         };
         let target = item(&self.targets, stripe % STRIPES);
@@ -1403,7 +1433,14 @@ impl Heap {
         holders.iter().find(|(xid, s)| !own.has(*xid) && clashes(*s, strength) && db.txns.is_running(*xid) && !db.txns.is_same(own.xid, *xid)).map(|h| h.0)
     }
 
-    fn hold(&self, at: Tid, xid: u64, strength: Strength) -> bool {
+    /// The rows that a transaction has locked without changing them, and how strongly.
+    pub fn held_by(&self, own: &Own) -> Vec<(Tid, Strength)> {
+        let locks = self.locks.lock();
+        let of = |holders: &Vec<(u64, Strength)>| holders.iter().filter(|h| own.has(h.0)).map(|h| h.1).max();
+        locks.iter().filter_map(|(at, holders)| of(holders).map(|strength| (*at, strength))).collect()
+    }
+
+    pub fn hold(&self, at: Tid, xid: u64, strength: Strength) -> bool {
         let mut locks = self.locks.lock();
         let holders = locks.entry(at).or_default();
         if let Some(own) = holders.iter_mut().find(|h| h.0 == xid) {
@@ -1471,9 +1508,14 @@ impl Heap {
                     return Ok(Locked::Yes);
                 }
                 // An update that leaves the keys alone does not stand in the way of a lock on just the key.
-                let keeps_key = page.next_in_chain(page_of(at), slot_of(at)).is_some();
-                if strength == Strength::KeyShare && keeps_key {
+                if strength == Strength::KeyShare && s.keeps_key {
                     if db.txns.is_running(s.xmax) {
+                        if s.next == NONE {
+                            // The new version is about to be there.
+                            drop(page);
+                            std::thread::yield_now();
+                            continue;
+                        }
                         self.hold(at, w.own.xid, strength);
                         self.hold(s.next, w.own.xid, strength);
                         w.held.lock().extend([(self.clone(), at), (self.clone(), s.next)]);
@@ -1529,6 +1571,7 @@ impl Heap {
             page.put(slot_of(at), kind, r.xid, bytes);
         };
         match r.kind {
+            wal::MOVE => put(first, Kind::Root, part(r.body, 16, r.body.len())),
             wal::INSERT => put(first, Kind::Root, part(r.body, 8, r.body.len())),
             wal::UPDATE | wal::DELETE => {
                 let new = if r.kind == wal::UPDATE { u64_at(r.body, 8) } else { NONE };
@@ -1536,13 +1579,25 @@ impl Heap {
                     put(new, Kind::HeapOnly, part(r.body, 16, r.body.len()));
                 }
                 let Some(old) = page.slots.get_mut(slot_of(first)) else { return err("XX001", "the log changes a row that isn't there".to_string()) };
-                (old.xmax, old.next) = (r.xid, new);
+                (old.xmax, old.next, old.keeps_key) = (r.xid, new, new != NONE);
                 page.touch(r.xid);
             }
             wal::PRUNE | wal::FREE => page.prune_again(number, part(r.body, 8, r.body.len())),
             _ => return err("XX001", format!("the log has a record of the unknown kind {}", r.kind)),
         }
         Ok(())
+    }
+
+    /// Notes where a version has gone, as a record of the log says. The page may be as it was before that, or after it.
+    pub fn link(&self, r: &wal::Record) {
+        let (new, from) = (u64_at(r.body, 0), u64_at(r.body, 8));
+        let at = from & !KEEPS;
+        let page = self.page(page_of(at));
+        let mut page = page.write();
+        if let Some(old) = page.slots.get_mut(slot_of(at)).filter(|s| s.xmax == r.xid) {
+            (old.next, old.keeps_key) = (new, from & KEEPS != 0);
+            page.touch(r.xid);
+        }
     }
 
     /// Shows each row that a transaction with these ids would see now, and where it is.
@@ -1640,14 +1695,7 @@ impl Table {
     }
 
     pub fn unlock(&self, exclusive: bool) {
-        let pid = crate::peers::me().pid;
-        let mut state = self.guard.lock.lock();
-        if let Some(i) = state.holders.iter().position(|&h| h == pid) {
-            state.holders.swap_remove(i);
-        }
-        if exclusive {
-            state.is_exclusive = false;
-        }
+        self.guard.leave(crate::peers::me().pid, exclusive);
     }
 
     /// Whether two versions of a row have the same keys in the unique indexes, or in all of them.
@@ -1677,9 +1725,10 @@ impl Table {
 
     /// Stores a version and enters it in the indexes. Gives the index and row that have its key if one does.
     /// A checkpoint that has the version's record behind it has its entries too, since both are done while none begins.
-    fn enter(&self, db: &Storage, w: &Writer, bytes: &[u8], placed: &mut dyn FnMut(Tid)) -> Res<(Tid, Option<(Arc<Index>, Tid)>)> {
+    /// `from` is where the version was that it replaces, as the log has it.
+    fn enter(&self, db: &Storage, w: &Writer, bytes: &[u8], from: Tid, placed: &mut dyn FnMut(Tid)) -> Res<(Tid, Option<(Arc<Index>, Tid)>)> {
         let mut gate = db.gate.read();
-        let new = self.heap.place(db, w.own.xid, w.stripe, bytes)?;
+        let new = self.heap.place(db, w.own.xid, w.stripe, bytes, from)?;
         placed(new);
         for index in &self.indexes {
             loop {
@@ -1713,7 +1762,7 @@ impl Table {
 
     /// Stores a row. Gives the index and row that have its key if one does, and then the new row isn't there.
     pub fn try_insert(&self, db: &Storage, w: &Writer, bytes: &[u8]) -> Res<Result<Tid, (Arc<Index>, Tid)>> {
-        Ok(match self.enter(db, w, bytes, &mut |_| ())? {
+        Ok(match self.enter(db, w, bytes, NONE, &mut |_| ())? {
             (_, Some(other)) => Err(other),
             (new, None) => {
                 self.heap.tally(w.stripe, 0);
@@ -1789,6 +1838,7 @@ impl Table {
             }
             at_mut(&mut page.slots, slot).xmax = own.xid;
             at_mut(&mut page.slots, slot).next = NONE;
+            at_mut(&mut page.slots, slot).keeps_key = strength == Strength::NoKeyUpdate;
             page.touch(own.xid);
             heap.tally(w.stripe, if matches!(decided, Change::Delete) { 2 } else { 1 });
             let Change::Update(bytes) = decided else {
@@ -1809,12 +1859,12 @@ impl Table {
                 heap.log(db, &mut page, wal::UPDATE, own.xid, &[at, new], &bytes)?;
                 return Ok(Some(new));
             }
-            // The old version is ours now, so its page can be let go while another is changed. The log needn't have where
-            // the new one is, since only those that wait for this transaction ask.
+            // The old version is ours now, so its page can be let go while another is changed. The record of the new one
+            // says where it comes from, for those that wait for this transaction if a restart finds it prepared.
             heap.log(db, &mut page, wal::DELETE, own.xid, &[at], &[])?;
             heap.dead.fetch_add(1, Ordering::Relaxed);
             drop(page);
-            let (new, clash) = self.enter(db, w, &bytes, &mut |new| {
+            let (new, clash) = self.enter(db, w, &bytes, if strength == Strength::NoKeyUpdate { at | KEEPS } else { at }, &mut |new| {
                 let mut page = page_ref.write();
                 at_mut(&mut page.slots, slot).next = new;
                 // The file may already have the page without this, and then it has to have it again.
@@ -1910,7 +1960,8 @@ impl Table {
                 let page = self.heap.page(i);
                 let page = page.read();
                 for root in 0..page.slots.len() {
-                    let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+                    // Nobody else has rows here that aren't committed, but for prepared transactions after a restart.
+                    let is_live = |s: &Slot| !txns.is_aborted(s.xmin) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
                     let Some(at) = page.chain(i, root).into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
                     let row = page.row(at);
                     if index.covers(row, &self.tys)? {
@@ -1992,7 +2043,8 @@ impl Table {
         })
     }
 
-    /// Fills a new index. Its caller holds the table exclusively.
+    /// Fills a new index. Its caller holds the table exclusively. Without a transaction, a server that starts does so,
+    /// for rows that have been checked before.
     pub fn build(&self, index: &Index, txns: &Txns, own: &Own) -> Res<()> {
         if !index.has_entries() {
             return Ok(());
@@ -2010,7 +2062,8 @@ impl Table {
                 // The entry has to point at the root of the version's chain.
                 // shortcut: a snapshot older than the index misses versions that were already replaced.
                 // PostgreSQL makes such snapshots avoid the index.
-                let is_live = |s: &Slot| (own.has(s.xmin) || txns.is_committed(s.xmin)) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
+                // Nobody else has rows here that aren't committed, but for prepared transactions after a restart.
+                let is_live = |s: &Slot| !txns.is_aborted(s.xmin) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
                 let Some(at) = page.chain(i, root).into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
                 let row = page.row(at);
                 if !index.covers(row, &self.tys)? {
@@ -2045,7 +2098,7 @@ impl Table {
             let mut last: Option<Vec<u8>> = None;
             sorter.give(&mut |key, rest| {
                 let t = u64_at(rest, 0);
-                if index.is_unique && index.operators.is_empty() {
+                if index.is_unique && index.operators.is_empty() && own.xid != 0 {
                     match &mut last {
                         Some(last) if last.as_slice() == key => clash(t)?,
                         Some(last) => {
@@ -2064,7 +2117,7 @@ impl Table {
             })?;
             Ok(())
         })?;
-        if index.operators.is_empty() { Ok(()) } else { index.check_rivals(self, txns, own) }
+        if index.operators.is_empty() || own.xid == 0 { Ok(()) } else { index.check_rivals(self, txns, own) }
     }
 
     /// Brings the indexes that a checkpoint had up to date with what the log did after it: `freed` are the slots that
