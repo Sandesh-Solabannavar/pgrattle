@@ -5,7 +5,7 @@ Research experiment. Not a product, and not a complete port of PostgreSQL.
 > [!WARNING]
 > pgrattle is not security audited, and no person has reviewed its code or its cryptography. Do not use it in production, for data that you can't lose, or on a network that you don't trust.
 
-A server that speaks PostgreSQL 18's protocol and SQL, written in native [Rattle](https://github.com/anthropics/rattle), Anthropic's language: 120,785 lines in 124 `.rt` files. `psql`, `pg_dump`, `pgbench`, Django, SQLAlchemy, asyncpg, Sequelize, Knex and TypeORM work with it.
+A server that speaks PostgreSQL 18's protocol and SQL, written in native [Rattle](https://github.com/anthropics/rattle), Anthropic's language: 120,786 lines in 124 `.rt` files. `psql`, `pg_dump`, `pgbench`, Django, SQLAlchemy, asyncpg, Sequelize, Knex and TypeORM work with it.
 
 What to know first:
 
@@ -25,7 +25,7 @@ What to know first:
 | Commits survive `kill -9`, sessions are isolated, and more | `tests/run.sh run/pgrattle` | [all 14 suites pass](results/suites.txt) |
 | Usual clients work | `tests/clients.sh run/pgrattle` | [the same steps work as with PostgreSQL](results/clients.txt) |
 | Faster than PostgreSQL 18.7 and pgrust 0.4 on one benchmark | `bench/all.sh run/pgrattle` | [the table below](#benchmark) |
-| But not on everything | `bench/wide.sh run/pgrattle` | [14 of 163 statements are slower than on PostgreSQL, by up to 2.1 times](results/wide.txt) |
+| But not on everything | `bench/wide.sh run/pgrattle` | [17 of 163 statements are slower than on PostgreSQL, by up to 2.3 times](results/wide.txt) |
 | Nor on all joins | `bench/wide.sh run/pgrattle tpch.sql` | [2 of 22 queries like TPC-H's are slower, by up to 2.1 times](results/tpch.txt). They run on data of our own, so these are no TPC-H results. |
 
 [VERIFY.md](VERIFY.md) goes through it step by step, and says what each check doesn't show. [GitHub's machines](../../actions/workflows/verify.yml) also run all but the benchmarks for each pull request, which has to pass.
@@ -85,7 +85,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 - **Upgrades:** no version can read the data folder of an older one. Move the data with `pg_dump`.
 - **100 prepared transactions** at most. No client certificates, no `peer` or other outside ways to log in, and no `include` in `postgresql.conf`.
 - **`EXPLAIN`** has PostgreSQL's form and estimates rows like it, but its costs are rough.
-- **Slower than PostgreSQL**, by up to twice: some `IN (SELECT …)`, `INTERSECT`, counts of a short index range, `jsonb_to_record`, sorts of whole tables, and large `UPDATE`s and `DELETE`s.
+- **Slower than PostgreSQL**, by up to 2.3 times: some `IN (SELECT …)`, `INTERSECT`, counts of a short index range, `jsonb_to_record`, sorts of whole tables, and large `UPDATE`s and `DELETE`s.
 
 **Nothing is proved.** Native Rattle checks no index or overflow at run time and expects proofs instead. Here `src/safe.rt` checks each index at run time. `dev/checked.sh` builds a version that reports each overflow and lossy cast, and runs the tests on that.
 
@@ -95,23 +95,23 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 
 | | PostgreSQL 18.7 | pgrust 0.4 | pgrattle |
 |---|---|---|---|
-| Read one row, 1 client | 22,121/s | 29,558/s | 42,539/s |
-| Read one row, 8 clients | 69,572/s | 88,488/s | 116,074/s |
-| Bank transfer, 1 client | 3,299/s | 3,714/s | 5,775/s |
-| Bank transfer, 8 clients | 10,872/s | 11,373/s | 16,446/s |
-| Bank transfer on disk, 1 client | 148/s | 124/s | 174/s |
-| Bank transfer on disk, 8 clients | 271/s | 315/s | 633/s |
-| Load 2 million rows | 2.21 s | 1.95 s | 1.65 s |
-| Count 2 million rows | 64.2 ms | 18.6 ms | 1.8 ms |
-| Filter and sum | 79.6 ms | 26.5 ms | 9.6 ms |
-| Group into 20 | 144.3 ms | 24.4 ms | 11.8 ms |
-| Group into 100,000 | 451.9 ms | 49.8 ms | 28.0 ms |
-| Join and group | 194.4 ms | 24.7 ms | 12.4 ms |
-| Sort, keep top 10 | 141.5 ms | 26.7 ms | 8.7 ms |
-| Search in text | 162.2 ms | 154.3 ms | 8.1 ms |
-| Index range, 50,000 rows | 15.1 ms | 6.7 ms | 3.1 ms |
+| Read one row, 1 client | 22,445/s | 28,539/s | 41,388/s |
+| Read one row, 8 clients | 69,818/s | 87,717/s | 117,212/s |
+| Bank transfer, 1 client | 3,107/s | 3,613/s | 5,815/s |
+| Bank transfer, 8 clients | 10,890/s | 11,668/s | 16,578/s |
+| Bank transfer on disk, 1 client | 127/s | 124/s | 174/s |
+| Bank transfer on disk, 8 clients | 319/s | 318/s | 579/s |
+| Load 2 million rows | 2.20 s | 1.88 s | 1.62 s |
+| Count 2 million rows | 67.5 ms | 18.7 ms | 1.8 ms |
+| Filter and sum | 82.7 ms | 26.3 ms | 9.4 ms |
+| Group into 20 | 147.0 ms | 23.0 ms | 11.7 ms |
+| Group into 100,000 | 452.9 ms | 46.3 ms | 27.7 ms |
+| Join and group | 197.2 ms | 24.4 ms | 12.5 ms |
+| Sort, keep top 10 | 144.2 ms | 26.8 ms | 8.7 ms |
+| Search in text | 164.7 ms | 154.4 ms | 8.1 ms |
+| Index range, 50,000 rows | 15.3 ms | 4.9 ms | 3.0 ms |
 
-Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: pgrattle's slowest run with one client gave 85/s and PostgreSQL's fastest 164/s. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. Both other servers have 2 GB of `shared_buffers`.
+Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: pgrattle's slowest run with one client gave 99/s and PostgreSQL's fastest 165/s. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. Both other servers have 2 GB of `shared_buffers`.
 
 What to keep in mind: we chose the benchmark, and tuned pgrattle for it but not the others. It does less than PostgreSQL, which helps it. pgrust has columnar tables, which are made for such queries and which we didn't measure. It is one machine, with few cores.
 
