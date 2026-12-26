@@ -2,8 +2,9 @@
 
 use crate::ast::{Bound, Call, Exclude, Expr, Frame, FrameMode, Op, OrderBy, Select, Subscript, Window};
 use crate::catalog::{self, Chosen, Context, Proc, can_cast, common_type, find_oper, find_proc};
+use crate::datetime::DAY;
 use crate::db;
-use crate::derive::{Finish, State, UNKNOWN, is_collatable, keyed, marked, peeled};
+use crate::derive::{Finish, State, UNKNOWN, is_collatable, keyed, marked, peeled, unkeyed};
 use crate::eval::{CallInfo, F};
 use crate::funcs::{self, AggF, SetF};
 use crate::locals::Prefer;
@@ -18,6 +19,9 @@ pub enum Pick {
     NullIf,
     Greatest,
     Least,
+    /// `pg_column_size` and `pg_column_compression` of a column, which look at how its row has it.
+    Size(Ty),
+    Method,
 }
 
 #[derive(Clone, Debug, Drop)]
@@ -183,6 +187,17 @@ pub struct Over {
     pub start: Edge,
     pub end: Edge,
     pub exclude: Exclude,
+    /// The window's own name, and whether the query left out the frame's end, both for `EXPLAIN`.
+    pub name: Option<String>,
+    pub is_short: bool,
+}
+
+/// How many window functions next to each other share a window, and what has to be true of a row's values for it and
+/// all after it in the partition to count.
+#[derive(Clone, Debug, Drop)]
+pub struct Stage {
+    pub count: usize,
+    pub runs: Vec<X>,
 }
 
 /// A set-returning function and its arguments.
@@ -494,6 +509,45 @@ pub fn is_changing(x: &X) -> bool {
     found
 }
 
+/// The two rows of which a condition is a comparison, field by field.
+pub fn as_rows(x: &X) -> Option<(Vec<&X>, Op, Vec<&X>)> {
+    let X::Or(list) = x else { return None };
+    fn items(x: &X) -> &[X] {
+        if let X::And(items) = x { items } else { std::slice::from_ref(x) }
+    }
+    let (X::Cmp(op, _, _), true) = (items(list.last()?).last()?, list.len() > 1) else { return None };
+    let strict = match op {
+        Op::Lt | Op::Le => Op::Lt,
+        Op::Gt | Op::Ge => Op::Gt,
+        _ => return None,
+    };
+    let (mut left, mut right): (Vec<&X>, Vec<&X>) = (Vec::new(), Vec::new());
+    for (i, x) in list.iter().enumerate() {
+        let (last, before) = items(x).split_last()?;
+        let is_known = |(x, (a, b)): (&X, (&&X, &&X))| matches!(x, X::Cmp(Op::Eq, own_b, own_a) if is_same(unkeyed(own_a), unkeyed(a)) && is_same(unkeyed(own_b), unkeyed(b)));
+        let X::Cmp(own, a, b) = last else { return None };
+        if before.len() != i || *own != (if i + 1 == list.len() { *op } else { strict }) || !before.iter().zip(left.iter().zip(&right)).all(is_known) {
+            return None;
+        }
+        left.push(a);
+        right.push(b);
+    }
+    Some((left, *op, right))
+}
+
+/// The comparison of two rows, field by field, which `as_rows` takes apart.
+pub fn from_rows(left: &[&X], op: Op, right: &[&X]) -> X {
+    let cmp = |op, a: &X, b: &X| X::Cmp(op, Box::new(a.clone()), Box::new(b.clone()));
+    let strict = if matches!(op, Op::Lt | Op::Le) { Op::Lt } else { Op::Gt };
+    let mut out = Vec::new();
+    for (i, (a, b)) in left.iter().zip(right).enumerate() {
+        let mut all: Vec<X> = left.iter().zip(right).take(i).map(|(a, b)| cmp(Op::Eq, b, a)).collect();
+        all.push(cmp(if i + 1 == left.len() { op } else { strict }, a, b));
+        out.push(X::And(all));
+    }
+    X::Or(out)
+}
+
 /// Whether an expression has one value for all rows of a scan.
 pub fn is_constant(x: &X) -> bool {
     let mut constant = true;
@@ -531,6 +585,7 @@ pub fn split(x: X, out: &mut Vec<X>) {
                 split(x, out);
             }
         }
+        X::Const(Val::Bool(true)) => {}
         x => out.push(x),
     }
 }
@@ -604,8 +659,43 @@ pub fn costs(x: &X) -> f64 {
     sum
 }
 
+/// The same comparison of a date with a date for one with a point in time, so that indexes and statistics help with it.
+/// PostgreSQL has operators for the two types, and shows the point in time.
+fn by_day(x: &X) -> Option<X> {
+    let X::Cmp(op, a, b) = x else { return None };
+    let (day, op, v) = match (&**a, &**b) {
+        (X::Cast(day, Ty::Date, Ty::Timestamp(_), _), X::Const(Val::Time(v))) => (day, *op, *v),
+        (X::Const(Val::Time(v)), X::Cast(day, Ty::Date, Ty::Timestamp(_), _)) => (day, op.flipped(), *v),
+        _ => return None,
+    };
+    if !matches!(**day, X::Col(_)) || v == i64::MIN || v == i64::MAX {
+        return None;
+    }
+    let op = match op {
+        op if v.rem_euclid(DAY) == 0 => op,
+        Op::Lt | Op::Le => Op::Le,
+        Op::Gt | Op::Ge => Op::Gt,
+        _ => return None,
+    };
+    Some(X::Cmp(op, day.clone(), Box::new(X::Const(Val::Date(v.div_euclid(DAY))))))
+}
+
+/// A call that looks at how a column is stored, if this is one.
+fn look(info: &CallInfo, args: &[X]) -> Option<X> {
+    let ([x], [ty], "pg_column_size" | "pg_column_compression") = (args, info.args.as_slice(), info.name) else { return None };
+    let mut x = x;
+    while let X::Call(info, args) = x && crate::derive::is_only_shown(info) && let [inner] = args.as_slice() {
+        x = inner;
+    }
+    let pick = if info.name == "pg_column_size" { Pick::Size(*ty) } else { Pick::Method };
+    if matches!(x, X::Col(_)) { Some(X::Pick(pick, vec![x.clone()])) } else { None }
+}
+
 /// The value of an expression that has it for every row. One that fails stays, since it may never run.
 fn folded(x: X) -> X {
+    if let Some(x) = by_day(&x) {
+        return x;
+    }
     if let Some(x) = within_bounds(&x) {
         return x;
     }
@@ -933,9 +1023,9 @@ impl Binder<'_> {
             if all.any(|t| is_stored(t.3)) {
                 let x = match name.as_str() {
                     // They have no versions, so each is as new as can be: tools that look for changes then miss none.
-                    "xmin" => X::Call(call_info(0, Vec::new(), *ty, |_, c, _| Ok(Val::text(crate::safe::low32(c.env.snap.next().saturating_sub(1).max(1)).to_string()))), Vec::new()),
+                    "xmin" => X::Call(call_info(0, Vec::new(), *ty, |_, c, _| Ok(crate::kinds::short_xid(c.env.snap.next().saturating_sub(1).max(1)))), Vec::new()),
                     "ctid" => X::Const(Val::Int(1)),
-                    _ => X::Const(Val::text("0".to_string())),
+                    _ => X::Const(Val::Int(0)),
                 };
                 found = Some((x, *ty));
             }
@@ -1386,8 +1476,9 @@ impl Binder<'_> {
                 }
                 let mut tys = vec![left.1];
                 tys.extend(items.iter().map(|i| i.1));
-                // A user's own type has an operator of its own.
-                let Some(ty) = common_type(&tys).filter(|t| !matches!(t.base(), Ty::Own(_))) else {
+                // A type without an order may still have an operator, and a user's own type has one of its own.
+                let has_own = |t: &Ty| matches!(t.base(), Ty::Own(_)) || !catalog::can_sort(compared_as(*t)) && find_oper("=", Some(*t), *t).is_ok();
+                let Some(ty) = common_type(&tys).filter(|t| !has_own(t)) else {
                     // Without a common type, each item is compared by itself.
                     let mut out = Vec::new();
                     for (item, e) in items.into_iter().zip(list) {
@@ -1398,7 +1489,8 @@ impl Binder<'_> {
                 };
                 let (is_name, ty) = (ty == Ty::Name, compared_as(ty));
                 if !catalog::can_sort(ty) {
-                    return no_operator("=", Some(left.1), ty, false, *place);
+                    let other = if let [only] = items.as_slice() { only.1 } else { ty };
+                    return no_operator("=", Some(left.1), other, false, *place);
                 }
                 let x = self.coerce_at(left, ty, a)?;
                 let mut out = Vec::new();
@@ -1913,7 +2005,11 @@ impl Binder<'_> {
                 for i in 0..count {
                     let mut all = Vec::new();
                     for j in 0..i {
-                        all.push(pair("=", j)?);
+                        // The other way round, which tells it from what a query says itself.
+                        all.push(match pair("=", j)? {
+                            X::Cmp(Op::Eq, a, b) => X::Cmp(Op::Eq, b, a),
+                            x => x,
+                        });
                     }
                     all.push(pair(if i + 1 == count { op } else { strict }, i)?);
                     out.push(X::And(all));
@@ -2141,7 +2237,7 @@ impl Binder<'_> {
         let made = if p.oid >= db::FIRST_OID && !chosen.is_spread && !self.keeps_calls { db::the().function(p.oid) } else { None };
         let x = match made.and_then(|f| self.inlined(&f, &out, &info.args, coll)) {
             Some(x) => x,
-            None => X::Call(info, out),
+            None => look(&info, &out).unwrap_or_else(|| X::Call(info, out)),
         };
         Ok((if is_collatable(ret) { marked(x, state) } else { x }, ret))
     }
@@ -2836,6 +2932,7 @@ impl Binder<'_> {
     }
 
     fn over_parts(&mut self, call: &Call, window: &Window, is_agg: bool, scope: &mut Scope) -> Res<(Over, Ty)> {
+        let name = window.base.clone().filter(|_| window.is_name);
         let window = self.whole_window(window, scope)?;
         let mut partition = Vec::new();
         for e in &window.partition {
@@ -2913,6 +3010,8 @@ impl Binder<'_> {
             start,
             end,
             exclude: frame.exclude,
+            name,
+            is_short: window.frame.as_ref().is_some_and(|f| !f.is_between),
         };
         scope.clause = "window";
         scope.no_sets = "window";

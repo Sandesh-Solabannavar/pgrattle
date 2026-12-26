@@ -26,6 +26,26 @@ pub struct Doing {
     pub app: String,
 }
 
+/// How far a long command is, with the numbers that pg_stat_get_progress_info gives.
+#[derive(Clone, Drop)]
+pub struct Progress {
+    pub command: &'static str,
+    pub table: u32,
+    pub numbers: [i64; 20],
+}
+
+pub fn begin_progress(command: &'static str, table: u32, numbers: &[(usize, i64)]) {
+    *me().progress.lock() = Some(Progress { command, table, numbers: [0; 20] });
+    progress(numbers);
+}
+
+/// Notes numbers of the command that this session is at, if it is one that tells.
+pub fn progress(numbers: &[(usize, i64)]) {
+    if let Some(all) = &mut *me().progress.lock() {
+        numbers.iter().for_each(|(i, n)| *crate::safe::at_mut(&mut all.numbers, *i) = *n);
+    }
+}
+
 #[derive(Drop)]
 pub struct Peer {
     pub pid: u32,
@@ -44,16 +64,22 @@ pub struct Peer {
     pub stop: AtomicU8,
     /// Why the log can't go on, or 0.
     why: AtomicU8,
+    /// What the session ends with, if not with one of the usual reasons.
+    pub last: Mutex<Option<Box<PgErr>>>,
     /// When the statement has run for too long, or 0.
     pub deadline: AtomicI64,
     /// When it has waited too long for a lock, or 0.
     patience: AtomicI64,
+    /// Since when it waits for a lock, or 0, and less than that once the log knows.
+    waits: AtomicI64,
     /// How many savepoints its transaction has.
     pub depth: AtomicU32,
     /// The first id of its latest transaction that wrote.
     pub xid: AtomicU64,
     /// The lock other than a row's that it waits for.
     pub want: Mutex<Option<Want>>,
+    /// The lock whose wait the log knows of.
+    awaited: Mutex<Option<String>>,
     /// The tables that it has locked with `LOCK`, and how strongly.
     pub tables: Mutex<Vec<(u32, u8)>>,
     pub doing: Mutex<Doing>,
@@ -61,6 +87,10 @@ pub struct Peer {
     pub channels: Mutex<Vec<String>>,
     /// Notifications that it hasn't sent yet: who sent them, the channel and the text.
     pub inbox: Mutex<Vec<(u32, String, String)>>,
+    /// What it waits for other than a lock, by its type and name.
+    event: Mutex<Option<(&'static str, &'static str)>>,
+    /// How far its command is.
+    pub progress: Mutex<Option<Progress>>,
     /// What pg_stat_activity calls it.
     pub kind: Mutex<&'static str>,
     /// What it has done.
@@ -83,14 +113,19 @@ impl Peer {
             started: crate::session::now(),
             stop: AtomicU8::new(0),
             why: AtomicU8::new(0),
+            last: Mutex::new(None),
+            event: Mutex::new(None),
+            progress: Mutex::new(None),
             kind: Mutex::new("client backend"),
             deadline: AtomicI64::new(0),
             doing: Mutex::new(Doing { state: "active", ..Doing::default() }),
             channels: Mutex::new(Vec::new()),
             patience: AtomicI64::new(0),
+            waits: AtomicI64::new(0),
             depth: AtomicU32::new(0),
             xid: AtomicU64::new(0),
             want: Mutex::new(None),
+            awaited: Mutex::new(None),
             tables: Mutex::new(Vec::new()),
             inbox: Mutex::new(Vec::new()),
             numbers: Arc::new(Numbers::new()),
@@ -105,6 +140,27 @@ impl Peer {
 
     pub fn is_in(&self, database: u32) -> bool {
         self.database_id() == database
+    }
+
+    /// What it waits for, by PostgreSQL's names.
+    pub fn waits_for(&self) -> Option<(&'static str, &'static str)> {
+        if let Some(want) = &*self.want.lock() {
+            let name = match want {
+                Want::Past(..) => "virtualxid",
+                Want::Lock(_, _, tag) => match tag {
+                    crate::locks::Tag::Table(..) => "relation",
+                    crate::locks::Tag::Object(..) => "object",
+                    crate::locks::Tag::Key(..) => "advisory",
+                },
+            };
+            return Some(("Lock", name));
+        }
+        let xid = self.xid.load(Ordering::Relaxed);
+        if xid != 0 && self.db.is_some_and(|d| d.storage.txns.waited_for(xid).is_some()) {
+            return Some(("Lock", "transactionid"));
+        }
+        let event = *self.event.lock();
+        event.or_else(|| (self.doing.lock().state != "active").then_some(("Client", "ClientRead")))
     }
 
     /// The oid of its database, or 0.
@@ -147,8 +203,20 @@ impl Peer {
     pub fn wait<T: Drop>(&self, wait: impl FnOnce() -> Res<T> + Drop) -> Res<T> {
         let most = crate::settings::ask(|s| s.lock_timeout);
         self.patience.store(if most > 0 { crate::session::now() + most } else { 0 }, Ordering::Relaxed);
+        let logs = crate::settings::ask(|s| s.logs.has_waits);
+        if logs {
+            self.waits.store(crate::session::now(), Ordering::Relaxed);
+        }
         let result = wait();
         self.patience.store(0, Ordering::Relaxed);
+        let since = self.waits.load(Ordering::Relaxed);
+        if logs {
+            self.waits.store(0, Ordering::Relaxed);
+        }
+        if let (true, Ok(_)) = (since < 0, &result) {
+            let what = self.awaited.lock().take().unwrap_or_default();
+            crate::journal::log(format!("process {} acquired {what} after {:.3} ms", self.pid, (crate::session::now() + since) as f64 / 1000.0));
+        }
         result
     }
 
@@ -171,30 +239,41 @@ impl Peer {
             }
             3 => {
                 self.stop.store(0, Ordering::Relaxed);
-                err_detail("40001", "canceling statement due to conflict with recovery".to_string(), self.conflict().to_string())
+                let why = self.conflict().to_string();
+                self.why.store(0, Ordering::Relaxed);
+                err_detail("40001", "canceling statement due to conflict with recovery".to_string(), why)
             }
             _ => Err(self.last_words()),
         }
     }
 }
 
-/// What is in the way of a standby's log: a snapshot that needs rows which are to go, a lock, or a session in a database
-/// that is to go.
+/// What is in the way of a standby's log: a snapshot that needs rows which are to go, a lock, a slot that the log is no
+/// longer enough for, or a session in a database that is to go.
 pub const ROWS: u8 = 1;
 pub const LOCK: u8 = 2;
-pub const DATABASE: u8 = 3;
+pub const SLOT: u8 = 3;
+pub const DATABASE: u8 = 4;
 
 impl Peer {
     fn conflict(&self) -> &'static str {
         match self.why.load(Ordering::Relaxed) {
             ROWS => "User query might have needed to see row versions that must be removed.",
             LOCK => "User was holding a relation lock for too long.",
+            SLOT => "User was using a logical replication slot that must be invalidated.",
             _ => "User was connected to a database that must be dropped.",
         }
     }
 
+    pub fn is_ending(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) == 2
+    }
+
     /// Why the session has to end.
     pub fn last_words(&self) -> Box<PgErr> {
+        if let Some(last) = &*self.last.lock() {
+            return last.clone();
+        }
         if self.why.load(Ordering::Relaxed) == 0 {
             return Box::new(PgErr::new("57P01", "terminating connection due to administrator command".to_string()));
         }
@@ -205,7 +284,9 @@ impl Peer {
 /// Has a session get out of the way of a standby's log, with its connection if it has nothing to cancel.
 pub fn stand_aside(pid: u32, why: u8) {
     let Some(peer) = all().into_iter().find(|p| p.pid == pid) else { return };
-    peer.why.store(why, Ordering::Relaxed);
+    if peer.why.swap(why, Ordering::Relaxed) == 0 && why != DATABASE {
+        peer.numbers.add(crate::tally::CONFLICTS + why as usize - 1, 1);
+    }
     let is_busy = why != DATABASE && peer.doing.lock().state == "active";
     stop(pid, if is_busy { 3 } else { 2 });
 }
@@ -232,6 +313,16 @@ pub fn is_asked_to_stop() -> bool {
 
 pub fn all() -> Vec<Arc<Peer>> {
     list().lock().clone()
+}
+
+/// The session that runs in this thread, if one does.
+pub fn known() -> Option<Arc<Peer>> {
+    ME.with(|m| m.borrow().clone())
+}
+
+/// Has this thread belong to no session any more.
+pub fn forget() {
+    let _old = ME.with(|m| m.replace(None));
 }
 
 /// The session that runs in this thread.
@@ -276,6 +367,22 @@ pub fn join(peer: Arc<Peer>, most_own: Option<usize>, is_super: bool) -> Res<()>
     Ok(())
 }
 
+/// Lets others know what this session waits for while it does something.
+pub fn while_waiting<T: Drop>(kind: &'static str, name: &'static str, f: impl FnOnce() -> T + Drop) -> T {
+    let me = me();
+    *me.event.lock() = Some((kind, name));
+    let out = f();
+    *me.event.lock() = None;
+    out
+}
+
+/// Shows this thread among the sessions as one of the server's own processes.
+pub fn serve_as(kind: &'static str) {
+    let me = Arc::new(Peer::new(crate::subscriber::next_number(), 0, "", "", "", false, None));
+    *me.kind.lock() = kind;
+    let _ = join(me, None, true);
+}
+
 /// Connections whose client hasn't said yet who it is: their numbers, when they came, and a way to end them.
 static GREETING: OnceLock<Mutex<Vec<(usize, i64, Socket)>>> = OnceLock::new();
 
@@ -309,6 +416,8 @@ pub fn leave(peer: &Peer) {
 pub fn stop(pid: u32, how: u8) -> bool {
     let found = all().into_iter().find(|p| p.pid == pid);
     match found {
+        // There is nothing to cancel.
+        Some(p) if how == 1 && p.doing.lock().state.starts_with("idle") => true,
         Some(p) => {
             p.stop.store(how, Ordering::Relaxed);
             if let (2, Some(stream)) = (how, &p.stream) {
@@ -344,6 +453,20 @@ pub fn watch() {
         for (_, since, stream) in greeting().lock().iter() {
             if now - since > PATIENCE {
                 let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        for peer in all().iter() {
+            let since = peer.waits.load(Ordering::Relaxed);
+            // shortcut: the server's own deadlock_timeout counts, not one that the session has set.
+            if since > 0 && now - since >= crate::settings::in_unit(&crate::config::get("deadlock_timeout"), "ms").parse::<i64>().unwrap_or(1000) * 1000 {
+                if let Some((what, holders, queue)) = crate::locks::awaited(peer) {
+                    *peer.awaited.lock() = Some(what.clone());
+                    if peer.waits.compare_exchange(since, -since, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                        let several = if holders.contains(',') { "es" } else { "" };
+                        let detail = format!("Process{several} holding the lock: {holders}. Wait queue: {queue}.");
+                        crate::journal::log_for(peer, format!("process {} still waiting for {what} after {:.3} ms", peer.pid, (now - since) as f64 / 1000.0), detail);
+                    }
+                }
             }
         }
         let is_late = |p: &Arc<Peer>| {

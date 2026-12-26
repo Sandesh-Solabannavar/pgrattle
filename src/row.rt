@@ -2,14 +2,27 @@
 
 use crate::numeric::Big;
 use crate::safe::{at as item, at_mut, len32, part, put_at, signed, bug};
+use crate::squeeze;
 use crate::types::{Dec, Form, List, Ty, Val, pack_interval, pack_list, unpack_interval, unpack_list};
 use crate::wal::{u32_at, u64_at};
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub fn bitmap_len(columns: usize) -> usize {
     columns.div_ceil(64) * 8
 }
+
+/// Two bits of a long value's length say how it is compressed. Then its length as it was comes first.
+const SQUEEZED: u32 = 62;
+
+fn method_of(word: u64) -> u8 {
+    if word >> SQUEEZED == 2 { squeeze::LZ4 } else { squeeze::PGLZ }
+}
+
+/// How long a row may be before its long values are compressed, as in PostgreSQL.
+pub const LONG_ROW: usize = 2032;
 
 /// Marks a numeric that is stored with the long values.
 const LONG: u64 = 0xff;
@@ -22,6 +35,9 @@ pub fn encode(row: &[Val]) -> Vec<u8> {
     // Both have to fit in 32 bits.
     let long = |out: &mut Vec<u8>, bytes: &[u8]| {
         let (at, len) = (len32(out.len()), len32(bytes.len()));
+        if len >> 30 != 0 {
+            bug("a value takes more than 1 GB");
+        }
         out.extend_from_slice(bytes);
         at as u64 | (len as u64) << 32
     };
@@ -75,7 +91,7 @@ pub fn column<'a>(tys: &[Ty], row: &'a [u8], i: usize) -> Val<'a> {
         Form::Time => Val::Time(signed(word)),
         Form::Float => Val::Float(f64::from_bits(word)),
         Form::Num if word & 0xff < BIG => Val::Num(Dec { v: (signed(word) >> 8) as i128, scale: (word & 0xff) as u32 }),
-        Form::Text => match std::str::from_utf8(long_part(row, word)) {
+        Form::Text if word >> SQUEEZED == 0 => match std::str::from_utf8(long_part(row, word)) {
             Ok(t) => Val::Text(Cow::Borrowed(t)),
             Err(_) => bug("a row holds text that isn't UTF-8"),
         },
@@ -87,6 +103,154 @@ pub fn column<'a>(tys: &[Ty], row: &'a [u8], i: usize) -> Val<'a> {
 fn long_part(row: &[u8], word: u64) -> &[u8] {
     let (start, len) = ((word & 0xffff_ffff) as usize, (word >> 32) as usize);
     part(row, start, start + len)
+}
+
+/// A long value's bytes as they were.
+#[inline]
+fn whole(row: &[u8], word: u64) -> Cow<'_, [u8]> {
+    if word >> SQUEEZED == 0 { Cow::Borrowed(long_part(row, word)) } else { Cow::Owned(unpacked(row, word)) }
+}
+
+thread_local! {
+    /// The last values that were read from compressed ones: their marks, those, and as what they are found. A statement
+    /// that copies rows compresses the same values again, which takes much longer than to read them.
+    static RECENT: RefCell<VecDeque<(u64, Vec<u8>, [u64; 3])>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// What sets most values apart.
+fn sketch(raw: &[u8]) -> [u64; 3] {
+    [raw.len() as u64, u64_at(raw, 0) ^ u64_at(raw, raw.len() / 3).rotate_left(21), u64_at(raw, raw.len() / 3 * 2) ^ u64_at(raw, raw.len() - 8).rotate_left(21)]
+}
+
+#[inline(never)]
+fn unpacked(row: &[u8], word: u64) -> Vec<u8> {
+    let packed = long_part(row, word & !(3 << SQUEEZED));
+    let (len, packed) = (u32_at(packed, 0) as usize, part(packed, 4, packed.len()));
+    let raw = squeeze::unsqueezed(method_of(word), packed, len);
+    if packed.len() < 1 << 20 {
+        RECENT.with(|recent| {
+            let mut recent = recent.borrow_mut();
+            let mut kept = if recent.len() < 8 { Vec::new() } else { recent.pop_front().map_or(Vec::new(), |r| r.1) };
+            kept.clear();
+            kept.extend_from_slice(packed);
+            recent.push_back((word >> SQUEEZED, kept, sketch(&raw)));
+        });
+    }
+    raw
+}
+
+/// How a value was compressed that was read a moment ago.
+fn recent(raw: &[u8]) -> Option<(u64, Vec<u8>)> {
+    let wanted = sketch(raw);
+    RECENT.with(|recent| {
+        let recent = recent.borrow();
+        let (mark, packed, _) = recent.iter().find(|r| r.2 == wanted && squeeze::unsqueezed(method_of(r.0 << SQUEEZED), &r.1, raw.len()) == raw)?;
+        Some((*mark, packed.clone()))
+    })
+}
+
+fn text(bytes: Cow<'_, [u8]>) -> Cow<'_, str> {
+    let text = match bytes {
+        Cow::Borrowed(b) => std::str::from_utf8(b).ok().map(Cow::Borrowed),
+        Cow::Owned(b) => String::from_utf8(b).ok().map(Cow::Owned),
+    };
+    text.unwrap_or_else(|| bug("a row holds text that isn't UTF-8"))
+}
+
+/// How a column's value is compressed, if it is, and how long that is.
+pub fn packed(row: &[u8], columns: usize, ty: Ty, i: usize) -> Option<(u8, usize)> {
+    let is_long = matches!(ty.form(), Form::Text | Form::Fold | Form::Bytes | Form::List);
+    if !is_long || *item(row, i / 8) & 1u8 << (i % 8) != 0 {
+        return None;
+    }
+    let word = u64_at(row, bitmap_len(columns) + i * 8);
+    if word >> SQUEEZED == 0 { None } else { Some((method_of(word), (word >> 32 & 0x3fff_ffff) as usize - 4)) }
+}
+
+/// A row with its longest values compressed until it is short enough, or None if that can't be. `method` says how, for
+/// a column whose values may be. What an older version of the row has compressed is taken from there.
+pub fn squeezed(tys: &[Ty], row: &[u8], old: Option<&[u8]>, method: &dyn Fn(usize) -> Option<u8>) -> Option<Vec<u8>> {
+    let head = bitmap_len(tys.len());
+    let word = |row: &[u8], i: usize| if *item(row, i / 8) & 1u8 << (i % 8) != 0 { None } else { Some(u64_at(row, head + i * 8)) };
+    let mut long = Vec::new();
+    // How long it is there.
+    let mut left = 24;
+    for (i, ty) in tys.iter().enumerate() {
+        let Some(w) = word(row, i) else { continue };
+        let len = if matches!(ty.form(), Form::Text | Form::Fold | Form::Bytes | Form::List) { (w >> 32 & 0x3fff_ffff) as usize } else { 0 };
+        left += match len {
+            0 => usize::try_from(ty.size()).unwrap_or(8),
+            0..127 => len + 1,
+            _ => len + 4,
+        };
+        if let (Form::Text | Form::Fold | Form::Bytes | Form::List, Some(w)) = (ty.form(), Some(w)) {
+            if w >> SQUEEZED == 0 && w >> 32 >= 32 {
+                long.push((w >> 32, i));
+            }
+        }
+    }
+    long.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut new = Vec::new();
+    for (len, i) in long {
+        if left <= LONG_ROW {
+            break;
+        }
+        let len = len as usize;
+        let raw = whole(row, word(row, i).unwrap_or(0));
+        let before = old.and_then(|old| word(old, i).map(|w| (old, w)));
+        // What didn't get shorter for the last version won't for this one.
+        let is_stubborn = before.is_some_and(|(old, w)| old.len() > LONG_ROW && w >> SQUEEZED == 0 && long_part(old, w) == &*raw);
+        let same = before.filter(|(old, w)| {
+            w >> SQUEEZED != 0 && u32_at(old, (w & 0xffff_ffff) as usize) as usize == len && unpacked(old, *w) == *raw
+        });
+        let short = match same {
+            Some((old, w)) => {
+                let packed = long_part(old, w & !(3 << SQUEEZED));
+                Some((w >> SQUEEZED, part(packed, 4, packed.len()).to_vec()))
+            }
+            None if is_stubborn => None,
+            None => recent(&raw).or_else(|| method(i).and_then(|m| Some((if m == squeeze::LZ4 { 2 } else { 1 }, squeeze::squeezed(m, &raw)?)))),
+        };
+        let mut size = len;
+        if let Some((mark, packed)) = short {
+            size = packed.len() + 4;
+            new.push((i, mark, len, packed));
+        }
+        left -= len - size;
+        // PostgreSQL keeps one that is still too long elsewhere, and then it doesn't count.
+        if size > LONG_ROW {
+            left = left.saturating_sub(size);
+        }
+    }
+    if new.is_empty() {
+        return None;
+    }
+    let mut out = part(row, 0, head + tys.len() * 8).to_vec();
+    for (i, ty) in tys.iter().enumerate() {
+        let Some(w) = word(row, i) else { continue };
+        let at = len32(out.len()) as u64;
+        let now = if let Some((_, mark, len, packed)) = new.iter().find(|n| n.0 == i) {
+            out.extend_from_slice(&len32(*len).to_le_bytes());
+            out.extend_from_slice(packed);
+            at | (len32(packed.len() + 4) as u64) << 32 | mark << SQUEEZED
+        } else {
+            match ty.form() {
+                Form::Num if w & 0xff >= BIG => {
+                    let from = (w >> 8) as usize;
+                    let len = if w & 0xff == BIG { 4 + u32_at(row, from) as usize } else { 17 };
+                    out.extend_from_slice(part(row, from, from + len));
+                    at << 8 | w & 0xff
+                }
+                Form::Text | Form::Fold | Form::Bytes | Form::List | Form::Interval => {
+                    out.extend_from_slice(long_part(row, w & !(3 << SQUEEZED)));
+                    at | w >> 32 << 32
+                }
+                _ => continue,
+            }
+        };
+        put_at(&mut out, head + i * 8, &now.to_le_bytes());
+    }
+    Some(out)
 }
 
 /// Apart from `column`, which is small enough without it to become a part of its callers.
@@ -103,16 +267,14 @@ fn long_value<'a>(form: Form, ty: Ty, row: &'a [u8], word: u64) -> Val<'a> {
             Val::Num(Dec { v, scale: *item(row, at + 16) as u32 })
         }
         Form::Interval => Val::Interval(unpack_interval(long_part(row, word))),
-        Form::Fold => match std::str::from_utf8(long_part(row, word)) {
-            Ok(t) => Val::Fold(Cow::Borrowed(t)),
-            Err(_) => bug("a row holds text that isn't UTF-8"),
-        },
+        Form::Text => Val::Text(text(whole(row, word))),
+        Form::Fold => Val::Fold(text(whole(row, word))),
         Form::List => {
-            let mut list = unpack_list(long_part(row, word));
+            let mut list = unpack_list(&whole(row, word));
             fill(&mut list, ty);
             Val::List(Arc::new(list))
         }
-        _ => Val::Bytes(Cow::Borrowed(long_part(row, word))),
+        _ => Val::Bytes(whole(row, word)),
     }
 }
 
@@ -142,9 +304,14 @@ fn fill(list: &mut List, ty: Ty) {
 
 /// A text column's bytes, or None if it is null.
 #[inline]
-pub fn text_bytes<'a>(columns: usize, row: &'a [u8], i: usize) -> Option<&'a [u8]> {
+pub fn text_bytes<'a>(columns: usize, row: &'a [u8], i: usize) -> Option<Cow<'a, [u8]>> {
     let is_null = *item(row, i / 8) & 1u8 << (i % 8) != 0;
-    if is_null { None } else { Some(long_part(row, u64_at(row, bitmap_len(columns) + i * 8))) }
+    if is_null { None } else { Some(whole(row, u64_at(row, bitmap_len(columns) + i * 8))) }
+}
+
+/// Whether one of a row's values is compressed.
+pub fn is_squeezed(tys: &[Ty], row: &[u8]) -> bool {
+    tys.iter().enumerate().any(|(i, ty)| packed(row, tys.len(), *ty, i).is_some())
 }
 
 pub fn decode<'a>(tys: &[Ty], row: &'a [u8]) -> Vec<Val<'a>> {
@@ -170,5 +337,14 @@ mod tests {
         ];
         let bytes = encode(&row);
         assert_eq!(format!("{:?}", decode(&tys, &bytes)), format!("{row:?}"));
+        // The same with a long value, which is taken over by the next version.
+        let mut row = row;
+        *at_mut(&mut row, 5) = Val::text("so long ".repeat(500));
+        let bytes = encode(&row);
+        assert!(squeezed(&tys, &bytes, None, &|_| None).is_none());
+        let short = squeezed(&tys, &bytes, None, &|_| Some(squeeze::PGLZ)).unwrap();
+        assert!(short.len() < 200 && packed(&short, tys.len(), Ty::Text, 5).is_some_and(|p| p.0 == squeeze::PGLZ));
+        assert_eq!(format!("{:?}", decode(&tys, &short)), format!("{row:?}"));
+        assert!(squeezed(&tys, &bytes, Some(&short), &|_| None).unwrap() == short);
     }
 }

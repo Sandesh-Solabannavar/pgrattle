@@ -1,0 +1,270 @@
+//! Slots that outlive their primary: a standby keeps copies of those that are marked for it, from which subscribers can go
+//! on once it is promoted, and the primary's logical slots don't get ahead of the standbys that are to have such copies.
+
+use crate::changes::{self, Slot};
+use crate::config;
+use crate::db::Cluster;
+use crate::link::{Fields, Link};
+use crate::peers::{self, Peer};
+use crate::sender::{read_place, show_place};
+use crate::standby;
+use crate::types::{PgErr, Res, err, err_detail};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Whether someone copies slots right now.
+static IS_BUSY: AtomicBool = AtomicBool::new(false);
+/// How often the worker asks the primary: as fast as this while something changes there, and ever slower otherwise.
+const SHORTEST: Duration = Duration::from_millis(200);
+const LONGEST: Duration = Duration::from_secs(30);
+const SETTINGS: [&str; 3] = ["primary_conninfo", "primary_slot_name", "hot_standby_feedback"];
+
+/// Lets others copy slots again.
+struct Turn;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        IS_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn turn() -> Res<Turn> {
+    if IS_BUSY.swap(true, Ordering::AcqRel) {
+        return err("55000", "cannot synchronize replication slots concurrently".to_string());
+    }
+    Ok(Turn)
+}
+
+/// Fails unless the settings are such that slots can be copied. Gives how to reach the primary.
+fn check_settings() -> Res<Vec<(String, String)>> {
+    let wrong = |what: &str| err("22023", format!("replication slot synchronization requires {what}"));
+    if !changes::is_logical() {
+        return wrong("\"wal_level\" >= \"logical\"");
+    }
+    if config::get("primary_slot_name").is_empty() {
+        return wrong("\"primary_slot_name\" to be set");
+    }
+    if config::get("hot_standby_feedback") != "on" {
+        return wrong("\"hot_standby_feedback\" to be enabled");
+    }
+    let connection = config::get("primary_conninfo");
+    if connection.is_empty() {
+        return wrong("\"primary_conninfo\" to be set");
+    }
+    let asked = crate::subscribe::read_connection(&connection)?;
+    if !asked.iter().any(|a| a.0 == "dbname" && !a.1.is_empty()) {
+        return wrong("\"dbname\" to be specified in \"primary_conninfo\"");
+    }
+    Ok(asked)
+}
+
+fn connect(asked: &[(String, String)]) -> Res<Link> {
+    let cluster = config::get("cluster_name");
+    let app = if cluster.is_empty() { "slotsync worker".to_string() } else { format!("{cluster}_slotsync worker") };
+    // It asks as any client does, and doesn't count among the senders.
+    let asked = [asked, &[("replication".to_string(), "false".to_string())]].concat();
+    let mut link = match Link::open(&asked, &app) {
+        Ok(link) => link,
+        Err(e) => return err("08006", format!("synchronization worker \"{app}\" could not connect to the primary server: {}", e.msg)),
+    };
+    // Nobody there may put functions of their own in place of PostgreSQL's.
+    link.query("SELECT pg_catalog.set_config('search_path', '', false)", "could not clear \"search_path\"")?;
+    let slot = config::get("primary_slot_name");
+    let text = format!("SELECT pg_catalog.pg_is_in_recovery(), count(*) OPERATOR(pg_catalog.=) 1 FROM pg_catalog.pg_replication_slots WHERE slot_type OPERATOR(pg_catalog.=) 'physical' AND slot_name OPERATOR(pg_catalog.=) '{}'", slot.replace('\'', "''"));
+    let rows = link.query(&text, &format!("could not fetch primary slot name \"{slot}\" info from the primary server"))?;
+    let row = rows.first().cloned().unwrap_or_default();
+    if of(&row, 0) == "t" {
+        return err("0A000", "cannot synchronize replication slots from a standby server".to_string());
+    }
+    if of(&row, 1) != "t" {
+        return err("22023", format!("replication slot \"{slot}\" specified by \"primary_slot_name\" does not exist on primary server"));
+    }
+    Ok(link)
+}
+
+fn of(row: &Fields, i: usize) -> &str {
+    row.get(i).and_then(|v| v.as_deref()).unwrap_or("")
+}
+
+/// Copies the primary's slots once. Gives whether anything had changed.
+fn copy(cluster: &Cluster, link: &mut Link, is_worker: bool) -> Res<bool> {
+    let text = "SELECT slot_name, plugin, confirmed_flush_lsn, restart_lsn, two_phase_at, datoid, invalidation_reason FROM pg_catalog.pg_replication_slots WHERE failover AND NOT temporary";
+    let rows = link.query(text, "could not fetch failover logical slots info from the primary server")?;
+    let mut has_changed = false;
+    for old in changes::slots().iter().filter(|s| s.is_synced()) {
+        let row = rows.iter().find(|r| of(r, 0) == old.name);
+        // One that has only ended here is made again.
+        if row.is_none_or(|r| of(r, 5) != old.database.to_string() || old.fault().is_some() && of(r, 6).is_empty()) {
+            changes::forget(old);
+            crate::journal::log(format!("dropped replication slot \"{}\" of database with OID {}", old.name, old.database));
+            has_changed = true;
+        }
+    }
+    for row in &rows {
+        // Without a place yet, or with one that this server can't tell, there is nothing to copy.
+        let (Ok(confirmed), Ok(restart)) = (read_place(of(row, 2)), read_place(of(row, 3))) else { continue };
+        let (name, here) = (of(row, 0), cluster.storage.wal.flushed());
+        if confirmed > here {
+            let what = format!("skipping slot synchronization because the received slot sync LSN {} for slot \"{name}\" is ahead of the standby position {}", show_place(confirmed), show_place(here));
+            if !is_worker {
+                return err("55000", what);
+            }
+            crate::journal::log(what);
+            continue;
+        }
+        let new = changes::Copy { name, plugin: of(row, 1), database: of(row, 5).parse().unwrap_or(0), confirmed, restart, prepares_from: read_place(of(row, 4)).unwrap_or(0), fault: of(row, 6) };
+        has_changed |= changes::take_copy(&new)?;
+    }
+    Ok(has_changed)
+}
+
+/// Does `pg_sync_replication_slots`.
+pub fn copy_now() -> Res<()> {
+    changes::check_role()?;
+    if !standby::is_on() {
+        return err("55000", "replication slots can only be synchronized to a standby server".to_string());
+    }
+    let asked = check_settings()?;
+    let _turn = turn()?;
+    let Some(cluster) = crate::db::cluster() else { return Ok(()) };
+    let mut link = connect(&asked)?;
+    copy(cluster, &mut link, false)?;
+    Ok(())
+}
+
+/// Keeps copies for as long as this is a standby and `sync_replication_slots` is on.
+#[unconfined]
+pub fn follow(cluster: &'static Cluster) {
+    let mut told = String::new();
+    let mut again = Instant::now();
+    while standby::is_on() && !standby::is_ending() {
+        thread::sleep(Duration::from_millis(100));
+        if config::get("sync_replication_slots") != "on" || Instant::now() < again || standby::refusal().is_some() {
+            continue;
+        }
+        let result = check_settings().and_then(|asked| {
+            told.clear();
+            work(cluster, &asked)
+        });
+        if let Err(e) = result {
+            if e.msg != told {
+                crate::journal::report("LOG", &e);
+            }
+            told = e.msg.clone();
+            again = Instant::now() + Duration::from_secs(1);
+        }
+    }
+}
+
+#[unconfined]
+fn work(cluster: &'static Cluster, asked: &[(String, String)]) -> Res<()> {
+    let _turn = turn()?;
+    let me = Arc::new(Peer::new(crate::subscriber::next_number(), 0, "", "", "", false, None));
+    *me.kind.lock() = "slotsync worker";
+    peers::join(me.clone(), None, true)?;
+    crate::journal::log("slot sync worker started".to_string());
+    let result = (|| {
+        let settings = SETTINGS.map(config::get);
+        let mut link = connect(asked)?;
+        let mut pause = SHORTEST;
+        loop {
+            pause = if copy(cluster, &mut link, true)? { SHORTEST } else { (pause * 2).min(LONGEST) };
+            let until = Instant::now() + pause;
+            while Instant::now() < until {
+                if standby::is_ending() || !standby::is_on() {
+                    crate::journal::log("replication slot synchronization worker will stop because promotion is triggered".to_string());
+                    return Ok(());
+                }
+                if config::get("sync_replication_slots") != "on" {
+                    crate::journal::log("replication slot synchronization worker will stop because \"sync_replication_slots\" is disabled".to_string());
+                    return Ok(());
+                }
+                if SETTINGS.map(config::get) != settings {
+                    crate::journal::log("replication slot synchronization worker will restart because of a parameter change".to_string());
+                    return Ok(());
+                }
+                if me.stop.swap(0, Ordering::Relaxed) != 0 {
+                    return err("57P01", "terminating slot synchronization worker due to administrator command".to_string());
+                }
+                peers::while_waiting("Activity", "ReplicationSlotsyncMain", || thread::sleep(Duration::from_millis(50)));
+            }
+        }
+    })();
+    peers::leave(&me);
+    result
+}
+
+/// Waits until nobody copies slots any more, when this is to be a primary.
+#[unconfined]
+pub fn end() {
+    let until = Instant::now() + Duration::from_secs(10);
+    while IS_BUSY.load(Ordering::Acquire) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    changes::slots().iter().filter(|s| s.is_synced()).for_each(|s| s.left.store(crate::session::now(), Ordering::Relaxed));
+}
+
+/// Up to where in the log a slot's reader may get changes: all standbys in `synchronized_standby_slots` have to have them,
+/// so that no subscriber is ahead of what may be the next primary. `told` is what was last said of one that hasn't.
+pub fn limit(slot: &Slot, limit: u64, told: &mut String) -> u64 {
+    if !slot.is_for_failover() {
+        return limit;
+    }
+    let mut least = limit;
+    for name in config::list("synchronized_standby_slots") {
+        const SETTING: &str = "parameter \"synchronized_standby_slots\"";
+        let found = changes::slot(&name).ok();
+        let place = found.as_ref().map_or(0, |s| s.place());
+        let waits = format!("Logical replication is waiting on the standby associated with replication slot \"{name}\".");
+        let (code, msg, detail, hint) = match &found {
+            None => ("22023", format!("replication slot \"{name}\" specified in {SETTING} does not exist"), waits, format!("Create the replication slot \"{name}\" or amend {SETTING}.")),
+            Some(s) if s.is_logical() => {
+                let detail = format!("Logical replication is waiting for correction on replication slot \"{name}\".");
+                ("22023", format!("cannot specify logical replication slot \"{name}\" in {SETTING}"), detail, format!("Remove the logical replication slot \"{name}\" from {SETTING}."))
+            }
+            Some(s) if s.fault().is_some() => {
+                ("55000", format!("physical replication slot \"{name}\" specified in {SETTING} has been invalidated"), waits, format!("Drop and recreate the replication slot \"{name}\", or amend {SETTING}."))
+            }
+            Some(_) if place >= limit => continue,
+            Some(s) if s.reader() == 0 => {
+                ("55000", format!("replication slot \"{name}\" specified in {SETTING} does not have active_pid"), waits, format!("Start the standby associated with the replication slot \"{name}\", or amend {SETTING}."))
+            }
+            Some(_) => {
+                least = least.min(place);
+                continue;
+            }
+        };
+        let is_of_use = found.is_some_and(|s| !s.is_logical() && s.fault().is_none());
+        least = least.min(if is_of_use { place } else { 0 });
+        if *told != msg {
+            crate::journal::report("WARNING", &PgErr { detail: Some(detail), hint: Some(hint), ..PgErr::new(code, msg.clone()) });
+            *told = msg;
+        }
+    }
+    if least == limit {
+        told.clear();
+    }
+    least
+}
+
+/// Waits until a slot's reader may have all up to a place.
+#[unconfined]
+pub fn wait(slot: &Slot, place: u64) -> Res<()> {
+    let mut told = String::new();
+    while limit(slot, place, &mut told) < place {
+        peers::me().check()?;
+        crate::settings::catch_up();
+        peers::while_waiting("Client", "WaitForStandbyConfirmation", || thread::sleep(Duration::from_millis(20)));
+    }
+    Ok(())
+}
+
+/// Fails if a slot is a copy that a standby keeps, of which nobody else may do something.
+pub fn check(name: &str, what: &str) -> Res<()> {
+    if !standby::is_on() || !changes::slot(name).is_ok_and(|s| s.is_synced()) {
+        return Ok(());
+    }
+    err_detail("55000", what.replace("%s", &format!("replication slot \"{name}\"")), "This replication slot is being synchronized from the primary server.".to_string())
+}

@@ -1,5 +1,6 @@
 //! `INSERT`, `UPDATE` and `DELETE`, with the rules that a table has for its rows.
 
+use crate::txn::Snapshot;
 use crate::ast::{Act, Action, Change as ChangeStmt, Conflict, Dot, Expr, Insert, Item, Merge, Name, Pair, Returning, Set, Stmt, Strength, Subscript, Waiting};
 use crate::catalog;
 use crate::db::{self, Db, Object, Relation, Trigger};
@@ -36,6 +37,9 @@ pub struct Rules {
     pub triggers: Vec<Fire>,
     /// The columns that the statement gives values, from 1, if that matters for who may see them.
     pub written: Vec<u32>,
+    /// The functions that the row's columns, checks and indexes call, which whoever writes a row has to have the right to.
+    /// Those of indexes only count for new rows, as an update may leave the index alone.
+    pub called: Vec<(u32, bool)>,
 }
 
 // What a trigger can be for.
@@ -149,6 +153,8 @@ struct Before {
     row: Option<Vec<Val<'static>>>,
     /// The table that it was in, and where.
     was: Option<(u32, Tid)>,
+    /// Who made that version, and who changed it.
+    by: (u64, u64),
     is_gone: bool,
     action: &'static str,
 }
@@ -218,6 +224,11 @@ impl Modify {
         }
     }
 
+    /// Where the counts of a `MERGE` are.
+    pub fn merging(&self) -> Option<usize> {
+        if let Kind::Merge(g) = &self.kind { Some(crate::explain::place(g)) } else { None }
+    }
+
     /// What it is called for one table that it may change, or None if it surely doesn't change that one's rows.
     pub fn verb_for(&self, id: u32) -> Option<&'static str> {
         let verb = match &self.kind {
@@ -240,6 +251,26 @@ impl Modify {
     /// Whether it finds rows in a table of its family.
     fn changes(&self, id: u32) -> bool {
         self.source().is_some_and(|p| scans(p, id))
+    }
+
+    /// Whether finding its rows calls functions that may see which of them have changed so far.
+    pub fn asks_while_changing(&self) -> bool {
+        fn asks(plan: &Plan) -> bool {
+            let mut found = false;
+            plan.each_x(&mut |x| found |= crate::expr::is_volatile(x));
+            plan.each_input(&mut |p| found = found || asks(p));
+            found
+        }
+        match &self.kind {
+            Kind::Update(Source::Scan(_, filter), _) | Kind::Delete(Source::Scan(_, filter)) => filter.as_ref().is_some_and(crate::expr::is_volatile),
+            Kind::Update(Source::Join(plan, _), _) | Kind::Delete(Source::Join(plan, _)) => asks(plan),
+            _ => false,
+        }
+    }
+
+    /// Whether only one of its family's tables is left to look at.
+    pub fn is_of_one(&self) -> bool {
+        self.family.as_ref().is_some_and(|f| f.members.iter().filter(|m| self.changes(m.table.id)).count() == 1)
     }
 
     /// How it finds the rows, if it does that itself.
@@ -275,7 +306,7 @@ fn is_referenced(db: &Db, table: &Table) -> bool {
 fn scans(plan: &Plan, id: u32) -> bool {
     let is_never = |x: &X| matches!(x, X::Const(Val::Bool(false) | Val::Null)) || matches!(x, X::And(l) if l.iter().any(|x| matches!(x, X::Const(Val::Bool(false) | Val::Null))));
     match plan {
-        Plan::Scan { filter: Some(x), .. } | Plan::Gate(_, x) | Plan::Filter(_, x) if is_never(x) => return false,
+        Plan::Scan { filter: Some(x), .. } | Plan::Gate(_, x) | Plan::Filter(_, x, _) if is_never(x) => return false,
         Plan::Join(j) if !j.is_left && !j.is_full && j.on.as_ref().is_some_and(is_never) => return false,
         _ => {}
     }
@@ -301,7 +332,7 @@ pub fn fill_virtual(table: &Table, generated: &[(usize, X)], row: &mut [Val<'sta
 impl Rules {
     pub fn of(db: &Db, table: &Table) -> Res<Rules> {
         let named = crate::db::named(&table.columns);
-        let mut rules = Rules { generated: Vec::new(), checks: Vec::new(), promises: Vec::new(), guards: Vec::new(), is_referenced: is_referenced(db, table), triggers: Vec::new(), written: Vec::new() };
+        let mut rules = Rules { generated: Vec::new(), checks: Vec::new(), promises: Vec::new(), guards: Vec::new(), is_referenced: is_referenced(db, table), triggers: Vec::new(), written: Vec::new(), called: Vec::new() };
         for (i, c) in table.columns.iter().enumerate() {
             if let (true, Some(text)) = (c.is_generated, &c.default) {
                 let (x, from) = db.bind_over(&*table, &named, text)?;
@@ -315,6 +346,7 @@ impl Rules {
         // PostgreSQL checks them by their names.
         rules.checks.sort_by(|a, b| a.0.cmp(&b.0));
         if db.has_routines.load(Ordering::Acquire) {
+            rules.called = called(db, table, &named)?;
             for trigger in db.triggers_of(table.id) {
                 if trigger.enabled != b'D' {
                     let when = match &trigger.when {
@@ -343,6 +375,21 @@ impl Rules {
     fn has(&self, timing: u8, for_row: bool, event: u8) -> bool {
         self.triggers.iter().any(|f| f.fits(timing, for_row, event, None))
     }
+}
+
+/// The functions of users that a table's rows go through, if any function has rights that differ from the usual.
+fn called(db: &Db, table: &Table, columns: &[crate::db::Named]) -> Res<Vec<(u32, bool)>> {
+    let computed = table.columns.iter().filter(|c| c.is_generated).filter_map(|c| c.default.as_ref()).map(|t| (t, false));
+    let checks = table.checks.iter().filter(|c| c.is_enforced).map(|c| (&c.text, false));
+    let keys = table.indexes.iter().flat_map(|i| i.keys.iter().zip(&i.shown).filter(|k| !matches!(k.0, X::Col(_))).map(|k| &k.1.text).chain(&i.filter_text)).map(|t| (t, true));
+    let texts: Vec<(&String, bool)> = computed.chain(checks).chain(keys).filter(|t| t.0.contains('(')).collect();
+    let mut out = Vec::new();
+    if !texts.is_empty() && db.has_closed_functions() {
+        for (text, is_index) in texts {
+            out.extend(db.needs_in(table, columns, text)?.into_iter().filter(|id| db.function(*id).is_some()).map(|id| (id, is_index)));
+        }
+    }
+    Ok(out)
 }
 
 /// Binds a trigger's condition over the old row and the new one.
@@ -397,9 +444,14 @@ impl Fire {
 
 /// How a row is shown in an error's detail: the columns that the role may see, and those that it has `written` itself.
 pub fn failing(table: &Table, row: &[Val], written: &[u32]) -> String {
+    shown_row(table, row, written).map_or(String::new(), |r| format!("Failing row contains {r}."))
+}
+
+/// `(1, null)`, or `(a) = (1)` if the role may not see all.
+pub fn shown_row(table: &Table, row: &[Val], written: &[u32]) -> Option<String> {
     let mut parts = Vec::new();
     if crate::policy::is_active(table) {
-        return String::new();
+        return None;
     }
     let all: Vec<usize> = (0..table.columns.len()).collect();
     let is_open = crate::roles::may_see(table, &all);
@@ -414,9 +466,9 @@ pub fn failing(table: &Table, row: &[Val], written: &[u32]) -> String {
         parts.push(if head.len() < text.len() { format!("{head}...") } else { text });
     }
     match (is_open, parts.is_empty()) {
-        (true, _) => format!("Failing row contains ({}).", parts.join(", ")),
-        (false, true) => String::new(),
-        _ => format!("Failing row contains ({}) = ({}).", names_of(table, &seen), parts.join(", ")),
+        (true, _) => Some(format!("({})", parts.join(", "))),
+        (false, true) => None,
+        _ => Some(format!("({}) = ({})", names_of(table, &seen), parts.join(", "))),
     }
 }
 
@@ -1298,7 +1350,7 @@ impl<'a> Binder<'a> {
         let mut moving = Vec::new();
         let family = self.family_of(&target)?;
         let unless = std::mem::take(&mut self.unless);
-        if s.from.is_empty() && target.source.is_none() && family.is_none() && self.rows_of.is_none() {
+        if s.from.is_empty() && !s.filter.as_ref().is_some_and(looks_among) && target.source.is_none() && family.is_none() && self.rows_of.is_none() {
             let mut scope = self.target_scope(&target, &alias, &[])?;
             let mut conditions = self.target(&target, &mut scope, &s.filter)?;
             sets = match &s.sets {
@@ -1340,7 +1392,7 @@ impl<'a> Binder<'a> {
                 Ok(out)
             })?;
             is_read = reads;
-            moving = if event == UPDATE { places } else { Vec::new() };
+            moving = places.into_iter().filter(|p| event == UPDATE || p.1 == 3).collect();
             let mut bound = bound.into_iter();
             let list: Vec<(usize, X)> = columns.into_iter().zip(bound.by_ref()).collect();
             if self.rows_of.is_some() {
@@ -1368,8 +1420,13 @@ impl<'a> Binder<'a> {
         // A rule's conditions are over the old row and the new one, which is made of the old one.
         let mut skip = Vec::new();
         for x in unless {
+            let value = |c: usize| sets.iter().flatten().find(|s| s.0 == c).map_or(X::Col(c), |s| s.1.clone());
+            let computed = |x: &X| rewrite(x, &mut |x| Ok(if let X::Col(c) = x { Some(value(*c)) } else { None }));
             skip.push(rewrite(&x, &mut |x| match x {
-                X::Col(c) if *c >= own => Ok(Some(sets.iter().flatten().find(|s| s.0 == c - own).map_or(X::Col(c - own), |s| s.1.clone()))),
+                X::Col(c) if *c >= own => match rules.generated.iter().find(|g| g.0 == c - own) {
+                    Some((_, x)) => computed(x).map(Some),
+                    None => Ok(Some(value(c - own))),
+                },
                 _ => Ok(None),
             })?);
         }
@@ -1387,6 +1444,17 @@ impl<'a> Binder<'a> {
     }
 }
 
+/// Whether a condition looks for something among a query's rows, which is best done as a join.
+fn looks_among(e: &Expr) -> bool {
+    match e {
+        Expr::And(list) => list.iter().any(looks_among),
+        Expr::InQuery(_, _, not, _) => !not,
+        Expr::Exists(_) => true,
+        Expr::Not(e) => matches!(&**e, Expr::Exists(_)),
+        _ => false,
+    }
+}
+
 /// Whether a plan reads rows that an insert could add to.
 fn reads_tables(plan: &Plan) -> bool {
     let mut found = matches!(plan, Plan::Scan { .. } | Plan::IndexJoin(_) | Plan::Cte { .. });
@@ -1394,6 +1462,23 @@ fn reads_tables(plan: &Plan) -> bool {
         crate::expr::walk(x, &mut |x| found |= matches!(x, X::Sub(_, _, _)));
     });
     plan.each_input(&mut |p| found |= reads_tables(p));
+    found
+}
+
+/// Whether a plan reads some tables, or may.
+fn reads(db: &Db, plan: &Plan, tables: &[u32]) -> bool {
+    let mut found = match plan {
+        Plan::Scan { table, .. } => tables.contains(&table.id),
+        Plan::IndexJoin(j) => tables.contains(&j.table.id),
+        Plan::Family { root, .. } => tables.contains(&root.id) || family::below(db, root).iter().any(|t| tables.contains(&t.id)),
+        _ => false,
+    };
+    plan.each_x(&mut |x| {
+        crate::expr::walk(x, &mut |x| if let X::Sub(p, _, _) = x {
+            found |= reads(db, &p.query.plan, tables);
+        });
+    });
+    plan.each_input(&mut |p| found |= reads(db, p, tables));
     found
 }
 
@@ -1422,8 +1507,8 @@ fn seen<'r>(store: &Store, bytes: &'r [u8], place: Tid, own: u64, is_wide: bool,
     if is_wide {
         out.push(Val::Int(store.table.id as i64));
         out.push(show_place(place));
-        out.push(Val::text(own.to_string()));
-        out.extend([Val::text("0".to_string()), Val::text("0".to_string()), Val::text("0".to_string())]);
+        out.push(crate::kinds::short_xid(own));
+        out.extend([Val::Int(0), Val::Int(0), Val::Int(0)]);
         out.push(Val::Int(place.cast_signed()));
     }
     out.extend(others.iter().map(|v| v.clone()));
@@ -1718,6 +1803,9 @@ impl<'s> Store<'s> {
 
     /// Fills in what is computed, and checks the row.
     pub fn check(&self, row: &mut [Val<'static>], event: u8) -> Res<()> {
+        for (f, _) in self.rules.called.iter().filter(|f| event == INSERT || !f.1) {
+            crate::roles::check(*f, b'X', 0)?;
+        }
         self.compute(row)?;
         self.check_guards(event, row, false)?;
         if self.table.remote.is_some() {
@@ -1811,6 +1899,8 @@ impl Before {
         row.push(Val::text(self.action.to_string()));
         row.push(self.was.map_or(Val::Null, |w| Val::Int(w.0 as i64)));
         row.push(self.was.map_or(Val::Null, |w| show_place(w.1)));
+        let shown = |n: u64| if self.was.is_some() { crate::kinds::short_xid(n) } else { Val::Null };
+        row.extend([self.by.0, self.by.1, 0, 0].map(shown));
     }
 }
 
@@ -1865,7 +1955,17 @@ impl<'a> Exec<'a> {
         let is_inner = env.running.fetch_add(1, Ordering::Relaxed) > 0;
         let mut count = 0u64;
         let mut is_open = true;
-        let mut done = |store: &Store, bytes: &[u8], place: Tid, others: &[Val], before: Before| -> Res<()> {
+        // The transaction that a version is from.
+        let born = |table: &Table, place: Tid| {
+            // A foreign table has no pages here.
+            if table.remote.is_some() {
+                return 0;
+            }
+            let page = table.heap.page(page_of(place));
+            let xmin = page.read().slots.get(slot_of(place)).map_or(0, |s| crate::txn::bare(s.xmin));
+            xmin
+        };
+        let mut done = |store: &Store, bytes: &[u8], place: Tid, others: &[Val], mut before: Before| -> Res<()> {
             count += 1;
             if m.returning.is_empty() || !is_open {
                 return Ok(());
@@ -1876,15 +1976,25 @@ impl<'a> Exec<'a> {
                 let v = match k {
                     0 => Val::Int(store.table.id as i64),
                     1 => show_place(place),
+                    2 if !before.is_gone => crate::kinds::short_xid(writer.own.xid),
+                    3 => crate::kinds::short_xid(if before.is_gone { writer.own.xid } else { 0 }),
                     _ => continue,
                 };
                 *at_mut(&mut row, m.table.tys.len() + i) = v;
             }
             if m.is_wide && before.row.is_some() && matches!(m.kind, Kind::Insert(..)) {
                 // `INSERT .. ON CONFLICT` locks a row before it changes it, by which clients tell the two apart.
-                *at_mut(&mut row, m.table.tys.len() + 3) = Val::text(writer.own.xid.to_string());
+                *at_mut(&mut row, m.table.tys.len() + 3) = crate::kinds::short_xid(writer.own.xid);
+            }
+            if m.is_wide && before.is_gone && place != 0 && store.table.remote.is_none() {
+                *at_mut(&mut row, m.table.tys.len() + 2) = crate::kinds::short_xid(born(store.table, place));
+                *at_mut(&mut row, m.table.tys.len() + 3) = crate::kinds::short_xid(writer.own.xid);
             }
             if m.with_old {
+                if let Some((table, place)) = before.was {
+                    let xmin = if table == store.table.id { born(store.table, place) } else { self.db.table_by_id(table).map_or(0, |t| born(&t, place)) };
+                    before.by = (xmin, writer.own.xid);
+                }
                 before.add_to(&mut row, m.table.tys.len());
             }
             let mut out = Vec::with_capacity(m.returning.len());
@@ -1929,36 +2039,31 @@ impl<'a> Exec<'a> {
                     }
                     Ok(())
                 };
-                if reads_tables(plan) {
-                    // The rows are read first, since they may come from the same table.
-                    for row in self.rows(plan)? {
-                        insert(row)?;
-                    }
-                } else {
+                let mut into = vec![m.table.id];
+                into.extend(family::below(self.db, &m.table).iter().map(|t| t.id));
+                // Rows that may come from the same table are read first.
+                if !reads_tables(plan) || crate::shelf::is_apart(plan) && !reads(self.db, plan, &into) {
                     self.run(plan, &mut |row| {
                         insert(row.owned())?;
                         Ok(true)
                     })?;
-                }
-            }
-            Kind::Update(source, sets) => {
-                for (table, place, others) in self.sources(m, source)? {
-                    let own = if table == m.table.id { None } else { Some(store.of_family(m, table)?) };
-                    let store = own.as_ref().unwrap_or(&store);
-                    if let Some(c) = self.change_row(m, store, source, writer, place, &others, Some(sets))? {
-                        let new = if c.table == store.table.id { None } else { Some(store.sibling(m, c.table)?) };
-                        done(new.as_ref().unwrap_or(store), &c.bytes, c.place, &others, Before { row: Some(c.old), was: Some(c.was), ..Before::default() })?;
+                } else {
+                    // shortcut: they are all in memory, and could go to a file.
+                    for row in self.rows(plan)? {
+                        insert(row)?;
                     }
                 }
             }
-            Kind::Delete(source) => {
-                for (table, place, others) in self.sources(m, source)? {
+            Kind::Update(source, _) | Kind::Delete(source) => {
+                let sets = if let Kind::Update(_, sets) = &m.kind { Some(sets.as_slice()) } else { None };
+                self.sources(m, source, &mut |table, place, others| {
                     let own = if table == m.table.id { None } else { Some(store.of_family(m, table)?) };
                     let store = own.as_ref().unwrap_or(&store);
-                    if let Some(c) = self.change_row(m, store, source, writer, place, &others, None)? {
-                        done(store, &c.bytes, c.place, &others, Before::default())?;
-                    }
-                }
+                    let Some(c) = self.change_row(m, store, source, writer, place, &others, sets)? else { return Ok(()) };
+                    let new = if c.table == store.table.id { None } else { Some(store.sibling(m, c.table)?) };
+                    let before = if sets.is_some() { Before { row: Some(c.old), was: Some(c.was), ..Before::default() } } else { Before { is_gone: true, ..Before::default() } };
+                    done(new.as_ref().unwrap_or(store), &c.bytes, c.place, &others, before)
+                })?;
             }
             Kind::Merge(g) => self.merge(m, g, &store, writer, &mut done)?,
         }
@@ -2074,13 +2179,15 @@ impl<'a> Exec<'a> {
                 let old = if event == INSERT { None } else { Some(old) };
                 let Some(now) = store.instead(event, old.clone(), new)? else { continue };
                 let action = if event == INSERT { "INSERT" } else if event == UPDATE { "UPDATE" } else { "DELETE" };
-                done(store, &row::encode(&now), 0, &others, Before { row: old, was: None, is_gone: event == DELETE, action })?;
+                done(store, &row::encode(&now), 0, &others, Before { row: old, is_gone: event == DELETE, action, ..Before::default() })?;
             }
             return Ok(());
         }
         let mut touched = HashSet::new();
         let root = store;
-        for mut row in self.rows(&g.plan)? {
+        let rows = self.rows(&g.plan)?;
+        let (all, mut acts) = (rows.len() as u64, [0; 4]);
+        for mut row in rows {
             let others = row.split_off(if m.family.is_some() { 3 } else { 2 });
             let own = match row.get(2) {
                 Some(Val::Int(table)) => Some(root.of_family(m, low32(table.cast_unsigned()))?),
@@ -2091,6 +2198,7 @@ impl<'a> Exec<'a> {
             if let Some(Val::Int(place)) = row.first() {
                 let place = place.cast_unsigned();
                 // Whether the row was there to look at, and still goes with its source.
+                let nothing = vec![Val::Null; others.len()];
                 let (is_there, is_paired) = (std::cell::Cell::new(false), std::cell::Cell::new(true));
                 #[allow(clippy::type_complexity)]
                 let choose = |bytes: &[u8], later: Option<Tid>| -> Res<Option<(Vec<Val<'static>>, Option<&[(usize, X)]>)>> {
@@ -2101,11 +2209,14 @@ impl<'a> Exec<'a> {
                         Some(x) if is_later => holds(x, &row)?,
                         _ => true,
                     };
-                    if !is_shown || is_later && has_source && !holds(&g.on, &row)? {
-                        is_paired.set(false);
+                    let is_parted = is_shown && is_later && has_source && !holds(&g.on, &row)?;
+                    is_paired.set(is_shown && !is_parted);
+                    if !is_shown {
                         return Ok(None);
                     }
-                    let sets = match find(if has_source { Pair::Both } else { Pair::NoSource }, &row)? {
+                    // Without its source, it is one of those that have none. The source then goes on by itself.
+                    let row = if is_parted { seen(store, bytes, later.unwrap_or(place), writer.own.xid, false, &nothing) } else { row };
+                    let sets = match find(if has_source && !is_parted { Pair::Both } else { Pair::NoSource }, &row)? {
                         Some(Doing::Update(sets)) => Some(sets.as_slice()),
                         Some(Doing::Delete) => None,
                         _ => return Ok(None),
@@ -2126,9 +2237,12 @@ impl<'a> Exec<'a> {
                 if let Some(c) = self.change(store, writer, place, events, &choose).map_err(|e| was_changed(e, "updated or deleted"))? {
                     touched.insert((store.table.id, place));
                     let is_gone = c.event == DELETE;
+                    *at_mut(&mut acts, 1 + is_gone as usize) += 1;
                     let new = if c.table == store.table.id { None } else { Some(store.sibling(m, c.table)?) };
-                    done(new.as_ref().unwrap_or(store), &c.bytes, c.place, &others, Before { row: Some(c.old), was: Some(c.was), is_gone, action: if is_gone { "DELETE" } else { "UPDATE" } })?;
-                    continue;
+                    done(new.as_ref().unwrap_or(store), &c.bytes, c.place, if is_paired.get() { &others } else { &nothing }, Before { row: Some(c.old), was: Some(c.was), is_gone, action: if is_gone { "DELETE" } else { "UPDATE" }, ..Before::default() })?;
+                    if is_paired.get() {
+                        continue;
+                    }
                 }
                 // Another transaction has taken the row away meanwhile, or changed it.
                 if is_there.get() && is_paired.get() || !has_source {
@@ -2148,22 +2262,38 @@ impl<'a> Exec<'a> {
             let (place, new, bytes) = store.put(writer, new, !m.returning.is_empty())?;
             store.note(&new, None);
             store.after(INSERT, None, Some(&new), &[])?;
+            *at_mut(&mut acts, 0) += 1;
             done(store, &bytes, place, &others, Before { action: "INSERT", ..Before::default() })?;
+        }
+        if let Some(probe) = &self.constants.env.probe {
+            *at_mut(&mut acts, 3) = all.saturating_sub(acts.iter().sum());
+            probe.add(crate::explain::place(g), crate::explain::Count { acts, ..Default::default() });
         }
         Ok(())
     }
 
-    /// All rows are found before any is changed, so that no row is changed twice.
-    fn sources(&self, m: &Modify, source: &Source) -> Res<Vec<(u32, Tid, Vec<Val<'static>>)>> {
+    /// Gives all rows to change. They are found before any is changed, unless a condition may see that.
+    fn sources(&self, m: &Modify, source: &Source, each: &mut dyn FnMut(u32, Tid, Vec<Val<'static>>) -> Res<()>) -> Res<()> {
+        // The statement doesn't see its own changes then.
+        let is_apart = self.constants.env.is_apart && self.snap.own.xid == 0 && m.asks_while_changing();
         let mut found = Vec::new();
+        let mut give = |table: u32, place: Tid, others: Vec<Val<'static>>| {
+            if is_apart {
+                return each(table, place, others);
+            }
+            found.push((table, place, others));
+            Ok(())
+        };
         match source {
             Source::Scan(path, filter) => {
-                self.scan(&m.table, path, filter, m.is_wide, None, &mut |t, _| {
-                    found.push((m.table.id, t, Vec::new()));
+                let mut rows = 0;
+                self.scan(&m.table, path, filter, m.is_wide, None, &None, &mut |t, _| {
+                    rows += 1;
+                    give(m.table.id, t, Vec::new())?;
                     Ok(true)
                 })?;
                 if let Some(probe) = &self.constants.env.probe {
-                    probe.add(crate::explain::place(path), crate::explain::Count { loops: 1, rows: found.len() as u64, ..Default::default() });
+                    probe.add(crate::explain::place(path), crate::explain::Count { loops: 1, rows, ..Default::default() });
                 }
             }
             Source::Join(plan, _) => {
@@ -2174,14 +2304,17 @@ impl<'a> Exec<'a> {
                         let member = if m.family.is_some() { row.get(1) } else { Val::Null };
                         let (table, first) = if let Val::Int(table) = member { (low32(table.cast_unsigned()), 2) } else { (m.table.id, 1) };
                         if seen.insert((table, place)) {
-                            found.push((table, place.cast_unsigned(), (first..row.width()).map(|i| row.get(i).owned()).collect()));
+                            give(table, place.cast_unsigned(), (first..row.width()).map(|i| row.get(i).owned()).collect())?;
                         }
                     }
                     Ok(true)
                 })?;
             }
         }
-        Ok(found)
+        for (table, place, others) in found {
+            each(table, place, others)?;
+        }
+        Ok(())
     }
 
     /// Changes one row of a scan, or deletes it.
@@ -2233,7 +2366,7 @@ impl<'a> Exec<'a> {
         if has_before && table.remote.is_none() {
             // Nobody else changes the row while its triggers run, so they run once.
             // shortcut: if another transaction has just changed it, they may run again for its new version.
-            table.heap.lock_row(&self.db.storage, writer, place, if events & DELETE == 0 { Strength::NoKeyUpdate } else { Strength::Update }, Waiting::Wait)?;
+            table.heap.lock_row(&self.db.storage, writer, place, if events & DELETE == 0 { Strength::NoKeyUpdate } else { Strength::Update }, Waiting::Wait, true)?;
         }
         let mut last: (Vec<Val<'static>>, Option<Vec<Val<'static>>>, Vec<u8>) = Default::default();
         let (mut event, mut columns) = (DELETE, Vec::new());
@@ -2545,7 +2678,7 @@ fn find_covering<T: Drop>(
     for part in parts {
         let (path, _) = path_to(&part.table, &part.conditions);
         let mut goes_on = true;
-        Exec::new(c).scan(&part.table, &path, &all_of(part.conditions), false, None, &mut |t, row| {
+        Exec::new(c).scan(&part.table, &path, &all_of(part.conditions), false, None, &None, &mut |t, row| {
             let mut held = None;
             if let Some((column, wanted)) = period {
                 let own = part.map.as_ref().map_or(column, |m| *at(m, column));
@@ -2579,7 +2712,14 @@ pub fn settle(db: &'static Db, env: &Env, all: bool) -> Res<Vec<Later>> {
         let own = crate::session::own_now().unwrap_or_else(|| old.own.clone());
         let writer = Writer { own: own.clone(), is_repeatable: old.is_repeatable, stripe: old.stripe, held: old.held.clone(), changes: old.changes.clone() };
         // What others have committed meanwhile counts too. The session's own horizon still protects all this.
-        let snap = db.storage.txns.snapshot(own, &AtomicU64::new(0));
+        let snap = db.storage.txns.snapshot(own.clone(), &AtomicU64::new(0));
+        // A transaction with one snapshot for all it does looks up what a key leads to with that, but for what lies in partitions.
+        let fixed = old.is_repeatable.then(|| {
+            let mut snap = env.snap.clone();
+            snap.own = own;
+            snap
+        });
+        let snap = fixed.clone().filter(|_| matches!(&later, Later::Needs { table, foreign, .. } if !leads_to_parts(db, *table, *foreign))).unwrap_or(snap);
         let mut inner = Env::new(Vec::new(), snap, env.now, 0, Some(writer));
         inner.moved = env.moved.clone();
         let env = inner;
@@ -2594,7 +2734,7 @@ pub fn settle(db: &'static Db, env: &Env, all: bool) -> Res<Vec<Later>> {
                 let mut key = foreign.to_le_bytes().to_vec();
                 values.iter().for_each(|v| v.pack(&mut key));
                 if seen.insert(key) {
-                    needs(db, &c, table, foreign, values)?;
+                    family::without_view(|| needs(db, &c, table, foreign, values))?;
                 }
             }
             Later::Unique { table, index, row } => {
@@ -2610,7 +2750,7 @@ pub fn settle(db: &'static Db, env: &Env, all: bool) -> Res<Vec<Later>> {
                 for (table, f) in db.referrers(target.id).into_iter().filter(|r| r.1.is_enforced && r.1.parent == 0) {
                     let is_deferred = !all && env.settings.is_later(f.id, f.is_deferrable, f.is_deferred);
                     let plain = Later::Gone { target: target.clone(), leaf, old: old.clone(), new: new.clone() };
-                    if !gone(db, &c, &target, leaf, &table, &f, &old, new.as_deref(), is_deferred)? {
+                    if !family::without_view(|| gone(db, &c, fixed.as_ref(), &target, leaf, &table, &f, &old, new.as_deref(), is_deferred))? {
                         waiting.push(plain);
                     }
                 }
@@ -2697,6 +2837,11 @@ fn constraints_in(db: &'static Db, name: &str, schema: u32) -> Vec<(u32, bool)> 
     found
 }
 
+fn leads_to_parts(db: &Db, table: u32, foreign: u32) -> bool {
+    let target = db.table_by_id(table).and_then(|t| t.foreigns.iter().find(|f| f.id == foreign).map(|f| f.target));
+    target.and_then(|t| db.table_by_id(t)).is_some_and(|t| t.kin.split.is_some())
+}
+
 fn needs(db: &'static Db, c: &Ctx, table: u32, foreign: u32, values: Vec<Val<'static>>) -> Res<()> {
     let Some(table) = db.table_by_id(table) else { return Ok(()) };
     let Some(f) = table.foreigns.iter().find(|f| f.id == foreign) else { return Ok(()) };
@@ -2735,7 +2880,7 @@ fn needs(db: &'static Db, c: &Ctx, table: u32, foreign: u32, values: Vec<Val<'st
             let detail = format!("Key {}is not present in table \"{}\".", shown_key(&table, &f.columns, &values), target.name);
             return about(err_detail("23503", msg, detail), &table, "", &f.name);
         };
-        if holder.heap.lock_row(&db.storage, writer, *place, Strength::KeyShare, Waiting::Wait)? == Locked::Yes {
+        if holder.heap.lock_row(&db.storage, writer, *place, Strength::KeyShare, Waiting::Wait, false)? == Locked::Yes {
             return Ok(());
         }
         snap = db.storage.txns.snapshot(writer.own.clone(), &AtomicU64::new(0));
@@ -2754,7 +2899,7 @@ fn is_covered(db: &'static Db, c: &Ctx, target: &Arc<Table>, f: &Foreign, key: &
             Ok((true, Some((table.clone(), t))))
         })?;
         for (holder, place) in found {
-            if holder.heap.lock_row(&db.storage, writer, place, Strength::KeyShare, Waiting::Wait)? != Locked::Yes {
+            if holder.heap.lock_row(&db.storage, writer, place, Strength::KeyShare, Waiting::Wait, false)? != Locked::Yes {
                 snap = db.storage.txns.snapshot(writer.own.clone(), &AtomicU64::new(0));
                 continue 'again;
             }
@@ -2818,11 +2963,13 @@ fn cascade_text(table: &Table, f: &Foreign, action: Action, is_update: bool) -> 
     format!("{head} WHERE {}", keys.join(" AND "))
 }
 
-/// Does what a foreign key says when a row that it leads to is gone. False if it has to wait.
+/// Does what a foreign key says when a row that it leads to is gone. False if it has to wait. `fixed` is the snapshot that a
+/// transaction has for all it does: it can't change rows that this doesn't see.
 #[allow(clippy::too_many_arguments)]
 fn gone(
     db: &'static Db,
     c: &Ctx,
+    fixed: Option<&Snapshot>,
     target: &Arc<Table>,
     leaf: u32,
     table: &Arc<Table>,
@@ -2913,6 +3060,9 @@ fn gone(
     let (event, columns) = if sets.is_some() { (UPDATE, f.columns.as_slice()) } else { (DELETE, &[][..]) };
     store.begin(event, columns)?;
     for (holder, place) in rows {
+        if fixed.is_some_and(|snap| !holder.heap.is_seen(&db.storage.txns, place, snap)) {
+            return err("40001", "could not serialize access due to concurrent update".to_string());
+        }
         let own = if holder.id == table.id { None } else { Some(store.of_family(&modify, holder.id)?) };
         let store = own.as_ref().unwrap_or(&store);
         exec.change(store, writer, place, event, &|bytes, _| {
@@ -2951,13 +3101,13 @@ pub fn check_foreign(db: &'static Db, c: &Ctx, table: &Table, f: &Foreign) -> Re
     let parts = if target.kin.split.is_some() { family::reads(db, &target, &[])? } else { vec![family::Read { table: target.clone(), map: None, conditions: Vec::new(), gate: None }] };
     for part in parts {
         let targets: Vec<usize> = f.targets.iter().map(|c| part.map.as_ref().map_or(*c, |m| *at(m, *c))).collect();
-        exec.scan(&part.table, &Path::Seq, &None, false, None, &mut |_, row| {
+        exec.scan(&part.table, &Path::Seq, &None, false, None, &None, &mut |_, row| {
             let held = have.entry(key(row, targets.get(..count).unwrap_or(&[]))?).or_default();
             held.extend(targets.get(count).map(|c| row.get(*c).owned()));
             Ok(true)
         })?;
     }
-    exec.scan(table, &Path::Seq, &None, false, None, &mut |_, row| {
+    exec.scan(table, &Path::Seq, &None, false, None, &None, &mut |_, row| {
         let values: Vec<Val<'static>> = f.columns.iter().map(|c| row.get(*c).owned()).collect();
         let msg = || format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", table.name, f.name);
         if values.iter().any(|v| v.is_null()) {
@@ -2986,7 +3136,7 @@ pub fn check_foreign(db: &'static Db, c: &Ctx, table: &Table, f: &Foreign) -> Re
 /// Fails if a table has a row for which one of some conditions is true, each with the code and text of its error and the
 /// column that it is about.
 pub fn check_none(c: &Ctx, table: &Table, wrong: &[(X, &'static str, String, String)]) -> Res<()> {
-    Exec::new(c).scan(table, &Path::Seq, &None, false, None, &mut |_, row| {
+    Exec::new(c).scan(table, &Path::Seq, &None, false, None, &None, &mut |_, row| {
         for (x, code, msg, column) in wrong {
             if matches!(eval(x, row, c)?, Val::Bool(true)) {
                 return about(err(code, msg.clone()), table, column, "");
@@ -3004,7 +3154,7 @@ pub fn check_rows(c: &Ctx, table: &Table, name: &str, x: &X) -> Res<()> {
         return Ok(());
     }
     let not = Some(X::Not(Box::new(x.clone())));
-    Exec::new(c).scan(table, &Path::Seq, &not, false, None, &mut |_, _| {
+    Exec::new(c).scan(table, &Path::Seq, &not, false, None, &None, &mut |_, _| {
         about(err("23514", format!("check constraint \"{name}\" of relation \"{}\" is violated by some row", table.name)), table, "", name)
     })?;
     Ok(())

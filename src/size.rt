@@ -1,0 +1,232 @@
+//! How many rows a plan gives and has to read, as far as that can be foreseen, and whether it gives each value once.
+
+use crate::estimate::{Rel, Rels, whole};
+use crate::ast::Op;
+use crate::expr::{X, columns_of, rewrite, split};
+use crate::heap::Table;
+use crate::plan::{FromCall, Join, Path, Plan};
+use crate::types::Val;
+use std::sync::Arc;
+
+/// What PostgreSQL takes a condition for that nothing is known of.
+const LESS: f64 = 1.0 / 3.0;
+
+/// The tables that a plan's rows come from, each with whether its children's rows count and how many rows are left, and
+/// which column of which of them each column of the plan is.
+#[derive(Default, Drop)]
+struct Sources {
+    tables: Vec<(Arc<Table>, bool, f64)>,
+    columns: Vec<Option<(usize, usize)>>,
+}
+
+impl Sources {
+    fn of(table: &Arc<Table>, inherited: bool, rows: f64) -> Sources {
+        Sources { tables: vec![(table.clone(), inherited, rows)], columns: (0..table.columns.len()).map(|c| Some((0, c))).collect() }
+    }
+
+    fn column(&self, c: usize) -> Option<(usize, usize)> {
+        self.columns.get(c).copied().flatten()
+    }
+
+    /// Those of a join, with the columns that it takes from both sides.
+    fn join(self, inner: Sources, left: &[usize], right: &[usize]) -> Sources {
+        let first = self.tables.len();
+        let mut columns: Vec<_> = left.iter().map(|c| self.column(*c)).collect();
+        columns.extend(right.iter().map(|c| inner.column(*c).map(|(t, c)| (first + t, c))));
+        let mut tables = self.tables;
+        tables.extend(inner.tables);
+        Sources { tables, columns }
+    }
+
+    /// The same with all columns, those of the inner side behind so many of the outer one's.
+    fn pair(&self, inner: &Sources, width: usize) -> Sources {
+        let first = self.tables.len();
+        let mut columns: Vec<_> = (0..width).map(|c| self.column(c)).collect();
+        columns.extend(inner.columns.iter().map(|c| c.map(|(t, c)| (first + t, c))));
+        Sources { tables: self.tables.iter().chain(&inner.tables).cloned().collect(), columns }
+    }
+
+    fn rels<T>(&self, f: impl FnOnce(&Rels) -> T) -> T {
+        let mut rels = Vec::with_capacity(self.tables.len());
+        for (table, inherited, rows) in &self.tables {
+            let mut rel = Rel::new(table, *inherited);
+            rel.rows = *rows;
+            rels.push(rel);
+        }
+        f(&Rels { rels, columns: &self.columns, probes: Vec::new() })
+    }
+
+    /// How many of so many rows fulfil some conditions.
+    fn left(&self, rows: f64, conditions: &[X]) -> f64 {
+        if conditions.is_empty() { rows } else { whole(rows * self.rels(|r| r.all(conditions))) }
+    }
+}
+
+/// How many rows a plan gives.
+pub fn rows(plan: &Plan) -> f64 {
+    look(plan).0
+}
+
+pub fn join_rows(j: &Join) -> f64 {
+    look_join(j).0
+}
+
+fn look_join(j: &Join) -> (f64, Sources) {
+    let ((outer, left), (inner, right)) = (look(&j.outer), look(&j.inner));
+    let width = left.columns.len().max(j.outer_keys.iter().map(last_column).max().unwrap_or(0));
+    let keys: Vec<X> = j.outer_keys.iter().zip(&j.inner_keys).map(|(a, b)| same(a, b, width)).collect();
+    let mut all = left.pair(&right, width).left(outer * inner, &keys);
+    let is_once = || is_unique(&j.inner, &j.inner_keys.iter().filter_map(|x| if let X::Col(c) = x { Some(*c) } else { None }).collect::<Vec<usize>>());
+    if all > outer && is_once() {
+        all = whole(outer / 2.0);
+    }
+    if j.is_anti {
+        all = (outer - all).max(1.0);
+    } else if j.is_left {
+        all = all.max(outer);
+    }
+    if j.is_full {
+        all = all.max(inner);
+    }
+    if j.on.is_some() && !j.is_left {
+        all = whole(all * LESS);
+    }
+    (all, left.join(right, &j.outer_columns, &j.inner_columns))
+}
+
+fn look(plan: &Plan) -> (f64, Sources) {
+    match plan {
+        Plan::Once => (1.0, Sources::default()),
+        Plan::Values(list) => (list.len().max(1) as f64, Sources::default()),
+        Plan::Scan { table, filter, .. } => {
+            let rows = crate::plan::guess(table, &conditions(filter));
+            (rows, Sources::of(table, false, rows))
+        }
+        Plan::Family { root, filter, .. } => {
+            let all = Sources::of(root, true, 0.0);
+            let rows = all.rels(|r| r.rels.first().map_or(0.0, |r| whole(r.tuples * r.all(&conditions(filter)))));
+            (rows, Sources::of(root, true, rows))
+        }
+        Plan::Gate(input, _) | Plan::Lock { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } => look(input),
+        Plan::System(_, filter, _) => (if filter.is_some() { 20.0 } else { 1000.0 }, Sources::default()),
+        Plan::Function { calls, .. } => {
+            let one = |c: &FromCall| if let FromCall::Set(s) = c { crate::explain::set_rows(s) } else { 1.0 };
+            (calls.iter().map(one).fold(1.0, f64::max), Sources::default())
+        }
+        Plan::Cte { query, .. } => (rows(&query.plan), Sources::default()),
+        Plan::Work(..) => (1000.0, Sources::default()),
+        Plan::Recursive { base, .. } => (rows(base) * 10.0, Sources::default()),
+        Plan::Filter(input, x, _) => {
+            let (rows, from) = look(input);
+            let left = if from.tables.is_empty() { whole(rows * LESS) } else { from.left(rows, &conditions(&Some(x.clone()))) };
+            (left, from)
+        }
+        Plan::Project(input, list) => {
+            let (rows, mut from) = look(input);
+            from.columns = list.iter().map(|x| if let X::Col(c) = x { from.column(*c) } else { None }).collect();
+            (rows, from)
+        }
+        Plan::Join(j) => look_join(j),
+        Plan::IndexJoin(j) => {
+            let (outer, left) = look(&j.outer);
+            let inner = crate::plan::guess(&j.table, &conditions(&j.filter));
+            let right = Sources::of(&j.table, false, inner);
+            let width = left.columns.len().max(j.keys.iter().map(last_column).max().unwrap_or(0));
+            let keys: Vec<X> = j.keys.iter().zip(&j.index.keys).map(|(a, b)| same(a, b, width)).collect();
+            let all = left.pair(&right, width).left(outer * inner, &keys);
+            (if j.is_anti { (outer - all).max(1.0) } else if j.is_left { all.max(outer) } else { all }, left.join(right, &j.outer_columns, &j.inner_columns))
+        }
+        Plan::Apply(a) => {
+            let ((outer, left), (inner, right)) = (look(&a.outer), look(&a.inner));
+            (outer * inner, left.join(right, &a.outer_columns, &a.inner_columns))
+        }
+        Plan::Agg { input, groups, sets, .. } => {
+            let (rows, from) = look(input);
+            let one = |list: &[X]| if list.is_empty() { 1.0 } else { groups_of(&from, list, rows) };
+            let count = if sets.is_empty() { one(groups) } else { sets.iter().map(|s| one(&s.iter().filter_map(|g| groups.get(*g).cloned()).collect::<Vec<X>>())).sum() };
+            let columns = groups.iter().map(|x| if let X::Col(c) = x { from.column(*c) } else { None }).collect();
+            (count, Sources { columns, ..from })
+        }
+        Plan::Distinct(input, columns) => {
+            let (rows, from) = look(input);
+            let all = || (0..from.columns.len()).collect();
+            let list: Vec<X> = columns.clone().unwrap_or_else(all).into_iter().map(X::Col).collect();
+            (if list.is_empty() { rows } else { groups_of(&from, &list, rows) }, from)
+        }
+        Plan::Expand { input, sets } => {
+            let (rows, from) = look(input);
+            (rows * sets.iter().map(crate::explain::set_rows).fold(1.0, f64::max), from)
+        }
+        Plan::Limit { input, limit, offset, .. } => {
+            let (rows, from) = look(input);
+            let count = |x: &Option<X>| if let Some(X::Const(Val::Int(n))) = x { Some((*n).max(0) as f64) } else { None };
+            let rows = (rows - count(offset).unwrap_or(0.0)).max(1.0);
+            (count(limit).map_or(rows, |n| rows.min(n.max(1.0))), from)
+        }
+        Plan::Append(list) => (list.iter().map(rows).sum::<f64>().max(1.0), Sources::default()),
+        Plan::SetOp(_, _, _, a, _) => look(a),
+        Plan::Modify(_) | Plan::Ruled(_) => (1000.0, Sources::default()),
+    }
+}
+
+fn groups_of(from: &Sources, list: &[X], rows: f64) -> f64 {
+    from.rels(|r| r.groups(list, rows))
+}
+
+fn conditions(filter: &Option<X>) -> Vec<X> {
+    let mut out = Vec::new();
+    if let Some(x) = filter {
+        split(x.clone(), &mut out);
+    }
+    out
+}
+
+/// One more than the last column that an expression reads.
+fn last_column(x: &X) -> usize {
+    let mut columns = Vec::new();
+    columns_of(x, &mut columns);
+    columns.into_iter().max().map_or(0, |c| c + 1)
+}
+
+/// That a value equals one whose columns are behind so many others.
+fn same(a: &X, b: &X, width: usize) -> X {
+    let b = rewrite(b, &mut |x| Ok(if let X::Col(c) = x { Some(X::Col(c + width)) } else { None })).unwrap_or(X::Const(Val::Null));
+    X::Cmp(Op::Eq, Box::new(a.clone()), Box::new(b))
+}
+
+/// How many rows a plan reads.
+pub fn read(plan: &Plan) -> f64 {
+    match plan {
+        Plan::Scan { table, path: Path::Seq | Path::Keyed { .. }, .. } => table.heap.row_count() as f64,
+        Plan::Scan { .. } | Plan::Family { .. } | Plan::Function { .. } | Plan::System(..) | Plan::Values(_) => rows(plan),
+        Plan::IndexJoin(j) => read(&j.outer) + rows(plan),
+        Plan::Apply(a) => read(&a.outer) + rows(&a.outer) * read(&a.inner),
+        Plan::Cte { query, .. } => read(&query.plan),
+        plan => {
+            let mut all = 0.0;
+            plan.each_input(&mut |p| all += read(p));
+            all
+        }
+    }
+}
+
+/// Whether no two rows of a plan have the same values, none of them null, in some of its columns.
+pub fn is_unique(plan: &Plan, columns: &[usize]) -> bool {
+    match plan {
+        Plan::Scan { table, .. } => table.indexes.iter().any(|i| {
+            let is_in = |x: &X| matches!(x, X::Col(c) if columns.contains(c));
+            i.is_unique && i.is_valid && !i.is_deferrable && i.filter.is_none() && i.keys.iter().all(is_in)
+        }),
+        Plan::Project(input, list) => {
+            let below: Vec<usize> = columns.iter().filter_map(|c| if let Some(X::Col(c)) = list.get(*c) { Some(*c) } else { None }).collect();
+            is_unique(input, &below)
+        }
+        Plan::Filter(input, _, _) | Plan::Gate(input, _) | Plan::Sort { input, .. } => is_unique(input, columns),
+        Plan::Limit { limit: Some(X::Const(Val::Int(1))), .. } => true,
+        Plan::Limit { input, .. } => is_unique(input, columns),
+        Plan::Agg { groups, sets, .. } => sets.is_empty() && (0..groups.len()).all(|c| columns.contains(&c)),
+        Plan::Distinct(_, Some(list)) => list.iter().all(|c| columns.contains(c)),
+        Plan::Distinct(input, None) => matches!(&**input, Plan::Project(_, list) if (0..list.len()).all(|c| columns.contains(&c))),
+        _ => false,
+    }
+}

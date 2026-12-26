@@ -1,0 +1,314 @@
+//! Long values are stored compressed, in the two ways that PostgreSQL has: its own `pglz`, which finds the same matches
+//! as there, and `lz4`, whose blocks are those of LZ4 itself.
+
+use crate::safe::{at, at_mut, bug, len32, part};
+
+/// How a value is compressed, as the letters that `pg_attribute.attcompression` has.
+pub const PGLZ: u8 = b'p';
+pub const LZ4: u8 = b'l';
+
+pub fn name(method: u8) -> &'static str {
+    if method == LZ4 { "lz4" } else { "pglz" }
+}
+
+/// What `default_toast_compression` says.
+pub fn usual() -> u8 {
+    crate::settings::ask(|s| if s.get("default_toast_compression").is_some_and(|v| v == "lz4") { LZ4 } else { PGLZ })
+}
+
+/// A value made shorter, if that is worth it.
+pub fn squeezed(method: u8, raw: &[u8]) -> Option<Vec<u8>> {
+    if method == LZ4 { Some(lz4(raw)).filter(|out| out.len() + 2 < raw.len()) } else { pglz(raw) }
+}
+
+/// A value as it was, which had `len` bytes.
+pub fn unsqueezed(method: u8, packed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let is_whole = if method == LZ4 { un_lz4(packed, &mut out) } else { un_pglz(packed, len, &mut out) }.is_some();
+    if !is_whole || out.len() != len {
+        bug("a compressed value is damaged");
+    }
+    out
+}
+
+/// Repeats what is `back` bytes behind the end.
+fn repeat(out: &mut Vec<u8>, back: usize, len: usize) -> Option<()> {
+    let start = out.len().checked_sub(back).filter(|_| back > 0)?;
+    let end = out.len() + len;
+    // What was copied is there to copy again.
+    while out.len() < end {
+        let more = (end - out.len()).min(out.len() - start);
+        out.extend_from_within(start..start + more);
+    }
+    Some(())
+}
+
+const HISTORY: usize = 4096;
+const LONGEST: usize = 273;
+/// No entry before this one. Entry 0 is the end of each list.
+const FIRST: u16 = u16::MAX;
+
+/// Earlier places, in lists of those whose next four bytes have the same hash.
+#[derive(Drop)]
+struct Past<'a> {
+    raw: &'a [u8],
+    starts: Vec<u16>,
+    /// The next and the previous entry, the hash, and the place.
+    all: Vec<(u16, u16, u16, u32)>,
+    next: usize,
+    is_full: bool,
+}
+
+impl Past<'_> {
+    fn hash(&self, i: usize) -> usize {
+        let of = |n: usize| (*at(self.raw, i + n)).cast_signed() as i32;
+        // The bytes are signed, as `char` is there.
+        let hash = if self.raw.len() - i < 4 { of(0) } else { of(0) << 6 ^ of(1) << 4 ^ of(2) << 2 ^ of(3) };
+        hash.cast_unsigned() as usize & (self.starts.len() - 1)
+    }
+
+    fn add(&mut self, i: usize) {
+        let hash = self.hash(i);
+        if self.is_full {
+            let (next, previous, old, _) = *at(&self.all, self.next);
+            if previous == FIRST {
+                *at_mut(&mut self.starts, old as usize) = next;
+            } else {
+                at_mut(&mut self.all, previous as usize).0 = next;
+            }
+            at_mut(&mut self.all, next as usize).1 = previous;
+        }
+        let start = *at(&self.starts, hash);
+        *at_mut(&mut self.all, self.next) = (start, FIRST, hash as u16, i as u32);
+        at_mut(&mut self.all, start as usize).1 = self.next as u16;
+        *at_mut(&mut self.starts, hash) = self.next as u16;
+        self.next += 1;
+        if self.next > HISTORY {
+            self.next = 1;
+            self.is_full = true;
+        }
+    }
+
+    /// The longest earlier match, and how far back it is. The more were looked at, the shorter one will do.
+    fn find(&self, i: usize) -> Option<(usize, usize)> {
+        let mut entry = *at(&self.starts, self.hash(i));
+        let (mut len, mut back, mut good) = (0, 0, 128);
+        let ahead = part(self.raw, i, (i + LONGEST).min(self.raw.len()));
+        while entry != 0 {
+            let (next, _, _, place) = *at(&self.all, entry as usize);
+            let place = place as usize;
+            if i - place >= 0xfff {
+                break;
+            }
+            // Only one that is longer than the best so far counts, so its last byte is looked at first.
+            if ahead.get(len).is_some_and(|b| b == at(self.raw, place + len)) {
+                let same = ahead.iter().zip(part(self.raw, place, place + ahead.len())).take_while(|(a, b)| a == b).count();
+                if same > len {
+                    (len, back) = (same, i - place);
+                }
+            }
+            entry = next;
+            if entry != 0 {
+                if len >= good {
+                    break;
+                }
+                good -= good * 10 / 100;
+            }
+        }
+        if len > 2 { Some((len, back)) } else { None }
+    }
+}
+
+fn pglz(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 32 {
+        return None;
+    }
+    let most = if raw.len() > i32::MAX as usize / 100 { raw.len() / 100 * 75 } else { raw.len() * 75 / 100 };
+    let lists = match raw.len() {
+        0..128 => 512,
+        128..256 => 1024,
+        256..512 => 2048,
+        512..1024 => 4096,
+        _ => 8192,
+    };
+    let mut past = Past { raw, starts: vec![0; lists], all: vec![(0, FIRST, 0, 0); HISTORY + 1], next: 1, is_full: false };
+    let mut out: Vec<u8> = Vec::with_capacity(most + 4);
+    // Each eight items have a byte in front that says which of them are matches.
+    let (mut control, mut bit) = (0, 0u32);
+    let mut has_match = false;
+    let mut i = 0;
+    while i < raw.len() {
+        if out.len() >= most || !has_match && out.len() >= 1024 {
+            return None;
+        }
+        if bit.is_multiple_of(8) {
+            control = out.len();
+            out.push(0);
+        }
+        let found = past.find(i);
+        let len = match found {
+            Some((len, back)) => {
+                *at_mut(&mut out, control) |= 1u8 << (bit % 8);
+                let high = (back >> 4 & 0xf0) as u8;
+                if len > 17 {
+                    out.extend_from_slice(&[high | 0x0f, back as u8, (len - 18) as u8]);
+                } else {
+                    out.extend_from_slice(&[high | (len - 3) as u8, back as u8]);
+                }
+                has_match = true;
+                len
+            }
+            None => {
+                out.push(*at(raw, i));
+                1
+            }
+        };
+        bit += 1;
+        (i..i + len).for_each(|i| past.add(i));
+        i += len;
+    }
+    if out.len() < most { Some(out) } else { None }
+}
+
+fn un_pglz(packed: &[u8], len: usize, out: &mut Vec<u8>) -> Option<()> {
+    let mut i = 0;
+    while i < packed.len() && out.len() < len {
+        let control = *packed.get(i)?;
+        i += 1;
+        for bit in 0..8 {
+            if i >= packed.len() || out.len() >= len {
+                break;
+            }
+            if control & 1u8 << bit == 0 {
+                out.push(*packed.get(i)?);
+                i += 1;
+                continue;
+            }
+            let (a, b) = (*packed.get(i)? as usize, *packed.get(i + 1)? as usize);
+            i += 2;
+            let mut size = (a & 0x0f) + 3;
+            if size == 18 {
+                size += *packed.get(i)? as usize;
+                i += 1;
+            }
+            repeat(out, (a & 0xf0) << 4 | b, size.min(len - out.len()))?;
+        }
+    }
+    Some(())
+}
+
+/// Writes a count of which 15 are said elsewhere.
+fn count(out: &mut Vec<u8>, mut n: usize) {
+    if n >= 15 {
+        n -= 15;
+        while n >= 255 {
+            out.push(255);
+            n -= 255;
+        }
+        out.push(n as u8);
+    }
+}
+
+pub fn lz4(raw: &[u8]) -> Vec<u8> {
+    let word = |i: usize| u32::from_le_bytes([*at(raw, i), *at(raw, i + 1), *at(raw, i + 2), *at(raw, i + 3)]);
+    let mut seen = vec![0u32; 4096];
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let (mut i, mut start) = (0, 0);
+    // The last match has to start 12 bytes before the end, and the last five bytes are never part of one.
+    let (last, end) = (raw.len().saturating_sub(12), raw.len().saturating_sub(5));
+    let mut misses = 0;
+    while i < last {
+        let slot = at_mut(&mut seen, (word(i).wrapping_mul(2_654_435_761) >> 20) as usize);
+        let place = std::mem::replace(slot, len32(i) + 1) as usize;
+        if place == 0 || i + 1 - place > 0xffff || word(place - 1) != word(i) {
+            // The longer nothing matches, the bigger are the steps.
+            misses += 1;
+            i += 1 + (misses >> 6);
+            continue;
+        }
+        misses = 0;
+        let place = place - 1;
+        let len = 4 + part(raw, i + 4, end).iter().zip(part(raw, place + 4, end)).take_while(|(a, b)| a == b).count();
+        let literals = part(raw, start, i);
+        out.push((literals.len().min(15) << 4 | (len - 4).min(15)) as u8);
+        count(&mut out, literals.len());
+        out.extend_from_slice(literals);
+        out.extend_from_slice(&((i - place) as u16).to_le_bytes());
+        count(&mut out, len - 4);
+        i += len;
+        start = i;
+    }
+    let literals = part(raw, start, raw.len());
+    out.push((literals.len().min(15) << 4) as u8);
+    count(&mut out, literals.len());
+    out.extend_from_slice(literals);
+    out
+}
+
+fn un_lz4(packed: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let mut i = 0;
+    let read = |i: &mut usize, n: u8| {
+        let mut n = n as usize;
+        if n == 15 {
+            loop {
+                let more = *packed.get(*i)?;
+                *i += 1;
+                n += more as usize;
+                if more < 255 {
+                    break;
+                }
+            }
+        }
+        Some(n)
+    };
+    while i < packed.len() {
+        let token = *packed.get(i)?;
+        i += 1;
+        let literals = read(&mut i, token >> 4)?;
+        out.extend_from_slice(packed.get(i..i + literals)?);
+        i += literals;
+        if i == packed.len() {
+            break;
+        }
+        let back = *packed.get(i)? as usize | (*packed.get(i + 1)? as usize) << 8;
+        i += 2;
+        let len = read(&mut i, token & 15)? + 4;
+        repeat(out, back, len)?;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_come_back() {
+        let mut noise = 1u32;
+        let mut random = |most: u32| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (noise >> 16) % most
+        };
+        for round in 0..300 {
+            let mut raw = Vec::new();
+            while raw.len() < round * 37 {
+                match random(3) {
+                    0 => (0..random(40)).for_each(|_| raw.push(random(256) as u8)),
+                    1 => raw.extend_from_slice(&vec![random(256) as u8; random(700) as usize]),
+                    _ => {
+                        let start = raw.len().saturating_sub(random(9000) as usize);
+                        raw.extend_from_within(start..raw.len().min(start + 300));
+                    }
+                }
+            }
+            for method in [PGLZ, LZ4] {
+                if let Some(packed) = squeezed(method, &raw) {
+                    assert!(packed.len() < raw.len());
+                    assert!(unsqueezed(method, &packed, raw.len()) == raw);
+                }
+            }
+            assert!(round < 5 || unsqueezed(LZ4, &lz4(&raw), raw.len()) == raw);
+        }
+        assert!(squeezed(PGLZ, &[7; 31]).is_none() && squeezed(PGLZ, &[7; 32]).is_some());
+    }
+}

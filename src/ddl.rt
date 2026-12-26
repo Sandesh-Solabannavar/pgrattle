@@ -2,6 +2,7 @@
 
 use crate::ast::{Alter, Retype, TypeChange, ColumnDef, Constraint, CreateTable, Expr, Generated, IndexColumn, IndexDef, Kind, Name, RoleOptions, Rule, SequenceOptions, Stmt};
 use crate::auth;
+use crate::batch::threads;
 use crate::catalog::{self, PUBLIC, quote_name};
 use crate::db::{self, Comment, Composite, Enum, LABEL_STEP, Label, Object, Relation, Role, Schema, SeqState, Sequence, View, named, schema_for, storing};
 use crate::eval::{Ctx, NO_ROW, Row, eval};
@@ -25,6 +26,7 @@ use crate::analyze::Reader;
 use crate::writer::{Change, Shown, Want};
 use crate::types::{about, List, PgErr, Res, Ty, Val, err, err_detail, err_hint, placed, unplaced, unsupported};
 use crate::wal;
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -73,7 +75,7 @@ pub fn strength_of(action: &Alter) -> u8 {
     match action {
         Alter::Fires(..) => 6,
         Alter::AddConstraint(c) if matches!(c.rule, Rule::Foreign { .. }) => 6,
-        Alter::Stats(..) | Alter::KeyStats(..) | Alter::ColumnOptions(..) | Alter::Cluster(_) | Alter::Validate(_) | Alter::Attach(..) | Alter::DetachLater(_) | Alter::Options(_) | Alter::Ignored => 4,
+        Alter::Stats(..) | Alter::KeyStats(..) | Alter::ColumnOptions(..) | Alter::Cluster(_) | Alter::Validate(_) | Alter::Attach(..) | Alter::DetachLater(_) | Alter::DetachRest(_) | Alter::Options(_) | Alter::Ignored => 4,
         _ => 8,
     }
 }
@@ -320,6 +322,7 @@ fn action_name(action: &Alter) -> (&'static str, &'static str) {
         Alter::Expression(_, Some(_), _) => ("ALTER COLUMN ... SET EXPRESSION", "rpf"),
         Alter::Expression(..) => ("ALTER COLUMN ... DROP EXPRESSION", "rpf"),
         Alter::Storage(..) => ("ALTER COLUMN ... SET STORAGE", "rpmf"),
+        Alter::Compression(..) => ("ALTER COLUMN ... SET COMPRESSION", "rpm"),
         Alter::Stats(..) => ("ALTER COLUMN ... SET STATISTICS", "rpmf"),
         Alter::Unlogged(true) => ("SET UNLOGGED", "r"),
         Alter::Unlogged(false) => ("SET LOGGED", "r"),
@@ -328,6 +331,7 @@ fn action_name(action: &Alter) -> (&'static str, &'static str) {
         Alter::Identity(..) => ("REPLICA IDENTITY", "rpm"),
         Alter::Constraint(..) => ("ALTER CONSTRAINT", "rp"),
         Alter::Attach(..) => ("ATTACH PARTITION", "p"),
+        Alter::DetachRest(_) => ("DETACH PARTITION ... FINALIZE", "p"),
         Alter::Detach(_) | Alter::DetachLater(_) => ("DETACH PARTITION", "p"),
         Alter::Inherit(_) => ("INHERIT", "rpf"),
         Alter::NoInherit(_) => ("NO INHERIT", "rpf"),
@@ -550,8 +554,15 @@ impl Session {
             t.kin.split = Some(Arc::new(new));
         }
         let t = Arc::new(t);
-        if let Some(old) = self.db.table_by_id(t.id).filter(|o| !Arc::ptr_eq(&o.heap, &t.heap)) {
-            t.heap.follow(&old.heap);
+        if let Some(old) = self.db.table_by_id(t.id) {
+            if !Arc::ptr_eq(&t.heap, &old.heap) {
+                t.heap.follow(&old.heap);
+            }
+            for (new, old) in t.indexes.iter().filter_map(|i| Some((i, old.indexes.iter().find(|o| o.id == i.id)?))) {
+                if !Arc::ptr_eq(&new.tree, &old.tree) {
+                    new.tree.heap.follow(&old.tree.heap);
+                }
+            }
         }
         self.store(Object::Table(t.clone()))?;
         Ok(t)
@@ -896,7 +907,7 @@ impl Session {
             part_of: if o.owner.is_some() { self.sequence_owner(o, schema)? } else { part_of },
             is_temporary,
             is_unlogged: o.is_unlogged.unwrap_or(false),
-            state: Arc::new(SeqState(Mutex::new((0, false, 0)))),
+            state: Arc::new(SeqState(Mutex::new((0, false, 0)), std::sync::atomic::AtomicU64::new(0))),
         };
         self.check_sequence(&new, least, most)?;
         *new.state.0.lock() = (new.start, false, 0);
@@ -937,6 +948,15 @@ impl Session {
             return err("55000", "sequence must be in same schema as table it is linked to".to_string());
         }
         Ok(Some((table.id, table.find_column(column)?, false)))
+    }
+
+    /// Where a sequence is that this transaction gives a new state. Whoever wants a number from now on waits until it is clear
+    /// which one holds.
+    fn stop_drawing(&mut self, s: &Sequence) -> (i64, bool, i64) {
+        let xid = self.xid();
+        let state = s.state.0.lock();
+        s.state.1.store(xid, Ordering::Release);
+        *state
     }
 
     fn changed_sequence(&mut self, old: &Sequence, o: &SequenceOptions) -> Res<Sequence> {
@@ -987,7 +1007,7 @@ impl Session {
             new.part_of = self.sequence_owner(o, old.schema)?;
         }
         self.check_sequence(&new, least, most)?;
-        let mut state = *old.state.0.lock();
+        let mut state = self.stop_drawing(old);
         if let Some(restart) = o.restart {
             state = (restart.unwrap_or(new.start), false, 0);
         }
@@ -996,7 +1016,7 @@ impl Session {
             return err("22023", format!("RESTART value ({}) cannot be {word} ({bound})", state.0));
         }
         state.2 = 0;
-        new.state = Arc::new(SeqState(Mutex::new(state)));
+        new.state = Arc::new(SeqState(Mutex::new(state), std::sync::atomic::AtomicU64::new(0)));
         Ok(new)
     }
 
@@ -1021,10 +1041,11 @@ impl Session {
         if def.storage.is_some_and(|s| s != b'p') && crate::system::is_plain(c.ty) {
             return err("0A000", format!("column data type {} can only have storage PLAIN", c.ty.name()));
         }
-        if def.compression == Some(true) && crate::system::is_plain(c.ty) {
+        if matches!(def.compression, Some(Some(_))) && crate::system::is_plain(c.ty) {
             return err("0A000", format!("column data type {} does not support compression", c.ty.name()));
         }
         c.storage = def.storage;
+        c.compression = def.compression.flatten();
         c.collation = known_collation(def.collation.as_ref(), def.ty)?;
         if let Some((e, _)) = &def.default {
             if def.generated.is_some() {
@@ -1304,6 +1325,9 @@ impl Session {
                     let mut new = column.clone();
                     new.is_local = true;
                     new.remote.clear();
+                    if !has("compression") {
+                        new.compression = None;
+                    }
                     new.storage = if has("storage") { Some(crate::system::storage_of(column)) } else { None };
                     new.rule = NotNull { is_local: true, is_invalid: false, no_inherit: new.rule.no_inherit, name: new.rule.name };
                     if !(if column.is_generated { has("generated") } else { has("defaults") }) {
@@ -1386,7 +1410,7 @@ impl Session {
                     return err_detail("42809", format!("cannot create foreign partition of partitioned table \"{}\"", parent.name), detail);
                 }
                 let bound = self.new_bound(parent, def, &t.name)?;
-                self.check_default(parent, &bound)?;
+                self.check_default(parent, &bound, false)?;
                 t.kin.bound = Some(Arc::new(bound));
             }
         }
@@ -1633,11 +1657,35 @@ impl Session {
     fn fill(&mut self, t: &Table, mut rows: Shelf) -> Res<()> {
         let (db, writer) = (self.db, self.writer());
         crate::tally::go(crate::tally::Way::BulkWrite);
+        let usual = crate::squeeze::usual();
         let result = self.tending(t.owner, |s| s.lend(|| {
+            let (mut some, mut size, mut has_long) = (Vec::new(), 0, false);
             for i in 0..rows.len() {
                 if let Some(row) = rows.get(i)? {
-                    t.insert(&db.storage, &writer, &row::encode(&row))?;
+                    let bytes = row::encode(&row);
+                    size += bytes.len();
+                    has_long |= bytes.len() > row::LONG_ROW;
+                    some.push(bytes);
                 }
+                if size < 1 << 20 && i + 1 < rows.len() {
+                    continue;
+                }
+                // To compress takes longer than all the rest, so threads do it.
+                if has_long && some.len() > 1 && threads() > 1 {
+                    let count = some.len().div_ceil(threads());
+                    std::thread::scope(|s| {
+                        let work = |rows: &mut [Vec<u8>]| for r in rows {
+                            if let Cow::Owned(short) = t.squeezed_as(usual, r, None) {
+                                *r = short;
+                            }
+                        };
+                        some.chunks_mut(count).for_each(|rows| _ = s.spawn(move || work(rows)));
+                    });
+                }
+                for bytes in some.drain(..) {
+                    t.insert(&db.storage, &writer, &bytes)?;
+                }
+                (size, has_long) = (0, false);
             }
             Ok(())
         }));
@@ -1664,7 +1712,8 @@ impl Session {
         let (db, writer) = (self.db, self.writer());
         let mut gone = Vec::new();
         t.heap.each_live(&db.storage.txns, &writer.own, &mut |at, bytes| {
-            match counts.get_mut(&key(bytes)) {
+            let hash = if row::is_squeezed(&t.tys, bytes) { key(&row::encode(&row::decode(&t.tys, bytes))) } else { key(bytes) };
+            match counts.get_mut(&hash) {
                 Some(count) if *count > 0 => *count -= 1,
                 _ => gone.push(at),
             }
@@ -1924,6 +1973,12 @@ impl Session {
                         let detail = "Cannot create a primary key or unique constraint using such an index.".to_string();
                         return err_detail("42809", format!("index \"{name}\" column number {} does not have default sorting behavior", k + 1), detail);
                     }
+                    let own = |c: &Column| if c.collation == 0 { crate::system::collation(c.ty.base()) } else { c.collation };
+                    let columns = index.columns();
+                    if let Some(k) = index.shown.iter().zip(&columns).position(|(k, c)| k.collation != 0 && k.collation != own(at(&t.columns, *c))) {
+                        let detail = "Cannot create a primary key or unique constraint using such an index.".to_string();
+                        return err_detail("42809", format!("index \"{name}\" column number {} does not have default sorting behavior", k + 1), detail);
+                    }
                     if *is_primary && index.nulls_equal {
                         return err("55000", "primary keys cannot use NULLS NOT DISTINCT indexes".to_string());
                     }
@@ -2157,6 +2212,7 @@ impl Session {
         crate::params::change(&mut options, works, &def.options)?;
         let old = self.lock_named(&def.table, if def.is_concurrent { TEND } else { STILL })?;
         crate::foreign::refuse_action(&old, "cannot create index")?;
+        crate::peers::begin_progress("CREATE INDEX", old.id, &[(0, 1 + def.is_concurrent as i64), (9, 2)]);
         roles::check_owner(old.owner, "table", &old.name)?;
         if def.is_unique && !def.table.only && crate::family::below(self.db, &old).iter().any(|t| t.remote.is_some()) && old.kin.split.is_some() {
             crate::foreign::refuse_unique(&old)?;
@@ -2543,6 +2599,9 @@ impl Session {
 
     /// Moves the rows to a new place, each changed on the way. `t` has the new columns.
     fn rewrite(&mut self, old: &Table, t: &mut Table, change: &mut dyn FnMut(Vec<Val<'static>>) -> Res<Vec<Val<'static>>>) -> Res<()> {
+        if old.options.iter().any(|(name, v)| name == "user_catalog_table" && matches!(v.as_str(), "true" | "on" | "yes" | "1")) {
+            return err("0A000", format!("cannot rewrite table \"{}\" used as a catalog table", old.name));
+        }
         let writer = self.mover();
         t.tys = t.columns.iter().map(|c| c.ty).collect();
         t.heap = self.db.new_heap(old.heap.is_logged);
@@ -2969,6 +3028,9 @@ impl Session {
         for action in actions {
             let Some(now) = self.db.object(id) else { return Ok(tag) };
             match &now {
+                Object::Table(t) if t.kin.leaving != 0 => {
+                    return err_hint("55000", format!("cannot alter partition \"{}\" with an incomplete detach", t.name), crate::heirs::FINALIZE);
+                }
                 Object::Table(t) => check_kind(t, action)?,
                 Object::View(v) => check_action(&v.name, 'v', action)?,
                 _ => {}
@@ -3150,12 +3212,13 @@ impl Session {
         roles::check_owner(old.owner, old.word(), &old.name)?;
         let mut t = Table::clone(old);
         let mut followers = None;
-        if t.view.is_some() && !matches!(action, Alter::RenameColumn(..) | Alter::Storage(..) | Alter::Stats(..) | Alter::ColumnOptions(..) | Alter::Options(_)) {
+        if t.view.is_some() && !matches!(action, Alter::RenameColumn(..) | Alter::Storage(..) | Alter::Compression(..) | Alter::Stats(..) | Alter::ColumnOptions(..) | Alter::Options(_)) {
             return unsupported("this change of a materialized view");
         }
         // Rows that tables keep in their columns aren't rewritten with it. One without a new value gets a null there.
         let is_rewritten = match action {
             Alter::Type(_) => true,
+            Alter::Expression(name, Some(_), _) => old.columns.iter().any(|c| c.name == *name && c.is_generated && !c.is_virtual),
             Alter::Add(def, _, _) => def.is_serial || def.generated.is_some() || def.default.as_ref().is_some_and(|d| !matches!(d.0, Expr::Lit(Val::Null, _, _))),
             _ => false,
         };
@@ -3455,6 +3518,14 @@ impl Session {
                 }
                 c.storage = if *kind == 0 { None } else { Some(*kind) };
             }
+            Alter::Compression(name, method) => {
+                let i = t.find_column(name)?;
+                let c = at_mut(&mut t.columns, i);
+                if method.is_some() && crate::system::is_plain(c.ty) {
+                    return err("0A000", format!("column data type {} does not support compression", c.ty.name()));
+                }
+                c.compression = *method;
+            }
             Alter::ColumnOptions(name, list) => {
                 let i = t.find_column(name)?;
                 for (name, value) in list {
@@ -3517,7 +3588,7 @@ impl Session {
                     }
                 }
             }
-            Alter::Constraint(..) | Alter::DetachLater(_) | Alter::Attach(..) | Alter::Detach(_) | Alter::Inherit(_) | Alter::NoInherit(_) => return self.alter_family(old, action, false),
+            Alter::Constraint(..) | Alter::DetachLater(_) | Alter::DetachRest(_) | Alter::Attach(..) | Alter::Detach(_) | Alter::Inherit(_) | Alter::NoInherit(_) => return self.alter_family(old, action, false),
             Alter::Rename(_) | Alter::Schema(_) | Alter::Owner(_) | Alter::Cluster(_) | Alter::Identity(_, _) | Alter::Ignored | Alter::Space(_) | Alter::Method(_) => return Ok(()),
         }
         // Columns that were added may have the names of others that a view joins.
@@ -4411,6 +4482,14 @@ impl Session {
                     } else if !if_exists {
                         missing("42P01")?;
                     }
+                    // Those that read a partition's parent have to look again for what it has.
+                    if let Some(Object::Table(t)) = &found {
+                        let doing = std::mem::take(&mut self.doing);
+                        for parent in t.kin.parents.iter().filter(|_| t.kin.bound.is_some()).filter_map(|p| self.db.table_by_id(*p)) {
+                            self.lock(&parent, ALONE)?;
+                        }
+                        self.doing = doing;
+                    }
                     found.map(|o| o.id())
                 }
                 Kind::Index => match self.db.find_index(name) {
@@ -4558,11 +4637,12 @@ impl Session {
         self.check_writable("TRUNCATE TABLE")?;
         let mut tables: Vec<Arc<Table>> = Vec::new();
         for name in names {
+            // Nobody has to wait for a table that is not for them.
+            let may = |t: &Table| if roles::may(crate::roles::current(), t.owner, &t.rights, b'D') { Ok(()) } else { err("42501", format!("permission denied for table {}", t.name)) };
+            may(&*self.db.table(name)?)?;
             let t = self.lock_named(name, ALONE)?;
             crate::foreign::check_change(&t, "TRUNCATE")?;
-            if !roles::may(self.user(), t.owner, &t.rights, b'D') {
-                return err("42501", format!("permission denied for table {}", t.name));
-            }
+            may(&*t)?;
             if name.only && t.kin.split.is_some() {
                 let hint = "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.";
                 return err_hint("42809", "cannot truncate only a partitioned table".to_string(), hint);
@@ -4606,8 +4686,9 @@ impl Session {
         }
         let far: Vec<Arc<Table>> = tables.iter().filter(|t| t.remote.is_some()).cloned().collect();
         crate::remote::truncate(&far, restart, is_cascade)?;
-        if let Some(changes) = self.writer().changes {
-            changes.lock().truncate(&tables, is_cascade as u8 | (restart as u8) << 1);
+        let writer = self.writer();
+        if let Some(changes) = writer.changes {
+            changes.lock().truncate(writer.own.xid, &tables, is_cascade as u8 | (restart as u8) << 1)?;
         }
         for old in tables.iter().filter(|t| t.remote.is_none()) {
             let mut t = Table::clone(old);
@@ -4619,7 +4700,8 @@ impl Session {
                 for o in self.db.all() {
                     if let Object::Sequence(s) = o {
                         if s.part_of.is_some_and(|p| p.0 == old.id) {
-                            let state = Arc::new(SeqState(Mutex::new((s.start, false, 0))));
+                            self.stop_drawing(&s);
+                            let state = Arc::new(SeqState(Mutex::new((s.start, false, 0)), std::sync::atomic::AtomicU64::new(0)));
                             self.store(Object::Sequence(Arc::new(Sequence { state, ..Sequence::clone(&s) })))?;
                         }
                     }

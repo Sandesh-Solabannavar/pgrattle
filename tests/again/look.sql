@@ -45,3 +45,4 @@ select * from noted where id = 2500;
 \c source
 select count(*), max(id), count(distinct m) from noted;
 \c postgres
+select xmin, count(*), min(a), max(a) from versions group by xmin order by min(a);

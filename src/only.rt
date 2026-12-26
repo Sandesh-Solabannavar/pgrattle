@@ -1,0 +1,373 @@
+//! Gives a table's rows from an index alone, if that has all that is asked of them. The table is only asked whether a
+//! row is there for everyone, which pages say without being read.
+
+use crate::ast::Op;
+use crate::derive::{JSON, column_of};
+use crate::eval::Row;
+use crate::exec::Exec;
+use crate::explain::{Count, place};
+use crate::expr::{X, all_of, columns_of, split};
+use crate::heap::{self, Index, Reading, Table, Tid, page_of, slot_of};
+use crate::plan::Path;
+use crate::safe::{at, at_mut, bug, part, put_at};
+use crate::tally;
+use crate::tree::{Key, Leaf};
+use crate::types::{Form, Res, Ty, Val};
+use crate::walk::Walk;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// How the values of a table's columns are read from an index's entries.
+#[derive(Clone, Debug, Drop)]
+pub struct Only {
+    /// What the first keys are, and the columns that they give, if those are needed.
+    keys: Vec<(Kind, Option<usize>)>,
+    /// How many columns the table has.
+    width: usize,
+    /// Whether they have all that is needed. If not, some conditions can still be checked before the table is read.
+    pub has_all: bool,
+    /// The conditions that the entries may not fulfil.
+    pub rest: Option<X>,
+}
+
+/// What of a key has a value.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Plain(Form),
+    /// The end of what a collation sorts a text by.
+    Sorted,
+}
+
+/// The entries of a leaf that a snapshot sees.
+pub type Some<'s> = &'s mut dyn FnMut(&Leaf, &[u32]) -> Res<bool>;
+
+impl Only {
+    /// How an index gives some columns and those of a condition, or if it can't, how it helps with the condition. None
+    /// if it can't even do that, as when it has values in a form from which they can't be told.
+    /// shortcut: that goes for numbers with decimals or exponents, and for `INCLUDE`, which entries don't have.
+    pub fn new(table: &Table, path: &Path, reads: &[usize], filter: &Option<X>) -> Option<Arc<Only>> {
+        let index = path.index().filter(|i| i.is_btree && i.method != "hash" && i.operators.is_empty())?;
+        let mut rest = Vec::new();
+        if let Some(x) = filter {
+            split(x.clone(), &mut rest);
+        }
+        crate::explain::leave_out(path, &mut rest);
+        if let Some(x) = &index.filter {
+            let mut known = Vec::new();
+            split(x.clone(), &mut known);
+            rest.retain(|x| !known.iter().any(|k| crate::expr::is_same(k, x)));
+        }
+        let has_all = crate::settings::current().get("enable_indexonlyscan").is_none_or(|v| v == "on");
+        if let Some(keys) = if has_all { Only::keys(table, index, reads, &rest) } else { None } {
+            return Some(Arc::new(Only { keys, width: table.tys.len(), has_all, rest: all_of(rest) }));
+        }
+        let on = crate::plan::on_keys(index, &mut rest);
+        let keys = if on.is_empty() { None } else { Only::keys(table, index, &[], &on) }?;
+        Some(Arc::new(Only { keys, width: table.tys.len(), has_all: false, rest: all_of(on) }))
+    }
+
+    fn keys(table: &Table, index: &Index, reads: &[usize], conditions: &[X]) -> Option<Vec<(Kind, Option<usize>)>> {
+        let mut needed = reads.to_vec();
+        conditions.iter().for_each(|x| columns_of(x, &mut needed));
+        needed.sort_unstable();
+        needed.dedup();
+        let mut keys = Vec::new();
+        for (x, shown) in index.keys.iter().zip(&index.shown) {
+            if needed.is_empty() {
+                break;
+            }
+            let column = column_of(x);
+            let wanted = column.and_then(|c| needed.iter().position(|n| *n == c));
+            let kind = match (x, column) {
+                (X::Col(c), _) => Kind::Plain(at(&table.tys, *c).form()),
+                (X::Call(info, _), Some(c)) if info.coll != JSON && !crate::collation::is_loose(info.coll) && !matches!(at(&table.tys, c), Ty::Char(_)) => Kind::Sorted,
+                (X::Call(info, _), _) if info.name == "collation_key" => Kind::Plain(Form::Fold),
+                _ => Kind::Plain(shown.ty.form()),
+            };
+            let (can_give, can_skip) = match kind {
+                Kind::Plain(Form::Num | Form::List) => (false, false),
+                Kind::Plain(Form::Float | Form::Interval | Form::Fold) => (false, true),
+                _ => (true, true),
+            };
+            if wanted.is_some() && !can_give || !can_skip {
+                return None;
+            }
+            keys.push((kind, wanted.map(|i| needed.remove(i))));
+        }
+        needed.is_empty().then_some(keys)
+    }
+
+    /// The same for the inner side of a join that looks up all keys that it has.
+    pub fn for_join(table: &Table, index: &Arc<Index>, columns: &[usize], filter: &Option<X>) -> Option<Arc<Only>> {
+        Only::new(table, &Path::Index { index: index.clone(), equal: Vec::new(), low: None, high: None }, columns, filter).filter(|o| o.has_all)
+    }
+
+    /// Whether it is only asked how many rows there are.
+    pub fn is_bare(&self) -> bool {
+        self.keys.is_empty() && self.rest.is_none()
+    }
+
+    /// A row of nulls, which `fill` then puts values into.
+    pub fn row<'k>(&self) -> Vec<Val<'k>> {
+        (0..self.width).map(|_| Val::Null).collect()
+    }
+
+    pub fn fill<'k>(&self, leaf: &'k Leaf, i: usize, row: &mut [Val<'k>]) {
+        let mut key: &'k [u8] = match leaf {
+            Leaf::Int { keys, .. } => {
+                if let Some((_, Some(c))) = self.keys.first() {
+                    *at_mut(row, *c) = Val::Int(*at(keys, i));
+                }
+                return;
+            }
+            leaf => leaf.key_bytes(i),
+        };
+        for (kind, column) in &self.keys {
+            let (v, len) = match (key.first(), kind) {
+                (Some(0xff), _) => (Val::Null, 1),
+                (_, Kind::Plain(Form::Bool)) => (Val::Bool(*at(key, 1) != 0), 2),
+                (_, Kind::Plain(form @ (Form::Int | Form::Date | Form::Time | Form::Float))) => {
+                    let n = part(key, 1, 9).iter().fold(0u64, |n, b| n << 8 | *b as u64);
+                    let n = (n ^ 1 << 63).cast_signed();
+                    let v = match form {
+                        Form::Int => Val::Int(n),
+                        Form::Date => Val::Date(n),
+                        _ => Val::Time(n),
+                    };
+                    (v, 9)
+                }
+                (_, Kind::Plain(Form::Interval)) => (Val::Null, 17),
+                (_, kind) => {
+                    let (bytes, len) = bytes_of(key);
+                    let v = match (column, kind) {
+                        (None, _) => Val::Null,
+                        (_, Kind::Sorted) => crate::derive::text_in(&bytes, 0).map_or(Val::Null, Val::text),
+                        (_, Kind::Plain(Form::Bytes)) => Val::Bytes(bytes),
+                        _ => match bytes {
+                            Cow::Borrowed(b) => match std::str::from_utf8(b) {
+                                Ok(t) => Val::Text(Cow::Borrowed(t)),
+                                Err(_) => bug("an index holds text that isn't UTF-8"),
+                            },
+                            Cow::Owned(b) => Val::text(String::from_utf8_lossy(&b).to_string()),
+                        },
+                    };
+                    (v, len)
+                }
+            };
+            if let Some(c) = column {
+                *at_mut(row, *c) = v;
+            }
+            key = part(key, len, key.len());
+        }
+    }
+}
+
+impl Only {
+    /// Adds a row as a page has it. `blank` is one of nulls.
+    pub fn store(&self, row: &[Val], blank: &[u8], data: &mut Vec<u8>) {
+        let start = data.len();
+        data.extend_from_slice(blank);
+        for c in self.keys.iter().filter_map(|k| k.1) {
+            let word = match at(row, c) {
+                Val::Null => continue,
+                Val::Bool(b) => *b as u64,
+                Val::Int(n) | Val::Date(n) | Val::Time(n) => n.cast_unsigned(),
+                _ => {
+                    data.truncate(start);
+                    return data.extend(crate::row::encode(row));
+                }
+            };
+            *at_mut(data, start + c / 8) &= !(1u8 << (c % 8));
+            put_at(data, start + crate::row::bitmap_len(row.len()) + c * 8, &word.to_le_bytes());
+        }
+    }
+}
+
+/// The bytes that a key starts with, and how long they are in it, with its marks.
+fn bytes_of(key: &[u8]) -> (Cow<'_, [u8]>, usize) {
+    let mut from = 1;
+    let mut out: Option<Vec<u8>> = None;
+    loop {
+        let Some(n) = part(key, from, key.len()).iter().position(|b| *b == 0) else { bug("an index's key has no end") };
+        let some = part(key, from, from + n);
+        let is_end = key.get(from + n + 1) != Some(&0xff);
+        from += n + 2;
+        match (&mut out, is_end) {
+            (None, true) => return (Cow::Borrowed(some), from),
+            (Some(all), true) => {
+                all.extend_from_slice(some);
+                return (Cow::Owned(std::mem::take(all)), from);
+            }
+            (all, false) => {
+                let all = all.get_or_insert_default();
+                all.extend_from_slice(some);
+                all.push(0);
+            }
+        }
+    }
+}
+
+impl Exec<'_> {
+    /// Which of a leaf's entries in a range the snapshot sees, and for how many of them their page had to say it.
+    fn seen(&self, table: &Table, leaf: &Leaf, start: usize, end: usize, reading: &Reading) -> (Vec<u32>, u64) {
+        let tids: &[Tid] = part(leaf.tids(), start, end);
+        let mut out: Vec<u32> = Vec::with_capacity(tids.len());
+        let mut closed: Vec<u32> = Vec::new();
+        {
+            let pages = table.heap.pages.read();
+            let (mut last, mut is_open) = (usize::MAX, false);
+            for (t, i) in tids.iter().zip(start as u32..) {
+                if page_of(*t) != last {
+                    last = page_of(*t);
+                    is_open = pages.get(last).is_some_and(|p| p.is_open());
+                }
+                if is_open { out.push(i) } else { closed.push(i) }
+            }
+        }
+        if closed.is_empty() {
+            return (out, 0);
+        }
+        let mut left = closed.as_slice();
+        while let Some(&first) = left.first() {
+            let number = page_of(*at(leaf.tids(), first as usize));
+            let count = left.iter().take_while(|i| page_of(*at(leaf.tids(), **i as usize)) == number).count();
+            let page = table.heap.page(number);
+            let page = page.read();
+            let known = out.len();
+            for i in part(left, 0, count) {
+                if page.find(number, slot_of(*at(leaf.tids(), *i as usize)), &self.db.storage.txns, self.snap).is_some() {
+                    out.push(*i);
+                }
+            }
+            reading.page(out.len() - known);
+            left = part(left, count, left.len());
+        }
+        out.sort_unstable();
+        (out, closed.len() as u64)
+    }
+
+    /// Shows the entries in some ranges of an index that the snapshot sees, some at a time. It returns whether `give`
+    /// always wanted more, and how many rows had to be looked at.
+    pub fn entries(&self, table: &Table, index: &Index, ranges: Vec<((Key, Tid), (Key, Tid))>, walk: Option<&Walk>, give: Some) -> Res<(bool, u64)> {
+        let me = crate::peers::me();
+        let reading = Reading::by(&table.heap, Some(&index.tree.heap));
+        let is_back = walk.is_some_and(|w| w.is_back);
+        // Whoever goes along an order may need just a few.
+        let mut most = if walk.is_some() { 8 } else { usize::MAX };
+        let mut fetched = 0;
+        for (mut from, mut to) in ranges {
+            loop {
+                me.check()?;
+                let (leaf, seen, next) = {
+                    // No entry's place is given to another row until this is done with it.
+                    let _looking = table.heap.looking.read();
+                    let Some((leaf, start, end, next)) = index.tree.piece(&from, &to, is_back, most) else { break };
+                    index.tree.heap.count(heap::RETURNED, (end - start) as u64);
+                    tally::count(tally::RETURNED, (end - start) as u64);
+                    if walk.is_some_and(|w| !(start..end).all(|_| w.may_go_on())) {
+                        return Ok((false, fetched));
+                    }
+                    let (mut seen, asked) = self.seen(table, &leaf, start, end, &reading);
+                    fetched += asked;
+                    if is_back {
+                        seen.reverse();
+                    }
+                    (leaf, seen, next)
+                };
+                if !seen.is_empty() && !give(&leaf, &seen)? {
+                    return Ok((false, fetched));
+                }
+                most = most.saturating_mul(2);
+                match next {
+                    Some(next) if is_back => to = next,
+                    Some(next) => from = next,
+                    None => break,
+                }
+            }
+        }
+        Ok((true, fetched))
+    }
+
+    /// The rows of a range whose entries fulfil what can be checked on them.
+    pub fn checked(&self, index: &Index, only: &Only, range: heap::Range, out: &mut Vec<Tid>) -> Res<()> {
+        let (mut from, to) = range.ends();
+        while let Some((leaf, start, end, next)) = index.tree.piece(&from, &to, false, usize::MAX) {
+            let mut row = only.row();
+            for i in start..end {
+                only.fill(&leaf, i, &mut row);
+                if self.passes(&only.rest, &Row::Vals(&row))? {
+                    out.push(*at(leaf.tids(), i));
+                }
+            }
+            match next {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of a scan that its index has all of, or the index that a walk goes along. `path` is where the scan is
+    /// known by.
+    pub fn scan_only(&self, table: &Table, path: &Path, filter: &Option<X>, only: &Only, walk: Option<&Walk>, sink: &mut dyn FnMut(&Row) -> Res<bool>) -> Res<bool> {
+        let way = walk.map_or(path, |w| &w.path);
+        let Some(index) = way.index() else { return Ok(true) };
+        self.note_read(table, way)?;
+        self.note_searched(place(path));
+        let ranges = match walk {
+            Some(w) => self.stretches(w)?,
+            None => self.ranges(path)?.into_iter().map(|r| r.ends()).collect(),
+        };
+        let mut removed = 0;
+        let (is_open, fetched) = self.entries(table, index, ranges, walk, &mut |leaf, seen| {
+            let mut row = only.row();
+            for i in seen {
+                only.fill(leaf, *i as usize, &mut row);
+                let row = Row::Vals(&row);
+                if !self.passes(&only.rest, &row)? {
+                    removed += 1;
+                } else if !sink(&row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        self.note_fetched(path, filter, removed, fetched);
+        Ok(is_open)
+    }
+
+    /// Tells `EXPLAIN` how many rows a scan has looked at.
+    pub fn note_fetched(&self, path: &Path, filter: &Option<X>, removed: u64, fetched: u64) {
+        if let Some(probe) = &self.constants.env.probe {
+            probe.add(place(path), Count { fetched, ..Count::default() });
+            if let Some(x) = filter {
+                probe.add(place(x), Count { removed, ..Count::default() });
+            }
+        }
+    }
+}
+
+/// Whether two conditions say the same, though one may have its sides the other way round.
+pub fn is_turned(x: &X, y: &X) -> bool {
+    let (X::Cmp(p, a, b), X::Cmp(q, c, d)) = (x, y) else { return crate::expr::is_same(x, y) };
+    let is_same = |a: &X, b: &X| crate::expr::is_same(a, b);
+    p == q && is_same(a, c) && is_same(b, d) || *p == q.flipped() && is_same(a, d) && is_same(b, c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_give_their_values() {
+        let row = [Val::Int(-7), Val::Null, Val::text("a\u{0}b".into()), Val::text("".into()), Val::Bool(true), Val::Date(9)];
+        let mut key = Vec::new();
+        row.iter().for_each(|v| v.sort_key(&mut key));
+        let forms = [Form::Int, Form::Int, Form::Text, Form::Text, Form::Bool, Form::Date];
+        let only = Only { keys: forms.iter().enumerate().map(|(i, f)| (Kind::Plain(*f), Some(i))).collect(), width: row.len(), has_all: true, rest: None };
+        let leaf = Leaf::of(&[(Key::Bytes(key), 1)]);
+        let mut out = only.row();
+        only.fill(&leaf, 0, &mut out);
+        assert_eq!(format!("{out:?}"), format!("{row:?}"));
+    }
+}

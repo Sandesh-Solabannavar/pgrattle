@@ -66,7 +66,7 @@ create index is_odd_clone on test_clone(((comp).a%2=1));
 analyze test;
 select tablename,attname,null_frac,most_common_vals,most_common_freqs,correlation from pg_stats where tablename in ('test','is_odd') order by 1,2;
 select pg_restore_attribute_stats('schemaname','public','relname','is_odd_clone','attname','expr','inherited',false,'null_frac',0::real,'avg_width',1,'n_distinct',-0.5::real,'most_common_vals','{f,t}'::text,'most_common_freqs','{0.5,0.5}'::real[],'correlation',0.5::real);
-select tablename,attname from pg_stats where tablename in ('is_odd_clone','is_odd');
+select tablename,attname from pg_stats where tablename in ('is_odd_clone','is_odd') order by 1;
 select s.tablename, r from pg_stats s, lateral pg_restore_attribute_stats('schemaname','public','relname',s.tablename::text||'_clone','attname',s.attname::text,'inherited',s.inherited,'null_frac',s.null_frac) r where tablename in ('test','is_odd') order by 1,2;
 select relname, relhassubclass from pg_class where relname in ('test');
 create table ty(a int); create type cty as (a int, b int);
