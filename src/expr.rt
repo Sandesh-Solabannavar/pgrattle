@@ -134,6 +134,8 @@ pub struct Agg {
     pub order: Vec<(X, bool, bool)>,
     pub info: Option<Arc<CallInfo>>,
     pub keeps_nulls: bool,
+    /// How many of its arguments come before `WITHIN GROUP`, which are the same for a whole group.
+    pub direct: usize,
     /// What a user's own aggregate does.
     pub own: Option<Arc<crate::aggregate::OwnAgg>>,
 }
@@ -230,6 +232,8 @@ pub struct Scope {
     pub covered: Vec<(String, usize, usize, u32)>,
     /// The first column that a join's condition may use.
     pub low: usize,
+    /// Whether those before it are the other side of a join that keeps all rows of this one.
+    pub is_apart: bool,
     /// None where an aggregate isn't allowed.
     pub aggs: Option<Vec<(Agg, Ty)>>,
     pub overs: Option<Vec<(Over, Ty)>>,
@@ -247,6 +251,8 @@ pub struct Scope {
     pub shown: Vec<(usize, X)>,
     /// The columns before this one have no names.
     pub hidden: usize,
+    /// Whether what is being read may be missing beside a row of an outer join.
+    pub is_outer: bool,
     /// Whether there are rows of tables that may have none, by the tables' first columns.
     pub gates: Vec<(usize, X)>,
     /// What `merge_action()` gives.
@@ -255,6 +261,10 @@ pub struct Scope {
     pub colls: Vec<(usize, u32)>,
     /// What `GROUP BY` has whose collation takes texts for equal that differ.
     pub loose: Vec<X>,
+    /// Whether a key of GROUP BY has a type that only sorting can group.
+    pub is_unhashed: bool,
+    /// The outputs that the groups are for, if there are several sets of them.
+    pub ties: Option<Vec<Option<usize>>>,
 }
 
 impl Scope {
@@ -435,6 +445,14 @@ pub fn columns_of(x: &X, out: &mut Vec<usize>) {
     });
 }
 
+/// The row of the table that starts at a column, which is null where the table has none.
+fn gated(scope: &Scope, start: usize, whole: X) -> X {
+    match scope.gates.iter().find(|g| g.0 == start) {
+        Some((_, gate)) => X::Case(vec![(gate.clone(), whole)], None),
+        None => whole,
+    }
+}
+
 /// The names and types of a row's values, if they are known. A function says itself what it gives.
 pub fn fields_of(x: &X, ty: Ty) -> Option<Vec<(String, Ty)>> {
     match (x, ty) {
@@ -537,8 +555,69 @@ fn cast_const(v: Val<'static>, from: Ty, to: Ty, is_explicit: bool) -> X {
     }
 }
 
+/// Whether a value is in a range that is known, as comparisons with its bounds, which an index can answer.
+fn within_bounds(x: &X) -> Option<X> {
+    let X::Call(info, args) = x else { return None };
+    let (range, value) = match (info.name, args.as_slice()) {
+        ("range_contains_elem", [range, value]) | ("elem_contained_by_range", [value, range]) => (range, value),
+        _ => return None,
+    };
+    // A range type of the user's may have an order of its own.
+    let X::Const(range @ Val::List(_)) = range else { return None };
+    if !info.args.iter().any(|t| matches!(t, Ty::Range(id) if *id < db::FIRST_OID)) || matches!(value, X::Const(_)) {
+        return None;
+    }
+    let (marks, low, high) = crate::ranges::bounds(range);
+    if marks & 1 != 0 {
+        return Some(X::Const(Val::Bool(false)));
+    }
+    if low.is_some() && high.is_some() && (is_volatile(value) || costs(value) > 10.0) {
+        return None;
+    }
+    let side = |op: Op, bound: Val<'static>| X::Cmp(op, Box::new(value.clone()), Box::new(X::Const(bound)));
+    let low = low.map(|v| side(if marks & 2 != 0 { Op::Ge } else { Op::Gt }, v));
+    let high = high.map(|v| side(if marks & 4 != 0 { Op::Le } else { Op::Lt }, v));
+    Some(match (low, high) {
+        (Some(a), Some(b)) => X::And(vec![a, b]),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => X::Const(Val::Bool(true)),
+    })
+}
+
+/// How many simple operations it takes to compute an expression, as PostgreSQL counts them.
+pub fn costs(x: &X) -> f64 {
+    let mut sum = 0.0;
+    walk(x, &mut |x| {
+        sum += match x {
+            X::Cmp(_, _, _) | X::Arith(_, _, _, _) | X::Neg(_, _) | X::Like(_, _, _, _) | X::IsDistinct(_, _, _) => 1.0,
+            X::In(_, list, _) => list.len() as f64 * 0.5,
+            X::AnyOf(_, list, _, _) => if let X::Const(Val::List(l)) = &**list { l.vals.len() as f64 * 0.5 } else { 5.0 },
+            X::Cast(_, from, to, _) if from.is_text() && to.is_text() || from.plain() == to.plain() => 0.0,
+            X::Cast(_, _, _, _) => 1.0,
+            X::Call(info, _) if crate::derive::is_only_shown(info) => 0.0,
+            X::Call(info, _) if info.proc >= db::FIRST_OID => db::get().and_then(|db| db.function(info.proc)).map_or(1.0, |f| f.cost),
+            X::Call(_, _) => 1.0,
+            X::Sub(_, args, _) => if args.is_empty() { 1.0 } else { 1e6 },
+            _ => 0.0,
+        }
+    });
+    sum
+}
+
 /// The value of an expression that has it for every row. One that fails stays, since it may never run.
 fn folded(x: X) -> X {
+    if let Some(x) = within_bounds(&x) {
+        return x;
+    }
+    if let X::Cast(row, from, to @ Ty::Record(_), true) = &x {
+        if matches!(&**row, X::Row(_, list) if list.iter().all(|x| matches!(x, X::Const(_)))) {
+            let env = crate::eval::Env::new(Vec::new(), Default::default(), 0, 0, None);
+            if let Ok(v) = crate::eval::eval(&x, &crate::eval::NO_ROW, &crate::eval::Ctx { env: &env, vars: &[] }) {
+                let _ = from;
+                return X::Cast(Box::new(X::Const(v.owned())), *to, *to, false);
+            }
+        }
+    }
     let is_const = |x: &X| matches!(x, X::Const(_));
     let is_steady = match &x {
         X::Call(info, args) => (1..db::FIRST_OID).contains(&info.proc) && args.iter().all(is_const) && !args.is_empty() && catalog::proc(info.proc).is_some_and(|p| p.volatile == b'i' && !p.gives_set),
@@ -636,6 +715,9 @@ pub fn call_info(proc: u32, args: Vec<Ty>, ret: Ty, f: F) -> Arc<CallInfo> {
         None => Arc::new(CallInfo { name: "", proc, f, args, ret, is_strict: true, is_volatile: false, is_spread: false, coll: 0 }),
     }
 }
+
+/// What a call for `WHERE CURRENT OF` has as its name.
+pub const CURRENT_OF: &str = "CURRENT OF";
 
 impl Binder<'_> {
     /// Makes an expression give another type, without a cast at run time if it can.
@@ -833,7 +915,8 @@ impl Binder<'_> {
             let is_system = !name.is_empty() && crate::plan::SYSTEM_COLUMNS.iter().any(|c| c.0 == *name);
             match scope.clause {
                 "statistics expressions" if is_system => return err("0A000", "statistics creation on system columns is not supported".to_string()),
-                _ if name == "tableoid" && !matches!(scope.clause, "partition key expressions" | "index expressions" | "index predicates") => found = Some((X::Const(Val::Int(scope.own as i64)), Ty::Oid)),
+                "index expressions" | "index predicates" if is_system => return err("0A000", "index creation on system columns is not supported".to_string()),
+                _ if name == "tableoid" && scope.clause != "partition key expressions" => found = Some((X::Const(Val::Int(scope.own as i64)), Ty::Oid)),
                 "check constraints" if is_system => return placed(err("42P10", format!("system column \"{name}\" reference in check constraint is invalid")), place),
                 "column generation expressions" if is_system => return placed(err("42P10", format!("cannot use system column \"{name}\" in column generation expression")), place),
                 _ => {}
@@ -867,7 +950,10 @@ impl Binder<'_> {
     fn whole_row(&self, table: &str, scope: &Scope) -> Option<(X, Ty)> {
         if let Some((_, _, columns)) = scope.using.iter().find(|u| u.0 == table && u.1 >= scope.low) {
             let ty = catalog::shape(columns.iter().map(|c| (c.0.clone(), c.2)).collect());
-            return Some((X::Row(columns.iter().map(|c| c.2).collect(), columns.iter().map(|c| c.1.clone()).collect()), ty));
+            let whole = X::Row(columns.iter().map(|c| c.2).collect(), columns.iter().map(|c| c.1.clone()).collect());
+            // The gate is that of the join of this name.
+            let start = scope.tables.iter().find(|t| t.0 == table).map(|t| t.1);
+            return Some((start.map_or(whole.clone(), |s| gated(scope, s, whole)), ty));
         }
         let (_, start, width, row) = scope.tables.iter().find(|t| t.0 == table && t.1 >= scope.low)?;
         let columns = scope.columns.get(*start..start + width)?;
@@ -882,11 +968,7 @@ impl Binder<'_> {
             row => Ty::Record(row),
         };
         let whole = X::Row(tys, own.iter().map(|i| scope.value(start + i)).collect());
-        let whole = match scope.gates.iter().find(|g| g.0 == *start) {
-            Some((_, gate)) => X::Case(vec![(gate.clone(), whole)], None),
-            None => whole,
-        };
-        Some((whole, ty))
+        Some((gated(scope, *start, whole), ty))
     }
 
     /// A table's row, from the queries around this one too.
@@ -992,6 +1074,10 @@ impl Binder<'_> {
                 [] => None,
             };
             if let Some(table) = table {
+                if s.is_apart {
+                    let detail = "The combining JOIN type must be INNER or LEFT for a LATERAL reference.".to_string();
+                    return placed(err_detail("42P10", format!("invalid reference to FROM-clause entry for table \"{table}\""), detail), place);
+                }
                 let hint = format!("There is an entry for table \"{table}\", but it cannot be referenced from this part of the query.");
                 return placed(crate::types::err_hint("42P01", format!("invalid reference to FROM-clause entry for table \"{table}\""), &hint), place);
             }
@@ -1145,6 +1231,11 @@ impl Binder<'_> {
                     continue;
                 }
             };
+            let whole = match whole {
+                // The values of a row that is missing are null as well.
+                (X::Case(mut arms, None), ty) if matches!(e, Expr::AllOf(..)) && arms.len() == 1 => (arms.remove(0).1, ty),
+                whole => whole,
+            };
             match whole {
                 (X::Row(tys, list), _) => out.extend(list.into_iter().zip(tys)),
                 (x, ty @ Ty::Record(_)) => {
@@ -1194,6 +1285,7 @@ impl Binder<'_> {
                 }
                 Ok((X::Param(*n), *at(&self.params, *n)))
             }
+            Expr::Col(_, place) if !self.no_columns.is_empty() => placed(err("0A000", format!("cannot use column reference in {}", self.no_columns)), *place),
             Expr::Col(parts, place) => match self.column(parts, scope, *place) {
                 Err(e) if e.code == "42703" && parts.len() > 1 => {
                     let (table, name) = parts.split_at(parts.len() - 1);
@@ -1233,6 +1325,12 @@ impl Binder<'_> {
                     return Ok((x, ty));
                 }
                 match find_oper(op, None, ty) {
+                    // One that gives several rows is bound as the call that it stands for.
+                    Ok(chosen) if catalog::proc(chosen.proc).is_some_and(|p| p.gives_set) => {
+                        let Some(p) = catalog::proc(chosen.proc) else { return err("XX000", "a function is missing".to_string()) };
+                        let call = Call { schema: catalog::schema_name(p.schema), name: p.name.to_string(), args: vec![Expr::clone(a)], names: vec![None], at: *place, ..Call::default() };
+                        self.bind_written(&Expr::Call(Box::new(call)), scope)
+                    }
                     Ok(chosen) => self.call_operator(chosen, vec![(x, ty)], place_of(a)),
                     Err(is_ambiguous) => no_operator(op, None, ty, is_ambiguous, *place),
                 }
@@ -1311,7 +1409,11 @@ impl Binder<'_> {
                     out.push(self.coerce_at(item, ty, e)?);
                 }
                 let (mut x, mut ty) = (x, ty);
-                if self.has_marks && is_collatable(ty) {
+                if crate::derive::is_json(ty) {
+                    x = keyed(self.bare(x), ty, 0)?;
+                    out = out.into_iter().map(|x| keyed(self.bare(x), ty, 0)).collect::<Res<Vec<X>>>()?;
+                    ty = Ty::Bytea;
+                } else if self.has_marks && is_collatable(ty) {
                     out.push(x);
                     let coll = self.state(&out)?.needed("string comparison")?;
                     out = out.into_iter().map(|x| self.bare(x)).collect();
@@ -1347,11 +1449,18 @@ impl Binder<'_> {
                 };
                 let ty = compared_as(match common_type(&chosen.args) {
                     Some(ty) => ty,
-                    None => *at(&chosen.args, 0),
+                    // An operator for two kinds that have none in common tests each pair.
+                    None => {
+                        let (x, ty) = self.compare_any("=", a, q, false, scope, *place)?;
+                        return Ok((if *not { X::Not(Box::new(x)) } else { x }, ty));
+                    }
                 });
                 let mut x = self.coerce_at(left, ty, a)?;
                 query.convert(0, theirs, ty);
-                if self.has_marks {
+                if crate::derive::is_json(ty) {
+                    x = keyed(self.bare(x), ty, 0)?;
+                    query.to_key(0, crate::derive::JSON)?;
+                } else if self.has_marks {
                     let pair = [x, marked(X::Const(Val::Null), State::Implicit(query.coll(0)))];
                     let coll = if is_collatable(ty) { self.state(&pair)?.needed("string comparison")? } else { 0 };
                     let [left, _] = pair;
@@ -1520,13 +1629,17 @@ impl Binder<'_> {
             Expr::Cast(a, to, place) => {
                 let (x, from) = match &**a {
                     // `ARRAY[..]::type` gives each item the type.
+                    Expr::Array(items, _) if items.is_empty() && matches!(to, Ty::Vector(_)) => return err("42804", format!("array is not a valid {}", to.name())),
                     Expr::Array(items, _) if items.is_empty() => (X::Array(Ty::Unknown, Vec::new(), false), Ty::Unknown),
                     Expr::Array(items, _) => match to.base() {
-                        Ty::Array(elem) => (self.array_as(items, Ty::from_oid(elem), scope)?, Ty::Array(elem)),
+                        Ty::Array(elem) | Ty::Vector(elem) => (self.array_as(items, Ty::from_oid(elem), scope)?, Ty::Array(elem)),
                         _ => self.bind(a, scope)?,
                     },
                     a => self.bind(a, scope)?,
                 };
+                if matches!((&**a, to), (Expr::Array(..), Ty::Vector(_))) {
+                    return Ok((x, *to));
+                }
                 let (x, ty) = placed(self.explicit(x, from, *to), if from == Ty::Unknown { place_of(a) } else { *place })?;
                 if self.has_marks && *to == Ty::Name {
                     let state = crate::derive::named(self.state(std::slice::from_ref(&x))?, *to);
@@ -1586,7 +1699,7 @@ impl Binder<'_> {
                     let bound = self.bind(e, scope);
                     scope.aggs = aggs;
                     let x = bound?.0;
-                    if !scope.grouping.iter().any(|g| is_same(g, &x)) {
+                    if !scope.grouping.iter().any(|g| is_same(crate::derive::unkeyed(g), &x)) {
                         return placed(err("42803", "arguments to GROUPING must be grouping expressions of the associated query level".to_string()), place_of(e));
                     }
                 }
@@ -1606,8 +1719,8 @@ impl Binder<'_> {
                     Some(slot) => self.local(slot, 0)?.0,
                     None => X::Const(Val::text(name.clone())),
                 };
-                let info = call_info(0, vec![Ty::Text, Ty::Oid, Ty::Int8], Ty::Bool, crate::session::current_of);
-                Ok((X::Call(info, vec![cursor, scope.value(table), scope.value(row)]), Ty::Bool))
+                let info = CallInfo { name: CURRENT_OF, proc: 0, f: crate::session::current_of, args: vec![Ty::Text, Ty::Oid, Ty::Int8], ret: Ty::Bool, is_strict: true, is_volatile: false, is_spread: false, coll: 0 };
+                Ok((X::Call(Arc::new(info), vec![cursor, scope.value(table), scope.value(row)]), Ty::Bool))
             }
             Expr::Default => err("42601", "DEFAULT is not allowed in this context".to_string()),
         }
@@ -1621,7 +1734,7 @@ impl Binder<'_> {
             let bound = self.bind(e, scope);
             scope.aggs = aggs;
             let x = bound.ok()?.0;
-            bits.push(X::Const(Val::Int(scope.grouping.iter().position(|g| is_same(g, &x))? as i64)));
+            bits.push(X::Const(Val::Int(scope.grouping.iter().position(|g| is_same(crate::derive::unkeyed(g), &x))? as i64)));
         }
         Some(X::Call(call_info(0, Vec::new(), Ty::Int4, funcs::grouping), bits))
     }
@@ -1703,13 +1816,17 @@ impl Binder<'_> {
     fn index(&mut self, a: &Expr, parts: &[Subscript], scope: &mut Scope) -> Res<(X, Ty)> {
         let (x, ty) = self.bind(a, scope)?;
         if ty == Ty::Jsonb {
-            let mut out = (x, ty);
+            let mut path = Vec::new();
             for part in parts {
                 let Subscript::One(e) = part else { return err("0A000", "jsonb subscript does not support slices".to_string()) };
-                let key = self.bind(e, scope)?;
-                out = self.operate("->", out, key, (a, e), 0)?;
+                let (key, from) = self.bind(e, scope)?;
+                if from != Ty::Unknown && !from.is_text() && !catalog::can_cast(from.oid(), 23, Context::Implicit) {
+                    let hint = "jsonb subscript must be coercible to either integer or text.";
+                    return placed(err_hint("42804", format!("subscript type {} is not supported", from.name()), hint), place_of(e));
+                }
+                path.push(self.explicit(key, from, Ty::Text)?.0);
             }
-            return Ok(out);
+            return self.operate("#>", (x, ty), (X::Array(Ty::Text, path, false), Ty::Array(25)), (a, a), 0);
         }
         if let Ty::Hstore(_) = ty.base() {
             let [Subscript::One(e)] = parts else { return err("0A000", "hstore allows only one subscript".to_string()) };
@@ -1915,8 +2032,8 @@ impl Binder<'_> {
             }
         };
         let (wa, wb) = (*at(&chosen.args, 0), *at(&chosen.args, 1));
-        if let (Some(op), Ty::Citext(_) | Ty::Hstore(_)) = (fast.filter(|op| is_comparison(*op)), wa) {
-            if wa == wb && (matches!(wa, Ty::Citext(_)) || matches!(op, Op::Eq | Op::Ne)) {
+        if let (Some(op), Ty::Citext(_) | Ty::Hstore(_) | Ty::Own(_)) = (fast.filter(|op| is_comparison(*op)), wa) {
+            if wa == wb && (matches!(wa, Ty::Citext(_)) || matches!(wa, Ty::Hstore(_)) && matches!(op, Op::Eq | Op::Ne) || crate::bases::is_ordered(wa, chosen.proc)) {
                 let left = self.coerce_at(a, wa, sides.0)?;
                 let right = self.coerce_at(b, wb, sides.1)?;
                 return Ok((X::Cmp(op, Box::new(self.bare(left)), Box::new(self.bare(right))), Ty::Bool));
@@ -1925,7 +2042,7 @@ impl Binder<'_> {
         let as_name = |b: &mut Self, x: (X, Ty), ty: Ty, e: &Expr| -> Res<(X, Ty)> { if ty == Ty::Name && x.1 == Ty::Unknown { Ok((b.coerce_at(x, ty, e)?, ty)) } else { Ok(x) } };
         let (a, b) = (as_name(self, a, wa, sides.0)?, as_name(self, b, wb, sides.1)?);
         if let Some(op) = fast.filter(|_| chosen.oper < db::FIRST_OID) {
-            if is_comparison(op) && wa != Ty::Jsonb && !crate::geo::is_shape(wa) {
+            if is_comparison(op) && !crate::geo::is_shape(wa) {
                 // Types that are kept alike compare as they are. Dates and times meet as the longer one.
                 let ty = match (wa, wb) {
                     (a, b) if a == b => Some(compared_as(a)),
@@ -1976,7 +2093,9 @@ impl Binder<'_> {
     pub fn call(&mut self, chosen: Chosen, args: Vec<(X, Ty)>, place: usize) -> Res<(X, Ty)> {
         let Some(p) = catalog::proc(chosen.proc) else { return err("XX000", "a function is missing".to_string()) };
         self.note_kept(p.oid);
-        let Some(f) = funcs::find(p) else {
+        // One that gives a set isn't run by this.
+        let of_set = || if p.gives_set { funcs::find_set(p).map(|_| -> crate::eval::F { |i, _, _| crate::extra::missing(i) }) } else { None };
+        let Some(f) = funcs::find(p).or_else(of_set) else {
             return placed(unsupported(&format!("the function {}", catalog::reg_name(2202, p.oid))), place);
         };
         let mut out = Vec::new();
@@ -2185,19 +2304,26 @@ impl Binder<'_> {
                 many => catalog::shape(many.to_vec()),
             };
             let clause = scope.clause;
-            if scope.sets.is_some() && !scope.no_sets.is_empty() {
+            let count = scope.group_sets;
+            let grouped = |sets: &[SetCall]| sets.iter().take(count).position(|s| format!("{s:?}") == format!("{set:?}"));
+            let is_there = scope.no_sets == "window definitions" && scope.sets.as_ref().is_some_and(|s| grouped(s).is_some());
+            if scope.sets.is_some() && !scope.no_sets.is_empty() && !is_there {
                 let hint = "You might be able to move the set-returning function into a LATERAL FROM item.";
                 let msg = match scope.no_sets {
                     "aggregate" => "aggregate function calls cannot contain set-returning function calls".to_string(),
+                    "window" => "window function calls cannot contain set-returning function calls".to_string(),
                     what => format!("set-returning functions are not allowed in {what}"),
                 };
                 return placed(crate::types::err_hint("0A000", msg, hint), call.at);
             }
             let Some(sets) = &mut scope.sets else {
+                if clause == "functions in FROM" {
+                    return placed(err("0A000", "set-returning functions must appear at top level of FROM".to_string()), call.at);
+                }
                 let place = if clause.is_empty() { "here" } else { clause };
                 return placed(err("0A000", format!("set-returning functions are not allowed in {place}")), call.at);
             };
-            if let Some(i) = sets.iter().take(scope.group_sets).position(|s| format!("{s:?}") == format!("{set:?}")) {
+            if let Some(i) = grouped(sets) {
                 return Ok((marked(X::Set(i), coll), ty));
             }
             sets.push(set);
@@ -2260,12 +2386,18 @@ impl Binder<'_> {
         }
         let tys: Vec<Ty> = args.iter().map(|a| a.1).collect();
         match find_proc(call.schema.as_deref(), &call.name, &tys, call.variadic) {
-            Ok(chosen) => Ok(Ok((args, chosen))),
+            Ok(chosen) => {
+                catalog::check_known(None, "", &tys, Some(chosen.proc))?;
+                Ok(Ok((args, chosen)))
+            }
             Err(true) => match no_function::<()>(&shown_call(call), &tys, true, call.at) {
                 Err(e) => Err(e),
                 Ok(()) => Ok(Err(tys)),
             },
-            Err(false) => Ok(Err(tys)),
+            Err(false) => {
+                catalog::check_known(call.schema.as_deref(), &call.name, &tys, None)?;
+                Ok(Err(tys))
+            }
         }
     }
 
@@ -2432,9 +2564,12 @@ impl Binder<'_> {
         }
         // An aggregate's argument can't hold another.
         let Some(aggs) = scope.aggs.take() else {
+            if !self.no_columns.is_empty() {
+                call.args.iter().try_for_each(|a| self.bind(a, scope).map(drop))?;
+            }
             let clause = if scope.clause.is_empty() { "here" } else { scope.clause };
             let msg = if scope.clause == "aggregate" { "aggregate function calls cannot be nested".to_string() } else { format!("aggregate functions are not allowed in {clause}") };
-            let msg = if clause == "here" { "aggregate functions are not allowed here".to_string() } else { msg };
+            let msg = if clause == "here" { "aggregate functions are not allowed in FROM clause of their own query level".to_string() } else { msg };
             return placed(err("42803", msg), call.at);
         };
         if scope.is_step {
@@ -2460,10 +2595,12 @@ impl Binder<'_> {
 
     fn agg_parts(&mut self, call: &Call, scope: &mut Scope) -> Res<(Agg, Ty)> {
         self.finish = Finish::default();
+        let around = std::mem::replace(&mut scope.clause, "FILTER");
         let filter = match &call.filter {
             Some(e) => Some(self.condition(e, scope, "FILTER")?),
             None => None,
         };
+        scope.clause = around;
         let plain = |func: AggFunc, arg: Option<X>, arg_ty: Ty| Agg {
             func,
             arg,
@@ -2474,6 +2611,7 @@ impl Binder<'_> {
             order: Vec::new(),
             info: None,
             keeps_nulls: false,
+            direct: if call.within { call.args.len() } else { 0 },
             own: None,
         };
         let is_bare = call.star || (call.args.is_empty() && !call.within);
@@ -2519,7 +2657,9 @@ impl Binder<'_> {
         self.note_routine(p, &call);
         if call.distinct {
             for (o, (x, _, _)) in call.order.iter().zip(&order) {
-                let is_it = |(a, ty): &(X, Ty)| self.sort_key(a.clone(), *ty).is_ok_and(|a| is_same(&a, x));
+                let of = self.bind(&o.expr, scope)?.1;
+                // A cast that was written makes it another one, even if it does nothing.
+                let is_it = |(a, ty): &(X, Ty)| (*ty == of || *ty == Ty::Unknown) && self.sort_key(a.clone(), *ty).is_ok_and(|a| is_same(&a, x));
                 if !args.iter().any(is_it) {
                     let msg = "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list";
                     return placed(err("42P10", msg.to_string()), place_of(&o.expr));
@@ -2570,6 +2710,10 @@ impl Binder<'_> {
                 (first, finish.is_key) = (Ty::Bytea, is_most);
             }
         }
+        if call.distinct && fast == Some(AggFunc::Count) && crate::derive::is_json(first) {
+            out = out.into_iter().map(|x| keyed(x, first, 0)).collect::<Res<Vec<X>>>()?;
+            first = Ty::Bytea;
+        }
         self.finish = finish;
         if call.distinct && !catalog::can_group(first) {
             return placed(err("42883", format!("could not identify an equality operator for type {}", first.name())), call.args.first().map_or(0, place_of));
@@ -2586,10 +2730,11 @@ impl Binder<'_> {
             let mut ordered = Vec::new();
             for (i, (a, b)) in direct.into_iter().zip(given).enumerate() {
                 let (ta, tb) = (*at(&direct_tys, i), *at(&direct_tys, count + i));
-                let (pair, _) = placed(self.same_type(vec![(a, ta), (b, tb)], "WITHIN GROUP"), call.at)?;
+                let (pair, _) = placed(self.same_type(vec![(b, tb), (a, ta)], "WITHIN GROUP"), call.at)?;
                 let mut pair = pair.into_iter();
+                let b = pair.next();
                 out.extend(pair.next());
-                let b = pair.next().unwrap_or(X::Const(Val::Null));
+                let b = b.unwrap_or(X::Const(Val::Null));
                 at_mut(&mut order, i).0 = b.clone();
                 ordered.push(b);
             }
@@ -2651,8 +2796,11 @@ impl Binder<'_> {
             return placed(err("42P20", msg), call.at);
         };
         let clause = scope.clause;
-        scope.clause = "window";
+        scope.clause = "window definitions";
+        let around = scope.no_sets;
+        scope.no_sets = "window definitions";
         let bound = self.over_parts(call, window, is_agg, scope);
+        scope.no_sets = around;
         scope.clause = clause;
         let mut overs = overs;
         let (over, ty) = bound?;
@@ -2694,11 +2842,10 @@ impl Binder<'_> {
             let bound = self.bind(e, scope)?;
             let (x, ty) = self.known(bound)?;
             check_order(ty)?;
-            let x = self.same_key(x, ty)?;
-            partition.push(sorted(x, ty));
+            partition.push(self.same_key(x, ty)?);
         }
         let (mut order, mut order_ty) = (Vec::new(), Ty::Unknown);
-        for OrderBy { expr, desc, nulls_first } in &window.order {
+        for OrderBy { expr, desc, nulls_first, .. } in &window.order {
             let bound = self.bind(expr, scope)?;
             let (x, ty) = self.known(bound)?;
             check_order(ty)?;
@@ -2724,6 +2871,7 @@ impl Binder<'_> {
                         ty if ty.is_int() => Ty::Int8,
                         ty if ty.is_number() => ty.plain(),
                         Ty::Interval(_) => crate::types::INTERVAL,
+                        Ty::Varchar(_) => return err("0A000", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type text".to_string()),
                         ty => return err("0A000", format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}", ty.name())),
                     };
                     let is_near = to == Ty::Float4 && bound.1 == Ty::Float8;
@@ -2766,6 +2914,8 @@ impl Binder<'_> {
             end,
             exclude: frame.exclude,
         };
+        scope.clause = "window";
+        scope.no_sets = "window";
         if is_agg {
             if call.distinct {
                 return placed(err("0A000", "DISTINCT is not implemented for window functions".to_string()), call.at);
@@ -2852,20 +3002,7 @@ fn compared_as(ty: Ty) -> Ty {
 /// The aggregate that gives any of a group's values.
 pub fn any_value(x: X) -> Agg {
     let info = call_info(0, vec![Ty::Text], Ty::Text, funcs::grouping);
-    Agg { func: AggFunc::Other(AggF::AnyValue), arg: Some(x), arg_ty: Ty::Text, distinct: false, filter: None, more: Vec::new(), order: Vec::new(), info: Some(info), keeps_nulls: false, own: None }
-}
-
-/// What a value is sorted by, which is another one for types that are kept as their text.
-pub fn sorted(x: X, ty: Ty) -> X {
-    if ty.base() != Ty::Jsonb {
-        return x;
-    }
-    let f: F = |_, _, v| match v.first() {
-        Some(Val::Text(t)) => crate::json::sort_key(t),
-        _ => Ok(Val::Null),
-    };
-    let info = CallInfo { name: "jsonb_order", proc: 0, f, args: vec![Ty::Jsonb], ret: Ty::Record(2249), is_strict: true, is_volatile: false, is_spread: false, coll: 0 };
-    X::Call(Arc::new(info), vec![x])
+    Agg { func: AggFunc::Other(AggF::AnyValue), arg: Some(x), arg_ty: Ty::Text, distinct: false, filter: None, more: Vec::new(), order: Vec::new(), info: Some(info), keeps_nulls: false, direct: 0, own: None }
 }
 
 pub fn check_order(ty: Ty) -> Res<()> {

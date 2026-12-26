@@ -1,0 +1,128 @@
+//! `TABLESAMPLE`: which rows of a table are in a sample.
+
+use crate::eval::{CallInfo, Ctx};
+use crate::kinds;
+use crate::math;
+use crate::types::{Res, Ty, Val, err};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// A method: the function that has its name, the type of its argument, and what tells whether a row is taken.
+#[derive(Clone, Copy, Drop)]
+pub struct Method {
+    pub proc: u32,
+    pub takes: Ty,
+    pub is_repeatable: bool,
+    pub f: crate::eval::F,
+}
+
+const BERNOULLI: u32 = 3313;
+const SYSTEM: u32 = 3314;
+
+/// The names that the methods have in plans. The last two are of extensions.
+pub fn name_of(method: &Method) -> &'static str {
+    match (method.proc, method.takes) {
+        (BERNOULLI, _) => "bernoulli",
+        (SYSTEM, _) => "system",
+        (_, Ty::Int8) => "system_rows",
+        _ => "system_time",
+    }
+}
+
+pub fn is_sample(info: &CallInfo) -> bool {
+    matches!(info.proc, BERNOULLI | SYSTEM) || matches!(info.name, "system_rows" | "system_time") && info.args.first() == Some(&Ty::Other(kinds::TID))
+}
+
+pub fn method(name: &str) -> Option<Method> {
+    let usual = |proc| Some(Method { proc, takes: Ty::Float4, is_repeatable: true, f: is_sampled });
+    match name {
+        "bernoulli" => return usual(BERNOULLI),
+        "system" => return usual(SYSTEM),
+        _ => {}
+    }
+    crate::db::the().functions_named(None, name).into_iter().find_map(|f| {
+        let takes = match f.linked()?.1 {
+            "tsm_system_rows_handler" => Ty::Int8,
+            "tsm_system_time_handler" => Ty::Float8,
+            _ => return None,
+        };
+        Some(Method { proc: f.id, takes, is_repeatable: false, f: is_picked })
+    })
+}
+
+/// Whether a row is in a share of all: by its page, or by its place too.
+fn is_sampled(info: &CallInfo, c: &Ctx, v: &[Val]) -> Res<Val<'static>> {
+    let (Some(Val::Int(place)), Some(percent), Some(seed)) = (v.first(), v.get(1), v.get(3)) else { return Ok(Val::Bool(false)) };
+    let Val::Float(percent) = percent else { return err("2202H", "TABLESAMPLE parameter cannot be null".to_string()) };
+    let hash = |bytes: &[u8]| crate::info::hash_bytes(bytes, 0) & 0xffff_ffff;
+    let seed = match (seed, v.get(4)) {
+        (Val::Float(f), _) => if *f == 0.0 { 0 } else { hash(&f.to_le_bytes()) },
+        (_, Some(Val::Int(at))) => hash(&c.env.now.wrapping_add(*at).to_le_bytes()),
+        _ => return err("2202G", "TABLESAMPLE REPEATABLE parameter cannot be null".to_string()),
+    };
+    if !(0.0..=100.0).contains(percent) {
+        return err("2202H", "sample percentage must be between 0 and 100".to_string());
+    }
+    let words = if info.proc == SYSTEM { vec![(place >> 16).cast_unsigned(), seed] } else { vec![(place >> 16).cast_unsigned(), (place & 0xffff).cast_unsigned(), seed] };
+    let bytes: Vec<u8> = words.iter().flat_map(|w| crate::safe::low32(*w).to_le_bytes()).collect();
+    Ok(Val::Bool((hash(&bytes) as f64) < (4_294_967_296.0 * percent / 100.0).round_ties_even()))
+}
+
+/// Whether a row is one of those that `system_rows` or `system_time` took. The first row that is asked for picks them.
+/// shortcut: the statement reads the whole table all the same, change that if samples of large tables have to be fast.
+fn is_picked(_: &CallInfo, c: &Ctx, v: &[Val]) -> Res<Val<'static>> {
+    let (Some(Val::Int(place)), Some(limit), Some(Val::Int(table)), Some(Val::Int(at))) = (v.first(), v.get(1), v.get(2), v.get(4)) else { return Ok(Val::Bool(false)) };
+    let (rows, millis) = match limit {
+        Val::Int(n) if *n < 0 => return err("2202H", "sample size must not be negative".to_string()),
+        Val::Float(f) if *f < 0.0 || f.is_nan() => return err("2202H", "sample collection time must not be negative".to_string()),
+        Val::Int(n) => (*n, f64::INFINITY),
+        Val::Float(f) => (i64::MAX, *f),
+        _ => return err("2202H", "TABLESAMPLE parameter cannot be null".to_string()),
+    };
+    let key = (*table, *at, rows, millis.to_bits());
+    let known = c.env.samples.lock().get(&key).cloned();
+    let picked = match known {
+        Some(picked) => picked,
+        None => {
+            let new = Arc::new(pick(c, crate::safe::low32(table.cast_unsigned()), rows, millis));
+            c.env.samples.lock().entry(key).or_insert(new).clone()
+        }
+    };
+    Ok(Val::Bool(picked.contains(place)))
+}
+
+#[unconfined]
+fn pick(c: &Ctx, table: u32, rows: i64, millis: f64) -> HashSet<i64> {
+    let since = Instant::now();
+    let mut out = HashSet::new();
+    let db = crate::db::the();
+    let Some(t) = db.table_by_id(table) else { return out };
+    let count = t.heap.page_count();
+    if count == 0 {
+        return out;
+    }
+    let mut chance = crate::stats::Chance(crate::session::now().cast_unsigned() | 1);
+    // Pages apart from each other, that all come up once.
+    let mut step = chance.below(count).max(1);
+    while math::gcd(step as u128, count as u128) > 1 {
+        step -= 1;
+    }
+    let mut number = chance.below(count);
+    for _ in 0..count {
+        if since.elapsed().as_secs_f64() * 1000.0 >= millis {
+            break;
+        }
+        let page = t.heap.page(number);
+        for slot in page.read().visible_slots(&db.storage.txns, &c.env.snap) {
+            if out.len() as i64 >= rows {
+                return out;
+            }
+            if let Val::Int(place) = kinds::tid(number, slot) {
+                out.insert(place);
+            }
+        }
+        number = (number + step) % count;
+    }
+    out
+}

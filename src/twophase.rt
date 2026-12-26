@@ -3,10 +3,10 @@
 
 use crate::ast::Strength;
 use crate::db::{self, Cluster, Object, Out, Reader, Undo};
-use crate::heap::{Guard, Heap, Tid};
+use crate::heap::{ALONE, Heap, Tid, WRITE};
+use crate::locks::{self, Guard, bit};
 use crate::peers;
 use crate::roles;
-use crate::serial::Shared;
 use crate::session::Session;
 use crate::settings;
 use crate::txn::{Level, Own};
@@ -35,8 +35,8 @@ pub struct Record {
     pub database: u32,
     pub at: i64,
     is_serializable: bool,
-    /// The tables that it has locked, and whether alone.
-    pub tables: Vec<(u32, bool)>,
+    /// The tables that it has locked, and how, as bits.
+    pub tables: Vec<(u32, u8)>,
     /// The rows that it has locked, by heap and place.
     pub rows: Vec<(u32, Tid, Strength)>,
     /// Its advisory locks, and whether they are shared.
@@ -50,12 +50,12 @@ pub struct Promise {
     pub record: Record,
     pub number: u32,
     pub undo: Vec<Undo>,
-    pub guards: Vec<(Arc<Guard>, bool)>,
+    pub guards: Vec<Arc<Guard>>,
     pub rows: Vec<(Arc<Heap>, Tid)>,
-    /// What it has read, if it is serializable.
-    /// shortcut: that isn't kept on disk. After a restart, whoever has read what it has changed fails instead, which
-    /// lets some through that saw things in an order that never was. Keep it in the record if that matters.
-    reads: Option<Shared>,
+    /// Its number if it is serializable, or 0.
+    /// shortcut: what it has read isn't kept on disk. After a restart, whoever reads what it has changed fails instead,
+    /// which lets some through that saw things in an order that never was. Keep it in the record if that matters.
+    deal: u64,
     /// Whether someone is ending it.
     is_busy: AtomicBool,
 }
@@ -69,9 +69,9 @@ impl Record {
         out.num(self.database);
         out.long(self.at);
         out.flag(self.is_serializable);
-        out.list(&self.tables, |out, (id, is_alone)| {
+        out.list(&self.tables, |out, (id, strengths)| {
             out.num(*id);
-            out.flag(*is_alone);
+            out.num((*strengths as u32) << 8);
         });
         out.list(&self.rows, |out, (heap, at, strength)| {
             out.num(*heap);
@@ -94,7 +94,12 @@ impl Record {
             database: r.num(),
             at: r.long(),
             is_serializable: r.flag(),
-            tables: r.list(|r| (r.num(), r.flag())),
+            tables: r.list(|r| (r.num(), match r.num() {
+                // Before 0.6 there were only two kinds.
+                0 => bit(WRITE),
+                1 => bit(ALONE),
+                n => n.to_le_bytes()[1],
+            })),
             rows: r.list(|r| (r.num(), r.long().cast_unsigned(), STRENGTHS.get(r.num() as usize).copied().unwrap_or(Strength::Update))),
             keys: r.list(|r| ((r.long(), r.flag()), r.flag())),
             changes: r.blob(),
@@ -103,8 +108,12 @@ impl Record {
 }
 
 impl Promise {
-    pub fn new(record: Record, reads: Option<Shared>) -> Promise {
-        Promise { record, number: NEXT.fetch_add(1, Ordering::Relaxed), undo: Vec::new(), guards: Vec::new(), rows: Vec::new(), reads, is_busy: AtomicBool::new(false) }
+    pub fn new(record: Record, is_old: bool) -> Promise {
+        let mut new = Promise { record, number: NEXT.fetch_add(1, Ordering::Relaxed), undo: Vec::new(), guards: Vec::new(), rows: Vec::new(), deal: crate::serial::mine(), is_busy: AtomicBool::new(false) };
+        if is_old {
+            new.deal = if new.record.is_serializable { crate::serial::recovered(new.xids()) } else { 0 };
+        }
+        new
     }
 
     fn xids(&self) -> Vec<u64> {
@@ -113,22 +122,17 @@ impl Promise {
     }
 }
 
-/// What those that are serializable have read, each with its ids, and the ids of those of which that isn't known.
-pub fn reads() -> (Vec<(Shared, Own)>, Own) {
-    let (mut known, mut unknown) = (Vec::new(), Vec::new());
-    for p in cluster().promises.lock().iter().filter(|p| p.record.is_serializable) {
-        match &p.reads {
-            Some(reads) => known.push((reads.clone(), p.record.own.clone())),
-            None => unknown.extend(p.xids()),
-        }
-    }
-    unknown.sort_unstable();
-    (known, Own { xid: 0, others: unknown })
-}
-
 /// The number of those in a database.
 pub fn count_in(database: u32) -> usize {
     cluster().promises.lock().iter().filter(|p| p.record.database == database).count()
+}
+
+/// The tables that prepared transactions have locked: their database, oid, how strongly, and which transaction it is.
+pub fn tables() -> Vec<(u32, u32, u8, u32)> {
+    let all = cluster().promises.lock();
+    let of = |p: &Arc<Promise>| (p.record.database, p.number, p.record.tables.clone());
+    let each = |(db, number, tables): (u32, u32, Vec<(u32, u8)>)| tables.into_iter().flat_map(move |(id, has)| (1..=8).filter(move |s| has & bit(*s) != 0).map(move |s| (db, id, s, number)));
+    all.iter().map(of).flat_map(each).collect()
 }
 
 /// The rows of `pg_prepared_xacts`.
@@ -170,7 +174,7 @@ impl Session {
         }
         // One without changes gets an id too, and what has waited for the end may bring more.
         self.xid();
-        let turn = self.before_commit(true)?;
+        self.before_commit(true)?;
         let own = self.writer().own;
         let refuse = |code: &'static str, why: &str| err(code, format!("cannot PREPARE a transaction that has {why}"));
         if self.has_kept_cursor() {
@@ -203,13 +207,13 @@ impl Session {
             database: db.id,
             at: crate::session::now(),
             is_serializable: txn.level == Level::Serializable,
-            tables: txn.locks.iter().map(|(t, is_alone)| (t.id, *is_alone)).collect(),
+            tables: txn.locks.iter().map(|(t, strengths)| (t.id, *strengths)).collect(),
             rows: rows.iter().map(|(heap, at, strength)| (heap.id, *at, *strength)).collect(),
-            keys: peers::keys_of(me)?,
+            keys: locks::keys_of(me)?,
             changes: txn.changes.take().map_or(Vec::new(), |c| c.lock().take()),
         };
-        let mut new = Promise::new(record, crate::serial::reads());
-        new.guards = txn.locks.iter().map(|(t, is_alone)| (t.guard.clone(), *is_alone)).collect();
+        let mut new = Promise::new(record, false);
+        new.guards = txn.locks.iter().map(|(t, _)| t.guard.clone()).collect();
         new.rows = rows.into_iter().map(|(heap, at, _)| (heap, at)).collect();
         new.undo = std::mem::take(&mut txn.undo);
         let number = new.number;
@@ -239,15 +243,14 @@ impl Session {
             all.push(new.clone());
             logged
         };
-        drop(turn);
         let told = match logged.and_then(|end| db.storage.wal.sync(end).map(|()| end)) {
             Ok(end) => crate::syncrep::wait(end),
             Err(e) => give_up(&e),
         };
         // From here on, this session is as any other to it.
         db.hand_over(&own, number);
-        new.guards.iter().for_each(|(guard, _)| guard.hand_over(me, number));
-        peers::hand_over_keys(me, number);
+        new.guards.iter().for_each(|guard| guard.hand_over(me, number));
+        locks::hand_over(me, number);
         self.leave_promised();
         if let Some(what) = told {
             self.tell_all("WARNING", what);
@@ -295,10 +298,11 @@ impl Session {
             }
             Err(e) => give_up(&e),
         }
+        crate::serial::end_of(p.deal, is_commit);
         db.settle(own);
         p.rows.iter().for_each(|(heap, at)| heap.release(*at, own));
-        p.guards.iter().for_each(|(guard, is_alone)| guard.leave(p.number, *is_alone));
-        peers::unlock_all(p.number, false);
+        p.guards.iter().for_each(|guard| guard.leave(p.number));
+        locks::unlock_all(p.number, false);
         Ok(())
     }
 }

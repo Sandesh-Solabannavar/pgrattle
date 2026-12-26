@@ -1,0 +1,299 @@
+//! The extension amcheck: whether an index is in order and has an entry for each row, and whether a table's pages make
+//! sense. All checks are about pages as they are here.
+
+use crate::db;
+use crate::eval::{Ctx, F};
+use crate::funcs::{SetF, flag, text};
+use crate::heap::{Index, Kind, NONE, Storage, Table, page_of, slot_of, tid};
+use crate::info::oid;
+use crate::inspect::Target;
+use crate::peers;
+use crate::tree::Key;
+use crate::txn::{FROZEN, Snapshot};
+use crate::types::{Res, Val, err, err_detail, err_hint};
+use std::sync::Arc;
+
+/// What a check of an index is to do beside looking at its order.
+#[derive(Clone, Copy)]
+struct Extra {
+    /// Whether each row of the table has to have its entry.
+    all_rows: bool,
+    /// Whether no two rows that one can see have the same key, if it is unique.
+    is_unique: bool,
+    /// Whether each entry has to be found by a search of its own.
+    searches: bool,
+    /// Whether others may not change the table meanwhile.
+    is_alone: bool,
+}
+
+const DAMAGED: &str = "XX002";
+
+fn shown(t: u64) -> String {
+    format!("({},{})", page_of(t), slot_of(t) + 1)
+}
+
+/// The index to check, which has to be of a method.
+fn index_of(v: &[Val], method: &str) -> Res<(Arc<Table>, Arc<Index>)> {
+    let t = Target::find(oid(v, 0))?;
+    let (Some(table), Some(index)) = (&t.table, &t.index) else { return err("42809", format!("\"{}\" is not an index", t.name)) };
+    if t.kind != b'i' || index.method != method {
+        return err_detail("0A000", format!("expected \"{method}\" index as targets for verification"), format!("Relation \"{}\" is a {} index.", t.name, index.method));
+    }
+    if table.is_temporary && !db::the().tables().iter().any(|own| own.id == table.id) {
+        return err_detail("0A000", "cannot access temporary tables of other sessions".to_string(), format!("Index \"{}\" is associated with temporary relation.", t.name));
+    }
+    if !index.is_valid {
+        return err_detail("55000", format!("cannot check index \"{}\"", t.name), "Index is not valid.".to_string());
+    }
+    Ok((table.clone(), index.clone()))
+}
+
+/// Goes over an index's entries in order, and fails where they aren't. `f` gets each leaf's.
+fn each_leaf(index: &Index, f: &mut dyn FnMut(&[(Key, u64)]) -> Res<()>) -> Res<()> {
+    let name = &index.name;
+    let me = peers::me();
+    let mut from = index.tree.start();
+    let mut last: Option<(Key, u64)> = None;
+    while let Some((leaf, next)) = index.tree.leaf_at(&from) {
+        me.check()?;
+        let entries = leaf.entries();
+        for e in &entries {
+            if *e < from {
+                return err_detail(DAMAGED, format!("cross page item order invariant violated for index \"{name}\""), format!("An entry for the row {} is before its leaf's first place.", shown(e.1)));
+            }
+            if let Some(before) = last.as_ref().filter(|b| *b >= e) {
+                return err_detail(DAMAGED, format!("item order invariant violated for index \"{name}\""), format!("The entry for the row {} comes before the one for {}.", shown(before.1), shown(e.1)));
+            }
+            last = Some(e.clone());
+        }
+        if let (Some(end), Some(e)) = (&next, last.as_ref().filter(|e| next.as_ref().is_some_and(|n| *e >= n))) {
+            return err_detail(DAMAGED, format!("high key invariant violated for index \"{name}\""), format!("The entry for the row {} belongs after the start of the next leaf, which is at {}.", shown(e.1), shown(end.1)));
+        }
+        f(&entries)?;
+        let Some(next) = next else { break };
+        from = next;
+    }
+    Ok(())
+}
+
+/// What an entry's row is, as someone would see it, and whether that one sees it at all.
+fn row_of(table: &Table, index: &Index, db: &Storage, snap: &Snapshot, t: u64) -> Res<Option<(Vec<u8>, bool)>> {
+    let lost = || err_detail(DAMAGED, format!("index \"{}\" has an entry for a row that isn't there", index.name), format!("The entry points to the row {}.", shown(t)));
+    if page_of(t) >= table.heap.page_count() {
+        return lost();
+    }
+    let page = table.heap.page(page_of(t));
+    let page = page.read();
+    match page.slots.get(slot_of(t)).map(|s| s.kind) {
+        Some(Kind::Root | Kind::Redirect) => {}
+        // Its entry goes with the next vacuum.
+        Some(Kind::Dead) => return Ok(None),
+        _ => return lost(),
+    }
+    let chain = page.chain(page_of(t), slot_of(t));
+    let sees = |i: &&usize| page.slots.get(**i).is_some_and(|s| db.txns.sees(s.xmin, s.xmax, snap));
+    let seen = chain.iter().find(sees);
+    Ok(seen.or(chain.first()).map(|i| (page.row(*i).to_vec(), seen.is_some())))
+}
+
+fn check_btree(table: &Table, index: &Index, snap: &Snapshot, extra: Extra) -> Res<()> {
+    let db = &db::the().storage;
+    let name = &index.name;
+    // Entries can only be added meanwhile, not go away.
+    let _still = table.heap.vacuum.lock();
+    let is_int = index.tree.is_int();
+    // The last key that someone sees a row with.
+    let mut last: Option<(Key, u64)> = None;
+    each_leaf(index, &mut |entries| {
+        for (key, t) in entries {
+            let Some((row, is_seen)) = row_of(table, index, db, snap, *t)? else { continue };
+            let (wanted, has_null) = index.key(&row, &table.tys, is_int)?;
+            if wanted != *key || !index.covers(&row, &table.tys)? {
+                return err_detail(DAMAGED, format!("index \"{name}\" has an entry that doesn't fit its row"), format!("The entry points to the row {}.", shown(*t)));
+            }
+            if extra.searches && !index.tree.with_key(key).contains(t) {
+                return err_detail(DAMAGED, format!("could not find tuple using search from root page in index \"{name}\""), format!("The entry points to the row {}.", shown(*t)));
+            }
+            if !(extra.is_unique && index.is_unique && index.operators.is_empty() && is_seen) || has_null && !index.nulls_equal {
+                continue;
+            }
+            if let Some(before) = last.as_ref().filter(|l| l.0 == *key) {
+                return err_detail(DAMAGED, format!("index uniqueness is violated for index \"{name}\""), format!("The rows {} and {} have the same key.", shown(before.1), shown(*t)));
+            }
+            last = Some((key.clone(), *t));
+        }
+        Ok(())
+    })?;
+    if !extra.all_rows {
+        return Ok(());
+    }
+    if !index.is_ready() {
+        return err("40001", format!("index \"{name}\" cannot be verified using transaction snapshot"));
+    }
+    let me = peers::me();
+    for i in 0..table.heap.page_count() {
+        me.check()?;
+        let page = table.heap.page(i);
+        let mut rows = Vec::new();
+        {
+            let page = page.read();
+            for root in 0..page.slots.len() {
+                let sees = |at: &usize| page.slots.get(*at).is_some_and(|s| db.txns.sees(s.xmin, s.xmax, snap));
+                if let Some(at) = page.chain(i, root).into_iter().find(sees) {
+                    rows.push((tid(i, root), page.row(at).to_vec()));
+                }
+            }
+        }
+        for (t, row) in rows {
+            if !index.covers(&row, &table.tys)? {
+                continue;
+            }
+            let key = index.key(&row, &table.tys, is_int)?.0;
+            let mut found = Vec::new();
+            index.tree.search(&(key.clone(), t), &(key, t + 1), &mut found);
+            if found.is_empty() {
+                let msg = format!("heap tuple {} from table \"{}\" lacks matching index tuple within index \"{name}\"", shown(t), table.name);
+                return if extra.is_alone { err("XX001", msg) } else { err_hint("XX001", msg, "Retrying verification using the function bt_index_parent_check() might provide a more specific error.") };
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether an inverted index is in order, and its entries point to rows.
+/// shortcut: what a row's entries should be isn't worked out again.
+fn check_lists(table: &Table, index: &Index, snap: &Snapshot) -> Res<()> {
+    let db = &db::the().storage;
+    index.tree.flush();
+    let _still = table.heap.vacuum.lock();
+    each_leaf(index, &mut |entries| entries.iter().try_for_each(|e| row_of(table, index, db, snap, e.1).map(|_| ())))
+}
+
+/// Does a check as the table's owner, whose functions may be a part of the index.
+fn tend(c: &Ctx, table: &Arc<Table>, index: &Arc<Index>, extra: Option<Extra>) -> Res<Val<'static>> {
+    crate::session::borrow(|s| {
+        // `SHARE` keeps all changes out, and `ACCESS SHARE` none.
+        let strength = if extra.is_some_and(|e| e.is_alone) { 5 } else { 1 };
+        s.while_locked(table, strength, |s| {
+            s.tending(table.owner, |s| {
+                s.lend(|| match extra {
+                    Some(extra) => check_btree(table, index, &c.env.snap, extra),
+                    None => check_lists(table, index, &c.env.snap),
+                })
+            })
+        })
+    })?;
+    Ok(Val::text(String::new()))
+}
+
+pub fn find(symbol: &str) -> Option<F> {
+    if !matches!(symbol, "bt_index_check" | "bt_index_parent_check" | "gin_index_check") {
+        return None;
+    }
+    crate::session::needs_session();
+    Some(match symbol {
+        "bt_index_check" => |_, c, v| {
+            let (table, index) = index_of(v, "btree")?;
+            let extra = Extra { all_rows: v.len() > 1 && flag(v, 1), is_unique: v.len() > 2 && flag(v, 2), searches: false, is_alone: false };
+            tend(c, &table, &index, Some(extra))
+        },
+        "bt_index_parent_check" => |_, c, v| {
+            let (table, index) = index_of(v, "btree")?;
+            let extra = Extra { all_rows: v.len() > 1 && flag(v, 1), searches: v.len() > 2 && flag(v, 2), is_unique: v.len() > 3 && flag(v, 3), is_alone: true };
+            tend(c, &table, &index, Some(extra))
+        },
+        _ => |_, c, v| {
+            let (table, index) = index_of(v, "gin")?;
+            tend(c, &table, &index, None)
+        },
+    })
+}
+
+/// What is wrong with a slot of a table's page.
+fn faults(table: &Table, number: usize, slot: usize, next: u64) -> Vec<String> {
+    let page = table.heap.page(number);
+    let page = page.read();
+    let Some(s) = page.slots.get(slot) else { return Vec::new() };
+    let mut out = Vec::new();
+    match s.kind {
+        Kind::Unused | Kind::Dead => {}
+        Kind::Redirect => match page.slots.get(slot_of(s.next)) {
+            _ if page_of(s.next) != number => out.push("line pointer redirection leaves its page".to_string()),
+            None => out.push(format!("line pointer redirection to item at offset {} exceeds maximum offset {}", slot_of(s.next) + 1, page.slots.len())),
+            Some(to) if to.kind != Kind::HeapOnly => out.push(format!("redirected line pointer points to a non-heap-only tuple at offset {}", slot_of(s.next) + 1)),
+            _ => {}
+        },
+        Kind::Root | Kind::HeapOnly => {
+            if s.xmin >= next || s.xmin == 0 {
+                out.push(format!("xmin {} equals or exceeds next valid transaction ID {next}", s.xmin));
+            }
+            if s.xmax >= next {
+                out.push(format!("xmax {} equals or exceeds next valid transaction ID {next}", s.xmax));
+            }
+            if page.is_all_visible && (s.xmin != FROZEN || s.xmax != 0) {
+                out.push("the page is marked as visible to all, but the row isn't".to_string());
+            }
+            if s.next != NONE && s.xmax == 0 {
+                out.push("a row that nobody has changed has a successor".to_string());
+            }
+            if page.row(slot).is_empty() && !table.columns.is_empty() {
+                out.push("the row has no bytes".to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn find_set(symbol: &str) -> Option<SetF> {
+    if symbol != "verify_heapam" {
+        return None;
+    }
+    Some(SetF(|_, _, v, emit| {
+        for (i, what) in ["relation", "on_error_stop", "check_toast", "skip"].into_iter().enumerate() {
+            if v.get(i).is_none_or(|v| v.is_null()) {
+                return err("22023", format!("{what} cannot be null"));
+            }
+        }
+        let skip = text(v, 3).to_ascii_lowercase();
+        if !matches!(skip.as_str(), "none" | "all-visible" | "all-frozen") {
+            return err_hint("22023", "invalid skip option".to_string(), "Valid skip options are \"all-visible\", \"all-frozen\", and \"none\".");
+        }
+        let t = Target::find(oid(v, 0))?;
+        if !matches!(t.kind, b'r' | b'm' | b't' | b'S') {
+            return t.refuse("42809", format!("cannot check relation \"{}\"", t.name));
+        }
+        // The system's own tables and sequences have no pages here.
+        let Some(table) = &t.table else { return Ok(true) };
+        let count = table.heap.page_count();
+        if count == 0 {
+            return Ok(true);
+        }
+        let bound = |i: usize, usual: usize, what: &str| match v.get(i) {
+            Some(Val::Int(n)) if *n < 0 || *n >= count as i64 => err("22023", format!("{what} block number must be between 0 and {}", count - 1)),
+            Some(Val::Int(n)) => Ok(*n as usize),
+            _ => Ok(usual),
+        };
+        let (first, last) = (bound(4, 0, "starting")?, bound(5, count - 1, "ending")?);
+        let next = db::the().storage.txns.now().0;
+        for i in first..count.min(last + 1) {
+            peers::me().check()?;
+            let slots = {
+                let page = table.heap.page(i);
+                let page = page.read();
+                if page.is_all_visible && skip != "none" { 0 } else { page.slots.len() }
+            };
+            for slot in 0..slots {
+                let found = faults(table, i, slot, next);
+                for msg in &found {
+                    if !emit(vec![Val::Int(i as i64), Val::Int(slot as i64 + 1), Val::Null, Val::text(msg.clone())])? {
+                        return Ok(false);
+                    }
+                }
+                if !found.is_empty() && flag(v, 1) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(true)
+    }))
+}

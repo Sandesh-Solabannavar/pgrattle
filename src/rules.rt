@@ -6,15 +6,16 @@
 use crate::analyze::{Q, Reader};
 use crate::ast::{Name, Returning, RuleDef, Stmt};
 use crate::catalog;
-use crate::db::{self, Object, Relation};
+use crate::db::{self, Db, Object, Relation};
 use crate::eval::{Ctx, NO_ROW, Row, eval};
 use crate::exec::{Exec, Sink};
 use crate::catalog::quote_name;
 use crate::expr::{Column, Scope, X, columns_of, place_all};
-use crate::heap::Table;
+use crate::heap::{ALONE, Table};
 use crate::modify::{DELETE, INSERT, UPDATE};
 use crate::plan::{Binder, OLD, OLD_MORE, Plan, Query};
 use crate::roles;
+use crate::safe::at_mut;
 use crate::session::Session;
 use crate::settings;
 use crate::types::{PgErr, Res, Ty, Val, err, err_detail, err_hint, placed, unsupported};
@@ -49,14 +50,14 @@ pub struct Ruled {
     rows: Plan,
     /// The cell that has them while it runs.
     id: usize,
-    steps: Vec<Step>,
+    pub steps: Vec<Step>,
     /// How many columns the relation has, and whether the rows have old ones.
     width: usize,
     has_old: bool,
 }
 
 #[derive(Clone, Debug, Drop)]
-struct Step {
+pub struct Step {
     act: Act,
     /// What a row has to meet, over its columns.
     when: Option<X>,
@@ -72,7 +73,7 @@ struct Step {
 }
 
 #[derive(Clone, Debug, Drop)]
-enum Act {
+pub enum Act {
     /// The statement itself, for all rows at once.
     Own(Plan),
     Query(Plan),
@@ -115,11 +116,47 @@ pub fn word_of(event: u8) -> &'static str {
     }
 }
 
+/// Fails for a statement whose target has rules that make anything but one statement of it. `place` is where it is.
+pub fn refuse_ruled(db: &Db, stmt: &Stmt, place: &str) -> Res<()> {
+    let (name, event) = match stmt {
+        Stmt::Insert(s) => (&s.table, INSERT),
+        Stmt::Change(s) => (&s.table, if s.sets.is_some() { UPDATE } else { DELETE }),
+        _ => return Ok(()),
+    };
+    if !db.has_rules.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let id = match db.relation(name) {
+        Ok(Relation::Table(t)) => t.id,
+        Ok(Relation::View(v)) => v.id,
+        _ => return Ok(()),
+    };
+    let mut rules = db.rules_of(id);
+    rules.retain(|r| r.event & event != 0 && crate::routine::is_active(r.enabled));
+    let is_replaced = rules.iter().any(|r| r.is_instead && r.when.is_none());
+    let count = rules.iter().map(|r| r.actions.len()).sum::<usize>() + !is_replaced as usize;
+    let what = match rules.iter().find(|r| !r.actions.is_empty() && (r.when.is_some() || !r.is_instead)) {
+        _ if count == 0 => "DO INSTEAD NOTHING",
+        _ if count == 1 => {
+            let is_notice = rules.iter().flat_map(|r| &r.actions).any(|a| a.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("notify")));
+            return match place {
+                _ if !is_notice => Ok(()),
+                "COPY" => err("0A000", "COPY query must not be a utility command".to_string()),
+                _ => err("0A000", format!("DO INSTEAD NOTIFY rules are not supported for {place}")),
+            };
+        }
+        Some(r) if r.is_instead => "conditional DO INSTEAD",
+        Some(_) => "DO ALSO",
+        None => "multi-statement DO INSTEAD",
+    };
+    err("0A000", format!("{what} rules are not supported for {place}"))
+}
+
 impl Binder<'_> {
     /// The relation's rules for an event that are switched on, by their names.
     fn rules_for(&self, id: u32, event: u8) -> Vec<Arc<Rewrite>> {
         let mut all = self.db.rules_of(id);
-        all.retain(|r| r.event & event != 0 && matches!(r.enabled, b'O' | b'A'));
+        all.retain(|r| r.event & event != 0 && crate::routine::is_active(r.enabled));
         all
     }
 
@@ -148,7 +185,7 @@ impl Binder<'_> {
         let Some(id) = self.ruled_relation(name, event)? else { return Ok(None) };
         let (table, owner, is_view) = match self.db.object(id) {
             Some(Object::Table(t)) => (t.clone(), t.owner, false),
-            Some(Object::View(v)) => (Arc::new(v.form()), if v.is_on("security_invoker") { 0 } else { v.owner }, true),
+            Some(Object::View(v)) => (Arc::new(v.form()), v.owner, true),
             _ => return Ok(None),
         };
         if let Stmt::Insert(s) = stmt {
@@ -156,7 +193,7 @@ impl Binder<'_> {
                 return err("0A000", "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules".to_string());
             }
         }
-        if matches!(stmt, Stmt::Merge(_)) {
+        if matches!(stmt, Stmt::Merge(_)) && !self.rules_for(id, INSERT | UPDATE | DELETE).is_empty() {
             return err_detail("0A000", format!("cannot execute MERGE on relation \"{}\"", table.name), "MERGE is not supported for relations with rules.".to_string());
         }
         let rules = self.rules_for(id, event);
@@ -177,7 +214,16 @@ impl Binder<'_> {
         self.rows_of = Some(table.id);
         let rows = self.modify_only(stmt);
         self.rows_of = None;
-        let rows = rows?.plan;
+        let mut rows = rows?.plan;
+        // The new row's computed columns are known to the rules too.
+        if event != DELETE && !is_view && table.columns.iter().any(|c| c.is_generated) {
+            let new = if event == UPDATE { own } else { 0 };
+            let mut row: Vec<X> = (0..new + own).map(X::Col).collect();
+            for (i, x) in crate::modify::Rules::of(self.db, table)?.generated {
+                *at_mut(&mut row, new + i) = crate::expr::rewrite(&x, &mut |x| Ok(if let X::Col(c) = x { Some(X::Col(new + c)) } else { None }))?;
+            }
+            rows = Plan::Project(Box::new(rows), row);
+        }
         let id = self.cell();
         let is_replaced = rules.iter().any(|r| r.is_instead && r.when.is_none());
         let (given, returning, has_filter) = match stmt {
@@ -415,7 +461,7 @@ impl Session {
         Ok(match placed(self.db.relation(name), name.at)? {
             Relation::Table(t) => {
                 roles::check_owner(t.owner, "table", &t.name)?;
-                (self.lock_named(name, true)?, false)
+                (self.lock_named(name, ALONE)?, false)
             }
             Relation::View(v) => {
                 roles::check_owner(v.owner, "view", &v.name)?;

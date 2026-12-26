@@ -18,3 +18,31 @@ select count(*) from (select a.s || b.s t, count(*) from a join b on a.id = b.id
 create index on a(s, k); create index on b(k);
 select count(*), min(id), max(id) from a where s = 'row 77';
 select md5(string_agg(s, ',' order by s, id)) from a where s between 'row 5' and 'row 51';
+begin;
+declare c cursor for select x.id, x.s, y.id from a x join a y on x.id = y.id order by x.id;
+move 150000 in c;
+fetch 2 from c;
+update a set s = 'other' where id > 199990;
+fetch last from c;
+fetch absolute 70000 from c;
+fetch backward 2 from c;
+rollback;
+create table more as select x.id, x.s, y.s || x.s t from a x join a y on x.id = y.id;
+select count(*), sum(id::bigint), sum(length(t)) from more;
+create function through() returns bigint language plpgsql as $$ declare r record; n bigint := 0; begin for r in select * from more loop n := n + r.id + length(r.t); end loop; return n; end $$;
+select through();
+create function many(n int) returns setof more language plpgsql as $$ begin return query select * from more where id <= n; return query select * from more where id > n; end $$;
+create function each(n int) returns table (a int, b text) language plpgsql as $$ begin for a in 1..n loop b := repeat(a::text, 20); return next; end loop; end $$;
+create function plain() returns setof more language sql volatile as $$ select 1; select * from more $$;
+select count(*), sum(id::bigint), md5(string_agg(s, ',' order by id)) from many(1000);
+select count(*), sum(a::bigint), sum(length(b)) from each(300000);
+select count(*), sum(id::bigint), sum(length(t)) from plain();
+begin;
+declare c scroll cursor for select id, t from more order by id;
+\o /dev/null
+fetch all from c;
+\o
+fetch backward 1 from c;
+move backward all in c;
+fetch 1 from c;
+rollback;

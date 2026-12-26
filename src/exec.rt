@@ -10,13 +10,14 @@ use crate::ast::Op;
 use crate::eval::{Ctx, Keys, NO_ROW, Row, Rows, Sub, eval, is_true, row_key};
 use crate::expr::{Agg, AggFunc, SetCall, SubKind, X, is_same, is_volatile, walk};
 use crate::funcs::{self, AggF};
-use crate::heap::{Index, Locked, Page, Range, Table, Tid, Writer, page_of, settle, slot_of, tid};
+use crate::heap::{self, Reading, Index, Locked, Page, Range, Table, Tid, Writer, page_of, settle, slot_of, tid};
 use crate::spill::{MOST_LEVELS, Parts, Sorter, room, sort_key, unpack_row, weight};
 use crate::invert::{self, Need};
 use crate::plan::{Apply, FromCall, IndexJoin, Join, LockTarget, Path, Plan, Query, SYSTEM_COLUMNS, Search, SortKey, Wanted, is_tiny, runs_queries};
 use crate::settings;
 use crate::walk::{Walk, inner_index};
 use crate::system;
+use crate::tally;
 use crate::txn::Snapshot;
 use crate::types::{Dec, List, PgErr, Res, Ty, Val, err, to_f32};
 use std::borrow::Cow;
@@ -625,7 +626,20 @@ fn finish_all(vals: &[Val<'static>], agg: &Agg, c: &Ctx) -> Res<Val<'static>> {
     let Some(info) = &agg.info else { return err("XX000", "an aggregate has no types".to_string()) };
     let first = 1 + agg.more.len();
     let mut rows: Vec<&[Val<'static>]> = vals.chunks(first + agg.order.len()).collect();
-    if agg.distinct {
+    let way = |i: usize| info.args.get(i).map_or(0, |ty| crate::derive::way(if crate::derive::is_collatable(*ty) { info.coll } else { 0 }, *ty));
+    if agg.distinct && (0..first).any(|i| crate::collation::is_loose(way(i))) {
+        let mut keyed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key = (0..first).map(|i| crate::derive::value_key(item(row, i).clone(), way(i))).collect::<Res<Vec<_>>>()?;
+            let mut bytes = Vec::new();
+            key.iter().for_each(|v| v.sort_key(&mut bytes));
+            keyed.push((bytes, row));
+        }
+        let is_down = agg.order.first().is_some_and(|o| o.1);
+        keyed.sort_by(|a, b| if is_down { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        rows = keyed.into_iter().map(|k| k.1).collect();
+    } else if agg.distinct {
         // Equal ones have to be next to each other.
         rows.sort_by(|a, b| {
             let orders = (0..first).map(|i| compare_by(item(a, i), item(b, i), agg.order.first().is_some_and(|o| o.1), false));
@@ -840,6 +854,10 @@ impl<'a> Exec<'a> {
                 }
             }
         };
+        if let Some(index) = path.index() {
+            index.tree.heap.count(heap::RETURNED, found.len() as u64);
+            tally::count(tally::RETURNED, found.len() as u64);
+        }
         if is_sure {
             return Ok(Some((found, true)));
         }
@@ -867,6 +885,7 @@ impl<'a> Exec<'a> {
                 let Some((Need::Some(_, list), _)) = self.needs(index, wanted) else { return Ok(None) };
                 match list.as_slice() {
                     [Need::Between(from, to)] => {
+                        self.note_search(index);
                         let mut found = index.search(Range::Bytes(from.clone(), to.clone()));
                         found.sort_unstable();
                         found.dedup();
@@ -876,6 +895,7 @@ impl<'a> Exec<'a> {
                 }
             }
             Search::Index(index, wanted) => self.needs(index, wanted).and_then(|(need, is_exact)| {
+                self.note_search(index);
                 let (found, is_sure) = invert::find(&index.tree, &need, !is_exact, table.heap.row_count())?;
                 Some((found, is_sure && is_exact))
             }),
@@ -1046,11 +1066,14 @@ impl<'a> Exec<'a> {
             return self.walk_scan(table, walk, &mut give);
         }
         if let Some((found, _)) = known {
+            let reading = Reading::by(&table.heap, path.index().map(|i| &*i.tree.heap));
             for t in found {
                 let number = page_of(t);
                 let page = table.heap.page(number);
                 let page = page.read();
-                let Some(slot) = page.find(number, slot_of(t), txns, self.snap) else { continue };
+                let slot = page.find(number, slot_of(t), txns, self.snap);
+                reading.page(slot.is_some() as usize);
+                let Some(slot) = slot else { continue };
                 let (bytes, s) = (page.row(slot).to_vec(), *item(&page.slots, slot));
                 drop(page);
                 if !give(tid(number, slot), &bytes, s.xmin, s.xmax)? {
@@ -1061,6 +1084,7 @@ impl<'a> Exec<'a> {
         }
         let pages = table.heap.pages.read().clone();
         let oldest = txns.oldest();
+        let reading = Reading::whole(&table.heap);
         let mut number = 0;
         let me = crate::peers::me();
         loop {
@@ -1071,6 +1095,7 @@ impl<'a> Exec<'a> {
             let Some(page) = pages.get(number) else { return Ok(true) };
             settle(&table.heap, page, number, &self.db.storage, oldest)?;
             let seen = see(&page.read(), self.db, self.snap);
+            reading.page(seen.rows.len());
             for (slot, start, xmin, xmax) in seen.rows {
                 let bytes = part(&seen.data, start as usize, seen.data.len());
                 if !give(tid(number, slot), bytes, xmin, xmax)? {
@@ -1164,7 +1189,7 @@ impl<'a> Exec<'a> {
                 let rows = item(&c.env.cells, *id).work.read().clone();
                 give_all(&rows, sink)
             }
-            Plan::Recursive { id, end, base, step, is_all } => self.recursive(*id..*end, base, step, *is_all, sink),
+            Plan::Recursive { id, end, base, step, is_all, by } => self.recursive(*id..*end, base, step, *is_all, by, sink),
             Plan::Filter(input, x) => {
                 self.run_share(input, share, &mut |row| if is_true(x, row, c)? { sink(row) } else { Ok(true) })
             }
@@ -1308,19 +1333,33 @@ impl<'a> Exec<'a> {
         if let Some(rows) = known {
             return give_all(&rows, sink);
         }
+        // What changes rows does so to the end, and only once.
+        if query.plan.is_change() {
+            return give_all(&self.kept(id, query, vars)?, sink);
+        }
+        // Whoever reads them again gets the same rows first, even if they would come out differently now.
+        let begun = cell.begun.lock().get(&key).cloned();
+        if let Some(rows) = &begun {
+            if !give_all(rows, sink)? {
+                return Ok(false);
+            }
+        }
         let inner = Ctx { env: self.constants.env, vars: &vars };
-        let mut rows = Vec::new();
+        let mut rows = begun.map_or_else(Vec::new, |r| r.to_vec());
+        let mut known = rows.len();
         let is_open = Exec::new(&inner).run(&query.plan, &mut |row| {
+            if known > 0 {
+                known -= 1;
+                return Ok(true);
+            }
             rows.push(row.owned());
             sink(row)
         })?;
-        if is_open {
-            cell.rows.lock().insert(key, Arc::new(rows));
-        }
+        (if is_open { &cell.rows } else { &cell.begun }).lock().insert(key, Arc::new(rows));
         Ok(is_open)
     }
 
-    fn recursive(&self, cells: std::ops::Range<usize>, base: &Plan, step: &Plan, is_all: bool, sink: Sink) -> Res<bool> {
+    fn recursive(&self, cells: std::ops::Range<usize>, base: &Plan, step: &Plan, is_all: bool, by: &[u32], sink: Sink) -> Res<bool> {
         let cell = item(&self.constants.env.cells, cells.start);
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         let me = crate::peers::me();
@@ -1331,7 +1370,8 @@ impl<'a> Exec<'a> {
             let mut new = Vec::new();
             let is_open = self.run(plan, &mut |row| {
                 let row = row.owned();
-                if !is_all && !seen.insert(key_of(&row)) {
+                let same = |row: &[Val<'static>]| if by.is_empty() { Ok(key_of(row)) } else { row.iter().zip(by).map(|(v, coll)| crate::derive::value_key(v.clone(), *coll)).collect::<Res<Vec<_>>>().map(|v| key_of(&v)) };
+                if !is_all && !seen.insert(same(&row)?) {
                     return Ok(true);
                 }
                 let is_open = sink(&Row::Vals(&row))?;
@@ -1345,6 +1385,7 @@ impl<'a> Exec<'a> {
             // Queries inside a step may have read the rows of the one before.
             for cell in self.constants.env.cells.iter().take(cells.end).skip(cells.start) {
                 cell.rows.lock().clear();
+                cell.begun.lock().clear();
                 cell.kept.lock().clear();
             }
             plan = step;
@@ -1359,6 +1400,11 @@ impl<'a> Exec<'a> {
             // Those that users wrote see to that themselves, since one that gives no set still gives a row.
             if set.info.is_strict && v.is_null() && set.info.proc < crate::db::FIRST_OID {
                 return Ok(true);
+            }
+            if set.info.is_strict && v.is_null() {
+                if let Some(p) = crate::catalog::proc(set.info.proc).filter(|p| p.src.starts_with(crate::routine::OUTSIDE)) {
+                    return if p.gives_set { Ok(true) } else { emit(vec![Val::Null; p.outs.len().max(1)]) };
+                }
             }
             args.push(v);
         }
@@ -1588,6 +1634,18 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// An aggregate whose direct arguments have nulls for the groups' values that aren't in a set.
+    fn without(&self, agg: &Agg, groups: &[X], set: &[usize]) -> Res<Agg> {
+        let mut new = agg.clone();
+        for x in new.arg.iter_mut().chain(&mut new.more).take(agg.direct) {
+            *x = crate::expr::rewrite(x, &mut |x| {
+                let is_out = groups.iter().enumerate().any(|(i, g)| crate::expr::is_same(crate::derive::unkeyed(g), x)) && !set.iter().any(|g| crate::expr::is_same(crate::derive::unkeyed(item(groups, *g)), x));
+                Ok(if is_out { Some(X::Const(Val::Null)) } else { None })
+            })?;
+        }
+        Ok(new)
+    }
+
     fn grouping_sets(&self, input: &Plan, groups: &[X], aggs: &[Agg], sets: &[Vec<usize>], sink: Sink) -> Res<bool> {
         // Each set reads the input anew, so one that would differ is kept.
         let kept;
@@ -1600,6 +1658,14 @@ impl<'a> Exec<'a> {
         for set in sets {
             let own: Vec<X> = set.iter().map(|g| item(groups, *g).clone()).collect();
             let mut mask = 0i64;
+            // What a set doesn't group by is null in the direct arguments, too.
+            let nulled;
+            let aggs = if aggs.iter().any(|a| a.direct > 0) {
+                nulled = aggs.iter().map(|a| self.without(a, groups, set)).collect::<Res<Vec<Agg>>>()?;
+                &nulled
+            } else {
+                aggs
+            };
             for g in 0..groups.len() {
                 if !set.contains(&g) {
                     mask |= 1 << g;
@@ -1718,7 +1784,7 @@ impl<'a> Exec<'a> {
                     items.push(row.get(0).owned());
                     Ok(true)
                 })?;
-                if items.iter().any(|v| matches!(v, Val::List(l) if !l.dims.is_empty())) {
+                if !matches!(elem, Ty::Vector(_)) && items.iter().any(|v| matches!(v, Val::List(l) if !l.dims.is_empty())) {
                     return Ok(Sub::Value(crate::eval::nest(items)?));
                 }
                 Ok(Sub::Value(List::array(*elem, items)))
@@ -1801,20 +1867,21 @@ impl<'a> Exec<'a> {
     /// Does something on all threads, and gives what each made of it.
     fn together<T: Send + Drop>(&self, work: &(impl Fn() -> Res<T> + Sync)) -> Res<Vec<T>> {
         let me = crate::peers::me();
-        thread::scope(|s| {
+        me.whole(thread::scope(|s| {
             let mut workers = Vec::new();
+            crate::tally::count(crate::tally::HELPERS, threads() as u64 - 1);
             for _ in 1..threads() {
                 workers.push(s.spawn(|| {
                     self.constants.env.enter(&me);
-                    work()
+                    me.part(work)
                 }));
             }
-            let mut parts = vec![work()];
+            let mut parts = vec![me.part(work)];
             for worker in workers {
                 parts.push(worker.join());
             }
             parts.into_iter().collect()
-        })
+        }))
     }
 
     /// Hashes a join's inner side. None if it takes too much memory for that.
@@ -2026,10 +2093,15 @@ impl<'a> Exec<'a> {
                 None => Vec::new(),
             };
             let mut has_match = false;
+            join.index.tree.heap.count(heap::RETURNED, found.len() as u64);
+            tally::count(tally::RETURNED, found.len() as u64);
+            let reading = Reading::by(&table.heap, Some(&join.index.tree.heap));
             for t in found {
                 let page = table.heap.page(page_of(t));
                 let page = page.read();
-                let Some(slot) = page.find(page_of(t), slot_of(t), txns, self.snap) else { continue };
+                let slot = page.find(page_of(t), slot_of(t), txns, self.snap);
+                reading.page(slot.is_some() as usize);
+                let Some(slot) = slot else { continue };
                 let bytes = page.row(slot).to_vec();
                 drop(page);
                 let row = Row::Stored(&table.tys, &bytes);
@@ -2271,15 +2343,16 @@ impl<'a> Exec<'a> {
                 self.gather(&mut out, &mut |sink| self.run_share(input, share, sink), groups, aggs, room() / threads(), &mut later)?;
                 Ok((out, later))
             };
-            let (mut all, spilled) = thread::scope(|s| {
+            let (mut all, spilled) = me.whole(thread::scope(|s| {
                 let mut workers = Vec::new();
+                crate::tally::count(crate::tally::HELPERS, threads() as u64 - 1);
                 for _ in 1..threads() {
                     workers.push(s.spawn(|| {
                         self.constants.env.enter(&me);
-                        work()
+                        me.part(&work)
                     }));
                 }
-                let mut all = work().map(|(groups, later)| (groups, vec![later]));
+                let mut all = me.part(&work).map(|(groups, later)| (groups, vec![later]));
                 for worker in workers {
                     let part = worker.join();
                     all = match (all, part) {
@@ -2291,7 +2364,7 @@ impl<'a> Exec<'a> {
                     };
                 }
                 all
-            })?;
+            }))?;
             // Another worker may have had room for a group that one had none for.
             let mut later = Parts::new(0);
             for rows in spilled.into_iter().flat_map(|s| s.parts).filter(|p| !p.is_empty()) {

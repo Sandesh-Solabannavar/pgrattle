@@ -9,7 +9,7 @@ rm -f "$out"/src/*.new
 for f in src/*.rt; do
     sed -E -e '/^ *#!?\[(targets\(.*|unconfined)\]/d' \
         -e 's/, Drop\)\]/)]/; s/#\[derive\(Drop\)\]//' \
-        -e 's/ \+ (Drop|Unconditional)//g; s/<T: Drop>/<T>/g' \
+        -e 's/ \+ (Drop|Unconditional)//g; s/([<, ][A-Z]): Drop([,>])/\1\2/g' \
         -e 's/use std::sync::(\{|Mutex|Arc|RwLock)/use crate::shim::\1/' \
         -e 's/use std::num::(MaybeNan|casts::FloatCast)/use crate::shim::\1/; s/shim::casts::/shim::/' \
         -e 's/std::os::linux::flock/crate::shim::flock/' \

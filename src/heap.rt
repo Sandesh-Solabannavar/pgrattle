@@ -15,14 +15,17 @@ use crate::family::Kin;
 use crate::row;
 use crate::safe::{at as item, at_mut, len32, part, put_at, bug};
 use crate::spill::Sorter;
+use crate::tally;
 use crate::store::Frame;
 use crate::lists::Gathered;
+use crate::locks::{Guard, Tag, bit, covers};
 use crate::tree::{Key, Leaf, Tree};
 use crate::txn::{FROZEN, Own, Snapshot, Txns};
 use crate::types::{Res, Ty, Val, about, err, err_detail, show_string};
 use crate::wal::{self, Wal, u32_at, u64_at};
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +33,8 @@ use std::time::{Duration, Instant};
 /// A row version's page, and its slot in the low 16 bits.
 pub type Tid = u64;
 pub const NONE: Tid = u64::MAX;
+/// In place of the next version of a row that has moved to another partition.
+pub const MOVED: Tid = u64::MAX - 1;
 
 pub fn tid(page: usize, slot: usize) -> Tid {
     (page as u64) << 16 | slot as u64
@@ -65,7 +70,7 @@ pub struct Slot {
     at: u32,
     len: u32,
     /// Whether what replaces it has the same keys, so that foreign keys may go on relying on them.
-    keeps_key: bool,
+    pub keeps_key: bool,
 }
 
 const EMPTY: Slot = Slot { kind: Kind::Unused, xmin: 0, xmax: 0, next: NONE, at: 0, len: 0, keeps_key: false };
@@ -338,6 +343,16 @@ impl Page {
         pruned
     }
 
+    /// How many bytes of it are free.
+    pub fn room(&self) -> usize {
+        PAGE.saturating_sub(self.data.len() + self.slots.len() * OVERHEAD)
+    }
+
+    /// Marks it as having what not everyone may see, until someone looks again.
+    pub fn doubt(&mut self) {
+        self.is_all_visible = false;
+    }
+
     /// A row that is longer than a page gets one of its own.
     fn fits(&self, len: usize) -> bool {
         (self.data.is_empty() && len > 0) || self.data.len() + len + (self.slots.len() + 1) * OVERHEAD <= PAGE
@@ -378,7 +393,7 @@ impl Page {
     }
 
     /// The versions that an index entry leads to.
-    fn chain(&self, page: usize, slot: usize) -> Vec<usize> {
+    pub fn chain(&self, page: usize, slot: usize) -> Vec<usize> {
         let mut at = match self.slots.get(slot) {
             Some(s) if s.kind == Kind::Redirect => Some(slot_of(s.next)),
             Some(s) if s.kind == Kind::Root => Some(slot),
@@ -398,13 +413,17 @@ impl Page {
         self.chain(page, slot).into_iter().find(|at| is_live(item(&self.slots, *at))).map(|at| self.row(at))
     }
 
-    /// Whether others have changed one entry's rows, or any, and committed that after a snapshot, or are about to.
-    pub fn has_news(&self, slot: Option<usize>, page: usize, txns: &Txns, snap: &Snapshot, soon: &Own) -> bool {
-        let is_new = |xid: u64| xid > FROZEN && !snap.own.has(xid) && (soon.has(xid) || txns.is_committed(xid) && !txns.is_past(xid, snap));
-        let is_changed = |s: &Slot| matches!(s.kind, Kind::Root | Kind::HeapOnly) && (is_new(s.xmin) || s.xmax != 0 && is_new(s.xmax));
+    /// Finds the transactions that have changed one entry's rows, or any, which a snapshot doesn't show.
+    pub fn news(&self, slot: Option<usize>, page: usize, txns: &Txns, snap: &Snapshot, found: &mut BTreeSet<u64>) {
+        let mut look = |s: &Slot| {
+            if matches!(s.kind, Kind::Root | Kind::HeapOnly) {
+                found.extend([s.xmin, s.xmax].into_iter().filter(|xid| *xid > FROZEN && !snap.own.has(*xid) && !txns.is_aborted(*xid) && !txns.is_past(*xid, snap)));
+            }
+        };
         match slot {
-            None => !self.is_all_visible && self.newest >= snap.first() && self.slots.iter().any(is_changed),
-            Some(slot) => self.chain(page, slot).into_iter().any(|at| is_changed(item(&self.slots, at))),
+            None if self.is_all_visible || self.newest < snap.first() => {}
+            None => self.slots.iter().for_each(look),
+            Some(slot) => self.chain(page, slot).into_iter().for_each(|at| look(item(&self.slots, at))),
         }
     }
 
@@ -624,6 +643,12 @@ pub struct Index {
     /// The index of the partitioned table that it is a part of, or 0.
     pub parent: u32,
     pub method: String,
+    /// Its storage parameters, with their values.
+    pub options: Vec<(String, String)>,
+    /// Whether it was made before version 0.6, and has `jsonb` by its text. Then it finds nothing until `REINDEX`.
+    pub is_by_text: bool,
+    /// Whether it has all rows. While `CREATE INDEX CONCURRENTLY` runs, it hasn't, but those that write enter theirs.
+    pub is_valid: bool,
     /// For an exclusion constraint, the oids of the operators that no two rows may all fulfil.
     pub operators: Vec<u32>,
     /// What those operators say of a row's keys and those of another that come after them.
@@ -675,6 +700,15 @@ impl Index {
     /// Whether it has several entries for a row.
     pub fn is_inverted(&self) -> bool {
         !self.is_btree && self.shown.iter().any(|s| s.kind != invert::Kind::None)
+    }
+
+    /// Whether it has all that this session sees.
+    pub fn is_ready(&self) -> bool {
+        if !self.is_valid {
+            return false;
+        }
+        let since = self.tree.since.load(Ordering::Relaxed);
+        since == 0 || LOOK.with_borrow(|s| s.as_ref().is_none_or(|s| s.is_after(since)))
     }
 
     pub fn has_entries(&self) -> bool {
@@ -757,7 +791,7 @@ impl Index {
         Ok((key, has_null))
     }
 
-    fn covers(&self, row: &[u8], tys: &[Ty]) -> Res<bool> {
+    pub fn covers(&self, row: &[u8], tys: &[Ty]) -> Res<bool> {
         match &self.filter {
             Some(x) => is_true(x, &Row::Stored(tys, row), &Ctx::plain()),
             None => Ok(true),
@@ -773,7 +807,7 @@ impl Index {
     }
 
     /// The key of a row, and whether a part of it is null.
-    fn key(&self, row: &[u8], tys: &[Ty], is_int: bool) -> Res<(Key, bool)> {
+    pub fn key(&self, row: &[u8], tys: &[Ty], is_int: bool) -> Res<(Key, bool)> {
         if is_int {
             return Ok((Key::Int(int_key(row, tys, &self.keys)), false));
         }
@@ -809,6 +843,10 @@ impl Index {
     /// Adds an entry for a new row, unless another row has its key, or may have.
     fn insert(&self, db: &Storage, table: &Table, own: &Own, new: Tid, bytes: &[u8]) -> Res<Clash> {
         if !self.has_entries() || !self.covers(bytes, &table.tys)? {
+            return Ok(Clash::None);
+        }
+        // One that a crash has left like that is of no use any more.
+        if !self.is_valid && !self.tree.is_ready() {
             return Ok(Clash::None);
         }
         if self.is_inverted() {
@@ -1165,73 +1203,28 @@ pub struct Foreign {
     pub parent: u32,
 }
 
-#[derive(Default, Drop)]
-struct LockState {
-    /// The sessions that have it.
-    holders: Vec<u32>,
-    is_exclusive: bool,
-    wants_exclusive: usize,
+// How strongly a table can be locked, from 1 to 8. PostgreSQL calls these ACCESS SHARE, ROW SHARE, ROW EXCLUSIVE,
+// SHARE UPDATE EXCLUSIVE, SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE and ACCESS EXCLUSIVE.
+pub const READ: u8 = 1;
+/// To change its rows.
+pub const WRITE: u8 = 3;
+/// To change what is known of it beside those who change its rows.
+pub const TEND: u8 = 4;
+/// Beside those who only read.
+/// shortcut: it stands for SHARE too when an index is made, as two definitions of a table can't be changed at a time.
+pub const STILL: u8 = 6;
+/// The same, but nobody may lock rows either.
+pub const QUIET: u8 = 7;
+pub const ALONE: u8 = 8;
+
+thread_local! {
+    /// What this session's transaction sees, if that is older than its statement.
+    static LOOK: std::cell::RefCell<Option<crate::txn::Snapshot>> = const { std::cell::RefCell::new(None) };
 }
 
-/// What all versions of a table's definition share.
-#[derive(Default, Drop)]
-pub struct Guard {
-    pub is_dropped: AtomicBool,
-    lock: Mutex<LockState>,
-}
-
-impl Guard {
-    /// The other sessions whose locks keep one from having the table, alone or not.
-    pub fn blockers(&self, pid: u32, is_alone: bool) -> Vec<u32> {
-        let state = self.lock.lock();
-        if is_alone || state.is_exclusive { state.holders.iter().copied().filter(|&h| h != pid).collect() } else { Vec::new() }
-    }
-
-    /// Gives one's lock to another.
-    pub fn hand_over(&self, pid: u32, to: u32) {
-        let mut state = self.lock.lock();
-        state.holders.iter_mut().filter(|h| **h == pid).for_each(|h| *h = to);
-    }
-
-    /// Takes a lock that was held before the server started.
-    pub fn take(&self, pid: u32, is_alone: bool) {
-        let mut state = self.lock.lock();
-        state.holders.push(pid);
-        state.is_exclusive |= is_alone;
-    }
-
-    /// Has all others wait until the table is free for one who will `take_alone`, or no longer.
-    pub fn want(&self, is_on: bool) {
-        let mut state = self.lock.lock();
-        state.wants_exclusive = if is_on { state.wants_exclusive + 1 } else { state.wants_exclusive.saturating_sub(1) };
-    }
-
-    /// Takes the lock alone if nobody has it, or else gives who does.
-    pub fn take_alone(&self, pid: u32) -> Vec<u32> {
-        let mut state = self.lock.lock();
-        if state.holders.is_empty() {
-            state.holders.push(pid);
-            state.is_exclusive = true;
-            return Vec::new();
-        }
-        state.holders.clone()
-    }
-
-    pub fn leave(&self, pid: u32, is_alone: bool) {
-        let mut state = self.lock.lock();
-        if let Some(i) = state.holders.iter().position(|&h| h == pid) {
-            state.holders.swap_remove(i);
-        }
-        if is_alone {
-            state.is_exclusive = false;
-        }
-    }
-}
-
-impl std::fmt::Debug for Guard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Guard")
-    }
+/// Has plans made from now on leave out indexes that lack something that a snapshot sees.
+pub fn plan_for(snap: Option<crate::txn::Snapshot>) {
+    LOOK.set(snap);
 }
 
 /// A right that a role has on something, and whether it may pass it on.
@@ -1319,19 +1312,80 @@ pub struct Heap {
     pub dead: AtomicUsize,
     /// What happened to the rows since the server started, by the sessions' stripes.
     tallies: Vec<Tally>,
-    /// How often it was read as a whole, or how often its index was looked into if it has an index's leaves.
-    pub scans: AtomicU64,
+    /// When it was last scanned, or 0.
+    pub scanned: AtomicI64,
+    /// How many of its pages weren't in memory when a scan came for them.
+    pub missed: AtomicU64,
+    /// How many pages the checkpoint had that a server started from. The log may speak of rows in later ones that a
+    /// vacuum has cut off since.
+    pub known: AtomicUsize,
     /// Held by a vacuum, of which there may be one at a time.
-    vacuum: Mutex<()>,
+    pub vacuum: Mutex<()>,
     /// Held for reading from when places are found in a unique index until the rows there have been looked at. Others
     /// only look for rows that a snapshot sees, which no vacuum touches.
     looking: RwLock<()>,
 }
 
-/// How many rows were inserted, updated, deleted, and updated within their page.
+/// How many rows were inserted, updated, deleted, and updated within their page, and then those from `SCANS` on.
 #[derive(Default, Drop)]
 #[repr(align(64))]
-struct Tally([AtomicU64; 4]);
+struct Tally([AtomicU64; 8]);
+
+/// How often it was read as a whole, or how often its index was looked into if it has an index's leaves.
+pub const SCANS: usize = 4;
+/// The rows or entries that such scans gave, the rows that indexes led to, and the pages that were looked at.
+pub const RETURNED: usize = 5;
+pub const FETCHED: usize = 6;
+pub const PAGES: usize = 7;
+
+/// Counts what a scan reads, and notes it when that ends.
+pub struct Reading<'a> {
+    heap: &'a Heap,
+    /// The index that leads to the rows.
+    index: Option<&'a Heap>,
+    has_index: bool,
+    pages: Cell<u64>,
+    rows: Cell<u64>,
+    /// How many pages the thread had missed in memory before.
+    misses: u64,
+}
+
+impl<'a> Reading<'a> {
+    pub fn whole(heap: &'a Heap) -> Reading<'a> {
+        Reading { heap, index: None, has_index: false, pages: Cell::new(0), rows: Cell::new(0), misses: tally::missed() }
+    }
+
+    pub fn by(heap: &'a Heap, index: Option<&'a Heap>) -> Reading<'a> {
+        Reading { heap, index, has_index: true, pages: Cell::new(0), rows: Cell::new(0), misses: tally::missed() }
+    }
+
+    #[inline]
+    pub fn page(&self, rows: usize) {
+        self.pages.set(self.pages.get() + 1);
+        self.rows.set(self.rows.get() + rows as u64);
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let (pages, rows) = (self.pages.get(), self.rows.get());
+        if pages == 0 {
+            return;
+        }
+        let (own, all) = if self.has_index { (FETCHED, tally::FETCHED) } else { (RETURNED, tally::RETURNED) };
+        self.heap.count(own, rows);
+        self.heap.count(PAGES, pages);
+        let misses = tally::missed().saturating_sub(self.misses);
+        if misses > 0 {
+            self.heap.missed.fetch_add(misses, Ordering::Relaxed);
+        }
+        if let Some(index) = self.index {
+            index.count(FETCHED, rows);
+        }
+        tally::count(all, rows);
+        tally::count(tally::PAGES, pages);
+    }
+}
 
 impl std::fmt::Debug for Heap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1356,6 +1410,8 @@ pub struct Writer {
 pub enum Change {
     Skip,
     Delete,
+    /// The same, but the row goes to another partition.
+    Move,
     Update(Vec<u8>),
 }
 
@@ -1378,6 +1434,7 @@ fn clashes(a: Strength, b: Strength) -> bool {
 }
 
 const RETRY: &str = "could not serialize access due to concurrent update";
+pub const MOVED_AWAY: &str = "tuple to be locked was already moved to another partition due to concurrent update";
 
 impl Heap {
     pub fn new(id: u32, is_logged: bool) -> Heap {
@@ -1395,7 +1452,9 @@ impl Heap {
             locked: AtomicUsize::new(0),
             dead: AtomicUsize::new(0),
             tallies: (0..STRIPES).map(|_| Tally::default()).collect(),
-            scans: AtomicU64::new(0),
+            scanned: AtomicI64::new(0),
+            missed: AtomicU64::new(0),
+            known: AtomicUsize::new(0),
             vacuum: Mutex::new(()),
             looking: RwLock::new(()),
         }
@@ -1439,10 +1498,18 @@ impl Heap {
             target.store(i, Ordering::Relaxed);
             new
         };
+        tally::TAKEN.fetch_add(1, Ordering::Relaxed);
+        let place = if self.is_logged { None } else { Some(tally::TEMP) };
+        tally::count_file(place, tally::EXTENDS, 1);
+        tally::count_file(place, tally::EXTEND_BYTES, crate::store::PAGE);
         if let Some(store) = crate::store::get() {
             store.make_room(&db.txns);
         }
         Ok(out)
+    }
+
+    pub fn some_page(&self, i: usize) -> Option<PageRef> {
+        self.pages.read().get(i).cloned()
     }
 
     /// Some pages from a place on. None if someone is adding to the list, since who asks must not wait.
@@ -1478,6 +1545,11 @@ impl Heap {
         holders.iter().find(|(xid, s)| !own.has(*xid) && clashes(*s, strength) && db.txns.is_running(*xid) && !db.txns.is_same(own.xid, *xid)).map(|h| h.0)
     }
 
+    /// Who has locked a row without changing it, and how strongly.
+    pub fn holders(&self, at: Tid) -> Vec<(u64, Strength)> {
+        if self.locked.load(Ordering::Acquire) == 0 { Vec::new() } else { self.locks.lock().get(&at).cloned().unwrap_or_default() }
+    }
+
     /// The rows that a transaction has locked without changing them, and how strongly.
     pub fn held_by(&self, own: &Own) -> Vec<(Tid, Strength)> {
         let locks = self.locks.lock();
@@ -1506,7 +1578,7 @@ impl Heap {
                 Some(s) if s.kind == Kind::Redirect || s.xmax != 0 && !txns.is_aborted(s.xmax) => s.next,
                 _ => NONE,
             };
-            if next == NONE {
+            if matches!(next, NONE | MOVED) {
                 return at;
             }
             at = next;
@@ -1541,31 +1613,58 @@ impl Heap {
         }
     }
 
+    /// Whether a snapshot shows the version at a place.
+    pub fn is_seen(&self, txns: &Txns, at: Tid, snap: &Snapshot) -> bool {
+        let page = self.page(page_of(at));
+        let page = page.read();
+        page.slots.get(slot_of(at)).is_some_and(|s| txns.sees(s.xmin, s.xmax, snap))
+    }
+
+    /// Whether nobody has changed the version at a place, or deleted it.
+    pub fn is_last(&self, txns: &Txns, at: Tid) -> bool {
+        let page = self.page(page_of(at));
+        let page = page.read();
+        page.slots.get(slot_of(at)).is_some_and(|s| s.kind != Kind::Redirect && (s.xmax == 0 || txns.is_aborted(s.xmax)))
+    }
+
+    /// Whether a transaction itself has changed the version at a place or deleted it.
+    pub fn is_ended_by(&self, at: Tid, own: &Own) -> bool {
+        let page = self.page(page_of(at));
+        let page = page.read();
+        page.slots.get(slot_of(at)).is_some_and(|s| own.has(s.xmax))
+    }
+
     /// Locks a row that a snapshot sees.
-    pub fn lock_row(self: &Arc<Self>, db: &Storage, w: &Writer, at: Tid, strength: Strength, waiting: Waiting) -> Res<Locked> {
+    pub fn lock_row(self: &Arc<Self>, db: &Storage, w: &Writer, found: Tid, strength: Strength, waiting: Waiting) -> Res<Locked> {
+        // The version to lock, and who made it if it isn't the one that was found.
+        let (mut at, mut by) = (found, 0);
         loop {
             let page_ref = self.page(page_of(at));
             let page = page_ref.write();
             let Some(s) = page.slots.get(slot_of(at)).copied() else { return Ok(Locked::Changed) };
+            if by != 0 && (s.xmin != by || db.txns.is_aborted(by)) {
+                (at, by) = (found, 0);
+                continue;
+            }
             let mut blocker = None;
             if s.xmax != 0 && !db.txns.is_aborted(s.xmax) {
                 if w.own.has(s.xmax) {
                     return Ok(Locked::Yes);
                 }
                 // An update that leaves the keys alone does not stand in the way of a lock on just the key.
+                // It then holds for all versions until now, as the last one may go.
                 if strength == Strength::KeyShare && s.keeps_key {
-                    if db.txns.is_running(s.xmax) {
-                        if s.next == NONE {
-                            // The new version is about to be there.
-                            drop(page);
-                            std::thread::yield_now();
-                            continue;
-                        }
-                        self.hold(at, w.own.xid, strength);
-                        self.hold(s.next, w.own.xid, strength);
-                        w.held.lock().extend([(self.clone(), at), (self.clone(), s.next)]);
-                        return Ok(Locked::Yes);
+                    if s.next == NONE {
+                        // The new version is about to be there.
+                        drop(page);
+                        std::thread::yield_now();
+                        continue;
                     }
+                    if self.hold(at, w.own.xid, strength) {
+                        w.held.lock().push((self.clone(), at));
+                    }
+                    (at, by) = (s.next, s.xmax);
+                    continue;
                 }
                 blocker = Some(s.xmax);
             }
@@ -1588,6 +1687,10 @@ impl Heap {
             if is_gone {
                 if w.is_repeatable {
                     return err("40001", RETRY.to_string());
+                }
+                // Whoever deletes it notes that after the row's own page is let go.
+                if self.page(page_of(at)).read().slots.get(slot_of(at)).is_some_and(|s| s.next == MOVED) {
+                    return err("40001", MOVED_AWAY.to_string());
                 }
                 return Ok(Locked::Changed);
             }
@@ -1639,6 +1742,9 @@ impl Heap {
                 if new != NONE {
                     put(new, Kind::HeapOnly, part(r.body, 16, r.body.len()));
                 }
+                if number >= self.known.load(Ordering::Relaxed) && slot_of(first) >= page.slots.len() {
+                    return Ok(());
+                }
                 let Some(old) = page.slots.get_mut(slot_of(first)) else { return err("XX001", "the log changes a row that isn't there".to_string()) };
                 (old.xmax, old.next, old.keeps_key) = (r.xid, new, new != NONE);
                 page.touch(r.xid);
@@ -1653,6 +1759,9 @@ impl Heap {
     pub fn link(&self, r: &wal::Record) {
         let (new, from) = (u64_at(r.body, 0), u64_at(r.body, 8));
         let at = from & !KEEPS;
+        if page_of(at) >= self.page_count() {
+            return;
+        }
         let page = self.page(page_of(at));
         let mut page = page.write();
         if let Some(old) = page.slots.get_mut(slot_of(at)).filter(|s| s.xmax == r.xid) {
@@ -1685,10 +1794,44 @@ impl Heap {
 
     /// An estimate, for the planner.
     fn tally(&self, stripe: usize, what: usize) {
+        if what < 3 {
+            tally::count(tally::INSERTED + what, 1);
+        }
         item(&item(&self.tallies, stripe % STRIPES).0, what).fetch_add(1, Ordering::Relaxed);
     }
 
-    /// How many rows were inserted, updated, deleted, and updated within their page.
+    /// Counts what a scan did.
+    pub fn count(&self, what: usize, n: u64) {
+        if n > 0 {
+            item(&item(&self.tallies, tally::stripe() % STRIPES).0, what).fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Notes a scan.
+    #[inline]
+    pub fn note_scan(&self, now: i64) {
+        self.count(SCANS, 1);
+        self.scanned.store(now, Ordering::Relaxed);
+    }
+
+    /// Forgets all that was counted.
+    pub fn forget_tallies(&self) {
+        self.tallies.iter().flat_map(|t| &t.0).for_each(|n| n.store(0, Ordering::Relaxed));
+        self.scanned.store(0, Ordering::Relaxed);
+        self.missed.store(0, Ordering::Relaxed);
+    }
+
+    /// Goes on with what was counted for another heap, whose place it takes in a table.
+    pub fn follow(&self, old: &Heap) {
+        self.forget_tallies();
+        for what in 0..8 {
+            self.count(what, old.tallied(what).cast_unsigned());
+        }
+        self.scanned.store(old.scanned.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.missed.store(old.missed.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// What was counted of one of the kinds that `Tally` has.
     pub fn tallied(&self, what: usize) -> i64 {
         self.tallies.iter().filter_map(|t| t.0.get(what)).map(|n| n.load(Ordering::Relaxed)).sum::<u64>().cast_signed()
     }
@@ -1718,50 +1861,21 @@ impl Table {
         self.guard.is_dropped.load(Ordering::Acquire)
     }
 
-    /// Takes the table lock, which its transaction holds until it ends. `held` is what it already has.
-    pub fn lock(&self, exclusive: bool, held: bool, waits: bool) -> Res<()> {
-        let me = crate::peers::me();
-        me.wait(|| self.lock_when_free(&me, exclusive, held, waits))
-    }
-
-    #[unconfined]
-    fn lock_when_free(&self, me: &Arc<crate::peers::Peer>, exclusive: bool, held: bool, waits: bool) -> Res<()> {
-        let mut state = self.guard.lock.lock();
-        let mut wait = crate::peers::Wait::new(me);
-        state.wants_exclusive += exclusive as usize;
-        loop {
-            let is_free = if exclusive {
-                state.holders.len() == held as usize && !state.is_exclusive
-            } else {
-                !state.is_exclusive && state.wants_exclusive == 0
-            };
-            if is_free {
-                break;
+    /// Takes a lock of the table, which the transaction holds until it ends. `has` is what it already has of it, which grows.
+    pub fn lock(&self, strength: u8, has: &mut u8, waits: bool) -> Res<()> {
+        if !covers(*has, strength) {
+            let me = crate::peers::me();
+            let tag = Tag::Table(me.database_id(), self.id);
+            if !me.wait(|| self.guard.acquire(&me, strength, *has, waits, tag))? {
+                return err("55P03", format!("could not obtain lock on relation \"{}\"", self.name));
             }
-            drop(state);
-            // Only DDL makes anyone wait here.
-            let result = if waits {
-                wait.a_bit(|| crate::peers::Want::Table(self.guard.clone(), exclusive))
-            } else {
-                err("55P03", format!("could not obtain lock on relation \"{}\"", self.name))
-            };
-            state = self.guard.lock.lock();
-            if let Err(e) = result {
-                state.wants_exclusive -= exclusive as usize;
-                return Err(e);
-            }
+            *has |= bit(strength);
         }
-        wait.end();
-        state.wants_exclusive -= exclusive as usize;
-        if !held {
-            state.holders.push(me.pid);
-        }
-        state.is_exclusive = exclusive;
         Ok(())
     }
 
-    pub fn unlock(&self, exclusive: bool) {
-        self.guard.leave(crate::peers::me().pid, exclusive);
+    pub fn unlock(&self) {
+        self.guard.leave(crate::peers::me().pid);
     }
 
     /// Whether two versions of a row have the same keys in the unique indexes, or in all of them.
@@ -1828,7 +1942,9 @@ impl Table {
 
     /// Stores a row. Gives the index and row that have its key if one does, and then the new row isn't there.
     pub fn try_insert(&self, db: &Storage, w: &Writer, bytes: &[u8]) -> Res<Result<Tid, (Arc<Index>, Tid)>> {
-        Ok(match self.enter(db, w, bytes, NONE, &mut |_| ())? {
+        let entered = self.enter(db, w, bytes, NONE, &mut |_| ())?;
+        crate::serial::wrote(self, w.own.xid, &[bytes], 0)?;
+        Ok(match entered {
             (_, Some(other)) => Err(other),
             (new, None) => {
                 self.heap.tally(w.stripe, 0);
@@ -1865,7 +1981,7 @@ impl Table {
         db: &Storage,
         w: &Writer,
         found: Tid,
-        decide: &mut dyn FnMut(&[u8], bool) -> Res<Change>,
+        decide: &mut dyn FnMut(&[u8], Option<Tid>) -> Res<Change>,
     ) -> Res<Option<Tid>> {
         if self.remote.is_some() {
             return crate::remote::change(self, found, false, &mut None, decide);
@@ -1878,6 +1994,15 @@ impl Table {
             let slot = slot_of(at);
             let s = *item(&page.slots, slot);
             if own.has(s.xmax) {
+                if is_later && !matches!(s.next, NONE | MOVED) {
+                    // This statement has changed it by other means, and then a function it called may have done so again.
+                    drop(page);
+                    let last = heap.latest(&db.txns, at);
+                    let by = item(&heap.page(page_of(last)).read().slots, slot_of(last)).xmin;
+                    if !own.has(by) {
+                        db.txns.wait(own.xid, by)?;
+                    }
+                }
                 return Ok(None);
             }
             if s.xmax != 0 && !db.txns.is_aborted(s.xmax) {
@@ -1892,6 +2017,9 @@ impl Table {
                 }
                 // The deleter may have set `next` after the copy above was taken.
                 let next = item(&page_ref.read().slots, slot).next;
+                if next == MOVED {
+                    return err("40001", MOVED_AWAY.to_string());
+                }
                 if next == NONE {
                     return Ok(None);
                 }
@@ -1902,10 +2030,10 @@ impl Table {
             // The decision may read other tables, or this one, so no page is locked meanwhile.
             let old = page.row(slot).to_vec();
             drop(page);
-            let decided = decide(&old, is_later)?;
+            let decided = decide(&old, is_later.then_some(at))?;
             let strength = match &decided {
                 Change::Skip => return Ok(None),
-                Change::Delete => Strength::Update,
+                Change::Delete | Change::Move => Strength::Update,
                 Change::Update(new) => if self.same_keys(&old, new, true)? { Strength::NoKeyUpdate } else { Strength::Update },
             };
             let mut page = page_ref.write();
@@ -1920,13 +2048,15 @@ impl Table {
                 continue;
             }
             at_mut(&mut page.slots, slot).xmax = own.xid;
-            at_mut(&mut page.slots, slot).next = NONE;
+            at_mut(&mut page.slots, slot).next = if matches!(decided, Change::Move) { MOVED } else { NONE };
             at_mut(&mut page.slots, slot).keeps_key = strength == Strength::NoKeyUpdate;
             page.touch(own.xid);
-            heap.tally(w.stripe, if matches!(decided, Change::Delete) { 2 } else { 1 });
+            heap.tally(w.stripe, if matches!(decided, Change::Delete | Change::Move) { 2 } else { 1 });
             let Change::Update(bytes) = decided else {
                 heap.log(db, &mut page, wal::DELETE, own.xid, &[at], &[])?;
                 heap.dead.fetch_add(1, Ordering::Relaxed);
+                drop(page);
+                crate::serial::wrote(self, own.xid, &[&old], now.xmin)?;
                 self.note(w, changes::DELETE, &old, &[]);
                 return Ok(Some(at));
             };
@@ -1942,6 +2072,8 @@ impl Table {
                 at_mut(&mut page.slots, slot).next = new;
                 heap.carry(at, new);
                 heap.log(db, &mut page, wal::UPDATE, own.xid, &[at, new], &bytes)?;
+                drop(page);
+                crate::serial::wrote(self, own.xid, &[&old, &bytes], now.xmin)?;
                 self.note(w, changes::UPDATE, known, &bytes);
                 return Ok(Some(new));
             }
@@ -1957,6 +2089,7 @@ impl Table {
                 page.touch(own.xid);
                 heap.carry(at, new);
             })?;
+            crate::serial::wrote(self, own.xid, &[&old, &bytes], now.xmin)?;
             if let Some((index, other)) = clash {
                 return about(index.is_taken(&bytes, other, self), self, "", &index.name);
             }
@@ -1965,13 +2098,32 @@ impl Table {
         }
     }
 
-    /// Whether someone waits to have the table alone.
+    /// Whether someone waits for the table.
     pub fn is_wanted(&self) -> bool {
-        self.guard.lock.lock().wants_exclusive > 0
+        self.guard.is_wanted()
+    }
+
+    /// Cuts off the empty pages at the end if nobody else uses the table, whose `TEND` lock is held.
+    /// shortcut: this isn't logged, so a standby and a server that starts again after a crash keep them.
+    fn cut(&self) {
+        let used = || {
+            let pages = self.heap.pages.read();
+            (pages.iter().rposition(|p| !p.read().slots.is_empty()).map_or(0, |i| i + 1), pages.len())
+        };
+        let (end, count) = used();
+        let gone = count - end;
+        let mut has = bit(TEND);
+        // It must be worth it, as PostgreSQL sees that.
+        if gone == 0 || gone < 1000 && gone < count / 16 || self.lock(ALONE, &mut has, false).is_err() {
+            return;
+        }
+        let end = used().0;
+        self.heap.pages.write().truncate(end);
+        self.guard.keep(crate::peers::me().pid, bit(TEND));
     }
 
     /// Frees dead rows and their index entries. Others may use the table meanwhile. It ends early if `is_over` says so.
-    pub fn vacuum(&self, db: &Storage, is_over: &dyn Fn() -> bool) -> Res<()> {
+    pub fn vacuum(&self, db: &Storage, cuts: Option<bool>, is_over: &dyn Fn() -> bool) -> Res<()> {
         let _alone = self.heap.vacuum.lock();
         self.heap.dead.store(0, Ordering::Relaxed);
         let oldest = db.txns.oldest();
@@ -2022,10 +2174,16 @@ impl Table {
                 roomy.push(i);
             }
         }
-        *self.heap.roomy.lock() = roomy;
         for target in &self.heap.targets {
             target.store(usize::MAX, Ordering::Relaxed);
         }
+        let option = self.options.iter().find(|o| o.0 == "vacuum_truncate").map(|o| matches!(o.1.as_str(), "true" | "on" | "yes" | "1"));
+        if cuts.or(option).unwrap_or_else(|| crate::settings::current().get("vacuum_truncate").is_none_or(|v| v == "on")) {
+            self.cut();
+        }
+        let left = self.heap.page_count();
+        roomy.retain(|i| *i < left);
+        *self.heap.roomy.lock() = roomy;
         Ok(())
     }
 
@@ -2044,7 +2202,12 @@ impl Table {
                 for root in 0..page.slots.len() {
                     // Nobody else has rows here that aren't committed, but for prepared transactions after a restart.
                     let is_live = |s: &Slot| !txns.is_aborted(s.xmin) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
-                    let Some(at) = page.chain(i, root).into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
+                    let chain = page.chain(i, root);
+                    let is_older = |at: &usize| !is_live(item(&page.slots, *at)) && !txns.is_aborted(item(&page.slots, *at).xmin);
+                    if chain.iter().any(is_older) {
+                        index.tree.since.store(own.xid, Ordering::Relaxed);
+                    }
+                    let Some(at) = chain.into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
                     let row = page.row(at);
                     if index.covers(row, &self.tys)? {
                         index.entries(row, &self.tys, &mut |key| out.push(key, tid(i, root)))?;
@@ -2142,11 +2305,14 @@ impl Table {
             let page = page.read();
             for root in 0..page.slots.len() {
                 // The entry has to point at the root of the version's chain.
-                // shortcut: a snapshot older than the index misses versions that were already replaced.
-                // PostgreSQL makes such snapshots avoid the index.
                 // Nobody else has rows here that aren't committed, but for prepared transactions after a restart.
                 let is_live = |s: &Slot| !txns.is_aborted(s.xmin) && (s.xmax == 0 || (!own.has(s.xmax) && !txns.is_committed(s.xmax)));
-                let Some(at) = page.chain(i, root).into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
+                let chain = page.chain(i, root);
+                let is_older = |at: &usize| !is_live(item(&page.slots, *at)) && !txns.is_aborted(item(&page.slots, *at).xmin);
+                if chain.iter().any(is_older) {
+                    index.tree.since.store(own.xid, Ordering::Relaxed);
+                }
+                let Some(at) = chain.into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
                 let row = page.row(at);
                 if !index.covers(row, &self.tys)? {
                     continue;
@@ -2200,6 +2366,93 @@ impl Table {
             Ok(())
         })?;
         if index.operators.is_empty() || own.xid == 0 { Ok(()) } else { index.check_rivals(self, txns, own) }
+    }
+
+    /// Makes a new index ready for the entries of those that write, while it has none of the rows yet.
+    pub fn prepare(&self, index: &Index) -> Res<()> {
+        if index.is_inverted() { index.tree.fill_lists(|_| Ok(())) } else { index.tree.fill(index.has_int_key(self), |_| Ok(())) }
+    }
+
+    /// Adds all rows to an index while others write, who all know of it by now. No vacuum may run, so that places stay whose
+    /// they are.
+    #[unconfined]
+    pub fn complete(&self, index: &Index, db: &Storage, own: &Own) -> Res<()> {
+        if !index.has_entries() {
+            return Ok(());
+        }
+        let (me, is_int) = (crate::peers::me(), index.tree.is_int());
+        let mut sorter = Sorter::new(crate::spill::room());
+        for i in 0..self.heap.page_count() {
+            me.check()?;
+            let page = self.heap.page(i);
+            let page = page.read();
+            for root in 0..page.slots.len() {
+                let is_live = |s: &Slot| !db.txns.is_aborted(s.xmin) && (s.xmax == 0 || !own.has(s.xmax) && !db.txns.is_committed(s.xmax));
+                let Some(at) = page.chain(i, root).into_iter().find(|at| is_live(item(&page.slots, *at))) else { continue };
+                let row = page.row(at);
+                if !index.covers(row, &self.tys)? {
+                    continue;
+                }
+                if index.is_inverted() {
+                    index.tree.enter(|give| index.entries(row, &self.tys, give), tid(i, root))?;
+                    continue;
+                }
+                let (key, has_null) = index.key(row, &self.tys, is_int)?;
+                sorter.push(|out| {
+                    match &key {
+                        Key::Int(i) => out.extend_from_slice(&(i.cast_unsigned() ^ (1 << 63)).to_be_bytes()),
+                        Key::Bytes(b) => out.extend_from_slice(b),
+                    }
+                    let end = out.len();
+                    out.extend_from_slice(&tid(i, root).to_le_bytes());
+                    out.push(has_null as u8);
+                    end
+                })?;
+            }
+        }
+        let is_alone = index.is_unique && !index.is_deferrable;
+        let mut count = 0;
+        sorter.give(&mut |key, rest| {
+            count += 1;
+            if count % 4096 == 0 {
+                me.check()?;
+            }
+            let t = u64_at(rest, 0);
+            let key = match key {
+                [a, b, c, d, e, f, g, h] if is_int => Key::Int((u64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) ^ (1 << 63)).cast_signed()),
+                key => Key::Bytes(key.to_vec()),
+            };
+            if !is_alone || rest.last() == Some(&1) && !index.nulls_equal {
+                index.tree.insert(key, t);
+                return Ok(true);
+            }
+            loop {
+                let alone = index.tree.alone(&key);
+                let clash = index.clash(db, &self.heap, own, t, &key);
+                if matches!(clash, Clash::None) {
+                    index.tree.insert(key.clone(), t);
+                    return Ok(true);
+                }
+                drop(alone);
+                // The row itself may be gone by now.
+                let page = self.heap.page(page_of(t));
+                let claim = page.read().claim(page_of(t), slot_of(t), &db.txns, own);
+                let other = match (clash, claim) {
+                    (_, Claim::Free) => return Ok(true),
+                    (Clash::Wait(xid), _) | (_, Claim::Wait(xid)) => xid,
+                    (_, Claim::Taken(at)) => {
+                        let page = page.read();
+                        let what = index.describe(page.row(slot_of(at)), self);
+                        let msg = format!("could not create unique index \"{}\"", index.name);
+                        return about(err_detail("23505", msg, format!("Key {what} is duplicated.")), self, "", &index.name);
+                    }
+                };
+                db.txns.wait(own.xid, other)?;
+            }
+        })?;
+        // Older snapshots see rows that are not in it.
+        index.tree.since.store(own.xid, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Brings the indexes that a checkpoint had up to date with what the log did after it: `freed` are the slots that

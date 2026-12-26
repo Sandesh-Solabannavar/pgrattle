@@ -25,27 +25,30 @@ That it is Rattle and not Rust: `src/` has only `.rt` files and data, and `build
 
 ```sh
 tests/regress.sh run/pgrattle            # 30 seconds. Add -v to see each difference, or the names of some tests.
-tests/contrib.sh run/pgrattle            # 15 seconds
+tests/contrib.sh run/pgrattle            # 45 seconds
+tests/isolation.sh run/pgrattle          # 4 minutes
 ```
 
-At the end: `50305 of 53936 statements (93.3%), 67 of 231 tests whole` and `4617 of 5189 statements (89.0%), 54 of 106 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
+At the end: `50999 of 53936 statements (94.6%), 77 of 231 tests whole` and `7604 of 8246 statements (92.2%), 85 of 149 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
 
-- **How we count.** PostgreSQL itself counts whole tests, by which we pass 67 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
+- **Sessions that work at the same time.** PostgreSQL has specifications that say which session does what and when, and lists all orders of those steps with what each prints. [isolation.sh](tests/isolation.sh) runs them with PostgreSQL's own program, and counts an order if all of it is the same: `1382 of 1648 orders (83.9%), 87 of 122 tests whole`. [isolation.txt](results/isolation.txt) has each test.
+- **How we count.** PostgreSQL itself counts whole tests, by which we pass 77 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
 - PostgreSQL has other expected files for servers that lack something, and we take the one that fits best. So `collate.windows.win1252`, which is for Windows, counts as a whole: like PostgreSQL on Linux, we skip it.
 - Many statements print nothing, and count if they give no error.
-- A test stops after 9 seconds. Only `stats` and `oidjoins` do with us. With `T=60` they go on, and the sum is 50,327. A slow machine may need that too.
+- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 51,021. A slow machine may need that too.
 - The tests are 18.6's, though we compare with 18.7 elsewhere.
 
 ## 3. Our own tests
 
 ```sh
-tests/run.sh run/pgrattle                # 4 minutes, or name some suites
+tests/run.sh run/pgrattle                # 3 minutes, or name some suites
 ```
 
 | Suite | What it checks |
 |---|---|
-| `expected`, `compat` | 41 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
+| `expected`, `compat` | 43 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
 | `fuzz` | 906 statements made at random. None gives other rows than PostgreSQL. It refuses 10 that PostgreSQL runs, for a division by zero or a number out of range, and runs 1 or 2 that PostgreSQL refuses. |
+| `changes` | 400 statements made at random that change rows, for each of a few seeds, with subqueries, `WITH`, `MERGE`, foreign keys and triggers. All tables have the same rows afterwards as with PostgreSQL. |
 | `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change |
 | `crash`, `crash-16mb` | The server is killed with `kill -9` during transfers, three times each. No commit that a client was told of is lost, and the sums are right. |
 | `again` | All kinds of objects are the same after a restart from the log and from a base file |
@@ -59,12 +62,13 @@ tests/run.sh run/pgrattle                # 4 minutes, or name some suites
 | `standby` | Standbys of a server and of another standby, with queries, kills, a promotion and synchronous commits |
 | `archive` | Archiving, `pg_receivewal`, and recovery to a time, a name, a transaction and a place |
 | `tls` | Connections to other servers with `sslmode` up to `verify-full`, with good and bad certificates |
+| `access` | Files that include others, `pg_ident.conf`, and clients that show certificates |
 | `foreign` | `postgres_fdw`, `file_fdw` and `dblink` between two servers, with triggers, partitions and lost connections |
 | `limits` | Extreme values, broken messages and noise don't stop the server |
 
 - `dev/expected.sh && git diff` makes the expected output again with PostgreSQL 18.7, in a minute. It shows that we didn't change it in our favour.
 - `ROUNDS=20 tests/run.sh run/pgrattle crash` kills it more often. **A kill isn't a power cut**, which we haven't tested.
-- `dev/rustcheck.sh test` runs 92 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported none. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
+- `dev/rustcheck.sh test` runs 109 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported none. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
 
 ## 4. Clients
 

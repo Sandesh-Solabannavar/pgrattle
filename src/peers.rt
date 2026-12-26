@@ -1,8 +1,9 @@
 //! What sessions know of one another: who is connected, stopping a statement, advisory locks and notifications.
 
+use crate::tally::{self, Numbers};
 use crate::db::Db;
-use crate::heap::Guard;
-use crate::types::{PgErr, Res, err, err_detail, err_hint};
+use crate::locks::Want;
+use crate::types::{PgErr, Res, err, err_detail};
 use crate::socket::Socket;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -20,6 +21,8 @@ pub struct Doing {
     pub state_change: i64,
     /// When its transaction began, or 0.
     pub xact_start: i64,
+    /// The number of the last statement, if those are wanted, or 0.
+    pub number: i64,
     pub app: String,
 }
 
@@ -34,6 +37,8 @@ pub struct Peer {
     db: Option<&'static Db>,
     pub address: String,
     pub has_tls: bool,
+    /// The certificate that the client has shown.
+    pub certificate: Option<Vec<u8>>,
     pub started: i64,
     /// 1 to cancel the statement, 2 to end the session, and 3 to cancel the statement as a standby's log can't go on.
     pub stop: AtomicU8,
@@ -48,7 +53,7 @@ pub struct Peer {
     /// The first id of its latest transaction that wrote.
     pub xid: AtomicU64,
     /// The lock other than a row's that it waits for.
-    want: Mutex<Option<Want>>,
+    pub want: Mutex<Option<Want>>,
     /// The tables that it has locked with `LOCK`, and how strongly.
     pub tables: Mutex<Vec<(u32, u8)>>,
     pub doing: Mutex<Doing>,
@@ -58,6 +63,8 @@ pub struct Peer {
     pub inbox: Mutex<Vec<(u32, String, String)>>,
     /// What pg_stat_activity calls it.
     pub kind: Mutex<&'static str>,
+    /// What it has done.
+    pub numbers: Arc<Numbers>,
     /// Its connection, to end it with.
     stream: Option<Socket>,
 }
@@ -72,6 +79,7 @@ impl Peer {
             db: crate::db::get(),
             address: address.to_string(),
             has_tls,
+            certificate: None,
             started: crate::session::now(),
             stop: AtomicU8::new(0),
             why: AtomicU8::new(0),
@@ -85,8 +93,14 @@ impl Peer {
             want: Mutex::new(None),
             tables: Mutex::new(Vec::new()),
             inbox: Mutex::new(Vec::new()),
+            numbers: Arc::new(Numbers::new()),
             stream,
         }
+    }
+
+    /// The same session for a thread of its own, which can be stopped by itself.
+    pub fn aide(&self) -> Peer {
+        Peer { db: self.db, numbers: self.numbers.clone(), certificate: self.certificate.clone(), ..Peer::new(self.pid, self.secret, &self.user, &self.database, &self.address, self.has_tls, None) }
     }
 
     pub fn is_in(&self, database: u32) -> bool {
@@ -109,9 +123,29 @@ impl Peer {
         self.stopped(stop, deadline)
     }
 
+    /// Does a part of the statement's work. Only the first thread is told of a cancel, so this has the others end too.
+    pub fn part<T>(&self, work: impl FnOnce() -> Res<T> + Drop) -> Res<T> {
+        let result = work();
+        let how = match &result {
+            Err(e) if e.code == "57014" => 1,
+            Err(e) if e.code == "40001" => 3,
+            _ => return result,
+        };
+        let _ = self.stop.compare_exchange(0, how, Ordering::Relaxed, Ordering::Relaxed);
+        result
+    }
+
+    /// Ends that, once all parts are done.
+    pub fn whole<T>(&self, result: Res<T>) -> Res<T> {
+        if result.is_err() && self.stop.load(Ordering::Relaxed) != 2 {
+            self.stop.store(0, Ordering::Relaxed);
+        }
+        result
+    }
+
     /// Waits for a lock with `wait`, which has to call `check_wait` now and then.
     pub fn wait<T: Drop>(&self, wait: impl FnOnce() -> Res<T> + Drop) -> Res<T> {
-        let most = crate::settings::current().lock_timeout;
+        let most = crate::settings::ask(|s| s.lock_timeout);
         self.patience.store(if most > 0 { crate::session::now() + most } else { 0 }, Ordering::Relaxed);
         let result = wait();
         self.patience.store(0, Ordering::Relaxed);
@@ -215,6 +249,7 @@ pub fn adopt(peer: Arc<Peer>) {
     if let Some(db) = peer.db {
         crate::db::enter(db);
     }
+    tally::adopt(&peer.numbers);
     let _old = ME.with(|m| m.replace(Some(peer)));
 }
 
@@ -232,7 +267,12 @@ pub fn join(peer: Arc<Peer>, most_own: Option<usize>, is_super: bool) -> Res<()>
     }
     all.push(peer.clone());
     drop(all);
+    let is_session = is_client(&peer);
     adopt(peer);
+    if is_session {
+        tally::count(tally::SESSIONS, 1);
+        tally::flush();
+    }
     Ok(())
 }
 
@@ -258,8 +298,11 @@ pub fn arrived(number: usize) {
 }
 
 pub fn leave(peer: &Peer) {
+    tally::count(tally::CONNECTED, (crate::session::now() - peer.started).max(0).cast_unsigned());
+    tally::flush();
+    tally::retire(peer.database_id(), *peer.kind.lock(), &peer.numbers);
     list().lock().retain(|p| p.pid != peer.pid);
-    unlock_all(peer.pid, false);
+    crate::locks::unlock_all(peer.pid, false);
 }
 
 /// Stops another session's statement, or the session. Gives whether there is one.
@@ -279,216 +322,6 @@ pub fn stop(pid: u32, how: u8) -> bool {
         }
         None => false,
     }
-}
-
-// Deadlocks. Those that wait only for rows are found by `Txns::wait`.
-
-#[derive(Clone, Drop)]
-pub enum Want {
-    /// A table, and whether to have it alone.
-    Table(Arc<Guard>, bool),
-    /// An advisory lock, and whether it is shared.
-    Key(Key, bool),
-}
-
-/// How long a session waits before it looks for a deadlock, in milliseconds.
-const DEADLOCK_AFTER: u64 = 1000;
-
-/// A wait for a lock that asks for it again and again, since native condition variables have no timeout.
-#[derive(Drop)]
-pub struct Wait {
-    me: Arc<Peer>,
-    times: u64,
-}
-
-impl Wait {
-    pub fn new(me: &Arc<Peer>) -> Wait {
-        Wait { me: me.clone(), times: 0 }
-    }
-
-    /// Sleeps a millisecond, unless the statement has to end. The caller may hold no lock of what `want` names.
-    #[unconfined]
-    pub fn a_bit(&mut self, want: impl FnOnce() -> Want + Drop) -> Res<()> {
-        if self.times == 0 {
-            *self.me.want.lock() = Some(want());
-        }
-        self.times += 1;
-        let result = if self.times % DEADLOCK_AFTER == 0 { self.me.check_deadlock() } else { Ok(()) };
-        let result = result.and_then(|_| self.me.check_wait());
-        if result.is_err() {
-            self.end();
-            return result;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-        Ok(())
-    }
-
-    pub fn end(&mut self) {
-        if std::mem::take(&mut self.times) > 0 {
-            *self.me.want.lock() = None;
-        }
-    }
-}
-
-impl Peer {
-    /// Fails if this waits for itself through others. Only one session looks at a time, so only one of them fails.
-    fn check_deadlock(&self) -> Res<()> {
-        static LOOKING: Mutex<()> = Mutex::new(());
-        let _alone = LOOKING.lock();
-        // The second look is for others having gone on during the first one.
-        if self.is_stuck() && self.is_stuck() {
-            *self.want.lock() = None;
-            return err_hint("40P01", "deadlock detected".to_string(), "See server log for query details.");
-        }
-        Ok(())
-    }
-
-    fn is_stuck(&self) -> bool {
-        let all = all();
-        let mut seen: Vec<u32> = Vec::new();
-        let mut next = self.blockers(&all);
-        while let Some(pid) = next.pop() {
-            if pid == self.pid {
-                return true;
-            }
-            if !seen.contains(&pid) {
-                seen.push(pid);
-                if let Some(peer) = all.iter().find(|p| p.pid == pid) {
-                    next.extend(peer.blockers(&all));
-                }
-            }
-        }
-        false
-    }
-
-    /// The sessions that this one waits for.
-    pub fn blockers(&self, all: &[Arc<Peer>]) -> Vec<u32> {
-        let want = self.want.lock().clone();
-        match want {
-            Some(Want::Table(guard, is_alone)) => {
-                let mut found = guard.blockers(self.pid, is_alone);
-                if !is_alone {
-                    // Those that want it alone go first.
-                    let is_first = |p: &&Arc<Peer>| matches!(&*p.want.lock(), Some(Want::Table(g, true)) if Arc::ptr_eq(g, &guard));
-                    found.extend(all.iter().filter(is_first).map(|p| p.pid));
-                }
-                found
-            }
-            Some(Want::Key(key, is_shared)) => {
-                let guard = locks().lock();
-                let holders = guard.held.get(&key).map(|h| h.as_slice()).unwrap_or_default();
-                holders.iter().filter(|h| h.0 != self.pid && !(h.1 && is_shared)).map(|h| h.0).collect()
-            }
-            None => {
-                let xid = self.xid.load(Ordering::Relaxed);
-                let other = crate::db::cluster().and_then(|db| db.storage.txns.waited_for(xid));
-                all.iter().filter(|p| other.is_some_and(|o| p.xid.load(Ordering::Relaxed) == o)).map(|p| p.pid).collect()
-            }
-        }
-    }
-}
-
-// Advisory locks. A key is one number, or two with a mark, and counts for one database.
-type Key = (u32, i64, bool);
-
-#[derive(Default, Drop)]
-struct Locks {
-    /// Who holds a key: the session, whether shared, whether until its transaction ends, and how often.
-    held: HashMap<Key, Vec<(u32, bool, bool, usize)>>,
-}
-
-static LOCKS: OnceLock<Mutex<Locks>> = OnceLock::new();
-
-fn locks() -> &'static Mutex<Locks> {
-    LOCKS.get_or_init(|| Mutex::new(Locks::default()))
-}
-
-/// Takes a lock. Gives whether it has it, which is always so if it waits.
-pub fn lock(key: (i64, bool), is_shared: bool, in_transaction: bool, waits: bool) -> Res<bool> {
-    let me = me();
-    let key = (me.database_id(), key.0, key.1);
-    me.wait(|| lock_when_free(&me, key, is_shared, in_transaction, waits))
-}
-
-fn lock_when_free(me: &Arc<Peer>, key: Key, is_shared: bool, in_transaction: bool, waits: bool) -> Res<bool> {
-    let mut wait = Wait::new(me);
-    let mut guard = locks().lock();
-    loop {
-        let holders = guard.held.entry(key).or_default();
-        if holders.iter().all(|h| h.0 == me.pid || h.1 && is_shared) {
-            match holders.iter_mut().find(|h| h.0 == me.pid && h.1 == is_shared && h.2 == in_transaction) {
-                Some(h) => h.3 += 1,
-                None => holders.push((me.pid, is_shared, in_transaction, 1)),
-            }
-            wait.end();
-            return Ok(true);
-        }
-        if !waits {
-            return Ok(false);
-        }
-        drop(guard);
-        wait.a_bit(|| Want::Key(key, is_shared))?;
-        guard = locks().lock();
-    }
-}
-
-pub fn unlock(key: (i64, bool), is_shared: bool) -> bool {
-    let me = me();
-    let pid = me.pid;
-    let mut guard = locks().lock();
-    let Some(holders) = guard.held.get_mut(&(me.database_id(), key.0, key.1)) else { return false };
-    let Some(i) = holders.iter().position(|h| h.0 == pid && h.1 == is_shared && !h.2) else { return false };
-    if let Some(h) = holders.get_mut(i) {
-        h.3 -= 1;
-        if h.3 == 0 {
-            holders.remove(i);
-        }
-    }
-    true
-}
-
-/// The locks of a session's transaction, and whether they are shared, for `PREPARE TRANSACTION`.
-pub fn keys_of(pid: u32) -> Res<Vec<((i64, bool), bool)>> {
-    let mut out = Vec::new();
-    for ((_, key, is_pair), holders) in &locks().lock().held {
-        for h in holders.iter().filter(|h| h.0 == pid && h.2) {
-            if holders.iter().any(|h| h.0 == pid && !h.2) {
-                return err("0A000", "cannot PREPARE while holding both session-level and transaction-level locks on the same object".to_string());
-            }
-            out.push(((*key, *is_pair), h.1));
-        }
-    }
-    Ok(out)
-}
-
-/// Gives the locks of a session's transaction to a prepared one.
-pub fn hand_over_keys(pid: u32, to: u32) {
-    locks().lock().held.values_mut().flatten().filter(|h| h.0 == pid && h.2).for_each(|h| h.0 = to);
-}
-
-/// Takes the locks that a prepared transaction had before the server started.
-pub fn take_keys(pid: u32, database: u32, keys: &[((i64, bool), bool)]) {
-    let mut guard = locks().lock();
-    for ((key, is_pair), is_shared) in keys {
-        guard.held.entry((database, *key, *is_pair)).or_default().push((pid, *is_shared, true, 1));
-    }
-}
-
-/// Lets go of a session's locks, or of those of its transaction.
-pub fn unlock_all(pid: u32, only_transaction: bool) {
-    let Some(all) = LOCKS.get() else { return };
-    let mut guard = all.lock();
-    guard.held.retain(|_, holders| {
-        holders.retain(|h| h.0 != pid || only_transaction && !h.2);
-        !holders.is_empty()
-    });
-}
-
-/// The locks that are held: key, session and whether shared.
-pub fn held() -> Vec<(Key, u32, bool)> {
-    let Some(all) = LOCKS.get() else { return Vec::new() };
-    let guard = all.lock();
-    guard.held.iter().flat_map(|(key, holders)| holders.iter().map(|h| (*key, h.0, h.1)).collect::<Vec<_>>()).collect()
 }
 
 /// Sends a notification to all that listen to its channel.

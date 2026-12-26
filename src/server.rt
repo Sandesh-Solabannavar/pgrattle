@@ -10,13 +10,14 @@ use crate::db::Role;
 use crate::eval::Row;
 use crate::backup::{Backup, How};
 use crate::changes::{Held, Log, Slot};
-use crate::hba::{self, Method, Visitor};
+use crate::hba::{self, Check, Method, Visitor};
 use crate::math::secret_bytes;
 use crate::peers::{self, Peer};
 use crate::safe::{at, len16, len32, low32, part, put_at};
 use crate::publish::Decoder;
 use crate::sender::{self, Reply};
 use crate::session::{Compiled, Kept, Output, Prepared, Session, client_gone, is_planned};
+use crate::statements;
 use crate::shapes::{self, Shape};
 use crate::settings::{self, Settings};
 use crate::sql;
@@ -26,7 +27,8 @@ use crate::socket::Socket;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown};
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -63,15 +65,25 @@ struct Portal {
     prepared: Prepared,
     params: Vec<Val<'static>>,
     formats: Vec<u16>,
-    /// The rows that the client hasn't asked for yet, and the statement's tag.
-    rest: Option<(std::vec::IntoIter<Vec<Val<'static>>>, String)>,
+    /// The rows, how many of them the client has, and the statement's tag.
+    rest: Option<(crate::shelf::Rows, usize, String)>,
 }
 
 /// What messages come through.
 #[derive(Drop)]
 pub enum Link {
     Plain(Socket),
-    Secure(Box<Tls>),
+    Secure(Arc<Mutex<Tls>>),
+}
+
+impl Link {
+    /// What the client has shown of itself.
+    fn certificate(&self) -> Option<Vec<u8>> {
+        match self {
+            Link::Plain(_) => None,
+            Link::Secure(tls) => tls.lock().certificate.clone(),
+        }
+    }
 }
 
 impl Read for Link {
@@ -79,9 +91,48 @@ impl Read for Link {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match self {
             Link::Plain(stream) => stream.read(out),
-            Link::Secure(tls) => tls.read(out),
+            Link::Secure(tls) => tls.lock().read(out),
         }
     }
+}
+
+/// What a statement that runs has to say goes to its client through this.
+#[derive(Drop)]
+struct Voice {
+    secure: Option<Arc<Mutex<Tls>>>,
+    output: Socket,
+    peer: Arc<Peer>,
+    /// Whether it can be used now: answers to earlier statements that are still to be sent have to come first.
+    is_open: bool,
+}
+
+thread_local! {
+    static VOICE: RefCell<Option<Voice>> = const { RefCell::new(None) };
+}
+
+fn open_voice(is_open: bool) {
+    VOICE.with(|v| {
+        if let Some(voice) = &mut *v.borrow_mut() {
+            voice.is_open = is_open;
+        }
+    });
+}
+
+/// Tells the client something at once, before the statement ends. Gives whether that could be done.
+#[unconfined]
+pub fn say(severity: &str, e: &PgErr) -> bool {
+    VOICE.with(|v| {
+        let mut v = v.borrow_mut();
+        let Some(voice) = v.as_mut().filter(|v| v.is_open) else { return false };
+        let mut out = Vec::new();
+        put_report(&mut out, b'N', severity, e, Some(&voice.peer.doing.lock().query));
+        // If the client is gone, that shows when it gets its answer.
+        let _ = match &voice.secure {
+            Some(tls) => tls.lock().send(&out),
+            None => voice.output.write_all(&out),
+        };
+        true
+    })
 }
 
 /// The connection, apart from the session, so that one can be used while the other is.
@@ -105,6 +156,8 @@ struct Client {
     is_sender: bool,
     /// Whether it is there for the log itself, and has no database.
     wants_log: bool,
+    /// Whether a statement has begun since the client was sent all there was for it.
+    has_begun: bool,
 }
 
 fn protocol<T>(msg: &str) -> Res<T> {
@@ -176,6 +229,7 @@ fn put_error(out: &mut Vec<u8>, severity: &str, e: &PgErr, text: Option<&str>) {
 /// An error or a notice.
 fn put_report(out: &mut Vec<u8>, kind: u8, severity: &str, e: &PgErr, text: Option<&str>) {
     let at = start(out, kind);
+    let severity = if severity == "DEBUG" { "DEBUG1" } else { severity };
     let place = match text {
         Some(text) if e.at > 0 => (text.char_indices().take_while(|c| c.0 + 1 < e.at).count() + 1).to_string(),
         _ => String::new(),
@@ -207,7 +261,7 @@ fn put_report(out: &mut Vec<u8>, kind: u8, severity: &str, e: &PgErr, text: Opti
             put_text(out, text);
         }
     }
-    for (field, text) in [b's', b't', b'c', b'n'].into_iter().zip(e.about.iter().flat_map(|a| a.iter())) {
+    for (field, text) in [b's', b't', b'c', b'n', b'd'].into_iter().zip(e.about.iter().flat_map(|a| a.iter())) {
         if !text.is_empty() {
             out.push(field);
             put_text(out, text);
@@ -267,6 +321,7 @@ fn put_row(out: &mut Vec<u8>, row: &Row, tys: &[Ty], formats: &[u16]) -> Res<()>
 }
 
 fn complete(out: &mut Vec<u8>, tag: &str) {
+    statements::note(tag);
     let at = start(out, b'C');
     put_text(out, tag);
     finish(out, at);
@@ -334,7 +389,7 @@ impl Wire {
     fn flush(&mut self) -> io::Result<()> {
         match self.input.get_mut() {
             Link::Plain(_) => self.output.write_all(&self.out)?,
-            Link::Secure(tls) => tls.send(&self.out)?,
+            Link::Secure(tls) => tls.lock().send(&self.out)?,
         }
         self.out.clear();
         // A huge row shouldn't keep its memory.
@@ -372,7 +427,7 @@ impl Wire {
         put_error(&mut self.out, "FATAL", e, None);
         self.flush()?;
         if let Link::Secure(tls) = self.input.get_mut() {
-            tls.close();
+            tls.lock().close();
         }
         Ok(())
     }
@@ -382,7 +437,7 @@ impl Wire {
     fn secure(&mut self, is_direct: bool, me: &Identity) -> io::Result<()> {
         let raw = self.input.buffer().to_vec();
         let tls = Tls::accept(self.output.try_clone()?, raw, is_direct, me)?;
-        self.input = BufReader::with_capacity(1 << 16, Link::Secure(Box::new(tls)));
+        self.input = BufReader::with_capacity(1 << 16, Link::Secure(Arc::new(Mutex::new(tls))));
         Ok(())
     }
 
@@ -479,7 +534,10 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
         }
     };
     crate::db::enter(content);
-    let peer = Arc::new(Peer::new(pid, secret, &settings.login, &settings.database, &address, matches!(wire.input.get_ref(), Link::Secure(_)), Some(stopper)));
+    let link = wire.input.get_ref();
+    let mut peer = Peer::new(pid, secret, &settings.login, &settings.database, &address, matches!(link, Link::Secure(_)), Some(stopper));
+    peer.certificate = link.certificate();
+    let peer = Arc::new(peer);
     if let Err(e) = peers::join(peer.clone(), usize::try_from(role.limit).ok().filter(|_| !role.is_super), role.is_super) {
         return wire.fatal(e.code, e.msg);
     }
@@ -503,9 +561,19 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
             return wire.fatal(e.code, e.msg);
         }
     }
+    if let Err(e) = crate::modules::load_listed() {
+        peers::leave(&peer);
+        return wire.fatal(e.code, e.msg);
+    }
     settings::change(&mut |s| s.begin());
     let told = settings::current();
-    let mut client = Client { wire, session: Session::new(peer, number), portals: HashMap::new(), told, values: Vec::new(), is_sender, wants_log };
+    let secure = match wire.input.get_ref() {
+        Link::Secure(tls) => Some(tls.clone()),
+        Link::Plain(_) => None,
+    };
+    let voice = Voice { secure, output: wire.output.try_clone()?, peer: peer.clone(), is_open: false };
+    VOICE.with(|v| *v.borrow_mut() = Some(voice));
+    let mut client = Client { wire, session: Session::new(peer, number), portals: HashMap::new(), told, values: Vec::new(), is_sender, wants_log, has_begun: false };
     if is_sender {
         *client.session.peer.kind.lock() = "walsender";
     }
@@ -611,7 +679,7 @@ fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>,
     let wants_log = asked.iter().any(|a| a.0 == "replication" && a.1 != "database");
     let refusal = match admit(wire, &Visitor { user: &user, database: &database, from, has_tls, wants_log }, role.as_deref())? {
         Err(e) => e,
-        Ok(method) => match role {
+        Ok(proof) => match role {
             Some(role) if role.can_login && asked.iter().any(|a| a.0 == "replication") && !role.is_super && !role.can_replicate => {
                 let detail = "Only roles with the REPLICATION attribute may start a WAL sender process.";
                 wire.refuse(&PgErr { detail: Some(detail.to_string()), ..PgErr::new("42501", "permission denied to start WAL sender".to_string()) })?;
@@ -619,9 +687,7 @@ fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>,
             }
             Some(role) if role.can_login => {
                 let mut own = Settings::new(&user, &database);
-                if !method.is_empty() {
-                    own.proof = format!("{method}:{user}");
-                }
+                own.proof = proof;
                 return Ok(Some((role, own, asked)));
             }
             Some(_) => ("28000", format!("role \"{user}\" is not permitted to log in")),
@@ -634,14 +700,15 @@ fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>,
 
 type Refusal = (&'static str, String);
 
-/// Lets a client in or not, as the rules say. A role that doesn't exist looks like a wrong password.
+/// Lets a client in or not, as the rules say. A role that doesn't exist looks like a wrong password. Gives how the client has
+/// proven who it is, and who that is, if it had to.
 #[unconfined]
-fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Result<&'static str, Refusal>> {
+fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Result<String, Refusal>> {
     let is_member = |group: &str| match (role, crate::roles::oid_of(group)) {
         (Some(role), Some(group)) => crate::roles::is_linked(role.id, group),
         _ => false,
     };
-    let found = match hba::find(&hba::text(), who, &is_member) {
+    let found = match hba::find(hba::entries(&hba::path()), who, &is_member) {
         Ok(found) => found,
         Err(e) => {
             eprintln!("LOG: {e}");
@@ -655,11 +722,24 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
     let place = format!("{what}host \"{from}\", user \"{user}\"{database}, {}", if who.has_tls { "SSL encryption" } else { "no encryption" });
     let kept = role.filter(|r| !has_expired(r)).and_then(|r| r.password.as_deref());
     let is_md5 = kept.is_some_and(|k| k.starts_with("md5"));
-    let is_right = match found {
-        None => return Ok(Err(("28000", format!("no pg_hba.conf entry for {place}")))),
-        Some(Method::Reject) => return Ok(Err(("28000", format!("pg_hba.conf rejects connection for {place}")))),
-        Some(Method::Trust) => true,
-        Some(Method::Password) => {
+    let Some(rule) = found else { return Ok(Err(("28000", format!("no pg_hba.conf entry for {place}")))) };
+    let card = wire.input.get_ref().certificate().as_deref().and_then(crate::trust::Card::read);
+    if rule.check != Check::No {
+        if !tls::identity().is_some_and(|me| me.asks()) {
+            return Ok(Err(("F0000", "client certificates can only be checked if a root certificate store is available".to_string())));
+        }
+        if card.is_none() {
+            return Ok(Err(("28000", "connection requires a valid client certificate".to_string())));
+        }
+    }
+    let (mut kind, mut code) = ("password", "28P01");
+    let mut is_right = match rule.method {
+        Method::Reject => return Ok(Err(("28000", format!("pg_hba.conf rejects connection for {place}")))),
+        Method::Trust | Method::Cert => {
+            (kind, code) = (if rule.method == Method::Cert { "certificate" } else { "\"trust\"" }, "28000");
+            true
+        }
+        Method::Password => {
             let answer = wire.ask(3, &[])?;
             // With no password it takes as long, and fails.
             match (kept, Body(&answer).text()) {
@@ -667,23 +747,34 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
                 _ => false,
             }
         }
-        Some(Method::Md5) if is_md5 => {
+        Method::Md5 if is_md5 => {
             let salt = secret_bytes(4);
             let answer = wire.ask(5, &salt)?;
             auth::is_md5(kept.unwrap_or(""), &salt, &Body(&answer).text().unwrap_or_default())
         }
-        Some(Method::Md5 | Method::Scram) => prove(wire, kept.and_then(auth::read_secret))?,
+        Method::Md5 | Method::Scram => prove(wire, kept.and_then(auth::read_secret))?,
     };
+    if let Some(card) = card.as_ref().filter(|_| is_right && rule.check == Check::Full) {
+        let whole = card.whole_name();
+        let name = if rule.is_by_whole_name { Some(whole.as_str()) } else { card.common_name() };
+        is_right = match name.filter(|n| !n.is_empty() && !n.contains('\0')) {
+            Some(name) => hba::is_mapped(&rule.map, user, name, &is_member),
+            None => {
+                eprintln!("LOG: certificate authentication failed for user \"{user}\": client certificate contains no user name");
+                false
+            }
+        };
+    }
     if is_right {
-        return Ok(Ok(match found {
-            Some(Method::Password) => "password",
-            Some(Method::Md5) => "md5",
-            Some(Method::Scram) => "scram-sha-256",
-            _ => "",
+        return Ok(Ok(match (rule.method, &card) {
+            (Method::Trust, _) => String::new(),
+            (Method::Cert, Some(card)) => format!("cert:{}", card.whole_name()),
+            (method, _) => format!("{}:{user}", method.name()),
         }));
     }
-    eprintln!("LOG: password authentication failed for {place}");
-    Ok(Err(("28P01", format!("password authentication failed for user \"{user}\""))))
+    eprintln!("LOG: {kind} authentication failed for {place}");
+    crate::modules::delay();
+    Ok(Err((code, format!("{kind} authentication failed for user \"{user}\""))))
 }
 
 fn has_expired(role: &Role) -> bool {
@@ -698,7 +789,7 @@ fn has_expired(role: &Role) -> bool {
 /// SCRAM-SHA-256. A client with TLS may tie it to the server's certificate.
 fn prove(wire: &mut Wire, secret: Option<Secret>) -> io::Result<bool> {
     let binding = match wire.input.get_ref() {
-        Link::Secure(tls) => tls.binding.clone(),
+        Link::Secure(tls) => tls.lock().binding.clone(),
         Link::Plain(_) => None,
     };
     let offer: &[u8] = if binding.is_some() { b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0" } else { b"SCRAM-SHA-256\0\0" };
@@ -766,8 +857,14 @@ impl Client {
         self.told = now;
     }
 
+    /// Lets a statement that starts now tell the client things at once, unless answers to others are still to be sent.
+    fn begin(&mut self) {
+        open_voice(!std::mem::replace(&mut self.has_begun, true));
+    }
+
     /// Sends what the statement had to say besides its result.
     fn tell(&mut self) {
+        open_voice(false);
         self.session.pass_told();
         if self.session.notices.is_empty() {
             return;
@@ -821,6 +918,7 @@ impl Client {
         if !self.wire.out.is_empty() {
             self.wire.flush()?;
         }
+        self.has_begun = false;
         if self.session.peer.channels.lock().is_empty() {
             return Ok(());
         }
@@ -858,6 +956,7 @@ impl Client {
                 b'X' => return Ok(()),
                 b'S' => {
                     is_skipping = false;
+                    self.session.is_many = false;
                     if let Err(e) = self.session.end_implicit() {
                         self.error(&e, None);
                     }
@@ -892,6 +991,7 @@ impl Client {
                 }
                 b'H' => {
                     self.wire.flush()?;
+                    self.has_begun = false;
                     continue;
                 }
                 _ if is_skipping => continue,
@@ -922,16 +1022,23 @@ impl Client {
                 return self.session.end_implicit();
             }
         }
-        let shape = shapes::shape(text);
+        // A logged plan has the statement's own constants.
+        let shape = if crate::settings::ask(|s| s.watched & statements::PLANS == 0) { shapes::shape(text) } else { None };
         let known = match &shape {
             Some(shape) => shapes::recall(&mut self.session, shape)?,
             None => None,
         };
+        // Where each statement is, if anyone counts them.
+        let mut places = if crate::settings::ask(|s| s.watched == 0) { Vec::new() } else { statements::pieces(text) }.into_iter();
         if let (Some(plan), Some(shape)) = (known, &shape) {
+            let watch = statements::enter(text, places.next(), 0);
+            watch.planned(0);
+            self.begin();
             self.show_plan(&plan, shape.values.clone(), true, &[]).map_err(|mut e| {
                 e.at = shape.place(e.at);
                 e
             })?;
+            watch.done();
         } else {
             match self.read(text) {
                 Ok(stmts) => {
@@ -941,7 +1048,9 @@ impl Client {
                     self.session.is_many = stmts.len() > 1;
                     for stmt in stmts {
                         self.session.check(&stmt)?;
-                        self.simple(&stmt, shape.as_ref())?;
+                        let watch = self.watch(&stmt, text, places.next())?;
+                        self.simple(&stmt, shape.as_ref(), &watch)?;
+                        watch.done();
                     }
                 }
                 // The missing type or schema may be one that an earlier statement makes.
@@ -949,7 +1058,10 @@ impl Client {
                     self.session.is_many = true;
                     sql::each_sent(text, &mut |stmt| {
                         self.session.check(&stmt)?;
-                        self.simple(&stmt, None)
+                        let watch = self.watch(&stmt, text, places.next())?;
+                        self.simple(&stmt, None, &watch)?;
+                        watch.done();
+                        Ok(())
                     })?;
                 }
                 Err(e) => return Err(e),
@@ -1270,15 +1382,30 @@ impl Client {
         message(&mut self.wire.out, b'd', &body);
     }
 
-    fn simple(&mut self, stmt: &Stmt, shape: Option<&Shape>) -> Res<()> {
+    /// Begins to count a statement. What `EXECUTE` runs counts for what was prepared, and `PREPARE` for nothing.
+    fn watch(&self, stmt: &Stmt, text: &str, place: Option<(usize, usize)>) -> Res<statements::Watch> {
+        Ok(match stmt {
+            _ if crate::settings::ask(|s| s.watched == 0) => statements::Watch::none(),
+            Stmt::Prepare { .. } => statements::Watch::none(),
+            Stmt::Execute { name, .. } => match self.session.prepared(name) {
+                Ok(p) => statements::enter(&p.text, None, 0),
+                Err(_) => statements::Watch::none(),
+            },
+            _ => statements::enter(text, place, 0),
+        })
+    }
+
+    fn simple(&mut self, stmt: &Stmt, shape: Option<&Shape>, watch: &statements::Watch) -> Res<()> {
+        self.begin();
         self.session.start_timer();
         if let Stmt::Execute { name, args } = stmt {
-            return self.execute_named(name, args, true, &[]);
+            return self.execute_named(name, args, true, &[], watch);
         }
         if !is_planned(stmt) {
             return self.utility(stmt, true, &[]);
         }
         let plan = self.session.fresh_plan(stmt, &[], None)?;
+        watch.planned(plan.planned);
         if !plan.params.is_empty() {
             return err("42P02", "there is no parameter $1".to_string());
         }
@@ -1301,7 +1428,7 @@ impl Client {
         Ok(())
     }
 
-    fn execute_named(&mut self, name: &str, args: &[crate::ast::Expr], describe: bool, formats: &[u16]) -> Res<()> {
+    fn execute_named(&mut self, name: &str, args: &[crate::ast::Expr], describe: bool, formats: &[u16], watch: &statements::Watch) -> Res<()> {
         let prepared = self.session.prepared(name)?;
         let Some(stmt) = &prepared.stmt else {
             message(&mut self.wire.out, b'I', &[]);
@@ -1311,6 +1438,9 @@ impl Client {
             return self.utility(stmt, describe, formats);
         }
         let plan = self.session.fresh_plan(stmt, &prepared.declared, prepared.plan.clone())?;
+        if prepared.is_new || !prepared.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &plan)) {
+            watch.planned(plan.planned);
+        }
         self.session.keep_plan(name, &plan);
         let params = self.session.arguments(name, args, &plan.params)?;
         self.show_plan(&plan, params, describe, formats)
@@ -1364,9 +1494,11 @@ impl Client {
         if describe && !answer.names.is_empty() {
             put_columns(&mut self.wire.out, &answer.names, &answer.tys, formats);
         }
-        for row in &answer.rows {
-            put_row(&mut self.wire.out, &Row::Vals(row), &answer.tys, formats)?;
-        }
+        let wire = &mut self.wire;
+        answer.rows.each(&mut |row| {
+            put_row(&mut wire.out, &Row::Vals(&row), &answer.tys, formats)?;
+            if wire.out.len() > FULL_BUFFER { wire.flush().or_else(client_gone).map(|()| true) } else { Ok(true) }
+        })?;
         self.tell();
         complete(&mut self.wire.out, &tag);
         Ok(())
@@ -1531,7 +1663,10 @@ impl Client {
         let Some(mut portal) = self.portals.remove(&name) else {
             return err("34000", format!("portal \"{name}\" does not exist"));
         };
+        let is_end = matches!(portal.prepared.stmt.as_deref(), Some(Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_)));
         self.execute(&mut portal, most)?;
+        // What comes before the next `Sync` is in the same transaction.
+        self.session.is_many = !is_end;
         self.portals.insert(name, portal);
         Ok(())
     }
@@ -1544,31 +1679,45 @@ impl Client {
         };
         self.session.check(&stmt)?;
         self.session.begin_statement(&prepared.text);
+        self.begin();
+        // The later parts of a portal's rows belong to the first.
+        let watch = if portal.rest.is_some() { statements::Watch::none() } else { self.watch(&stmt, &prepared.text, None)? };
         if let Stmt::Execute { name, args } = &*stmt {
-            return self.execute_named(name, args, false, &portal.formats);
+            self.execute_named(name, args, false, &portal.formats, &watch)?;
+            watch.done();
+            return Ok(());
         }
         if !is_planned(&stmt) {
-            return self.utility(&stmt, false, &portal.formats);
+            self.utility(&stmt, false, &portal.formats)?;
+            watch.done();
+            return Ok(());
         }
         if portal.rest.is_none() {
             let plan = self.session.fresh_plan(&stmt, &prepared.declared, prepared.plan.clone())?;
-            if !prepared.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &plan)) {
+            if prepared.is_new || !prepared.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &plan)) {
+                watch.planned(plan.planned);
                 self.session.keep_plan(&portal.name, &plan);
                 prepared.plan = Some(plan.clone());
             }
             let params = std::mem::take(&mut portal.params);
             if most == 0 || !plan.has_rows {
-                return self.show_plan(&plan, params, false, &portal.formats);
+                self.show_plan(&plan, params, false, &portal.formats)?;
+                watch.done();
+                return Ok(());
             }
-            // shortcut: all rows are kept until the client has asked for them, where PostgreSQL stops the statement.
-            let mut kept = Kept::default();
-            let tag = self.session.run(&plan, params, &mut kept)?;
-            portal.rest = Some((kept.0.into_iter(), tag));
+            let mut taker = crate::shelf::Taker::new(Default::default());
+            let tag = self.session.run(&plan, params, &mut taker)?;
+            statements::note(&tag);
+            watch.done();
+            portal.rest = Some((taker.rows(None), 0, tag));
         }
-        let (Some((rows, tag)), Some(plan)) = (&mut portal.rest, &prepared.plan) else { return Ok(()) };
+        let (Some((rows, next, tag)), Some(plan)) = (&mut portal.rest, &prepared.plan) else { return Ok(()) };
         let mut count = 0;
         while most == 0 || count < most {
-            let Some(row) = rows.next() else {
+            let Some(row) = rows.row(*next)? else {
+                if let Some(e) = rows.failure() {
+                    return Err(e);
+                }
                 self.tell();
                 // The last part's tag has its own number of rows.
                 let tag = if tag.starts_with("SELECT") { format!("SELECT {count}") } else { tag.clone() };
@@ -1576,6 +1725,7 @@ impl Client {
                 return Ok(());
             };
             put_row(&mut self.wire.out, &Row::Vals(&row), &plan.tys, &portal.formats)?;
+            *next += 1;
             count += 1;
         }
         message(&mut self.wire.out, b's', &[]);
