@@ -1,0 +1,886 @@
+//! `postgres_fdw`: the rows of foreign tables, which are in tables of other servers. Each session has a connection for a
+//! server and user, whose transaction follows its own.
+//!
+//! Conditions that surely mean the same there go along with a query. All of them are tested here again.
+// shortcut: joins, groups and limits are done here, and each row that changes takes two questions. For large tables on
+// slow networks, more of the work has to go to the other server.
+
+use crate::ast::{Name, Op, Strength, Waiting};
+use crate::catalog::{self, quote_name, quote_text};
+use crate::eval::{Ctx, NO_ROW, eval};
+use crate::expr::X;
+use crate::foreign::{self, Definition, Options};
+use crate::heap::{Change, Table, Tid, page_of, slot_of, tid};
+use crate::link::{Fields, Link};
+use crate::peers;
+use crate::roles;
+use crate::row;
+use crate::safe::at;
+use crate::session::Session;
+use crate::settings;
+use crate::things::{self, Sort};
+use crate::types::{PgErr, Res, Ty, Val, err, err_detail, err_hint, parse, show_string};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// A connection for one user of one server.
+#[derive(Default, Drop)]
+pub struct Far {
+    /// None until it is needed, and once it is lost.
+    link: Option<Link>,
+    server: String,
+    user: String,
+    /// The ids of its server and user mapping, and their options when it was opened. With others, the next transaction
+    /// opens another one.
+    ids: (u32, u32),
+    options: String,
+    /// 0 without a transaction there, 1 in one, and one more for each savepoint.
+    level: u32,
+    cursors: u32,
+    /// Closes the cursors that nobody reads any more, before the next question.
+    stale: String,
+    ends: bool,
+    /// Whether it couldn't be told to take something back.
+    is_broken: bool,
+    /// New rows for a table that go together: how the statement begins, and its rows.
+    waiting: Option<(String, Vec<String>)>,
+}
+
+/// By session, and by the user mapping.
+static ALL: Mutex<BTreeMap<(u32, u32), Arc<Mutex<Far>>>> = Mutex::new(BTreeMap::new());
+/// Whether there has ever been one.
+static ANY: AtomicBool = AtomicBool::new(false);
+
+fn options_of(ids: (u32, u32)) -> Option<String> {
+    let db = crate::db::the();
+    Some(format!("{}\n{}", db.thing(ids.0)?.part("srvoptions"), db.thing(ids.1)?.part("umoptions")))
+}
+
+/// What a connection is called there.
+fn app_name(text: &str) -> String {
+    let own = settings::current();
+    let me = peers::me();
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('a') => out.push_str(&own.get("application_name").unwrap_or_default()),
+            Some('c') => out.push_str(&format!("{:x}.{:x}", me.started.div_euclid(1_000_000) + 946_684_800, me.pid)),
+            Some('C') => out.push_str(&crate::config::get("cluster_name")),
+            Some('d') => out.push_str(&me.database),
+            Some('p') => out.push_str(&me.pid.to_string()),
+            Some('u') => out.push_str(&me.user),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_on(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1" | "t" | "y")
+}
+
+fn of<'o>(options: &'o Options, name: &str) -> Option<&'o str> {
+    options.iter().find(|o| o.0 == name).map(|o| o.1.as_str())
+}
+
+/// An option of a table, or else of its server.
+fn option(t: &Table, name: &str) -> Option<String> {
+    let remote = t.remote.as_ref()?;
+    match of(&remote.options, name) {
+        Some(value) => Some(value.to_string()),
+        None => of(&foreign::read(crate::db::the().thing(remote.server)?.part("srvoptions")), name).map(|v| v.to_string()),
+    }
+}
+
+/// The options that are for `Link`, and not for this wrapper.
+fn is_for_link(name: &str) -> bool {
+    !SERVER_ONLY.contains(&name) && name != "password_required"
+}
+
+impl Far {
+    /// Whether its server and user mapping still are what they were.
+    fn is_valid(&self) -> bool {
+        options_of(self.ids).is_some_and(|o| o == self.options)
+    }
+
+    /// Ends it if it isn't in use and wouldn't be used again.
+    fn check(&mut self) {
+        if self.level == 0 && self.link.is_some() && !self.is_valid() {
+            self.link = None;
+        }
+    }
+
+    fn lost<T: Drop>(&self) -> Res<T> {
+        if self.is_broken {
+            return err("08000", format!("connection to server \"{}\" cannot be used due to abort cleanup failure", self.server));
+        }
+        err("08006", format!("connection to server \"{}\" was lost", self.server))
+    }
+
+    fn ask(&mut self, text: &str) -> Res<Vec<Fields>> {
+        self.flush()?;
+        let Some(link) = &mut self.link else { return self.lost() };
+        let result = link.ask(text);
+        if !link.is_sound {
+            self.link = None;
+        }
+        result
+    }
+
+    /// Opens it, and has a transaction there with as many savepoints as this session has.
+    fn follow(&mut self, asked: Vec<(String, String)>, role: u32, is_free: bool) -> Res<()> {
+        let is_old = self.level == 0 && self.link.is_some();
+        match self.try_follow(asked.clone(), role, is_free) {
+            // The server there may have ended it since.
+            Err(_) if is_old && self.link.is_none() => self.try_follow(asked, role, is_free),
+            result => result,
+        }
+    }
+
+    fn try_follow(&mut self, asked: Vec<(String, String)>, role: u32, is_free: bool) -> Res<()> {
+        if self.link.is_none() {
+            if self.level > 0 {
+                return self.lost();
+            }
+            let needs_password = !roles::name_of(role).is_some_and(|n| roles::is_superuser(&n)) && !is_free;
+            if needs_password && !asked.iter().any(|a| a.0 == "password" && !a.1.is_empty()) {
+                let detail = "Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user mapping.";
+                return err_detail("2F003", "password or GSSAPI delegated credentials required".to_string(), detail.to_string());
+            }
+            let mut link = Link::open_plain(&asked, "postgres_fdw").map_err(|mut e| {
+                e.detail = Some(std::mem::replace(&mut e.msg, format!("could not connect to server \"{}\"", self.server)));
+                e.code = "08001";
+                e
+            })?;
+            if needs_password && !link.used_password {
+                return err_detail("2F003", "password or GSSAPI delegated credentials required".to_string(), "Non-superuser cannot connect if the server does not request a password or use GSSAPI with delegated credentials.".to_string()).map_err(|mut e: Box<PgErr>| {
+                    e.hint = Some("Target server's authentication method must be changed or password_required=false set in the user mapping attributes.".to_string());
+                    e
+                });
+            }
+            // Often, so that a statement here can be cancelled while it waits.
+            link.patience(Some(Duration::from_millis(100)))?;
+            self.link = Some(link);
+            self.ask("SET search_path = pg_catalog; SET timezone = 'GMT'; SET standard_conforming_strings = on")?;
+        }
+        let wanted = peers::me().depth.load(Ordering::Relaxed) + 1;
+        while self.level < wanted {
+            let next = self.level + 1;
+            if next == 1 {
+                let level = if crate::serial::reads().is_some() { "SERIALIZABLE" } else { "REPEATABLE READ" };
+                self.ask(&format!("START TRANSACTION ISOLATION LEVEL {level}"))?;
+            } else {
+                self.ask(&format!("SAVEPOINT s{next}"))?;
+            }
+            self.level = next;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Res<()> {
+        match self.waiting.take() {
+            Some((start, rows)) => self.ask(&format!("{start} VALUES {}", rows.join(", "))).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    fn rest(&mut self) {
+        self.level = 0;
+        self.stale.clear();
+        self.is_broken = false;
+        if self.ends || !self.is_valid() {
+            self.link = None;
+        }
+    }
+}
+
+/// The connection of the current user to a server, ready for a question.
+fn reach(server: u32) -> Res<Arc<Mutex<Far>>> {
+    let db = crate::db::the();
+    let Some(s) = db.thing(server) else { return err("XX000", format!("cache lookup failed for foreign server {server}")) };
+    let role = roles::current();
+    let found = [role, 0].iter().find_map(|r| db.thing_named(Sort::Mapping, 0, &format!("{r}/{server}")));
+    let Some(mapping) = found.and_then(|id| db.thing(id)) else {
+        return err("42704", format!("user mapping not found for user \"{}\", server \"{}\"", roles::name_of(role).unwrap_or_default(), s.name));
+    };
+    let (of_server, of_user) = (foreign::read(s.part("srvoptions")), foreign::read(mapping.part("umoptions")));
+    let mut asked: Vec<(String, String)> = of_server.iter().chain(&of_user).filter(|o| is_for_link(&o.0)).cloned().collect();
+    if !asked.iter().any(|a| a.0 == "user") {
+        // PostgreSQL takes the operating system's user that the server runs as, who has usually given the first role its name.
+        asked.push(("user".to_string(), roles::name_of(crate::db::FIRST_ROLE).unwrap_or_default()));
+    }
+    let name = settings::current().get("postgres_fdw.application_name").filter(|n| !n.is_empty());
+    if let Some(name) = name.or(of(&asked, "application_name").map(|n| n.to_string())) {
+        asked.retain(|a| a.0 != "application_name");
+        asked.push(("application_name".to_string(), app_name(&name)));
+    }
+    ANY.store(true, Ordering::Relaxed);
+    let far = ALL.lock().entry((peers::me().pid, mapping.id)).or_default().clone();
+    {
+        let mut far = far.lock();
+        let options = options_of((server, mapping.id)).unwrap_or_default();
+        if far.level == 0 && far.options != options {
+            far.link = None;
+            far.ids = (server, mapping.id);
+            far.options = options;
+        }
+        far.server = s.name.clone();
+        far.user = if mapping.owner == 0 { "public".to_string() } else { roles::name_of(mapping.owner).unwrap_or_default() };
+        far.ends = of(&of_server, "keep_connections").is_some_and(|v| !is_on(v));
+        far.follow(asked, role, of(&of_user, "password_required").is_some_and(|v| !is_on(v)))?;
+    }
+    Ok(far)
+}
+
+fn server_of(t: &Table) -> u32 {
+    t.remote.as_ref().map_or(0, |r| r.server)
+}
+
+/// This session's connections.
+fn mine() -> Vec<Arc<Mutex<Far>>> {
+    if !ANY.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let me = peers::me().pid;
+    ALL.lock().range((me, 0)..=(me, u32::MAX)).map(|f| f.1.clone()).collect()
+}
+
+// The transaction.
+
+/// Fails if the transaction can't be prepared.
+pub fn refuse_promise() -> Res<()> {
+    if mine().iter().any(|f| f.lock().level > 0) {
+        return err("0A000", "cannot PREPARE a transaction that has operated on postgres_fdw foreign tables".to_string());
+    }
+    Ok(())
+}
+
+/// Sends the rows that wait, at the end of a statement.
+pub fn flush() -> Res<()> {
+    for far in mine() {
+        far.lock().flush()?;
+    }
+    Ok(())
+}
+
+/// Commits on all other servers, before this one does.
+// shortcut: as with PostgreSQL, one of them may have committed when another fails.
+pub fn commit() -> Res<()> {
+    for far in mine() {
+        let mut far = far.lock();
+        if far.level > 0 {
+            let result = far.ask("COMMIT TRANSACTION");
+            far.rest();
+            result?;
+        }
+    }
+    Ok(())
+}
+
+pub fn abort() {
+    for far in mine() {
+        let mut far = far.lock();
+        if far.level > 0 {
+            far.waiting = None;
+            if far.ask("ABORT TRANSACTION").is_err() {
+                far.link = None;
+            }
+            far.rest();
+        }
+    }
+}
+
+/// Follows this session to where it has `depth` savepoints, whose last ones it has kept or taken back. In the latter case,
+/// the last of those that are left is the one it went back to.
+pub fn unwind(depth: u32, is_kept: bool) {
+    for far in mine() {
+        let mut far = far.lock();
+        let wanted = depth + 1;
+        let text = match is_kept {
+            true if far.level > wanted => format!("RELEASE SAVEPOINT s{}", wanted + 1),
+            false if far.level >= wanted => format!("ROLLBACK TO SAVEPOINT s{wanted}"),
+            _ => continue,
+        };
+        if !is_kept {
+            far.stale.clear();
+            far.waiting = None;
+        }
+        if far.ask(&text).is_err() {
+            // It can't be told what is left there, so its transaction can't be committed.
+            far.link = None;
+            far.is_broken = true;
+        }
+        far.level = wanted;
+    }
+}
+
+/// Ends a session's connections.
+pub fn close(pid: u32) {
+    if ANY.load(Ordering::Relaxed) {
+        ALL.lock().retain(|k, _| k.0 != pid);
+    }
+}
+
+// What is asked.
+
+/// The name of the table that a foreign one stands for.
+fn name_of(t: &Table) -> String {
+    let own = |name: &str| t.remote.as_ref().and_then(|r| of(&r.options, name)).map(|v| v.to_string());
+    let schema = own("schema_name").or_else(|| catalog::schema_name(t.schema)).unwrap_or_default();
+    format!("{}.{}", quote_name(&schema), quote_name(&own("table_name").unwrap_or(t.name.clone())))
+}
+
+fn column(t: &Table, i: usize) -> String {
+    let c = at(&t.columns, i);
+    quote_name(of(&c.remote, "column_name").unwrap_or(&c.name))
+}
+
+/// A value as SQL, if it is one of a type and can be read again.
+fn literal(v: &Val<'static>, ty: Ty) -> Option<String> {
+    // It would be rounded there, and then compare differently.
+    if let (Val::Float(f), Ty::Float4) = (v, ty) {
+        if f64::from(crate::types::to_f32(*f)) != *f {
+            return None;
+        }
+    }
+    let text = settings::in_iso(|| show_string(v, ty));
+    if v.is_null() || !parse(&text, ty).is_ok_and(|w| settings::in_iso(|| show_string(&w, ty)) == text) {
+        return None;
+    }
+    Some(match ty {
+        Ty::Int2 | Ty::Int4 | Ty::Int8 | Ty::Numeric(..) if text.bytes().all(|b| b.is_ascii_digit() || b == b'.') => text,
+        // The type is the one of the column there, which may be another one.
+        _ => quote_text(&text),
+    })
+}
+
+/// Whether values of a type compare in the same way everywhere. Texts do as far as they are the same or not.
+fn is_common(ty: Ty, op: Op) -> bool {
+    match ty {
+        Ty::Bool | Ty::Int2 | Ty::Int4 | Ty::Int8 | Ty::Numeric(..) | Ty::Float4 | Ty::Float8 | Ty::Date | Ty::Timestamp(_) | Ty::Timestamptz(_) | Ty::Uuid | Ty::Oid => true,
+        Ty::Text | Ty::Varchar(_) => matches!(op, Op::Eq | Op::Ne),
+        _ => false,
+    }
+}
+
+#[derive(Drop)]
+struct Asker<'a> {
+    table: &'a Table,
+    /// None if this is only to be shown.
+    c: Option<&'a Ctx<'a>>,
+    /// The parameters that are shown.
+    params: usize,
+}
+
+impl Asker<'_> {
+    fn column_type(&self, x: &X, op: Op) -> Option<(String, Ty)> {
+        let X::Col(i) = x else { return None };
+        let c = self.table.columns.get(*i)?;
+        if c.is_virtual || c.collation != 0 || !is_common(c.ty.base(), op) {
+            return None;
+        }
+        Some((column(self.table, *i), c.ty.base()))
+    }
+
+    fn value(&mut self, x: &X, ty: Ty) -> Option<String> {
+        if !crate::expr::is_constant(x) {
+            return None;
+        }
+        match (x, self.c) {
+            (X::Const(v), _) => literal(v, ty),
+            (_, Some(c)) => literal(&eval(x, &NO_ROW, c).ok()?.owned(), ty),
+            _ => {
+                self.params += 1;
+                Some(format!("${}::{}", self.params, catalog::format_type(ty.oid(), -1)))
+            }
+        }
+    }
+
+    /// A condition as the other server understands it. None if it isn't sure to mean the same there.
+    fn condition(&mut self, x: &X) -> Option<String> {
+        Some(match x {
+            X::Cmp(op, a, b) if matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge) => {
+                let sign = crate::deparse::op_name(*op);
+                match (self.column_type(a, *op), self.column_type(b, *op)) {
+                    (Some((a, s)), Some((b, t))) if s == t => format!("({a} {sign} {b})"),
+                    (Some((a, ty)), None) => format!("({a} {sign} {})", self.value(b, ty)?),
+                    (None, Some((b, ty))) => format!("({} {sign} {b})", self.value(a, ty)?),
+                    _ => return None,
+                }
+            }
+            X::In(a, list, is_not) => {
+                let (a, ty) = self.column_type(a, Op::Eq)?;
+                let mut texts = Vec::new();
+                for x in list {
+                    texts.push(self.value(x, ty)?);
+                }
+                format!("({a} {}IN ({}))", if *is_not { "NOT " } else { "" }, texts.join(", "))
+            }
+            X::IsNull(a, is_not) => {
+                let X::Col(i) = &**a else { return None };
+                if self.table.columns.get(*i).is_none_or(|c| c.is_virtual) {
+                    return None;
+                }
+                format!("({} IS {}NULL)", column(self.table, *i), if *is_not { "NOT " } else { "" })
+            }
+            X::Not(a) => format!("(NOT {})", self.condition(a)?),
+            X::And(list) | X::Or(list) => {
+                let mut texts = Vec::new();
+                for x in list {
+                    texts.push(self.condition(x)?);
+                }
+                format!("({})", texts.join(if matches!(x, X::And(_)) { " AND " } else { " OR " }))
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// What to ask for to `read` a row.
+fn columns_of(t: &Table) -> Vec<String> {
+    (0..t.columns.len()).map(|i| if at(&t.columns, i).is_virtual { "NULL".to_string() } else { column(t, i) }).collect()
+}
+
+/// The query for a table's rows, and the conditions that didn't go with it.
+pub fn query(t: &Table, conditions: &[X], c: Option<&Ctx>, with_place: bool) -> (String, Vec<X>) {
+    let mut asker = Asker { table: t, c, params: 0 };
+    let (mut sent, mut left) = (Vec::new(), Vec::new());
+    for x in conditions {
+        match asker.condition(x) {
+            Some(text) => sent.push(format!("({text})")),
+            None => left.push(x.clone()),
+        }
+    }
+    let mut columns = columns_of(t);
+    if with_place {
+        columns.push("ctid".to_string());
+    }
+    if columns.is_empty() {
+        columns.push("NULL".to_string());
+    }
+    let filter = if sent.is_empty() { String::new() } else { format!(" WHERE {}", sent.join(" AND ")) };
+    (format!("SELECT {} FROM {}{filter}", columns.join(", "), name_of(t)), left)
+}
+
+/// Reads a row that `query` or one like it asked for, and its place if that is there.
+fn read(t: &Table, fields: Fields) -> Res<(Tid, Vec<Val<'static>>)> {
+    let mut fields = fields.into_iter();
+    let mut out = Vec::with_capacity(t.columns.len());
+    for c in &t.columns {
+        out.push(match fields.next() {
+            Some(Some(text)) => parse(&text, c.ty).map_err(|mut e| {
+                e.inner().context.push(format!("column \"{}\" of foreign table \"{}\"", c.name, t.name));
+                e
+            })?,
+            _ => Val::Null,
+        });
+    }
+    let place = fields.next().flatten().and_then(|p| place_of(&p)).unwrap_or(0);
+    Ok((place, out))
+}
+
+fn place_of(text: &str) -> Option<Tid> {
+    let (page, slot) = text.strip_prefix('(')?.strip_suffix(')')?.split_once(',')?;
+    Some(tid(page.parse().ok()?, slot.parse::<usize>().ok()?.checked_sub(1)?))
+}
+
+fn show_place(place: Tid) -> String {
+    format!("'({},{})'", page_of(place), slot_of(place) + 1)
+}
+
+/// Gives a foreign table's rows, of which some that don't meet the filter may be missing. With `with_place`, each comes
+/// with its place there.
+// shortcut: a view there has no places, so the system columns of a foreign table for one can't be read.
+pub fn scan(t: &Table, filter: &Option<X>, c: &Ctx, with_place: bool, give: &mut dyn FnMut(Tid, Vec<Val<'static>>) -> Res<bool>) -> Res<bool> {
+    let mut conditions = Vec::new();
+    if let Some(x) = filter {
+        crate::expr::split(x.clone(), &mut conditions);
+    }
+    let (text, _) = query(t, &conditions, Some(c), with_place);
+    let size = option(t, "fetch_size").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(100);
+    let far = reach(server_of(t))?;
+    let (cursor, mut rows) = {
+        let mut far = far.lock();
+        far.cursors += 1;
+        let (cursor, stale) = (far.cursors, std::mem::take(&mut far.stale));
+        let rows = far.ask(&format!("{stale}DECLARE c{cursor} CURSOR FOR {text}; FETCH {size} FROM c{cursor}"))?;
+        (cursor, rows)
+    };
+    loop {
+        let is_last = rows.len() < size;
+        for fields in rows {
+            let (place, row) = read(t, fields)?;
+            if !give(place, row)? {
+                far.lock().stale.push_str(&format!("CLOSE c{cursor}; "));
+                return Ok(false);
+            }
+        }
+        if is_last {
+            far.lock().stale.push_str(&format!("CLOSE c{cursor}; "));
+            return Ok(true);
+        }
+        rows = far.lock().ask(&format!("FETCH {size} FROM c{cursor}"))?;
+    }
+}
+
+/// Values for another server, which knows what types its columns have.
+fn given(v: &Val, ty: Ty) -> String {
+    if v.is_null() { "NULL".to_string() } else { quote_text(&settings::in_iso(|| show_string(v, ty))) }
+}
+
+/// Adds a row, which may have to wait for `flush` if `may_wait`. Gives it, as it is there if `is_read`. None if one that `ON CONFLICT DO NOTHING` minds is there.
+pub fn insert(t: &Table, row: Vec<Val<'static>>, ignores: bool, is_read: bool, may_wait: bool) -> Res<Option<Vec<Val<'static>>>> {
+    let (mut names, mut values) = (Vec::new(), Vec::new());
+    for (i, v) in row.iter().enumerate().filter(|(i, _)| !at(&t.columns, *i).is_generated) {
+        names.push(column(t, i));
+        values.push(given(v, *at(&t.tys, i)));
+    }
+    let what = if names.is_empty() { " DEFAULT VALUES".to_string() } else { format!("({}) VALUES ({})", names.join(", "), values.join(", ")) };
+    let mut text = format!("INSERT INTO {}{what}", name_of(t));
+    if ignores {
+        text.push_str(" ON CONFLICT DO NOTHING");
+    }
+    if is_read {
+        text.push_str(&format!(" RETURNING {}", listed(&columns_of(t))));
+    } else if ignores {
+        text.push_str(" RETURNING 1");
+    }
+    let far = reach(server_of(t))?;
+    let mut far = far.lock();
+    let most = if may_wait && !names.is_empty() { option(t, "batch_size").and_then(|s| s.trim().parse().ok()).unwrap_or(1) } else { 1 };
+    if most > 1 {
+        let start = format!("INSERT INTO {}({})", name_of(t), names.join(", "));
+        if far.waiting.as_ref().is_some_and(|w| w.0 != start) {
+            far.flush()?;
+        }
+        let rows = &mut far.waiting.get_or_insert_with(|| (start, Vec::new())).1;
+        rows.push(format!("({})", values.join(", ")));
+        if rows.len() >= most {
+            far.flush()?;
+        }
+        return Ok(Some(row));
+    }
+    let rows = far.ask(&text)?;
+    match rows.into_iter().next() {
+        // Something there may have kept it out.
+        None if ignores || is_read => Ok(None),
+        Some(fields) if is_read => Ok(Some(read(t, fields)?.1)),
+        _ => Ok(Some(row)),
+    }
+}
+
+fn listed(columns: &[String]) -> String {
+    if columns.is_empty() { "NULL".to_string() } else { columns.join(", ") }
+}
+
+/// Changes the row at a place as `decide` says, like `Table::change`. `kept` gets the new row as it is there, if `is_read`.
+pub fn change(t: &Table, place: Tid, is_read: bool, kept: &mut Option<Vec<Val<'static>>>, decide: &mut dyn FnMut(&[u8], bool) -> Res<Change>) -> Res<Option<Tid>> {
+    let far = reach(server_of(t))?;
+    let (text, _) = query(t, &[], None, true);
+    let found = far.lock().ask(&format!("{text} WHERE ctid = {} FOR UPDATE", show_place(place)))?;
+    let Some(fields) = found.into_iter().next() else { return Ok(None) };
+    let (_, old) = read(t, fields)?;
+    match decide(&row::encode(&old), false)? {
+        Change::Skip => Ok(None),
+        Change::Delete => {
+            far.lock().ask(&format!("DELETE FROM {} WHERE ctid = {}", name_of(t), show_place(place)))?;
+            Ok(Some(place))
+        }
+        Change::Update(bytes) => {
+            let new = row::decode(&t.tys, &bytes);
+            let own: Vec<usize> = (0..t.columns.len()).filter(|i| !at(&t.columns, *i).is_generated).collect();
+            let mut changed: Vec<usize> = own.iter().copied().filter(|i| given(at(&new, *i), *at(&t.tys, *i)) != given(at(&old, *i), *at(&t.tys, *i))).collect();
+            if changed.is_empty() {
+                changed = own;
+            }
+            let mut returned = if is_read { columns_of(t) } else { Vec::new() };
+            returned.push("ctid".to_string());
+            let sets: Vec<String> = changed.iter().map(|i| format!("{} = {}", column(t, *i), given(at(&new, *i), *at(&t.tys, *i)))).collect();
+            let rows = far.lock().ask(&format!("UPDATE {} SET {} WHERE ctid = {} RETURNING {}", name_of(t), sets.join(", "), show_place(place), returned.join(", ")))?;
+            let Some(fields) = rows.into_iter().next() else { return Ok(None) };
+            if !is_read {
+                return Ok(fields.first().and_then(|f| f.as_deref().and_then(place_of)));
+            }
+            let (place, row) = read(t, fields)?;
+            *kept = Some(row);
+            Ok(Some(place))
+        }
+    }
+}
+
+/// Locks a row there. False if that would have to wait and mustn't.
+pub fn lock(t: &Table, place: Tid, strength: Strength, waiting: Waiting) -> Res<bool> {
+    let how = match strength {
+        Strength::KeyShare => "KEY SHARE",
+        Strength::Share => "SHARE",
+        Strength::NoKeyUpdate => "NO KEY UPDATE",
+        Strength::Update => "UPDATE",
+    };
+    let wait = match waiting {
+        Waiting::Wait => "",
+        Waiting::Skip => " SKIP LOCKED",
+        _ => " NOWAIT",
+    };
+    let far = reach(server_of(t))?;
+    let rows = far.lock().ask(&format!("SELECT 1 FROM {} WHERE ctid = {} FOR {how}{wait}", name_of(t), show_place(place)))?;
+    Ok(!rows.is_empty())
+}
+
+pub fn truncate(tables: &[Arc<Table>], restarts: bool, is_cascade: bool) -> Res<()> {
+    let mut by_server: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    tables.iter().for_each(|t| by_server.entry(server_of(t)).or_default().push(name_of(t)));
+    for (server, names) in by_server {
+        let text = format!("TRUNCATE {} {} IDENTITY {}", names.join(", "), if restarts { "RESTART" } else { "CONTINUE" }, if is_cascade { "CASCADE" } else { "RESTRICT" });
+        reach(server)?.lock().ask(&text)?;
+    }
+    Ok(())
+}
+
+/// Whether a table's or server's option allows something. It does unless it says no.
+pub fn allows(t: &Table, name: &str) -> bool {
+    option(t, name).is_none_or(|v| is_on(&v))
+}
+
+// Its options.
+
+const OF_LINK: [&str; 40] = [
+    "service", "servicefile", "connect_timeout", "dbname", "host", "hostaddr", "port", "options", "application_name", "keepalives", "keepalives_idle", "keepalives_interval",
+    "keepalives_count", "tcp_user_timeout", "sslmode", "sslnegotiation", "sslcompression", "sslcertmode", "sslrootcert", "sslcrl", "sslcrldir", "sslsni", "requirepeer", "require_auth", "min_protocol_version",
+    "max_protocol_version", "ssl_min_protocol_version", "ssl_max_protocol_version", "gssencmode", "krbsrvname", "gsslib", "gssdelegation", "target_session_attrs", "load_balance_hosts",
+    "passfile", "channel_binding", "sslcert", "sslkeylogfile", "replication", "scram_client_key",
+];
+const SERVER_ONLY: [&str; 15] = [
+    "use_remote_estimate", "fdw_startup_cost", "fdw_tuple_cost", "extensions", "updatable", "truncatable", "fetch_size", "batch_size", "async_capable", "parallel_commit", "parallel_abort", "keep_connections",
+    "analyze_sampling", "use_scram_passthrough", "password_required",
+];
+const OF_USER: [&str; 8] = ["user", "password", "sslpassword", "password_required", "use_scram_passthrough", "sslcert", "sslkey", "gssdelegation"];
+const OF_TABLE: [&str; 9] = ["schema_name", "table_name", "use_remote_estimate", "updatable", "truncatable", "fetch_size", "batch_size", "async_capable", "analyze_sampling"];
+
+/// `dblink_fdw_validator`.
+pub fn validate_link(options: &Options, class: u32) -> Res<()> {
+    let known: Vec<&str> = match class {
+        foreign::SERVERS => OF_LINK.iter().copied().filter(|n| !matches!(*n, "sslcert" | "scram_client_key")).chain(["use_scram_passthrough"]).collect(),
+        foreign::MAPPINGS => vec!["user", "password", "sslpassword", "use_scram_passthrough"],
+        _ => Vec::new(),
+    };
+    options.iter().find(|o| !known.contains(&o.0.as_str())).map_or(Ok(()), |o| foreign::refuse(&o.0, &known))
+}
+
+/// `postgres_fdw_validator`.
+pub fn validate(options: &Options, class: u32) -> Res<()> {
+    let known: Vec<&str> = match class {
+        foreign::SERVERS => OF_LINK.iter().chain(&SERVER_ONLY).copied().filter(|n| !matches!(*n, "password_required" | "scram_client_key")).chain(["sslkey"]).collect(),
+        foreign::MAPPINGS => OF_USER.to_vec(),
+        foreign::TABLES => OF_TABLE.to_vec(),
+        foreign::COLUMNS => vec!["column_name"],
+        _ => Vec::new(),
+    };
+    let is_superuser = roles::is_superuser(&settings::current().user);
+    for (name, value) in options {
+        if !known.contains(&name.as_str()) {
+            return foreign::refuse(name, &known);
+        }
+        match name.as_str() {
+            "use_remote_estimate" | "updatable" | "truncatable" | "async_capable" | "parallel_commit" | "parallel_abort" | "keep_connections" | "use_scram_passthrough" | "password_required" => {
+                if !matches!(value.to_ascii_lowercase().as_str(), "true" | "false" | "on" | "off" | "1" | "0") {
+                    return err("42601", format!("{name} requires a Boolean value"));
+                }
+                if name == "password_required" && !is_on(value) && !is_superuser {
+                    let hint = "User mappings with the password_required option set to false may only be created or modified by the superuser.";
+                    return err_hint("42501", "password_required=false is superuser-only".to_string(), hint);
+                }
+            }
+            "fdw_startup_cost" | "fdw_tuple_cost" => match value.trim().parse::<f64>() {
+                Err(_) => return err("22023", format!("invalid value for floating point option \"{name}\": {value}")),
+                Ok(n) if n < 0.0 => return err("22023", format!("\"{name}\" must be a floating point value greater than or equal to zero")),
+                _ => {}
+            },
+            "fetch_size" | "batch_size" => match value.trim().parse::<i32>() {
+                Err(_) => return err("22023", format!("invalid value for integer option \"{name}\": {value}")),
+                Ok(n) if n <= 0 => return err("22023", format!("\"{name}\" must be an integer value greater than zero")),
+                _ => {}
+            },
+            "extensions" => {
+                let names: Vec<String> = value.split(',').map(|n| n.trim()).map(|n| n.strip_prefix('"').and_then(|n| n.strip_suffix('"')).map_or(n.to_lowercase(), |n| n.to_string())).collect();
+                if !value.trim().is_empty() && value.split(',').map(|n| n.trim()).any(|n| n.is_empty() || !n.starts_with('"') && n.contains(char::is_whitespace)) {
+                    return err("22023", "parameter \"extensions\" must be a list of extension names".to_string());
+                }
+                for name in names.iter().filter(|n| !n.is_empty() && crate::db::the().thing_named(crate::things::Sort::Extension, 0, n).is_none()) {
+                    crate::session::tell("WARNING", "42704", format!("extension \"{name}\" is not installed"));
+                }
+            }
+            "analyze_sampling" if !matches!(value.as_str(), "off" | "auto" | "random" | "system" | "bernoulli") => {
+                return err("22023", format!("invalid value for string option \"{name}\": {value}"));
+            }
+            "sslcert" | "sslkey" if class == foreign::MAPPINGS && !is_superuser => {
+                let hint = "User mappings with the sslcert or sslkey options set may only be created or modified by the superuser.";
+                return err_hint("42501", "sslcert and sslkey are superuser-only".to_string(), hint);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// `IMPORT FOREIGN SCHEMA`.
+
+/// Which tables are wanted: none of the names, only them, or all but them.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Wanted {
+    All,
+    Only(Vec<String>),
+    Except(Vec<String>),
+}
+
+impl Session {
+    pub fn import_schema(&mut self, server: u32, d: &Definition) -> Res<()> {
+        let Definition::Import { schema, wanted, into, options, .. } = d else { return Ok(()) };
+        let (mut collates, mut defaults, mut generates, mut not_nulls) = (true, false, true, true);
+        for (_, name, value) in options {
+            let place = match name.as_str() {
+                "import_collate" => &mut collates,
+                "import_default" => &mut defaults,
+                "import_generated" => &mut generates,
+                "import_not_null" => &mut not_nulls,
+                _ => return err("HV00D", format!("invalid option \"{name}\"")),
+            };
+            if !matches!(value.to_ascii_lowercase().as_str(), "true" | "false" | "on" | "off" | "1" | "0") {
+                return err("42601", format!("{name} requires a Boolean value"));
+            }
+            *place = is_on(value);
+        }
+        if catalog::schema_oid(into).is_none() {
+            return err("3F000", format!("schema \"{into}\" does not exist"));
+        }
+        let name = self.db.thing(server).map_or(String::new(), |s| s.name.clone());
+        let far = reach(server)?;
+        if far.lock().ask(&format!("SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = {}", quote_text(schema)))?.is_empty() {
+            return err("HV00Q", format!("schema \"{schema}\" is not present on foreign server \"{name}\""));
+        }
+        let list = |names: &[String]| names.iter().map(|n| quote_text(n)).collect::<Vec<_>>().join(", ");
+        let which = match wanted {
+            Wanted::All => " AND NOT c.relispartition".to_string(),
+            Wanted::Only(names) => format!(" AND c.relname IN ({})", list(names)),
+            Wanted::Except(names) => format!(" AND NOT c.relispartition AND c.relname NOT IN ({})", list(names)),
+        };
+        let rows = far.lock().ask(&format!(
+            "SELECT relname, attname, format_type(atttypid, atttypmod), attnotnull, pg_get_expr(adbin, adrelid), attgenerated, collname, collnsp.nspname
+            FROM pg_class c JOIN pg_namespace n ON relnamespace = n.oid
+            LEFT JOIN pg_attribute a ON attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+            LEFT JOIN pg_attrdef ad ON adrelid = c.oid AND adnum = attnum
+            LEFT JOIN pg_collation coll ON coll.oid = attcollation LEFT JOIN pg_namespace collnsp ON collnsp.oid = collnamespace
+            WHERE c.relkind IN ('r', 'v', 'f', 'm', 'p') AND n.nspname = {}{which} ORDER BY c.relname, a.attnum",
+            quote_text(schema)
+        ))?;
+        for of_table in rows.chunk_by(|a, b| a.first() == b.first()) {
+            let get = |row: &Fields, i: usize| row.get(i).cloned().flatten();
+            let table = of_table.first().and_then(|r| get(r, 0)).unwrap_or_default();
+            let mut columns = Vec::new();
+            for row in of_table {
+                let (Some(name), Some(ty)) = (get(row, 1), get(row, 2)) else { continue };
+                let mut text = format!("{} {ty} OPTIONS (column_name {})", quote_name(&name), quote_text(&name));
+                if let (true, Some(collation), Some(schema)) = (collates, get(row, 6), get(row, 7)) {
+                    text.push_str(&format!(" COLLATE {}.{}", quote_name(&schema), quote_name(&collation)));
+                }
+                let kind = get(row, 5).unwrap_or_default();
+                match get(row, 4) {
+                    Some(x) if generates && kind == "s" => text.push_str(&format!(" GENERATED ALWAYS AS ({x}) STORED")),
+                    Some(x) if defaults && kind.is_empty() => text.push_str(&format!(" DEFAULT {x}")),
+                    _ => {}
+                }
+                if not_nulls && get(row, 3).as_deref() == Some("t") {
+                    text.push_str(" NOT NULL");
+                }
+                columns.push(text);
+            }
+            let text = format!(
+                "CREATE FOREIGN TABLE {}.{} ({}) SERVER {} OPTIONS (schema_name {}, table_name {})",
+                quote_name(into), quote_name(&table), columns.join(", "), quote_name(&name), quote_text(schema), quote_text(&table)
+            );
+            crate::sql::each(&text, &mut |stmt| self.utility(&stmt).map(|_| ())).map_err(|mut e| {
+                e.inner().context.push(format!("importing foreign table \"{table}\""));
+                e
+            })?;
+        }
+        Ok(())
+    }
+}
+
+// Its functions.
+
+/// The rows of `postgres_fdw_get_connections`.
+pub fn connections(checks: bool, emit: &mut dyn FnMut(Vec<Val<'static>>) -> Res<bool>) -> Res<bool> {
+    for far in mine() {
+        let mut far = far.lock();
+        far.check();
+        if far.link.is_none() && far.level == 0 {
+            continue;
+        }
+        let is_closed = if checks { Val::Bool(far.link.as_mut().is_none_or(|l| l.is_closed())) } else { Val::Null };
+        let pid = far.link.as_ref().map_or(Val::Null, |l| Val::Int(l.pid as i64));
+        let db = crate::db::the();
+        let server = db.thing(far.ids.0).map_or(Val::Null, |s| Val::text(s.name.clone()));
+        let user = db.thing(far.ids.1).map_or(Val::Null, |_| Val::text(far.user.clone()));
+        if !emit(vec![server, user, Val::Bool(far.is_valid()), Val::Bool(far.level > 0), is_closed, pid])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Ends the connections to a server, or all, that no transaction uses. Gives whether there were any.
+pub fn disconnect(server: Option<&str>) -> Res<bool> {
+    if let Some(name) = server {
+        things::needed(Sort::Server, &Name::plain(name))?;
+    }
+    let mut has_ended = false;
+    let mut busy = Vec::new();
+    for far in mine() {
+        let mut far = far.lock();
+        far.check();
+        if server.is_some_and(|s| s != far.server) || far.link.is_none() {
+            continue;
+        }
+        if far.level > 0 {
+            busy.push(far.server.clone());
+            continue;
+        }
+        far.link = None;
+        has_ended = true;
+    }
+    for name in busy {
+        crate::session::tell("WARNING", "01000", format!("cannot close connection for server \"{name}\" because it is still in use"));
+    }
+    Ok(has_ended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places() {
+        assert_eq!(place_of("(7,3)"), Some(tid(7, 2)));
+        assert_eq!(show_place(tid(7, 2)), "'(7,3)'");
+        assert_eq!(place_of("(7,0)"), None);
+    }
+
+    #[test]
+    fn literals() {
+        assert_eq!(literal(&Val::Int(5), Ty::Int4).as_deref(), Some("5"));
+        assert_eq!(literal(&Val::Int(-5), Ty::Int4).as_deref(), Some("'-5'"));
+        assert_eq!(literal(&Val::Int(1 << 40), Ty::Int4), None);
+        assert_eq!(literal(&Val::text("it's".to_string()), Ty::Text).as_deref(), Some("'it''s'"));
+        assert_eq!(literal(&Val::Null, Ty::Text), None);
+        // One that a column of this type can't have.
+        assert_eq!(literal(&Val::Float(1.1), Ty::Float4), None);
+    }
+}

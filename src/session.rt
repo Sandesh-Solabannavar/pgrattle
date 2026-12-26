@@ -211,6 +211,9 @@ pub fn forget_place(name: &str) {
 /// Whether a row is the one that a cursor is at.
 pub fn current_of(_: &crate::eval::CallInfo, _: &Ctx, args: &[Val]) -> Res<Val<'static>> {
     let [Val::Text(name), Val::Int(table), Val::Int(row)] = args else { return Ok(Val::Null) };
+    if db::the().table_by_id(*table as u32).is_some_and(|t| t.remote.is_some()) {
+        return err("0A000", "WHERE CURRENT OF is not supported for this table type".to_string());
+    }
     let problem = PLACES.with(|p| match p.borrow().get(&**name) {
         None => Err(("34000", format!("cursor \"{name}\" does not exist"))),
         Some(places) if places.is_empty() => Err(("24000", format!("cursor \"{name}\" is not positioned on a row"))),
@@ -544,6 +547,13 @@ pub fn is_planned(stmt: &Stmt) -> bool {
     }
 }
 
+fn each_modify(plan: &Plan, f: &mut dyn FnMut(&crate::modify::Modify)) {
+    if let Plan::Modify(m) = plan {
+        f(m);
+    }
+    plan.each_input(&mut |p| each_modify(p, f));
+}
+
 fn has_plan(plan: &Plan, test: &dyn Fn(&Plan) -> bool) -> bool {
     let mut found = test(plan);
     plan.each_input(&mut |p| found = found || has_plan(p, test));
@@ -684,7 +694,7 @@ impl Session {
         self.txn.get_or_insert_with(|| {
             settings::set_now(if began == 0 { now() } else { began });
             let settings = settings::current();
-            let (level, is_read_only) = (settings.level, settings.is_read_only);
+            let (level, is_read_only) = (settings.level, settings.is_read_only || crate::standby::is_on());
             crate::serial::begin(level == Level::Serializable);
             Txn {
                 own: Own::default(),
@@ -702,8 +712,16 @@ impl Session {
         })
     }
 
-    /// The transaction's id, which it gets when it first writes.
+    /// Keeps versions that a transaction may still ask about, on behalf of a standby.
+    pub fn hold_back(&self, xid: u64) {
+        self.horizon.store(xid, Ordering::Release);
+    }
+
+    /// The transaction's id, which it gets when it first writes. On a standby, that is never.
     pub fn xid(&mut self) -> u64 {
+        if crate::standby::is_on() {
+            return 0;
+        }
         let db = self.db;
         let seen = self.seen;
         let own = &mut self.txn().own;
@@ -897,18 +915,32 @@ impl Session {
         }
         let save = Save { name: name.to_string(), others: txn.own.others.len(), undo: txn.undo.len(), later: txn.later.len(), changes: txn.changes.as_ref().map_or((0, 0), |c| c.lock().mark()), settings: settings::current() };
         txn.saves.push(save);
-        txn.saves.len() - 1
+        let depth = txn.saves.len();
+        self.peer.depth.store(crate::safe::len32(depth), Ordering::Relaxed);
+        depth - 1
     }
 
     /// Forgets a point, and keeps all since.
     pub fn unmark(&mut self, place: usize) {
         self.txn().saves.truncate(place);
+        self.unwind(place, true);
         self.cursors.values_mut().for_each(|c| c.level = c.level.map(|l| l.min(place)));
+    }
+
+    /// Has the connections to other servers follow to where there are `depth` savepoints.
+    fn unwind(&self, depth: usize, is_kept: bool) {
+        let depth = crate::safe::len32(depth);
+        self.peer.depth.store(depth, Ordering::Relaxed);
+        crate::remote::unwind(depth, is_kept);
     }
 
     /// Takes back all since a point, which stays.
     pub fn go_back(&mut self, place: usize) {
         let db = self.db;
+        if self.txn.is_none() {
+            return;
+        }
+        self.unwind(place + 1, false);
         let Some(txn) = &mut self.txn else { return };
         txn.saves.truncate(place + 1);
         if !self.cursors.is_empty() {
@@ -935,7 +967,7 @@ impl Session {
 
     /// Does what has waited for the commit. It fails if a check does. Others that are serializable have to wait until the
     /// result is dropped.
-    pub fn before_commit(&mut self) -> Res<Option<MutexGuard<'static, ()>>> {
+    pub fn before_commit(&mut self, is_promise: bool) -> Res<Option<MutexGuard<'static, ()>>> {
         let later = std::mem::take(&mut self.txn().later);
         if !later.is_empty() {
             let env = self.env();
@@ -945,6 +977,11 @@ impl Session {
         }
         if settings::current().temporary != 0 {
             self.clear_temporary()?;
+        }
+        if is_promise {
+            crate::remote::refuse_promise()?;
+        } else {
+            crate::remote::commit()?;
         }
         // One that has changed nothing is as if it had run when it began.
         match &self.txn {
@@ -971,6 +1008,7 @@ impl Session {
             crate::serial::begin(false);
             // Who waits for the transaction no longer waits for this session.
             self.peer.xid.store(0, Ordering::Relaxed);
+            self.peer.depth.store(0, Ordering::Relaxed);
             self.wind_up(true, &txn.settings);
         }
     }
@@ -981,7 +1019,7 @@ impl Session {
         if self.txn.is_none() {
             return Ok(());
         }
-        let turn = match if is_commit { self.before_commit() } else { Ok(None) } {
+        let turn = match if is_commit { self.before_commit(false) } else { Ok(None) } {
             Ok(turn) => turn,
             Err(e) => {
                 self.end(false)?;
@@ -990,6 +1028,10 @@ impl Session {
         };
         let Some(txn) = self.txn.take() else { return Ok(()) };
         crate::serial::begin(false);
+        self.peer.depth.store(0, Ordering::Relaxed);
+        if !is_commit {
+            crate::remote::abort();
+        }
         let storage = &self.db.storage;
         let mut own = txn.own;
         if own.xid == 0 {
@@ -1002,11 +1044,13 @@ impl Session {
                 let logged = changes::commit(storage, &own, self.db.id, self.origin, &noted, false);
                 drop(gate);
                 drop(turn);
+                let mut told = None;
                 let logged = logged.and_then(|end| {
                     if settings::current().is_lazy {
                         storage.wal.owed.fetch_max(end, Ordering::AcqRel);
                     } else {
                         storage.wal.sync(end)?;
+                        told = crate::syncrep::wait(end);
                     }
                     storage.txns.make_visible(end);
                     Ok(())
@@ -1016,6 +1060,9 @@ impl Session {
                 }
                 if let Err(e) = logged {
                     crate::twophase::give_up::<()>(&e);
+                }
+                if let Some(what) = told {
+                    self.tell_all("WARNING", what);
                 }
             } else {
                 if !txn.undo.is_empty() {
@@ -1104,6 +1151,8 @@ impl Session {
         self.drop_temporary();
         self.db.storage.txns.unregister(&self.horizon);
         changes::leave(self.peer.pid);
+        crate::remote::close(self.peer.pid);
+        crate::dblink::close(self.peer.pid);
         peers::leave(&self.peer);
     }
 
@@ -1117,12 +1166,18 @@ impl Session {
     }
 
     /// Notes what the session does, and how long it may.
+    /// Each statement of a text has all of `statement_timeout`, which one before it may have set.
+    pub fn start_timer(&self) {
+        let most = settings::current().timeout;
+        self.peer.deadline.store(if most > 0 { now() + most } else { 0 }, Ordering::Relaxed);
+    }
+
     pub fn begin_statement(&mut self, text: &str) {
         let now = now();
         settings::catch_up();
         let settings = settings::current();
         self.began = now;
-        self.peer.deadline.store(if settings.timeout > 0 { now + settings.timeout } else { 0 }, Ordering::Relaxed);
+        self.start_timer();
         let mut doing = self.peer.doing.lock();
         doing.state = "active";
         doing.query.clear();
@@ -1328,6 +1383,11 @@ impl Session {
             if plan.verb != "INSERT" && t.kin.bound.is_none() || is_used(t) {
                 crate::foreign::check_handler(t)?;
             }
+            let mut verbs = Vec::new();
+            each_modify(&plan.query.plan, &mut |m| verbs.extend(m.verb_for(t.id)));
+            for verb in verbs {
+                crate::foreign::check_change(t, verb)?;
+            }
         }
         if let Some(options) = &plan.explained {
             return self.explain(plan, options, params, out);
@@ -1363,7 +1423,7 @@ impl Session {
         if plan.writes {
             PLACES.with(|p| {
                 for (table, row) in p.borrow_mut().values_mut().flatten() {
-                    if let Some(t) = db.table_by_id(*table) {
+                    if let Some(t) = db.table_by_id(*table).filter(|t| t.remote.is_none()) {
                         *row = t.heap.latest(&db.storage.txns, *row);
                     }
                 }
@@ -1743,6 +1803,9 @@ impl Session {
             if self.txn().snap.is_some() && level != self.txn().level {
                 return err("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query".to_string());
             }
+            if level == Level::Serializable && crate::standby::is_on() {
+                return err_hint("0A000", "cannot use serializable mode in a hot standby".to_string(), "You can use REPEATABLE READ instead.");
+            }
             if level != self.txn().level {
                 self.txn().level = level;
                 crate::serial::begin(level == Level::Serializable);
@@ -1752,6 +1815,9 @@ impl Session {
         if let Some(is_read_only) = read_only {
             let txn = self.txn();
             if txn.is_read_only && !is_read_only {
+                if crate::standby::is_on() {
+                    return err("0A000", "cannot set transaction read-write mode during recovery".to_string());
+                }
                 if txn.saves.iter().any(|s| !s.name.is_empty()) {
                     return err("25001", "cannot set transaction read-write mode inside a read-only transaction".to_string());
                 }
@@ -1800,6 +1866,19 @@ impl Session {
         };
         if refused != "" && settings::is_restricted() {
             return err("42501", format!("cannot {refused} within security-restricted operation"));
+        }
+        match stmt {
+            Stmt::Listen(_) => crate::standby::check("LISTEN")?,
+            Stmt::Unlisten(_) => crate::standby::check("UNLISTEN")?,
+            Stmt::Notify(..) => crate::standby::check("NOTIFY")?,
+            Stmt::LockTable(_, strength, _) if *strength > 3 => crate::standby::check("LOCK TABLE")?,
+            Stmt::Reindex(..) => crate::standby::check("REINDEX")?,
+            Stmt::Analyze(_) => crate::standby::check("ANALYZE")?,
+            Stmt::Cluster(..) => crate::standby::check("CLUSTER")?,
+            Stmt::Vacuum(..) => crate::standby::check("VACUUM")?,
+            Stmt::PrepareTransaction(_) => crate::standby::check("PREPARE TRANSACTION")?,
+            Stmt::FinishPrepared { commits, .. } => crate::standby::check(if *commits { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" })?,
+            _ => {}
         }
         let tag = match stmt {
             Stmt::Change(c) => {

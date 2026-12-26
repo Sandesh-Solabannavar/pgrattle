@@ -1,12 +1,13 @@
 //! What a connection for replication may say beside SQL, and what else reads slots.
 
-use crate::builtin::{lsn, lsn_ty, system_id};
+use crate::backup;
+use crate::builtin::{lsn, lsn_ty};
 use crate::changes::{self, Held, How, Log};
 use crate::eval::F;
 use crate::funcs::{flag, text};
 use crate::publish::Decoder;
 use crate::session::{self, Session};
-use crate::types::{List, Res, Ty, Val, err, unsupported};
+use crate::types::{List, Res, Ty, Val, err, err_detail, unsupported};
 
 /// What a command has the server do.
 #[derive(Drop)]
@@ -15,6 +16,9 @@ pub enum Reply {
     Rows(Vec<(&'static str, Ty)>, Vec<Val<'static>>, &'static str),
     /// Sends changes from a place on.
     Stream(Held, u64, Decoder),
+    /// Sends the log itself from a place on, in one of its histories.
+    Log(Option<Held>, u64, u32),
+    Backup(backup::How),
 }
 
 #[derive(Clone, PartialEq, Debug, Drop)]
@@ -26,7 +30,7 @@ enum Word {
 
 type Words = std::iter::Peekable<std::vec::IntoIter<Word>>;
 
-const COMMANDS: [&str; 7] = ["IDENTIFY_SYSTEM", "CREATE_REPLICATION_SLOT", "DROP_REPLICATION_SLOT", "ALTER_REPLICATION_SLOT", "READ_REPLICATION_SLOT", "START_REPLICATION", "TIMELINE_HISTORY"];
+const COMMANDS: [&str; 8] = ["BASE_BACKUP", "IDENTIFY_SYSTEM", "CREATE_REPLICATION_SLOT", "DROP_REPLICATION_SLOT", "ALTER_REPLICATION_SLOT", "READ_REPLICATION_SLOT", "START_REPLICATION", "TIMELINE_HISTORY"];
 
 /// Splits a command into its words. One with quotes stays as it is.
 fn split(text: &str) -> Res<Vec<Word>> {
@@ -122,22 +126,36 @@ pub fn read_place(text: &str) -> Res<u64> {
 }
 
 /// Does a command for replication. None if it is SQL.
-pub fn command(s: &mut Session, text: &str) -> Res<Option<Reply>> {
+pub fn command(s: &mut Session, text: &str, wants_log: bool) -> Res<Option<Reply>> {
     let first = text.trim_start().split(|c: char| !c.is_ascii_alphabetic() && c != '_').next().unwrap_or("").to_ascii_uppercase();
-    let Some(first) = COMMANDS.into_iter().find(|c| *c == first) else { return Ok(None) };
+    let Some(first) = COMMANDS.into_iter().find(|c| *c == first) else {
+        if wants_log && first != "SHOW" && !first.is_empty() {
+            return err("0A000", "cannot execute SQL commands in WAL sender for physical replication".to_string());
+        }
+        return Ok(None);
+    };
     let mut words: Words = split(text)?.into_iter().peekable();
     words.next();
     let reply = match first {
         "IDENTIFY_SYSTEM" => {
             let wal = &s.db.storage.wal;
-            let row = vec![Val::text(system_id().to_string()), Val::Int(1), Val::text(show_place(wal.flushed())), Val::text(crate::settings::current().database.clone())];
+            let row = vec![Val::text(s.db.system_id().to_string()), Val::Int(s.db.timeline() as i64), Val::text(show_place(wal.flushed())), if wants_log { Val::Null } else { Val::text(crate::settings::current().database.clone()) }];
             Reply::Rows(vec![("systemid", Ty::Text), ("timeline", Ty::Int8), ("xlogpos", Ty::Text), ("dbname", Ty::Text)], row, first)
         }
         "CREATE_REPLICATION_SLOT" => {
             let slot = name(&mut words)?;
             let mut how = How { is_temporary: takes(&mut words, "TEMPORARY"), ..How::default() };
+            if takes(&mut words, "PHYSICAL") {
+                let reserves = takes(&mut words, "RESERVE_WAL") || options(&mut words)?.iter().any(|(n, v)| n.eq_ignore_ascii_case("reserve_wal") && is_on(v.as_deref()));
+                let slot = changes::create_physical(&slot, how.is_temporary, reserves)?;
+                let row = vec![Val::text(slot.name.clone()), Val::text(show_place(slot.place())), Val::Null, Val::Null];
+                return Ok(Some(Reply::Rows(vec![("slot_name", Ty::Text), ("consistent_point", Ty::Text), ("snapshot_name", Ty::Text), ("output_plugin", Ty::Text)], row, first)));
+            }
             if !takes(&mut words, "LOGICAL") {
-                return unsupported("physical replication");
+                return wrong();
+            }
+            if wants_log {
+                return err("55000", "logical decoding requires a database connection".to_string());
             }
             let plugin = name(&mut words)?;
             let mut asked = options(&mut words)?;
@@ -188,17 +206,40 @@ pub fn command(s: &mut Session, text: &str) -> Res<Option<Reply>> {
             Reply::Rows(Vec::new(), Vec::new(), first)
         }
         "START_REPLICATION" => {
-            if !takes(&mut words, "SLOT") {
-                return unsupported("physical replication");
-            }
-            let slot = name(&mut words)?;
+            let slot = if takes(&mut words, "SLOT") { Some(name(&mut words)?) } else { None };
             if !takes(&mut words, "LOGICAL") {
-                return unsupported("physical replication");
+                takes(&mut words, "PHYSICAL");
+                let from = read_place(&name(&mut words)?)?;
+                let timeline = if takes(&mut words, "TIMELINE") { name(&mut words)?.parse().unwrap_or(0) } else { s.db.timeline() };
+                let fork = s.db.fork(timeline);
+                if timeline != s.db.timeline() && fork.is_none_or(|f| from > f.0) {
+                    let msg = format!("requested starting point {} on timeline {timeline} is not in this server's history", show_place(from));
+                    return match fork {
+                        Some((end, _)) => err_detail("XX000", msg, format!("This server's history forked from timeline {timeline} at {}.", show_place(end))),
+                        None => err("XX000", msg),
+                    };
+                }
+                if from > s.db.storage.wal.flushed() {
+                    return err("XX000", format!("requested starting point {} is ahead of the WAL flush position of this server {}", show_place(from), show_place(s.db.storage.wal.flushed())));
+                }
+                let held = match slot {
+                    Some(slot) => Some(changes::slot(&slot)?),
+                    None => None,
+                };
+                if held.as_ref().is_some_and(|h| h.is_logical()) {
+                    return err("55000", "cannot use a logical replication slot for physical replication".to_string());
+                }
+                return Ok(Some(Reply::Log(match held { Some(h) => Some(h.hold()?), None => None }, from, timeline)));
             }
+            let Some(slot) = slot else { return wrong() };
             let from = read_place(&name(&mut words)?)?;
             let options = options(&mut words)?;
             changes::check_use()?;
             let held = changes::slot(&slot)?.hold()?;
+            if !held.0.is_logical() {
+                held.release();
+                return err("55000", "cannot use physical replication slot for logical decoding".to_string());
+            }
             match Decoder::new(&held.0.plugin, &options) {
                 Ok(decoder) => Reply::Stream(held, from, decoder),
                 Err(e) => {
@@ -207,7 +248,64 @@ pub fn command(s: &mut Session, text: &str) -> Res<Option<Reply>> {
                 }
             }
         }
-        _ => return unsupported("physical replication"),
+        "BASE_BACKUP" => {
+            let mut how = backup::How { label: "base backup".to_string(), has_checksums: true, waits: true, ..Default::default() };
+            for (name, value) in options(&mut words)? {
+                let is = |v: &str| value.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(v));
+                match name.to_ascii_lowercase().as_str() {
+                    "label" => how.label = value.unwrap_or_default().replace(['\n', '\r'], " "),
+                    "progress" => how.shows_size = is_on(value.as_deref()),
+                    "checkpoint" if is("fast") => how.is_fast = true,
+                    "checkpoint" if is("spread") => {}
+                    "checkpoint" => return err("42601", format!("unrecognized checkpoint type: \"{}\"", value.unwrap_or_default())),
+                    "wal" => how.has_log = is_on(value.as_deref()),
+                    "max_rate" => match value.as_deref().and_then(|v| v.parse::<u64>().ok()) {
+                        Some(n) if (32..=1_048_576).contains(&n) => how.rate = n,
+                        _ => return err("22023", format!("{} is outside the valid range for parameter \"MAX_RATE\" (32 .. 1048576)", value.unwrap_or_default())),
+                    },
+                    "wait" => how.waits = is_on(value.as_deref()),
+                    // Tablespaces and checksums of pages aren't there to be listed or checked.
+                    "tablespace_map" | "verify_checksums" => {}
+                    "manifest" => how.has_manifest = is("force-encode") || is_on(value.as_deref()) && !is("no"),
+                    "manifest_checksums" if is("none") => how.has_checksums = false,
+                    "manifest_checksums" if is("crc32c") => {}
+                    "manifest_checksums" => return unsupported(&format!("the checksum algorithm \"{}\" for backups", value.unwrap_or_default())),
+                    "target" if is("client") => {}
+                    "target" => return unsupported("a backup that stays on the server"),
+                    "compression" if is("none") => {}
+                    "compression" | "compression_detail" => return unsupported("compressing a backup on the server"),
+                    "incremental" if is_on(value.as_deref()) => {
+                        return err("55000", "incremental backups cannot be taken unless WAL summarization is enabled".to_string());
+                    }
+                    "incremental" => {}
+                    _ => return err("42601", format!("unrecognized base backup option: \"{name}\"")),
+                }
+            }
+            Reply::Backup(how)
+        }
+        "READ_REPLICATION_SLOT" => {
+            let slot = changes::slot(&name(&mut words)?).ok();
+            if slot.as_ref().is_some_and(|s| s.is_logical()) {
+                return err("0A000", "cannot use READ_REPLICATION_SLOT with a logical replication slot".to_string());
+            }
+            let row = match slot {
+                Some(slot) if slot.place() > 0 => vec![Val::text("physical".to_string()), Val::text(show_place(slot.place())), Val::Int(s.db.timeline() as i64)],
+                Some(_) => vec![Val::text("physical".to_string()), Val::Null, Val::Null],
+                None => vec![Val::Null, Val::Null, Val::Null],
+            };
+            Reply::Rows(vec![("slot_type", Ty::Text), ("restart_lsn", Ty::Text), ("restart_tli", Ty::Int8)], row, first)
+        }
+        _ => {
+            let timeline = name(&mut words)?.parse::<u32>().unwrap_or(0);
+            let file = format!("{timeline:08X}.history");
+            // The first one has none.
+            if timeline != s.db.timeline() && s.db.fork(timeline).is_none() || timeline == 1 {
+                return err("58P01", format!("could not open file \"pg_wal/{file}\": No such file or directory"));
+            }
+            let past: Vec<_> = s.db.past.lock().iter().copied().filter(|p| p.0 < timeline).collect();
+            let content = crate::standby::show_history(&past);
+            Reply::Rows(vec![("filename", Ty::Text), ("content", Ty::Text)], vec![Val::text(file), Val::text(content)], first)
+        }
     };
     Ok(Some(reply))
 }
@@ -221,9 +319,16 @@ pub fn advance(name: &str, to: u64) -> Res<u64> {
     let held = changes::slot(name)?.hold()?;
     let result = (|| {
         let from = held.0.place();
+        if from == 0 {
+            return err_detail("55000", format!("replication slot \"{name}\" cannot be advanced"), "This slot has never previously reserved WAL, or it has been invalidated.".to_string());
+        }
         let to = to.min(crate::db::the().storage.wal.flushed());
         if to < from {
             return err("55000", format!("cannot advance replication slot to {}, minimum is {}", show_place(to), show_place(from)));
+        }
+        if !held.0.is_logical() {
+            held.0.confirm(to);
+            return Ok(to);
         }
         let mut log = Log::new(from, held.0.database);
         while let Some(commit) = log.next(crate::db::the().storage.wal.flushed())? {
@@ -245,6 +350,9 @@ pub fn read_slot(name: &str, limit: Option<u64>, most: Option<usize>, options: &
         return err("22023", "array must have even number of elements".to_string());
     }
     let pairs: Vec<(String, Option<String>)> = options.chunks_exact(2).map(|p| (p.first().cloned().flatten().unwrap_or_default(), p.last().cloned().flatten())).collect();
+    if !changes::slot(name)?.is_logical() {
+        return err("55000", "cannot use physical replication slot for logical decoding".to_string());
+    }
     let held = changes::slot(name)?.hold()?;
     let result = (|| {
         let mut decoder = Decoder::new(&held.0.plugin, &pairs).map_err(|mut e| {

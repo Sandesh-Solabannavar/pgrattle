@@ -1,7 +1,7 @@
 #!/bin/bash
 # contrib.sh EXTENSION TEST...: runs the regression tests of one of PostgreSQL's extensions on a new server. ../contrib.sh runs this in the container.
 ext=$1; shift; O=/out/contrib/$ext; mkdir -p $O; export PGTZ=America/Los_Angeles PGDATESTYLE="Postgres, MDY" LC_MESSAGES=C PGOPTIONS="-c intervalstyle=postgres_verbose"
-cd /postgres/contrib/$ext; more=(); [[ $ext == test_decoding ]] && more=(-c wal_level=logical)
+cd /postgres/contrib/$ext; export PG_ABS_SRCDIR=$PWD; more=(); [[ $ext == test_decoding ]] && more=(-c wal_level=logical)
 /server -D /tmp/d -p 5504 "${more[@]}" 2> $O/log &
 for i in $(seq 100); do psql -h 127.0.0.1 -p 5504 -U postgres -c 'select 1' > /dev/null 2>&1 && break; sleep .05; done
 createdb -h 127.0.0.1 -p 5504 -U postgres contrib_regression

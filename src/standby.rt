@@ -1,0 +1,641 @@
+//! A standby: a server that gets its log from another one, does all that it says, and answers queries meanwhile.
+//!
+//! Its pages have each row in the same place as the primary's, and its indexes are its own. What the log says is done in
+//! groups: first the rows, then the entries that lead to them, and then their commits are shown, all at once.
+
+use crate::archive::{self, Stop};
+use crate::config;
+use crate::db::{self, Cluster, Db, Found, Late, Object, Reader, What, enter};
+use crate::heap::{Heap, Table};
+use crate::link::{Link, Parts};
+use crate::peers::{self, Peer};
+use crate::safe::part;
+use crate::sender::{read_place, show_place};
+use crate::session::now;
+use crate::twophase::Record;
+use crate::txn::Own;
+use crate::types::{Res, err, err_detail, err_hint};
+use crate::wal;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A data folder with this file is a standby's.
+pub const SIGNAL: &str = "standby.signal";
+/// One with this recovers from an archive, and then goes on by itself.
+pub const RECOVERY: &str = "recovery.signal";
+/// How much of the log is taken at once.
+const MOST: usize = 1 << 20;
+const PAUSE: Duration = Duration::from_millis(5);
+
+static IS_ON: AtomicBool = AtomicBool::new(false);
+/// Whether someone wants it to be a primary.
+static WANTS_END: AtomicBool = AtomicBool::new(false);
+pub static IS_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Up to where the log has come from the primary since the start, or 0.
+pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Up to where all that it says is done, and when the last commit was that this has, or 0.
+pub static REPLAYED: AtomicU64 = AtomicU64::new(0);
+pub static REPLAYED_AT: AtomicI64 = AtomicI64::new(0);
+
+/// The connection to the primary, for `pg_stat_wal_receiver`.
+#[derive(Clone, Default, Drop)]
+pub struct Stream {
+    pub pid: u32,
+    pub start: u64,
+    pub timeline: u32,
+    pub first_timeline: u32,
+    pub sent_at: i64,
+    pub heard_at: i64,
+    pub end: u64,
+    pub end_at: i64,
+    pub slot: String,
+    pub host: String,
+    pub port: i64,
+    pub connection: String,
+}
+
+pub static STREAM: Mutex<Option<Stream>> = Mutex::new(None);
+
+/// Whether this server is one, and so only reads.
+#[inline]
+pub fn is_on() -> bool {
+    IS_ON.load(Ordering::Relaxed)
+}
+
+pub fn begin() {
+    IS_ON.store(true, Ordering::Release);
+}
+
+/// Fails on a standby, for what PostgreSQL doesn't do there either.
+pub fn check(what: &str) -> Res<()> {
+    if is_on() { err("25006", format!("cannot execute {what} during recovery")) } else { Ok(()) }
+}
+
+/// Fails on a standby, for functions that say where its own log is.
+pub fn check_log() -> Res<()> {
+    if is_on() { err_hint("55000", "recovery is in progress".to_string(), "WAL control functions cannot be executed during recovery.") } else { Ok(()) }
+}
+
+/// The next transaction's id, and those that ran then, in ascending order.
+pub fn read_running(r: &wal::Record) -> (u64, Vec<u64>) {
+    let mut all = r.ended().1;
+    if all.is_empty() { (0, all) } else { (all.remove(0), all) }
+}
+
+/// Lets standbys know which transactions run, if the log has grown since. Gives where the log is then.
+pub fn note_running(cluster: &Cluster, last: u64) -> u64 {
+    let storage = &cluster.storage;
+    if is_on() || storage.wal.end() == last {
+        return last;
+    }
+    let (next, mut running) = storage.txns.now();
+    running.insert(0, next);
+    storage.wal.append(wal::RUNNING, 0, 0, &running, &[]).unwrap_or(last)
+}
+
+/// What a standby knows beside its tables.
+#[derive(Drop)]
+pub struct Replay {
+    pub files: Found,
+    /// The prepared transactions.
+    pub promises: Vec<Record>,
+    /// The first transaction that the log has nothing of.
+    next: u64,
+    /// The tables by their heaps, for a version of the catalog.
+    homes: (u64, HashMap<u32, (Arc<Table>, &'static Db)>),
+    /// Tables whose rows are elsewhere from now on, which nobody may read until the commit is shown.
+    locked: Vec<Arc<Table>>,
+    stop: Stop,
+}
+
+impl Replay {
+    /// Starts with what recovery has found.
+    pub fn new(cluster: &'static Cluster, mut files: Found, promises: Vec<Record>, next: u64, stop: Stop) -> Replay {
+        files.added.clear();
+        files.freed.clear();
+        let mut new = Replay { files, promises, next, homes: (0, HashMap::new()), locked: Vec::new(), stop };
+        new.find_homes(cluster);
+        // Those that an open transaction makes get their entries when it commits.
+        let known: Vec<u32> = new.homes.1.values().flat_map(|(t, _)| t.indexes.iter().map(|i| i.tree.heap.id)).collect();
+        new.files.trees.retain(|id, _| known.contains(id));
+        new
+    }
+
+    fn find_homes(&mut self, cluster: &Cluster) {
+        let version = cluster.version.load(Ordering::Acquire);
+        if self.homes.0 == version {
+            return;
+        }
+        self.homes = (version, HashMap::new());
+        for db in cluster.databases() {
+            enter(db);
+            for t in db.every_table() {
+                self.homes.1.insert(t.heap.id, (t, db));
+            }
+        }
+    }
+
+    /// For a checkpoint: the heaps that no table is known for yet, and what open transactions did.
+    pub fn hold(&mut self, cluster: &Cluster) -> (Vec<Arc<Heap>>, Vec<Late>) {
+        self.find_homes(cluster);
+        let open = self.files.heaps.iter().filter(|(id, _)| !self.homes.1.contains_key(id)).map(|(_, h)| h.clone()).collect();
+        (open, self.files.later.clone())
+    }
+
+    /// Takes the whole records at the start of some bytes into the log, and does what they say. `tick` runs now and then
+    /// while that waits.
+    pub fn take(&mut self, cluster: &'static Cluster, bytes: &mut Vec<u8>, tick: &mut dyn FnMut()) -> Res<()> {
+        let mut used = 0;
+        let mut records = Vec::new();
+        let start = cluster.storage.wal.end();
+        let is_inclusive = self.stop != Stop::Never && config::get("recovery_target_inclusive") == "on";
+        while let Some((record, len)) = wal::first(part(bytes, used, bytes.len()))? {
+            let stops = self.stop.at(&record, start + used as u64, is_inclusive);
+            if stops != Some(false) {
+                used += len;
+                records.push((record, used as u64));
+            }
+            if let Some(counts) = stops {
+                eprintln!("LOG: recovery stopping {} WAL location (LSN) \"{}\"", if counts { "after" } else { "before" }, show_place(start + used as u64));
+                archive::IS_REACHED.store(true, Ordering::Release);
+                break;
+            }
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let done = cluster.storage.wal.take(part(bytes, 0, used)).and_then(|()| {
+            for (record, end) in &records {
+                self.redo(cluster, record, start + end, tick)?;
+            }
+            self.flush(cluster)
+        });
+        if let Err(e) = done {
+            // It is in the log, so nothing that comes later may be done without it.
+            eprintln!("FATAL: could not do what the write-ahead log says: {}", e.msg);
+            std::process::exit(1);
+        }
+        REPLAYED.store(start + used as u64, Ordering::Release);
+        drop(records);
+        bytes.drain(..used);
+        Ok(())
+    }
+
+    fn redo(&mut self, cluster: &'static Cluster, r: &wal::Record, lsn: u64, tick: &mut dyn FnMut()) -> Res<()> {
+        let txns = &cluster.storage.txns;
+        if r.xid >= self.next {
+            txns.begun(r.xid);
+            self.next = r.xid + 1;
+        }
+        match r.kind {
+            wal::COMMIT | wal::ABORT => {
+                let (at, mut ids) = r.ended();
+                ids.push(r.xid);
+                if r.kind == wal::COMMIT {
+                    self.commit(cluster, &ids, tick)?;
+                } else {
+                    ids.iter().for_each(|x| txns.abort(*x));
+                    self.files.later.retain(|l| !ids.contains(&l.xid));
+                }
+                if let Some(at) = at {
+                    REPLAYED_AT.store(at, Ordering::Relaxed);
+                }
+                self.promises.retain(|p| p.own.xid != r.xid);
+                self.files.promised.retain(|own| own.xid != r.xid);
+                return Ok(());
+            }
+            wal::PREPARE => {
+                let record = Record::read(&mut Reader::new(r.body));
+                self.files.promised.push(record.own.clone());
+                self.promises.push(record);
+                return Ok(());
+            }
+            wal::RUNNING => {
+                self.flush(cluster)?;
+                let (next, running) = read_running(r);
+                txns.ended_before(next, &running);
+                self.files.later.retain(|l| !txns.is_aborted(l.xid));
+                return Ok(());
+            }
+            wal::PRUNE => {
+                let last = self.files.heap(db::nowhere(), r.table).last_removal(r, lsn, txns);
+                if last > 0 {
+                    // The primary has made sure that all before that one have ended.
+                    self.flush(cluster)?;
+                    txns.ended_before(last + 1, &[]);
+                    wait_for(peers::ROWS, tick, &mut || txns.who_needs(last));
+                }
+            }
+            _ => {}
+        }
+        db::nowhere().redo(r, lsn, &mut self.files)
+    }
+
+    /// Notes a commit, and does what it changes in the catalog. The next `flush` shows it.
+    fn commit(&mut self, cluster: &'static Cluster, ids: &[u64], tick: &mut dyn FnMut()) -> Res<()> {
+        let txns = &cluster.storage.txns;
+        let (own, rest): (Vec<Late>, Vec<Late>) = std::mem::take(&mut self.files.later).into_iter().partition(|l| ids.contains(&l.xid));
+        self.files.later = rest;
+        if own.is_empty() {
+            ids.iter().for_each(|x| txns.commit_again(*x));
+            return Ok(());
+        }
+        self.flush(cluster)?;
+        ids.iter().for_each(|x| txns.commit_again(*x));
+        for late in own {
+            let What::Object(bytes) = &late.what else {
+                db::nowhere().redo_late(late, &mut self.files)?;
+                continue;
+            };
+            let db = cluster.content(late.db);
+            enter(db);
+            let old = db.object(late.id);
+            let new = if bytes.is_empty() { None } else { Some(db.read_object(late.id, bytes, &mut self.files)?) };
+            if let Some(Object::Table(t)) = &new {
+                if !matches!(&old, Some(Object::Table(o)) if Arc::ptr_eq(&o.heap, &t.heap)) {
+                    self.lock(t, tick);
+                }
+                db.make_indexes(t, &self.files, 0, &Own::default())?;
+                adopt_me();
+                enter(db);
+            }
+            if let Some(Object::Table(o)) = &old {
+                let (heap, trees): (u32, Vec<u32>) = match &new {
+                    Some(Object::Table(t)) => (t.heap.id, t.indexes.iter().map(|i| i.tree.heap.id).collect()),
+                    _ => (0, Vec::new()),
+                };
+                if o.heap.id != heap {
+                    self.files.heaps.remove(&o.heap.id);
+                }
+                for id in o.indexes.iter().map(|i| i.tree.heap.id).filter(|id| !trees.contains(id)) {
+                    self.files.trees.remove(&id);
+                }
+            }
+            if let (Some(Object::Database(_)), None) = (&old, &new) {
+                wait_for(peers::DATABASE, &mut || {}, &mut || peers::all().iter().filter(|p| p.is_in(late.id)).map(|p| p.pid).collect());
+                db.put(late.id, None, 0);
+                cluster.forget(late.id);
+                continue;
+            }
+            db.put(late.id, new, 0);
+        }
+        self.flush(cluster)
+    }
+
+    /// Has a table alone until the next `flush`.
+    fn lock(&mut self, table: &Arc<Table>, tick: &mut dyn FnMut()) {
+        if self.locked.iter().any(|t| Arc::ptr_eq(&t.guard, &table.guard)) {
+            return;
+        }
+        let me = peers::me().pid;
+        table.guard.want(true);
+        wait_for(peers::LOCK, tick, &mut || table.guard.take_alone(me));
+        table.guard.want(false);
+        self.locked.push(table.clone());
+    }
+
+    /// Brings the indexes up to date, and then shows all commits.
+    fn flush(&mut self, cluster: &'static Cluster) -> Res<()> {
+        if !self.files.added.is_empty() || !self.files.freed.is_empty() {
+            self.find_homes(cluster);
+            let heaps: Vec<u32> = self.files.added.keys().chain(self.files.freed.keys().filter(|id| !self.files.added.contains_key(id))).copied().collect();
+            for id in heaps {
+                // An index that isn't there yet will be made of the rows.
+                if let Some((table, db)) = self.homes.1.get(&id) {
+                    enter(db);
+                    db.make_indexes(table, &self.files, 0, &Own::default())?;
+                }
+            }
+            adopt_me();
+            self.files.added.clear();
+            self.files.freed.clear();
+        }
+        cluster.storage.txns.show();
+        for table in std::mem::take(&mut self.locked) {
+            table.guard.leave(peers::me().pid, true);
+        }
+        Ok(())
+    }
+}
+
+/// Waits until nobody is in the way. Those that still are after `max_standby_streaming_delay` have to stop.
+#[unconfined]
+fn wait_for(why: u8, tick: &mut dyn FnMut(), who: &mut dyn FnMut() -> Vec<u32>) {
+    let began = Instant::now();
+    let mut told = began;
+    loop {
+        let all = who();
+        if all.is_empty() {
+            return;
+        }
+        let most = config::get("max_standby_streaming_delay");
+        let is_over = why == peers::DATABASE || WANTS_END.load(Ordering::Relaxed)
+            || !most.starts_with('-') && began.elapsed() >= Duration::from_secs_f64(crate::settings::read_amount(&most, "ms").unwrap_or(30_000.0).max(0.0) / 1000.0);
+        if is_over && (told == began || told.elapsed() > Duration::from_millis(100)) {
+            told = Instant::now();
+            all.iter().for_each(|pid| peers::stand_aside(*pid, why));
+        }
+        tick();
+        thread::sleep(PAUSE);
+    }
+}
+
+static ME: Mutex<Option<Arc<Peer>>> = Mutex::new(None);
+
+fn adopt_me() {
+    if let Some(me) = &*ME.lock() {
+        peers::adopt(me.clone());
+    }
+}
+
+/// Follows the primary for as long as this is a standby.
+#[unconfined]
+pub fn follow(cluster: &'static Cluster) {
+    if !is_on() {
+        return;
+    }
+    let is_there = |name: &str| fs::exists(format!("{}/{name}", cluster.folder)).unwrap_or(false);
+    let recovers = !is_there(SIGNAL);
+    let has_goal = cluster.replay.lock().as_ref().is_some_and(|r| r.stop != Stop::Never);
+    eprintln!("LOG: {}", if recovers { "starting archive recovery" } else { "entering standby mode" });
+    if cluster.replay.lock().as_ref().is_some_and(|r| r.stop == Stop::Now) {
+        archive::IS_REACHED.store(true, Ordering::Release);
+    }
+    REPLAYED.store(cluster.storage.wal.end(), Ordering::Relaxed);
+    let me = Arc::new(Peer::new(crate::subscriber::next_number(), 0, "", "", "", false, None));
+    *me.kind.lock() = "walreceiver";
+    *ME.lock() = Some(me.clone());
+    let _ = peers::join(me.clone(), None, true);
+    let mut told = String::new();
+    while !WANTS_END.load(Ordering::Acquire) {
+        if !archive::IS_REACHED.load(Ordering::Acquire) && !config::get("restore_command").is_empty() {
+            let result = archive::feed(cluster, &WANTS_END);
+            if let Err(e) = result {
+                eprintln!("{}: {}", if recovers { "FATAL" } else { "LOG" }, e.msg);
+                if recovers {
+                    std::process::exit(1);
+                }
+            }
+        }
+        if archive::IS_REACHED.load(Ordering::Acquire) {
+            match config::get("recovery_target_action").as_str() {
+                "shutdown" => {
+                    eprintln!("LOG: shutting down at recovery target");
+                    std::process::exit(3);
+                }
+                "pause" => {
+                    eprintln!("LOG: pausing at the end of recovery\nHINT: Execute pg_wal_replay_resume() to promote.");
+                    IS_PAUSED.store(true, Ordering::Release);
+                    while IS_PAUSED.load(Ordering::Acquire) && !WANTS_END.load(Ordering::Acquire) {
+                        thread::sleep(PAUSE);
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+        if recovers {
+            if has_goal && !WANTS_END.load(Ordering::Acquire) {
+                eprintln!("FATAL: recovery ended before configured recovery target was reached");
+                std::process::exit(1);
+            }
+            break;
+        }
+        if !config::get("primary_conninfo").is_empty() {
+            let result = receive(cluster, &me);
+            *STREAM.lock() = None;
+            match result {
+                Ok(true) => {
+                    eprintln!("LOG: replication terminated by primary server");
+                    continue;
+                }
+                Ok(false) => told.clear(),
+                Err(e) => {
+                    let what = format!("{}{}", e.msg, e.detail.as_ref().map_or(String::new(), |d| format!(" ({d})")));
+                    // One that stays away is worth one line.
+                    if what != told {
+                        eprintln!("LOG: {what}");
+                    }
+                    told = what;
+                }
+            }
+        }
+        let pause = crate::settings::read_amount(&config::get("wal_retrieve_retry_interval"), "ms").unwrap_or(5000.0);
+        let until = Instant::now() + Duration::from_secs_f64(pause.max(1.0) / 1000.0);
+        while Instant::now() < until && !WANTS_END.load(Ordering::Acquire) {
+            thread::sleep(PAUSE);
+        }
+    }
+    if let Err(e) = end(cluster) {
+        eprintln!("FATAL: could not become a primary: {e}");
+        std::process::exit(1);
+    }
+    peers::leave(&me);
+}
+
+/// Becomes a primary.
+#[unconfined]
+fn end(cluster: &'static Cluster) -> io::Result<()> {
+    WANTS_END.store(true, Ordering::Release);
+    IS_PAUSED.store(false, Ordering::Release);
+    // No archive may get two histories of one name.
+    cluster.promote(archive::newest(cluster) + 1).map_err(|e| io::Error::other(e.msg))?;
+    // A start after this finds the new history. Only then may anyone write.
+    cluster.checkpoint(true)?;
+    for name in [SIGNAL, RECOVERY] {
+        let _ = fs::remove_file(format!("{}/{name}", cluster.folder));
+    }
+    let _ = fs::remove_dir_all(format!("{}/pg_wal", cluster.folder));
+    File::open(&cluster.folder)?.sync_all()?;
+    archive::begin(cluster);
+    IS_ON.store(false, Ordering::Release);
+    eprintln!("LOG: selected new timeline ID: {}", cluster.timeline());
+    Ok(())
+}
+
+/// Does `pg_promote`. Gives whether it is done.
+#[unconfined]
+pub fn promote(waits: bool, seconds: i64) -> Res<bool> {
+    if !is_on() {
+        return err_hint("55000", "recovery is not in progress".to_string(), "Recovery control functions can only be executed during recovery.");
+    }
+    if seconds <= 0 {
+        return err("22003", "\"wait_seconds\" must not be negative or zero".to_string());
+    }
+    WANTS_END.store(true, Ordering::Release);
+    let until = Instant::now() + Duration::from_secs(seconds.cast_unsigned());
+    while waits && is_on() {
+        if Instant::now() > until {
+            return Ok(false);
+        }
+        peers::me().check()?;
+        thread::sleep(PAUSE);
+    }
+    Ok(true)
+}
+
+/// Sees to it that the primary's log goes on from this one's.
+fn compare(cluster: &'static Cluster, link: &mut Link) -> Res<()> {
+    let rows = link.query("IDENTIFY_SYSTEM", "could not receive database system identifier and timeline ID from the primary server")?;
+    let of = |i: usize| rows.first().and_then(|r| r.get(i).cloned().flatten()).unwrap_or_default();
+    if of(0) != cluster.system_id().to_string() {
+        return err_detail("55000", "database system identifier differs between the primary and standby".to_string(), format!("The primary's identifier is {}, the standby's identifier is {}.", of(0), cluster.system_id()));
+    }
+    let (theirs, ours) = (of(1).parse::<u32>().unwrap_or(0), cluster.timeline());
+    if theirs < ours {
+        return err("55000", format!("highest timeline {theirs} of the primary is behind recovery timeline {ours}"));
+    }
+    if theirs > ours {
+        let rows = link.query(&format!("TIMELINE_HISTORY {theirs}"), "could not receive timeline history file from the primary server")?;
+        let text = rows.first().and_then(|r| r.get(1).cloned().flatten()).unwrap_or_default();
+        let past = read_history(&text);
+        let end = cluster.storage.wal.end();
+        // The other history may leave this one only after what is here.
+        match past.iter().find(|p| p.0 == ours) {
+            Some(p) if p.1 >= end => {}
+            Some(_) => return err("55000", format!("new timeline {theirs} forked off current database system timeline {ours} before current recovery point {}", show_place(end))),
+            None => return err("55000", format!("new timeline {theirs} is not a child of database system timeline {ours}")),
+        }
+        cluster.join(theirs, past);
+        cluster.checkpoint(true).or_else(|e| err("58030", format!("could not write a checkpoint: {e}")))?;
+        eprintln!("LOG: new target timeline is {theirs}");
+    }
+    Ok(())
+}
+
+/// A file of PostgreSQL's that says which histories came before one, and where they ended.
+pub fn show_history(past: &[(u32, u64)]) -> String {
+    past.iter().map(|(timeline, end)| format!("{timeline}\t{}\tno recovery target specified\n", show_place(*end))).collect()
+}
+
+pub fn read_history(text: &str) -> Vec<(u32, u64)> {
+    text.lines().filter_map(|l| {
+        let mut parts = l.split('\t');
+        Some((parts.next()?.trim().parse().ok()?, read_place(parts.next()?).ok()?))
+    }).collect()
+}
+
+fn tell(link: &mut Link, cluster: &Cluster, is_question: bool) -> Res<()> {
+    let flushed = cluster.storage.wal.flushed();
+    let mut body = vec![b'r'];
+    for n in [flushed, flushed, REPLAYED.load(Ordering::Acquire), now().cast_unsigned()] {
+        body.extend_from_slice(&n.to_be_bytes());
+    }
+    body.push(is_question as u8);
+    link.send(&body)?;
+    if config::get("hot_standby_feedback") == "on" {
+        let oldest = cluster.storage.txns.oldest();
+        let mut body = vec![b'h'];
+        body.extend_from_slice(&now().to_be_bytes());
+        body.extend_from_slice(&(oldest as u32).to_be_bytes());
+        body.extend_from_slice(&((oldest >> 32) as u32).to_be_bytes());
+        body.extend_from_slice(&[0; 8]);
+        link.send(&body)?;
+    }
+    link.flush()
+}
+
+/// Gets the log from the primary and does what it says, until the connection ends or this is to be a primary. Gives whether
+/// the primary goes on in a new history.
+#[unconfined]
+fn receive(cluster: &'static Cluster, me: &Arc<Peer>) -> Res<bool> {
+    let connection = config::get("primary_conninfo");
+    let mut asked = crate::subscribe::read_connection(&connection)?;
+    let of = |name: &str| asked.iter().rev().find(|p| p.0 == name).map(|p| p.1.clone()).unwrap_or_default();
+    let (host, port) = (of("host"), of("port").parse().unwrap_or(5432));
+    asked.push(("replication".to_string(), "true".to_string()));
+    let mut link = Link::open(&asked, Some(config::get("cluster_name").as_str()).filter(|n| !n.is_empty()).unwrap_or("walreceiver"))?;
+    compare(cluster, &mut link)?;
+    let slot = config::get("primary_slot_name");
+    let start = cluster.storage.wal.end();
+    let place = if slot.is_empty() { String::new() } else { format!("SLOT \"{slot}\" ") };
+    link.start(&format!("START_REPLICATION {place}{} TIMELINE {}", show_place(start), cluster.timeline()), "could not start WAL streaming")?;
+    eprintln!("LOG: started streaming WAL from primary at {} on timeline {}", show_place(start), cluster.timeline());
+    // The password stays here.
+    let shown: Vec<String> = asked.iter().filter(|p| p.0 != "replication").map(|(n, v)| format!("{n}={}", if n.contains("password") { "********" } else { v })).collect();
+    let new = Stream { pid: me.pid, start, timeline: cluster.timeline(), first_timeline: cluster.timeline(), slot, host, port, connection: shown.join(" "), heard_at: now(), end: start, end_at: now(), ..Stream::default() };
+    *STREAM.lock() = Some(new);
+    link.patience(Some(Duration::from_millis(100)))?;
+    let interval = |name: &str, usual: f64, unit: &str| crate::settings::read_amount(&config::get(name), unit).unwrap_or(usual);
+    let mut bytes: Vec<u8> = Vec::new();
+    let (mut told, mut told_at, mut heard, mut is_asked) = ((0, 0), Instant::now(), Instant::now(), false);
+    loop {
+        if me.stop.swap(0, Ordering::Relaxed) != 0 {
+            return err("57P01", "terminating walreceiver process due to administrator command".to_string());
+        }
+        if IS_PAUSED.load(Ordering::Relaxed) && bytes.len() > MOST {
+            thread::sleep(PAUSE);
+        }
+        if WANTS_END.load(Ordering::Acquire) || archive::IS_REACHED.load(Ordering::Acquire) || config::get("primary_conninfo") != connection {
+            return Ok(false);
+        }
+        while !(IS_PAUSED.load(Ordering::Relaxed) && bytes.len() > MOST) && link.has_more()? {
+            let Some(body) = link.piece()? else { return Ok(true) };
+            heard = Instant::now();
+            let mut p = Parts(&body);
+            let kind = p.number(1)? as u8;
+            let (mut end, mut sent) = (0, 0);
+            if kind == b'w' {
+                let from = p.number(8)?;
+                (end, sent) = (p.number(8)?, p.number(8)?);
+                if from != cluster.storage.wal.end() + bytes.len() as u64 {
+                    return err("08P01", format!("the primary has sent the log from {} on, not from where it was", show_place(from)));
+                }
+                bytes.extend_from_slice(p.0);
+                RECEIVED.store(from + p.0.len() as u64, Ordering::Release);
+            } else if kind == b'k' {
+                (end, sent) = (p.number(8)?, p.number(8)?);
+                is_asked |= p.number(1)? != 0;
+            }
+            if let Some(stream) = &mut *STREAM.lock() {
+                (stream.heard_at, stream.sent_at) = (now(), sent.cast_signed());
+                if end > stream.end {
+                    (stream.end, stream.end_at) = (end, now());
+                }
+            }
+            if bytes.len() > MOST || link.is_idle() {
+                break;
+            }
+        }
+        // shortcut: while it is paused, nothing more comes than the connection holds. PostgreSQL goes on to fetch the log.
+        if !bytes.is_empty() && !IS_PAUSED.load(Ordering::Relaxed) {
+            let mut spoke = Instant::now();
+            let mut tick = || {
+                if spoke.elapsed() > Duration::from_secs(1) {
+                    spoke = Instant::now();
+                    let _ = tell(&mut link, cluster, false);
+                }
+            };
+            if let Some(replay) = &mut *cluster.replay.lock() {
+                replay.take(cluster, &mut bytes, &mut tick)?;
+            }
+        }
+        let place = (cluster.storage.wal.flushed(), REPLAYED.load(Ordering::Acquire));
+        let pause = interval("wal_receiver_status_interval", 10.0, "s");
+        if is_asked || place != told || pause > 0.0 && told_at.elapsed().as_secs_f64() > pause {
+            tell(&mut link, cluster, false)?;
+            (told, told_at, is_asked) = (place, Instant::now(), false);
+        }
+        let most = interval("wal_receiver_timeout", 60_000.0, "ms") / 1000.0;
+        if most > 0.0 && heard.elapsed().as_secs_f64() > most {
+            return err("08006", "terminating walreceiver due to timeout".to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histories() {
+        let past = [(1, 0x1_0000_00ab), (2, 0x2_0000_0000)];
+        assert_eq!(show_history(&past), "1\t1/AB\tno recovery target specified\n2\t2/0\tno recovery target specified\n");
+        assert_eq!(read_history(&show_history(&past)), past);
+    }
+}

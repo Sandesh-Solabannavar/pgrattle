@@ -1,0 +1,377 @@
+//! Copies of the whole data folder, as `pg_basebackup` asks for them, and what a start makes of one.
+//!
+//! No page is written over while someone still needs it, so the pages of one checkpoint can be read while the server goes
+//! on. With the log from there on, they are all that there was at the end of the copy.
+
+use crate::changes::{Log, Pin};
+use crate::crypto::{sha256, to_hex};
+use crate::safe::{at, at_mut, part, text_part};
+use crate::sender::{read_place, show_place};
+use crate::types::{Res, err};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// How large the files are that the log is in for PostgreSQL's programs.
+pub const SEGMENT: u64 = 16 << 20;
+const LABEL: &str = "backup_label";
+const BLOCK: usize = 512;
+/// How much is read at once.
+const PIECE: usize = 1 << 17;
+
+#[derive(Default, Drop)]
+pub struct How {
+    pub label: String,
+    pub shows_size: bool,
+    /// Whether the log goes with it. Otherwise the reader gets that by itself.
+    pub has_log: bool,
+    pub has_manifest: bool,
+    pub has_checksums: bool,
+    /// Kilobytes a second, or 0.
+    pub rate: u64,
+    pub is_fast: bool,
+    /// Whether to wait until the archive has the log that the backup needs.
+    pub waits: bool,
+}
+
+#[derive(Drop)]
+enum Source {
+    Bytes(Vec<u8>),
+    File(File),
+}
+
+#[derive(Drop)]
+struct Entry {
+    name: String,
+    size: u64,
+    changed: i64,
+    source: Source,
+}
+
+/// A checkpoint's files, which stay as they are until this is released.
+#[derive(Drop)]
+pub struct Backup {
+    pub start: u64,
+    files: Vec<Entry>,
+    pin: Pin,
+}
+
+/// Counts up a CRC-32C, eight bytes at a time.
+#[derive(Clone, Copy)]
+struct Crc(u32);
+
+impl Crc {
+    fn tables() -> &'static [[u32; 256]; 8] {
+        static TABLES: OnceLock<[[u32; 256]; 8]> = OnceLock::new();
+        TABLES.get_or_init(|| {
+            let mut all = [[0u32; 256]; 8];
+            for i in 0..256u32 {
+                let mut crc = i;
+                for _ in 0..8 {
+                    crc = crc >> 1 ^ if crc & 1 == 1 { 0x82f6_3b78 } else { 0 };
+                }
+                all[0][i as usize] = crc;
+            }
+            for i in 0..256 {
+                for t in 1..8 {
+                    let before = all[t - 1][i];
+                    all[t][i] = before >> 8 ^ all[0][(before & 0xff) as usize];
+                }
+            }
+            all
+        })
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        let t = Crc::tables();
+        let of = |table: usize, n: u32| *at(at(t, table), (n & 0xff) as usize);
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let low = self.0 ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let high = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            self.0 = of(7, low) ^ of(6, low >> 8) ^ of(5, low >> 16) ^ of(4, low >> 24) ^ of(3, high) ^ of(2, high >> 8) ^ of(1, high >> 16) ^ of(0, high >> 24);
+        }
+        for b in chunks.remainder() {
+            self.0 = self.0 >> 8 ^ of(0, self.0 ^ *b as u32);
+        }
+    }
+
+    fn end(self) -> [u8; 4] {
+        (!self.0).to_le_bytes()
+    }
+}
+
+/// The header of a file in a tar archive, or of a folder if it ends so.
+fn header(name: &str, size: u64, changed: i64) -> [u8; BLOCK] {
+    let mut out = [0u8; BLOCK];
+    let mut put = |place: usize, bytes: &[u8]| bytes.iter().zip(place..).for_each(|(b, i)| *at_mut(&mut out, i) = *b);
+    put(0, name.as_bytes());
+    let is_folder = name.ends_with('/');
+    put(100, if is_folder { b"0000700\0" } else { b"0000600\0" });
+    put(108, b"0000000\0");
+    put(116, b"0000000\0");
+    if size < 1 << 33 {
+        put(124, format!("{size:011o} ").as_bytes());
+    } else {
+        // A larger one is in binary, which the first bit says.
+        put(124, &[0x80, 0, 0, 0]);
+        put(128, &size.to_be_bytes());
+    }
+    put(136, format!("{:011o} ", changed.max(0)).as_bytes());
+    put(148, b"        ");
+    put(156, if is_folder { b"5" } else { b"0" });
+    put(257, b"ustar\x0000");
+    put(265, b"postgres");
+    put(297, b"postgres");
+    let sum: u32 = out.iter().map(|b| *b as u32).sum();
+    format!("{sum:06o}\0 ").bytes().zip(148..).for_each(|(b, i)| *at_mut(&mut out, i) = b);
+    out
+}
+
+/// What PostgreSQL calls the file that a place of the log is in.
+pub fn segment(timeline: u32, number: u64) -> String {
+    format!("{timeline:08X}{:08X}{:08X}", number / 256, number % 256)
+}
+
+/// Seconds since 1970.
+pub fn unix_now() -> i64 {
+    crate::session::now().div_euclid(1_000_000) + 946_684_800
+}
+
+pub fn show_utc(unix: i64) -> String {
+    let (day, second) = (unix.div_euclid(86_400) - 10_957, unix.rem_euclid(86_400));
+    format!("{} {:02}:{:02}:{:02} GMT", crate::datetime::show_date(day), second / 3600, second / 60 % 60, second % 60)
+}
+
+fn failed<T>(e: io::Error) -> Res<T> {
+    err("58030", format!("could not make a backup: {e}"))
+}
+
+impl Backup {
+    /// Makes a checkpoint and takes hold of its files.
+    #[unconfined]
+    pub fn begin(how: &How) -> Res<Backup> {
+        let Some(cluster) = crate::db::cluster() else { return err("XX000", "no folder is open".to_string()) };
+        let pin = Pin::new();
+        match Backup::collect(cluster, how, &pin) {
+            Ok((start, files)) => {
+                pin.keep_from(start);
+                Ok(Backup { start, files, pin })
+            }
+            Err(e) => {
+                pin.release();
+                failed(e)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn collect(cluster: &crate::db::Cluster, how: &How, pin: &Pin) -> io::Result<(u64, Vec<Entry>)> {
+        cluster.checkpoint(how.is_fast)?;
+        let (start, number, base, pages) = cluster.last_checkpoint(|start| pin.keep_from(start))?;
+        let end = cluster.storage.wal.end();
+        let now = unix_now();
+        let timeline = cluster.timeline();
+        let label = format!(
+            "START WAL LOCATION: {} (file {})\nCHECKPOINT LOCATION: {}\nBACKUP METHOD: streamed\nBACKUP FROM: {}\nSTART TIME: {}\nLABEL: {}\nSTART TIMELINE: {timeline}\nLOG FILE: {number}\nNEEDS WAL TO: {}\n",
+            show_place(start), segment(timeline, start / SEGMENT), show_place(start), if crate::standby::is_on() { "standby" } else { "primary" }, show_utc(now), how.label, show_place(end),
+        );
+        let unix = |file: &File| -> io::Result<(u64, i64)> {
+            let about = file.metadata()?;
+            Ok((about.len(), about.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)))
+        };
+        let own = |name: &str, text: String| Entry { name: name.to_string(), size: text.len() as u64, changed: now, source: Source::Bytes(text.into_bytes()) };
+        // PostgreSQL's programs know a data folder by its PG_VERSION.
+        let mut files = vec![own(LABEL, label), own("PG_VERSION", "18\n".to_string())];
+        for name in ["postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "server.crt", "server.key"] {
+            let path = format!("{}/{name}", cluster.folder);
+            match fs::read(&path) {
+                Ok(bytes) => files.push(Entry { name: name.to_string(), size: bytes.len() as u64, changed: unix(&File::open(&path)?)?.1, source: Source::Bytes(bytes) }),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for (name, file) in [(format!("base.{number}"), base), ("pages".to_string(), pages)] {
+            let (size, changed) = unix(&file)?;
+            files.push(Entry { name, size, changed, source: Source::File(file) });
+        }
+        Ok((start, files))
+    }
+
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+
+    pub fn release(self) {
+        self.pin.release();
+    }
+
+    /// Gives the archive to `send` in pieces, and then the manifest. The result is how far the log has to be read for it.
+    #[unconfined]
+    pub fn give(&mut self, how: &How, send: &mut dyn FnMut(&[u8]) -> Res<()>, begin_manifest: &mut dyn FnMut(u64) -> Res<()>) -> Res<u64> {
+        let Some(cluster) = crate::db::cluster() else { return err("XX000", "no folder is open".to_string()) };
+        let (began, sent) = (Instant::now(), std::cell::Cell::new(0u64));
+        let mut send = |bytes: &[u8]| -> Res<()> {
+            send(bytes)?;
+            sent.set(sent.get() + bytes.len() as u64);
+            if how.rate > 0 {
+                let due = Duration::from_micros((sent.get() as f64 / how.rate as f64 / 1024.0 * 1e6) as u64);
+                while began.elapsed() < due {
+                    crate::peers::me().check()?;
+                    std::thread::sleep((due - began.elapsed().min(due)).min(Duration::from_millis(100)));
+                }
+            }
+            Ok(())
+        };
+        let mut manifest = format!("{{ \"PostgreSQL-Backup-Manifest-Version\": 2,\n\"System-Identifier\": {},\n\"Files\": [", cluster.system_id());
+        for (i, file) in self.files.iter().enumerate() {
+            crate::peers::me().check()?;
+            send(&header(&file.name, file.size, file.changed))?;
+            let (mut crc, mut done) = (Crc(u32::MAX), 0);
+            let mut piece = vec![0u8; PIECE];
+            while done < file.size {
+                let len = (file.size - done).min(PIECE as u64) as usize;
+                let bytes = match &file.source {
+                    Source::Bytes(b) => part(b, done as usize, done as usize + len),
+                    Source::File(f) => {
+                        if let Err(e) = f.read_exact_at(part_mut(&mut piece, len), done) {
+                            return failed(e);
+                        }
+                        part(&piece, 0, len)
+                    }
+                };
+                if how.has_checksums {
+                    crc.add(bytes);
+                }
+                send(bytes)?;
+                done += len as u64;
+            }
+            send(&vec![0; padding(file.size)])?;
+            manifest += &format!("{}\n{{ \"Path\": \"{}\", \"Size\": {}, \"Last-Modified\": \"{}\"", if i > 0 { "," } else { "" }, file.name, file.size, show_utc(file.changed));
+            if how.has_checksums {
+                manifest += &format!(", \"Checksum-Algorithm\": \"CRC32C\", \"Checksum\": \"{}\"", to_hex(&crc.end()));
+            }
+            manifest += " }";
+        }
+        for folder in ["pg_wal/", "pg_wal/archive_status/", "pg_tblspc/"] {
+            send(&header(folder, 0, unix_now()))?;
+        }
+        let wal = &cluster.storage.wal;
+        let end = wal.end();
+        wal.sync(end)?;
+        if how.has_log {
+            for number in self.start / SEGMENT..=end / SEGMENT {
+                send(&header(&format!("pg_wal/{}", segment(cluster.timeline(), number)), SEGMENT, unix_now()))?;
+                let mut log = Log::new(number * SEGMENT, 0);
+                let last = (number + 1) * SEGMENT;
+                while log.at < last.min(end) {
+                    let bytes = log.raw(last.min(end), PIECE)?;
+                    send(&bytes)?;
+                }
+                while log.at < last {
+                    let len = (last - log.at).min(PIECE as u64);
+                    send(&vec![0; len as usize])?;
+                    log.at += len;
+                }
+            }
+        }
+        send(&[0; 2 * BLOCK])?;
+        begin_manifest(sent.get())?;
+        if how.has_manifest {
+            manifest += &format!("\n],\n\"WAL-Ranges\": [\n{{ \"Timeline\": {}, \"Start-LSN\": \"{}\", \"End-LSN\": \"{}\" }}\n],\n", cluster.timeline(), show_place(self.start), show_place(end));
+            let sum = to_hex(&sha256(manifest.as_bytes()));
+            manifest += &format!("\"Manifest-Checksum\": \"{sum}\"}}\n");
+            for bytes in manifest.as_bytes().chunks(PIECE) {
+                send(bytes)?;
+            }
+        }
+        Ok(end)
+    }
+}
+
+fn part_mut(bytes: &mut [u8], len: usize) -> &mut [u8] {
+    match bytes.get_mut(..len) {
+        Some(b) => b,
+        None => crate::safe::bug("a piece is too long"),
+    }
+}
+
+/// How much is missing to a whole block.
+fn padding(size: u64) -> usize {
+    (size.next_multiple_of(BLOCK as u64) - size) as usize
+}
+
+/// Makes a data folder of a backup, if this is one: puts the log together that came with it. Gives up to where that has to
+/// go at least. Recovery up to some point reads the log by itself.
+#[unconfined]
+pub fn restore(folder: &str, recovers: bool) -> io::Result<u64> {
+    let label = match fs::read_to_string(format!("{folder}/{LABEL}")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let find = |name: &str| label.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(": "));
+    let place = |name: &str| find(name).and_then(|v| read_place(v.split(' ').next()?).ok());
+    let (Some(start), Some(least), Some(number)) = (place("START WAL LOCATION"), place("NEEDS WAL TO"), find("LOG FILE")) else {
+        return Err(io::Error::other(format!("\"{LABEL}\" is not one of pgrattle's")));
+    };
+    let log = format!("{folder}/wal.{number}");
+    if !fs::exists(&log)? {
+        let mut names = Vec::new();
+        if let (Ok(entries), false) = (fs::read_dir(format!("{folder}/pg_wal")), recovers) {
+            for entry in entries {
+                names.push(entry?.file_name().to_string_lossy().to_string());
+            }
+        }
+        let mut out = File::create(format!("{folder}/new"))?;
+        for n in start / SEGMENT.. {
+            // The last one may not be whole. Of two timelines, the later one counts.
+            let wanted = |name: &&String| {
+                let name = name.strip_suffix(".partial").unwrap_or(name);
+                name.len() == 24 && name.is_ascii() && text_part(name, 8, 24) == text_part(&segment(1, n), 8, 24)
+            };
+            let Some(name) = names.iter().filter(wanted).max_by_key(|n| (text_part(n, 0, 8), !n.ends_with(".partial"))) else { break };
+            let bytes = fs::read(format!("{folder}/pg_wal/{name}"))?;
+            let from = start.saturating_sub(n * SEGMENT).min(bytes.len() as u64) as usize;
+            out.write_all(part(&bytes, from, bytes.len()))?;
+        }
+        out.sync_all()?;
+        fs::rename(format!("{folder}/new"), &log)?;
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(least)
+}
+
+/// The folder is whole, and like any other from now on.
+#[unconfined]
+pub fn restored(folder: &str, recovers: bool) -> io::Result<()> {
+    fs::rename(format!("{folder}/{LABEL}"), format!("{folder}/{LABEL}.old"))?;
+    if !recovers {
+        let _ = fs::remove_dir_all(format!("{folder}/pg_wal"));
+    }
+    let _ = fs::remove_dir(format!("{folder}/pg_tblspc"));
+    File::open(folder)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archives() {
+        let mut crc = Crc(u32::MAX);
+        crc.add(b"1234567890");
+        crc.add(b"1234567890123");
+        assert_eq!(u32::from_le_bytes(crc.end()), crate::crypto::crc32(b"12345678901234567890123", 0x82f6_3b78));
+        let head = header("base.2", 5, 1_700_000_000);
+        assert_eq!(&head[124..136], b"00000000005 ");
+        assert_eq!(&head[257..265], b"ustar\x0000");
+        let sum: u32 = head.iter().enumerate().map(|(i, b)| if (148..156).contains(&i) { 32 } else { *b as u32 }).sum();
+        assert_eq!(&head[148..155], format!("{sum:06o}\0").as_bytes());
+        assert_eq!(padding(512), 0);
+        assert_eq!(padding(513), 511);
+        assert_eq!(segment(1, 0x1ff), "0000000100000001000000FF");
+    }
+}

@@ -9,7 +9,8 @@ use crate::roles;
 use crate::safe::{at, low32, part};
 use crate::session::Session;
 use crate::txn::Own;
-use crate::types::{Res, Ty, err, err_detail, err_hint};
+use crate::types::{Res, Ty, err, err_detail, err_hint, unsupported};
+use crate::backup::SEGMENT;
 use crate::wal::{self, u32_at, u64_at};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -29,6 +30,12 @@ static SLOTS: RwLock<Vec<Arc<Slot>>> = RwLock::new(Vec::new());
 
 /// Where each file of the log begins, and its number. The last is the one that is written.
 static LOGS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// From where on backups in the making need the log.
+static PINS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Connections that get the log without a slot.
+static SENDERS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 
 /// Keeps the changes of transactions that commit at the same time apart in the log.
 static TURN: Mutex<()> = Mutex::new(());
@@ -148,7 +155,8 @@ pub fn commit(storage: &Storage, own: &Own, database: u32, origin: From, changes
     if origin.id != 0 {
         storage.wal.append(wal::ORIGIN, own.xid, origin.id, &[origin.place], &[])?;
     }
-    let end = storage.wal.append(wal::COMMIT, own.xid, 0, &own.others, &[])?;
+    let numbers: Vec<u64> = std::iter::once(time).chain(own.others.iter().copied()).collect();
+    let end = storage.wal.append(wal::COMMIT, own.xid, wal::TIMED, &numbers, &[])?;
     if origin.id != 0 {
         crate::origin::note(origin.id, origin.place, end);
     }
@@ -343,6 +351,63 @@ impl Log {
     }
 }
 
+impl Log {
+    /// The log's bytes as they are, about `most` of them, up to `limit`. What was before the oldest file is given as zeros
+    /// if that is in the same segment, as PostgreSQL's programs only ask for whole ones.
+    #[unconfined]
+    pub fn raw(&mut self, limit: u64, most: usize) -> Res<Vec<u8>> {
+        let first = LOGS.lock().first().map_or(0, |l| l.0);
+        let len = limit.saturating_sub(self.at).min(most as u64);
+        if self.at < first {
+            if self.at / SEGMENT != first / SEGMENT {
+                return err("58P01", format!("requested WAL segment {} has already been removed", crate::backup::segment(1, self.at / SEGMENT)));
+            }
+            let len = len.min(first - self.at);
+            self.at += len;
+            return Ok(vec![0; len as usize]);
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        self.open()?;
+        let Some((file, end, _)) = &mut self.file else { return Ok(Vec::new()) };
+        let mut out = vec![0; len.min(*end - self.at) as usize];
+        if let Err(e) = file.read_exact(&mut out) {
+            return broken(e);
+        }
+        self.at += out.len() as u64;
+        Ok(out)
+    }
+}
+
+/// Keeps what a backup needs, from its checkpoint on.
+#[derive(Drop)]
+pub struct Pin(u64);
+
+impl Pin {
+    pub fn new() -> Pin {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let pin = Pin(NEXT.fetch_add(1, Ordering::Relaxed));
+        if let Some(store) = crate::store::get() {
+            store.pin(true);
+        }
+        pin
+    }
+
+    pub fn keep_from(&self, start: u64) {
+        let mut pins = PINS.lock();
+        pins.retain(|p| p.0 != self.0);
+        pins.push((self.0, start));
+    }
+
+    pub fn release(self) {
+        PINS.lock().retain(|p| p.0 != self.0);
+        if let Some(store) = crate::store::get() {
+            store.pin(false);
+        }
+    }
+}
+
 /// Notes the files of the log that a start has found, oldest first.
 pub fn found_logs(logs: Vec<(u64, u64)>) {
     *LOGS.lock() = logs;
@@ -357,7 +422,10 @@ pub fn next_log(start: u64, number: u64) {
 pub fn trim_logs(before: u64) -> u64 {
     // After a crash, a slot goes on from where its file says.
     let needed = |s: &Arc<Slot>| if s.temporary != 0 { &s.confirmed } else { &s.saved }.load(Ordering::Acquire);
-    let oldest = SLOTS.read().iter().map(needed).min().unwrap_or(u64::MAX);
+    // One for the log itself may not have asked for any yet.
+    let places = SLOTS.read().iter().map(needed).filter(|p| *p != 0).min();
+    let needed = crate::archive::needed();
+    let oldest = places.into_iter().chain([needed]).chain(PINS.lock().iter().map(|p| p.1)).min().unwrap_or(u64::MAX);
     let mut logs = LOGS.lock();
     while logs.len() > 1 && at(&logs, 0).1 < before && at(&logs, 1).0 <= oldest {
         logs.remove(0);
@@ -384,6 +452,8 @@ pub struct Slot {
     pub sent: AtomicU64,
     pub written: AtomicU64,
     pub replayed: AtomicU64,
+    /// Whether its reader has caught up since it came.
+    pub is_current: AtomicBool,
     pub heard: AtomicI64,
     /// When it was last left.
     pub left: AtomicI64,
@@ -423,6 +493,9 @@ pub fn is_logical() -> bool {
 /// Fails unless the role may use slots and the log has what they need.
 pub fn check_use() -> Res<()> {
     check_role()?;
+    if crate::standby::is_on() {
+        return unsupported("logical decoding on a standby");
+    }
     if is_logical() { Ok(()) } else { err("55000", "logical decoding requires \"wal_level\" >= \"logical\"".to_string()) }
 }
 
@@ -439,7 +512,7 @@ impl Slot {
     /// Has only this session read it.
     pub fn hold(self: &Arc<Slot>) -> Res<Held> {
         let me = crate::peers::me().pid;
-        if self.database != crate::db::the().id {
+        if self.is_logical() && self.database != crate::db::the().id {
             return err("55000", format!("replication slot \"{}\" was not created in this database", self.name));
         }
         if self.reader() != me && self.temporary != 0 {
@@ -449,6 +522,11 @@ impl Slot {
             Ok(_) => Ok(Held(self.clone())),
             Err(pid) => err("55006", format!("replication slot \"{}\" is active for PID {pid}", self.name)),
         }
+    }
+
+    /// One without a plugin is for the log itself.
+    pub fn is_logical(&self) -> bool {
+        !self.plugin.is_empty()
     }
 
     /// All before a place has arrived.
@@ -526,6 +604,7 @@ fn add(name: &str, plugin: &str, database: u32, temporary: u32, failover: bool, 
         sent: AtomicU64::new(0),
         written: AtomicU64::new(0),
         replayed: AtomicU64::new(0),
+        is_current: AtomicBool::new(false),
         heard: AtomicI64::new(0),
         left: AtomicI64::new(crate::session::now()),
         transactions: AtomicU64::new(0),
@@ -555,11 +634,11 @@ pub fn load(folder: &str) -> io::Result<()> {
         }
         let new = add(&name, &r.text(), r.num(), 0, r.flag(), r.long().cast_unsigned());
         new.saved.store(new.confirmed.load(Ordering::Relaxed), Ordering::Relaxed);
-        if !is_logical() {
+        if new.is_logical() && !is_logical() {
             return Err(io::Error::other(format!("logical replication slot \"{name}\" exists, but \"wal_level\" < \"logical\"; start the server with -c wal_level=logical")));
         }
+        NEEDED.fetch_add(new.is_logical() as usize, Ordering::Release);
         SLOTS.write().push(new);
-        NEEDED.fetch_add(1, Ordering::Release);
     }
     Ok(())
 }
@@ -575,6 +654,47 @@ pub struct How {
     pub failover: bool,
     /// Whether the transaction goes on with what all before the slot's start left.
     pub keeps_view: bool,
+}
+
+/// Makes a slot that keeps the log itself, from now on or from when it is first read.
+pub fn create_physical(name: &str, is_temporary: bool, reserves: bool) -> Res<Arc<Slot>> {
+    crate::subscribe::check_slot(name)?;
+    check_role()?;
+    let new = {
+        let mut all = SLOTS.write();
+        check_name_free(&all, name)?;
+        let owner = if is_temporary { crate::peers::me().pid } else { 0 };
+        let start = if reserves { crate::db::cluster().map_or(0, |c| c.checked()) } else { 0 };
+        let new = add(name, "", 0, owner, false, start);
+        all.push(new.clone());
+        new
+    };
+    new.saved.store(u64::MAX, Ordering::Release);
+    if let Err(e) = new.save() {
+        remove(&new);
+        return err("58030", format!("could not write the replication slot: {e}"));
+    }
+    Ok(new)
+}
+
+/// Shows a connection without a slot among those that get the log.
+pub fn join_senders() -> Arc<Slot> {
+    let me = crate::peers::me().pid;
+    let new = add("", "", 0, me, false, 0);
+    new.pid.store(me, Ordering::Release);
+    SENDERS.lock().push(new.clone());
+    new
+}
+
+pub fn leave_senders(slot: &Arc<Slot>) {
+    SENDERS.lock().retain(|s| !Arc::ptr_eq(s, slot));
+}
+
+/// All that the log is sent to, or may be.
+pub fn senders() -> Vec<Arc<Slot>> {
+    let mut all = slots();
+    all.extend(SENDERS.lock().iter().cloned());
+    all
 }
 
 /// Makes a slot, which gets all changes of transactions that commit from now on.
@@ -628,13 +748,20 @@ fn begin(s: &mut Session, how: &How) -> Res<u64> {
 }
 
 /// Makes a slot that is as far as another one.
-pub fn copy(from: &str, name: &str, is_temporary: Option<bool>, plugin: Option<&str>) -> Res<Arc<Slot>> {
+pub fn copy(from: &str, name: &str, is_temporary: Option<bool>, plugin: Option<&str>, is_logical: bool) -> Res<Arc<Slot>> {
     crate::subscribe::check_slot(name)?;
-    check_use()?;
+    if is_logical { check_use() } else { check_role() }?;
     let old = slot(from)?;
+    if old.is_logical() != is_logical {
+        let (is, should) = if is_logical { ("physical", "logical") } else { ("logical", "physical") };
+        return err("0A000", format!("cannot copy {is} replication slot \"{from}\" as a {should} replication slot"));
+    }
     let plugin = plugin.unwrap_or(&old.plugin);
-    if !matches!(plugin, "pgoutput" | "test_decoding") {
+    if is_logical && !matches!(plugin, "pgoutput" | "test_decoding") {
         return err("58P01", format!("could not access file \"{plugin}\": No such file or directory"));
+    }
+    if !old.is_logical() && old.place() == 0 {
+        return err("55000", "cannot copy a replication slot that doesn't reserve WAL".to_string());
     }
     let new = {
         let mut all = SLOTS.write();
@@ -646,7 +773,7 @@ pub fn copy(from: &str, name: &str, is_temporary: Option<bool>, plugin: Option<&
         let owner = if is_temporary.unwrap_or(old.temporary != 0) { crate::peers::me().pid } else { 0 };
         let new = add(name, plugin, old.database, owner, false, old.place());
         all.push(new.clone());
-        NEEDED.fetch_add(1, Ordering::AcqRel);
+        NEEDED.fetch_add(new.is_logical() as usize, Ordering::AcqRel);
         new
     };
     if let Err(e) = new.save() {
@@ -671,7 +798,7 @@ fn remove(slot: &Arc<Slot>) {
     let mut all = SLOTS.write();
     if let Some(i) = all.iter().position(|s| Arc::ptr_eq(s, slot)) {
         all.remove(i);
-        NEEDED.fetch_sub(1, Ordering::AcqRel);
+        NEEDED.fetch_sub(slot.is_logical() as usize, Ordering::AcqRel);
         let _ = fs::remove_file(slot.path());
     }
 }
