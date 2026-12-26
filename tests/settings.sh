@@ -40,4 +40,11 @@ for _ in $(seq 9); do at -c 'select pg_sleep(1)' > /dev/null & done; sleep 0.5
 is "too many" "$(psql -X -qAt -h "$d" -p $port -U joe postgres -c 'select 1' 2>&1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  sorry, too many clients already'
 is "room for one that helps" "$(at -c 'select 1')" 1
 sed -i 's/^local .*/local all joe reject/' "$d/data/pg_hba.conf"; is "pg_hba.conf" "$(psql -X -h "$d" -p $port -U joe postgres 2>&1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  pg_hba.conf rejects connection for host "[local]", user "joe", database "postgres", no encryption'
+echo 'local all all trust' > "$d/data/pg_hba.conf"; stop; start -c shared_preload_libraries=nothing; is "an unknown library stops a start" "$(tail -n 1 "$d/log")" 'FATAL: could not access file "nothing": No such file or directory'
+start -c shared_preload_libraries=auth_delay,passwordcheck -c auth_delay.milliseconds=300 -c session_preload_libraries=auto_explain -c auto_explain.log_min_duration=0; : > "$d/log"
+is "a weak password" "$(at -c "create role eve login password 'eve'" | head -1)$(at -c "create role eve login password 'good 1 for all'")" 'ERROR:  password is too short'
+at -c "prepare p (int) as select count(*) from public.worn where a < \$1; execute p(7)" -c "set auto_explain.log_min_duration = '1min'; select 5" > /dev/null
+is "auto_explain" "$(grep -v '^LOG: duration' "$d/log" | sed 's/ *(cost.*//')" $'\tQuery Text: prepare p (int) as select count(*) from public.worn where a < $1; execute p(7)\n\tQuery Parameters: $1 = \'7\'\n\tAggregate\n\t  ->  Seq Scan on worn\n\t        Filter: (a < $1)'
+echo 'host all eve all scram-sha-256' > "$d/data/pg_hba.conf"; before=$(date +%s%N); PGPASSWORD=no psql -X -h 127.0.0.1 -p $port -U eve postgres 2> /dev/null
+is "auth_delay" $(( $(date +%s%N) - before > 300000000 )) 1
 [[ $failed == 0 ]] && echo "settings: passed" || { echo "settings: FAILED"; exit 1; }

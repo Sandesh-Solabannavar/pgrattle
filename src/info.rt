@@ -12,14 +12,16 @@ use crate::writer::{Change, Shown, Want, query, read_view};
 use crate::eval::{CallInfo, Ctx, F};
 use crate::funcs::{R, SetFn, flag, float, has, int, list, num, say, text, text_list, truth, ty, words};
 use crate::events;
-use crate::heap::{Foreign, Index, Right, Table};
+use crate::heap::{self, Foreign, Index, Right, Table};
+use crate::locks::{self, Tag};
 use crate::peers;
 use crate::roles;
-use crate::safe::{part, at, low32, text_part};
+use crate::safe::{part, at, at_mut, low32, text_part};
 use crate::settings;
 use crate::system;
+use crate::tally;
 use crate::things::Sort;
-use crate::types::{Dec, List, Res, Ty, Val, cast, err, err_detail, unsupported};
+use crate::types::{Dec, List, NUMERIC, Res, Ty, Val, cast, err, err_detail, unsupported};
 use crate::wal;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,8 +35,51 @@ fn tended(v: &[Val], what: impl Fn(&crate::stats::Tended, Option<&Table>) -> Val
     Ok(what(&crate::stats::Tended::of(db::the(), oid(v, 0)), table.as_deref()))
 }
 
+/// What a table's rows or an index's entries have for a number, or 0.
+fn with_heap(id: u32, what: impl Fn(&heap::Heap) -> i64 + Drop) -> i64 {
+    let db = db::the();
+    match db.table_by_id(id) {
+        Some(t) => what(&t.heap),
+        None => db.index_by_id(id).map_or(0, |(_, i)| what(&i.tree.heap)),
+    }
+}
+
+/// Whether a table is one that all databases share.
+fn is_everywhere(id: u32) -> bool {
+    matches!(id, 1213 | 1214 | 1260 | 1261 | 1262 | 2396 | 2964 | 3592 | 6000 | 6100 | 6243)
+}
+
+fn some_time(t: i64) -> Val<'static> {
+    if t == 0 { Val::Null } else { Val::Time(t) }
+}
+
+/// When something was reset, which the server's start does too.
+fn reset_or_start(t: i64) -> Val<'static> {
+    some_time(if t == 0 { db::cluster().map_or(0, |c| c.started) } else { t })
+}
+
+/// What is noted of a function's calls. Null if there were none.
+fn called(i: &CallInfo, v: &[Val], what: impl Fn(&[u64; 3]) -> Val<'static> + Drop) -> R {
+    let db = db::the();
+    Ok(db.function(oid(v, 0)).and_then(|f| tally::calls(db.id, f.id, i.name.contains("_xact_"))).map_or(Val::Null, |c| what(&c)))
+}
+
+/// What was added to the log, as a row.
+fn log_row(i: &CallInfo, all: &[u64], full: u64, reset: Val<'static>) -> R {
+    let outs = catalog::proc(i.proc).map_or(Vec::new(), |p| p.outs.clone());
+    let row = outs.iter().map(|(name, _)| match name.as_str() {
+        "wal_records" => Val::Int(at(all, tally::RECORDS).cast_signed()),
+        "wal_bytes" => Val::Num(Dec::int(at(all, tally::LOGGED).cast_signed())),
+        "wal_buffers_full" => Val::Int(full.cast_signed()),
+        "stats_reset" => reset.clone(),
+        // Pages aren't logged as a whole.
+        _ => Val::Int(0),
+    }).collect();
+    Ok(List::row(outs.iter().map(|o| Ty::from_oid(o.1)).collect(), row))
+}
+
 /// An argument that is an oid.
-fn oid(v: &[Val], i: usize) -> u32 {
+pub fn oid(v: &[Val], i: usize) -> u32 {
     low32(int(v, i).cast_unsigned())
 }
 
@@ -172,6 +217,7 @@ fn exclusion_definition(table: &Table, index: &Index, is_pretty: bool) -> String
     if !index.include.is_empty() {
         out.push_str(&format!(" INCLUDE ({})", names(table, &index.include)));
     }
+    out.push_str(&crate::params::shown(&index.options));
     if let Some(filter) = &index.filter_text {
         out.push_str(&format!(" WHERE ({})", check_text(table, filter, is_pretty)));
     }
@@ -226,6 +272,7 @@ pub fn index_definition(table: &Table, index: &Index, is_pretty: bool) -> String
     if index.nulls_equal {
         out.push_str(" NULLS NOT DISTINCT");
     }
+    out.push_str(&crate::params::shown(&index.options));
     if let Some(filter) = &index.filter_text {
         out.push_str(&format!(" WHERE {}", check_text(table, filter, is_pretty)));
     }
@@ -356,7 +403,79 @@ fn hash_fits(info: &CallInfo, v: &[Val]) -> R {
     truth(split.hash(&values)?.checked_rem(modulus.cast_unsigned()) == Some(remainder.cast_unsigned()))
 }
 
+/// What an index's method can do, by PostgreSQL's names of its properties.
+/// Whether an operator class has all that its method wants. Says what is missing.
+/// shortcut: only for btree and hash classes that aren't the system's, and not whether each function takes the right
+/// arguments, which was checked when it was added.
+fn is_valid_class(class: u32) -> Res<bool> {
+    if class < db::FIRST_OID {
+        return Ok(true);
+    }
+    let rows = |text: &str| crate::session::query_named(text).map(|f| f.rows);
+    let Some(row) = rows(&format!("select c.opcname, f.opfname, m.amname, c.opcintype, c.opcfamily from pg_catalog.pg_opclass c, pg_catalog.pg_opfamily f, pg_catalog.pg_am m where c.oid = {class} and f.oid = c.opcfamily and m.oid = c.opcmethod"))?.pop() else {
+        return err("XX000", format!("cache lookup failed for operator class {class}"));
+    };
+    let (name, family, method, ty, family_id) = (text(&row, 0), text(&row, 1), text(&row, 2), oid(&row, 3), oid(&row, 4));
+    let wanted = match method {
+        "btree" => 5,
+        "hash" => 1,
+        _ => return Ok(true),
+    };
+    let found = rows(&format!(
+        "select l, r, sum(n), bool_or(f) from (select amoplefttype l, amoprighttype r, 1 n, false f from pg_catalog.pg_amop where amopfamily = {family_id} union all \
+         select amproclefttype, amprocrighttype, 0, true from pg_catalog.pg_amproc where amprocfamily = {family_id} and amprocnum = 1) s group by l, r order by l, r"
+    ))?;
+    let mut is_valid = true;
+    let mut tell = |what: String| {
+        let (of, missing) = what.split_once('|').unwrap_or((&what, ""));
+        crate::session::tell("INFO", "42P17", format!("{of} of access method {method} is missing {missing}"));
+        is_valid = false;
+    };
+    let mut tys: Vec<u32> = Vec::new();
+    for g in &found {
+        let (l, r) = (oid(g, 0), oid(g, 1));
+        [l, r].into_iter().for_each(|t| if !tys.contains(&t) { tys.push(t) });
+        let shown = |t: u32| catalog::format_type(t, -1);
+        if int(g, 2) < wanted {
+            tell(format!("operator family \"{family}\"|operator(s) for types {} and {}", shown(l), shown(r)));
+        }
+        if method == "btree" && !flag(g, 3) {
+            tell(format!("operator family \"{family}\"|support function for types {} and {}", shown(l), shown(r)));
+        }
+    }
+    if !found.iter().any(|g| oid(g, 0) == ty && oid(g, 1) == ty) {
+        tell(format!("operator class \"{name}\"|operator(s)"));
+    }
+    if found.len() != tys.len() * tys.len() {
+        tell(format!("operator family \"{family}\"|cross-type operator(s)"));
+    }
+    Ok(is_valid)
+}
+
+fn method_property(method: &str, what: &str) -> Option<bool> {
+    Some(match what {
+        "can_order" | "can_unique" => method == "btree",
+        "can_multi_col" => !matches!(method, "hash" | "spgist"),
+        "can_exclude" => !matches!(method, "gin" | "brin" | "bloom"),
+        "can_include" => matches!(method, "btree" | "gist" | "spgist"),
+        _ => return None,
+    })
+}
+
+fn index_property(method: &str, what: &str) -> Option<bool> {
+    Some(match what {
+        "clusterable" => matches!(method, "btree" | "gist"),
+        "index_scan" => !matches!(method, "gin" | "brin" | "bloom"),
+        "bitmap_scan" => true,
+        "backward_scan" => matches!(method, "btree" | "hash"),
+        _ => return None,
+    })
+}
+
 pub fn constraint_definition(id: u32, is_pretty: bool) -> Option<String> {
+    if id == 0 {
+        return None;
+    }
     for table in db::the().tables() {
         if let Some(index) = table.indexes.iter().find(|i| i.constraint == id) {
             if !index.operators.is_empty() && !index.is_temporal {
@@ -374,13 +493,17 @@ pub fn constraint_definition(id: u32, is_pretty: bool) -> Option<String> {
             let rest = if !c.is_enforced { " NOT ENFORCED" } else if c.is_valid { "" } else { " NOT VALID" };
             return Some(format!("CHECK ({}){}{rest}", check_text(&table, &c.text, is_pretty), if c.no_inherit { " NO INHERIT" } else { "" }));
         }
-        if let Some(f) = table.foreigns.iter().find(|f| f.id == id) {
+        if let Some(f) = crate::family::all_foreigns(db::the(), &table).iter().find(|f| f.id == id) {
             return Some(foreign_definition(&table, f));
         }
         if let Some(i) = system::not_null_column(&table, id) {
             let c = at(&table.columns, i);
             return Some(format!("NOT NULL {}{}{}", quote_name(&c.name), if c.rule.no_inherit { " NO INHERIT" } else { "" }, if c.rule.is_invalid { " NOT VALID" } else { "" }));
         }
+    }
+    if let Some(Object::Trigger(t)) = db::the().object(id) {
+        let rest = if t.is_deferred { " DEFERRABLE INITIALLY DEFERRED" } else if t.is_deferrable { " DEFERRABLE" } else { "" };
+        return Some(format!("TRIGGER{rest}")).filter(|_| t.is_constraint);
     }
     for o in db::the().all() {
         if let Object::Domain(d) = o {
@@ -618,7 +741,7 @@ fn privilege<'a>(info: &CallInfo, _: &Ctx<'a>, v: &[Val<'a>]) -> R {
                     None if name.starts_with("........pg.dropped.") => return Ok(Val::Null),
                     None => return err("42703", format!("column \"{name}\" of relation \"{}\" does not exist", reg_name(2205, id))),
                 },
-                _ => int(v, first + 1) as usize,
+                _ => usize::try_from(int(v, first + 1)).unwrap_or(0),
             };
             if found == 0 || found > names.len() {
                 return Ok(Val::Null);
@@ -762,6 +885,10 @@ fn size_bytes(size: &str) -> Res<i64> {
 }
 
 /// The bytes of a relation's pages, or of its indexes too.
+fn has_file(id: u32) -> bool {
+    crate::inspect::Target::find(id).is_ok_and(|t| t.has_storage())
+}
+
 fn size_of(id: u32, with_indexes: bool) -> Option<i64> {
     let table = match db::the().table_by_id(id) {
         Some(t) => t,
@@ -800,8 +927,15 @@ fn description(class: u32, object: u32, column: u32) -> Option<String> {
     system::described(object, class, column)
 }
 
-fn lock_key(i: &CallInfo, v: &[Val]) -> (i64, bool) {
-    if i.args.len() == 2 { (int(v, 0) << 32 | int(v, 1) & 0xffff_ffff, true) } else { (int(v, 0), false) }
+fn lock_key(i: &CallInfo, v: &[Val]) -> Tag {
+    let database = peers::me().database_id();
+    if i.args.len() == 2 { Tag::Key(database, int(v, 0) << 32 | int(v, 1) & 0xffff_ffff, true) } else { Tag::Key(database, int(v, 0), false) }
+}
+
+/// How strong a lock a function takes, and whether that is until the transaction ends. A user may have given it another name.
+fn kind_of(i: &CallInfo) -> (u8, bool) {
+    let name = catalog::proc(i.proc).map_or(i.name, |p| if p.src.is_empty() { p.name } else { p.src });
+    (if name.contains("shared") { locks::SHARED } else { locks::EXCLUSIVE }, name.contains("xact"))
 }
 
 fn sleep(us: i64) -> R {
@@ -835,7 +969,8 @@ pub fn find(src: &str) -> Option<F> {
         "current_query" => |_, _, _| say(peers::me().doing.lock().query.clone()),
         "pgsql_version" => |_, _, _| say(crate::VERSION),
         "pg_backend_pid" => |_, _, _| num(peers::me().pid as i64),
-        "pg_postmaster_start_time" | "pg_conf_load_time" => |_, _, _| Ok(Val::Time(db::the().started)),
+        "pg_postmaster_start_time" => |_, _, _| Ok(Val::Time(db::the().started)),
+        "pg_conf_load_time" => |_, _, _| Ok(Val::Time(crate::config::LOADED.load(Ordering::Relaxed))),
         "pg_jit_available" | "pg_numa_available" => |_, _, _| truth(false),
         "pg_cancel_backend" | "pg_terminate_backend" => |i, _, v| {
             let me = roles::current();
@@ -857,11 +992,11 @@ pub fn find(src: &str) -> Option<F> {
             truth(peers::stop(pid, if i.name == "pg_cancel_backend" { 1 } else { 2 }))
         },
         "pg_reload_conf" => |_, _, _| {
-            if let Some(Err(e)) = crate::db::get().map(|db| crate::tls::load(&db.folder)) {
-                eprintln!("LOG: {e}");
-            }
             if let Some(db) = crate::db::get() {
                 crate::config::reload(&db.folder);
+                if let Err(e) = crate::tls::load(&db.folder) {
+                    eprintln!("LOG: {e}");
+                }
             }
             truth(true)
         },
@@ -885,10 +1020,10 @@ pub fn find(src: &str) -> Option<F> {
         "pg_current_xact_id" | "pg_current_xact_id_if_assigned" => {
             crate::session::needs_session();
             |i, c, _| match &c.env.writer {
-                Some(w) => Ok(Val::Num(Dec::int(w.own.xid() as i64))),
-                None if i.name.ends_with("assigned") => Ok(Val::Null),
+                Some(w) => Ok(Val::Num(Dec::int(w.own.top() as i64))),
+                None if i.name.ends_with("assigned") => crate::session::borrow(|s| Ok(if s.has_written() { Val::Num(Dec::int(s.txn().own.top() as i64)) } else { Val::Null })),
                 None if crate::standby::is_on() => err("XX000", "cannot assign TransactionIds during recovery".to_string()),
-                None => crate::session::borrow(|s| Ok(Val::Num(Dec::int(s.writer().own.xid() as i64)))),
+                None => crate::session::borrow(|s| Ok(Val::Num(Dec::int(s.writer().own.top() as i64)))),
             }
         }
         "pg_current_snapshot" => |_, c, _| say(c.env.snap.show()),
@@ -904,10 +1039,10 @@ pub fn find(src: &str) -> Option<F> {
                 return err("22023", format!("transaction ID {xid} is in the future"));
             }
             let txns = &db::the().storage.txns;
-            // Older ones may be forgotten.
+            // Older ones may be forgotten, like those that made the system's own rows.
             match xid {
-                0 => Ok(Val::Null),
                 1 | 2 => say("committed"),
+                ..731 => Ok(Val::Null),
                 _ if xid < txns.oldest() && !txns.is_committed(xid) && !txns.is_aborted(xid) => Ok(Val::Null),
                 _ if txns.is_committed(xid) => say("committed"),
                 _ if txns.is_aborted(xid) => say("aborted"),
@@ -938,23 +1073,26 @@ pub fn find(src: &str) -> Option<F> {
         // Advisory locks.
         "pg_advisory_lock_int8" | "pg_advisory_lock_int4" | "pg_advisory_lock_shared_int8" | "pg_advisory_lock_shared_int4" | "pg_advisory_xact_lock_int8" | "pg_advisory_xact_lock_int4"
         | "pg_advisory_xact_lock_shared_int8" | "pg_advisory_xact_lock_shared_int4" => |i, _, v| {
-            peers::lock(lock_key(i, v), i.name.ends_with("shared"), i.name.contains("xact"), true)?;
-            say("")
+            let (strength, in_transaction) = kind_of(i);
+            locks::lock(lock_key(i, v), strength, in_transaction, true)?;
+            // Another name for it may be said to give a number.
+            if i.ret == Ty::Void { say("") } else { Ok(Val::Int(0)) }
         },
         "pg_try_advisory_lock_int8" | "pg_try_advisory_lock_int4" | "pg_try_advisory_lock_shared_int8" | "pg_try_advisory_lock_shared_int4" | "pg_try_advisory_xact_lock_int8"
         | "pg_try_advisory_xact_lock_int4" | "pg_try_advisory_xact_lock_shared_int8" | "pg_try_advisory_xact_lock_shared_int4" => |i, _, v| {
-            truth(peers::lock(lock_key(i, v), i.name.ends_with("shared"), i.name.contains("xact"), false)?)
+            let (strength, in_transaction) = kind_of(i);
+            truth(locks::lock(lock_key(i, v), strength, in_transaction, false)?)
         },
         "pg_advisory_unlock_int8" | "pg_advisory_unlock_int4" | "pg_advisory_unlock_shared_int8" | "pg_advisory_unlock_shared_int4" => |i, _, v| {
-            let is_shared = i.name.ends_with("shared");
-            let had = peers::unlock(lock_key(i, v), is_shared);
+            let strength = kind_of(i).0;
+            let had = locks::unlock(lock_key(i, v), strength);
             if !had {
-                crate::session::tell("WARNING", "01000", format!("you don't own a lock of type {}", if is_shared { "ShareLock" } else { "ExclusiveLock" }));
+                crate::session::tell("WARNING", "01000", format!("you don't own a lock of type {}", locks::mode_name(strength)));
             }
             truth(had)
         },
         "pg_advisory_unlock_all" => |_, _, _| {
-            peers::unlock_all(peers::me().pid, false);
+            locks::unlock_all(peers::me().pid, false);
             say("")
         },
         // Encodings.
@@ -994,7 +1132,10 @@ pub fn find(src: &str) -> Option<F> {
                 _ => Ok(Val::Null),
             }
         },
-        "format_type" => |_, _, v| if has(v, 0) && has(v, 1) && int(v, 1) < 0 && matches!(oid(v, 0), 1042 | 1014) {
+        "format_type" => |_, _, v| if has(v, 0) && has(v, 1) && int(v, 1) < 0 && matches!(oid(v, 0), 1560 | 1561) {
+            // `bit` alone is one of a single bit.
+            say(if oid(v, 0) == 1560 { "\"bit\"" } else { "\"bit\"[]" })
+        } else if has(v, 0) && has(v, 1) && int(v, 1) < 0 && matches!(oid(v, 0), 1042 | 1014) {
             // Only a character type that is said to have no length is shown as this.
             say(if oid(v, 0) == 1042 { "bpchar" } else { "bpchar[]" })
         } else if has(v, 0) { say(format_type(oid(v, 0), if has(v, 1) { int(v, 1) as i32 } else { -1 })) } else { Ok(Val::Null) },
@@ -1071,9 +1212,8 @@ pub fn find(src: &str) -> Option<F> {
         "pg_get_ruledef" | "pg_get_ruledef_ext" => |_, _, v| maybe(crate::rules::definition(oid(v, 0), matches!(v.get(1), Some(Val::Bool(true))))),
         "pg_get_function_sqlbody" => |_, _, v| maybe(db::the().function(oid(v, 0)).filter(|f| f.is_bare).map(|f| crate::body::shown(&f))),
         "pg_get_function_arg_default" => |_, _, v| maybe(db::the().function(oid(v, 0)).and_then(|f| {
-            let ins = f.args.iter().filter(|a| crate::routine::is_in(a.mode));
             let n = match v.get(1) { Some(Val::Int(n)) => usize::try_from(*n).ok()?, _ => return None }.checked_sub(1)?;
-            ins.skip(n).next().and_then(|a| a.default.as_deref()).map(crate::body::shown_default)
+            f.args.get(n).filter(|a| crate::routine::is_in(a.mode)).and_then(|a| a.default.as_deref()).map(crate::body::shown_default)
         })),
         "pg_get_acl" => |_, _, v| {
             let (class, part) = (oid(v, 0), int(v, 2));
@@ -1088,7 +1228,11 @@ pub fn find(src: &str) -> Option<F> {
             Ok(found.and_then(|r| r.get(acl)).map_or(Val::Null, |a| a.owned()))
         },
         "pg_get_triggerdef" | "pg_get_triggerdef_ext" => |_, _, v| maybe(match db::the().object(oid(v, 0)) {
-            Some(Object::Trigger(t)) => crate::routine::trigger_definition(&t, matches!(v.get(1), Some(Val::Bool(true)))),
+            Some(Object::Trigger(t)) => crate::routine::trigger_definition(&t, "", matches!(v.get(1), Some(Val::Bool(true)))),
+            None => {
+                let found = crate::system::key_triggers(db::the()).into_iter().find(|t| t.own.id == oid(v, 0));
+                found.and_then(|t| crate::routine::trigger_definition(&t.own, &if t.other == 0 { String::new() } else { format!("FROM {} ", reg_name(2205, t.other)) }, matches!(v.get(1), Some(Val::Bool(true)))))
+            }
             _ => None,
         }),
         "pg_get_function_result" => |_, _, v| maybe(match db::the().function(oid(v, 0)) {
@@ -1222,8 +1366,8 @@ pub fn find(src: &str) -> Option<F> {
         // As in a table's row, where PostgreSQL gives short values a shorter header than those that aren't stored.
         "pg_column_size" => |i, _, v| num(crate::stats::stored_size(at(v, 0), *at(&i.args, 0)) as i64),
         "pg_column_compression" | "pg_column_toast_chunk_id" | "pg_tablespace_location" | "pg_filenode_relation" => |i, _, v| if i.name == "pg_tablespace_location" { crate::space::location(oid(v, 0)).map_or(Ok(Val::Null), say) } else { Ok(Val::Null) },
-        "pg_relation_filenode" => |_, _, v| num(int(v, 0)),
-        "pg_relation_filepath" => |_, _, v| say(format!("base/{}/{}", db::the().id, int(v, 0))),
+        "pg_relation_filenode" => |_, _, v| if has_file(oid(v, 0)) { num(int(v, 0)) } else { Ok(Val::Null) },
+        "pg_relation_filepath" => |_, _, v| if has_file(oid(v, 0)) { say(format!("base/{}/{}", db::the().id, int(v, 0))) } else { Ok(Val::Null) },
         "pg_relation_is_updatable" => |_, _, v| num(crate::view::updatable(db::the(), oid(v, 0), None, matches!(v.get(1), Some(Val::Bool(true))))),
         "pg_column_is_updatable" => |_, _, v| {
             let Some(column) = v.get(1).and_then(|n| if let Val::Int(n) = n { usize::try_from(*n - 1).ok() } else { None }) else { return truth(false) };
@@ -1232,19 +1376,43 @@ pub fn find(src: &str) -> Option<F> {
         },
         "pg_relation_is_publishable" => |_, _, v| truth(db::the().table_by_id(oid(v, 0)).is_some()),
         // Those that are made have been checked.
-        "amvalidate" => |_, _, _| truth(true),
-        "indexam_property" | "pg_indexam_has_property" => |_, _, v| truth(matches!(text(v, 1), "can_order" | "can_unique" | "can_multi_col" | "can_include")),
-        "pg_index_has_property" => |_, _, v| truth(matches!(text(v, 1), "clusterable" | "index_scan" | "bitmap_scan" | "backward_scan")),
+        "amvalidate" => {
+            crate::session::needs_session();
+            |_, _, v| truth(is_valid_class(oid(v, 0))?)
+        }
+        "indexam_property" | "pg_indexam_has_property" => |_, _, v| {
+            let Some(name) = crate::classes::method_of(oid(v, 0)).map(|m| m.works.name) else { return Ok(Val::Null) };
+            Ok(method_property(name, text(v, 1)).map_or(Val::Null, Val::Bool))
+        },
+        "pg_index_has_property" => |_, _, v| {
+            let Some((_, index)) = db::the().index_by_id(oid(v, 0)) else { return Ok(Val::Null) };
+            Ok(index_property(crate::classes::works_like(&index.method), text(v, 1)).map_or(Val::Null, Val::Bool))
+        },
         "pg_index_column_has_property" => |_, _, v| {
             let Some((_, index)) = db::the().index_by_id(oid(v, 0)) else { return Ok(Val::Null) };
-            let Some(key) = index.shown.get(int(v, 1).max(1) as usize - 1) else { return truth(false) };
+            let is_sorted = index.method == "btree";
+            let place = usize::try_from(int(v, 1)).ok().and_then(|n| n.checked_sub(1));
+            let Some(key) = place.and_then(|n| index.shown.get(n)) else {
+                // A column that only comes along.
+                let is_there = place.is_some_and(|n| n < index.shown.len() + index.include.len());
+                return match text(v, 2) {
+                    "orderable" | "distance_orderable" if is_there => truth(false),
+                    "returnable" if is_there => truth(true),
+                    _ => Ok(Val::Null),
+                };
+            };
+            let is_near = matches!(&*index.method, "gist" | "spgist");
             truth(match text(v, 2) {
-                "asc" => !key.desc,
-                "desc" => key.desc,
-                "nulls_first" => key.nulls_first,
-                "nulls_last" => !key.nulls_first,
-                "orderable" | "returnable" | "search_array" | "search_nulls" => true,
-                _ => false,
+                "asc" => is_sorted && !key.desc,
+                "desc" => is_sorted && key.desc,
+                "nulls_first" => is_sorted && key.nulls_first,
+                "nulls_last" => is_sorted && !key.nulls_first,
+                "orderable" | "search_array" => is_sorted,
+                "distance_orderable" => is_near && matches!(key.ty.oid(), 600 | 603 | 604 | 718),
+                // An index of the general kind has only the boxes around the others.
+                "returnable" => is_sorted || is_near && !matches!(key.ty.oid(), 604 | 718 | 3614 | 3615),
+                "search_nulls" => is_sorted || is_near || index.method == "brin",
+                _ => return Ok(Val::Null),
             })
         },
         // Sequences.
@@ -1348,6 +1516,34 @@ pub fn find(src: &str) -> Option<F> {
             let tys = catalog::proc(i.proc).map_or(Vec::new(), |p| p.outs.iter().map(|o| Ty::from_oid(o.1)).collect());
             Ok(List::row(tys, all))
         },
+        "pg_stat_get_wal" => |i, _, _| {
+            let (all, reset) = tally::of_log();
+            log_row(i, &all, wal::FULL.load(Ordering::Relaxed), reset_or_start(reset))
+        },
+        src if src.starts_with("pg_stat_get_backend_") && !matches!(src, "pg_stat_get_backend_wal" | "pg_stat_get_backend_io" | "pg_stat_get_backend_idset") => |i, _, v| {
+            // A session's number is that of its process.
+            let Some(peer) = peers::all().into_iter().find(|p| i64::from(p.pid) == int(v, 0)) else { return Ok(Val::Null) };
+            let doing = peer.doing.lock().clone();
+            let waits = doing.state != "active";
+            Ok(match i.name.trim_start_matches("pg_stat_get_backend_") {
+                "pid" => Val::Int(peer.pid as i64),
+                "dbid" => Val::Int(peer.database_id() as i64),
+                "userid" => Val::Int(roles::oid_of(&peer.user).unwrap_or(0) as i64),
+                "activity" => Val::text(doing.query),
+                "activity_start" => some_time(doing.query_start),
+                "xact_start" => some_time(doing.xact_start),
+                "start" => Val::Time(peer.started),
+                "wait_event_type" if waits => Val::text("Client".to_string()),
+                "wait_event" if waits => Val::text("ClientRead".to_string()),
+                "client_port" => Val::Int(peer.address.rsplit_once(':').and_then(|a| a.1.parse().ok()).unwrap_or(-1)),
+                _ => Val::Null,
+            })
+        },
+        "pg_stat_get_backend_wal" => |i, _, v| {
+            let Some(peer) = peers::all().into_iter().find(|p| i64::from(p.pid) == int(v, 0) && *p.kind.lock() != "checkpointer") else { return Ok(Val::Null) };
+            let (all, reset) = peer.numbers.own();
+            log_row(i, &all, 0, some_time(reset))
+        },
         "pg_stat_get_replication_slot" => |i, _, v| {
             let slot = changes::slot(text(v, 0)).ok();
             let of = |f: fn(&changes::Slot) -> i64| slot.as_ref().map_or(0, |s| f(s));
@@ -1371,11 +1567,32 @@ pub fn find(src: &str) -> Option<F> {
         },
         src if src.starts_with("pg_stat_get_") || src.starts_with("pg_stat_reset") || src == "pg_stat_clear_snapshot" || src == "pg_stat_force_next_flush" || src == "pg_stat_have_stats" => |i, _, v| match i.name {
             "pg_stat_get_live_tuples" => num(db::the().table_by_id(oid(v, 0)).map_or(0, |t| t.heap.row_count() as i64)),
-            "pg_stat_get_numscans" => {
-                let count = |h: &crate::heap::Heap| num(h.scans.load(Ordering::Relaxed).cast_signed());
-                match (db::the().table_by_id(oid(v, 0)), db::the().index_by_id(oid(v, 0))) {
-                    (Some(t), _) => count(&t.heap),
-                    (_, Some((_, i))) => count(&i.tree.heap),
+            "pg_stat_get_numscans" => num(with_heap(oid(v, 0), |h| h.tallied(heap::SCANS))),
+            "pg_stat_get_lastscan" => Ok(some_time(with_heap(oid(v, 0), |h| h.scanned.load(Ordering::Relaxed)))),
+            "pg_stat_get_tuples_returned" => num(with_heap(oid(v, 0), |h| h.tallied(heap::RETURNED))),
+            "pg_stat_get_tuples_fetched" => num(with_heap(oid(v, 0), |h| h.tallied(heap::FETCHED))),
+            "pg_stat_get_blocks_fetched" => num(with_heap(oid(v, 0), |h| h.tallied(heap::PAGES))),
+            "pg_stat_get_blocks_hit" => num(with_heap(oid(v, 0), |h| (h.tallied(heap::PAGES) - h.missed.load(Ordering::Relaxed).cast_signed()).max(0))),
+            "pg_stat_get_function_calls" | "pg_stat_get_xact_function_calls" => called(i, v, |c| Val::Int(at(c, 0).cast_signed())),
+            "pg_stat_get_function_total_time" | "pg_stat_get_xact_function_total_time" => called(i, v, |c| Val::Float(*at(c, 1) as f64 / 1e6)),
+            "pg_stat_get_function_self_time" | "pg_stat_get_xact_function_self_time" => called(i, v, |c| Val::Float(*at(c, 2) as f64 / 1e6)),
+            "pg_stat_reset_single_function_counters" => {
+                tally::forget_calls(db::the().id, Some(oid(v, 0)));
+                Ok(Val::Null)
+            }
+            "pg_stat_get_buf_alloc" => num(tally::TAKEN.load(Ordering::Relaxed).cast_signed()),
+            "pg_stat_get_bgwriter_buf_written_clean" => num(tally::CLEANED.load(Ordering::Relaxed).cast_signed()),
+            "pg_stat_get_bgwriter_stat_reset_time" => Ok(reset_or_start(tally::reset_time("bgwriter"))),
+            name if name.starts_with("pg_stat_get_checkpointer_") => {
+                let all = *tally::CHECKPOINTS.lock();
+                match name.trim_start_matches("pg_stat_get_checkpointer_") {
+                    "num_timed" => num(all.timed),
+                    "num_requested" => num(all.asked),
+                    "num_performed" => num(all.done),
+                    "buffers_written" => num(all.pages),
+                    "write_time" => Ok(Val::Float((all.write_time / 1000) as f64)),
+                    "sync_time" => Ok(Val::Float((all.sync_time / 1000) as f64)),
+                    "stat_reset_time" => Ok(reset_or_start(all.reset)),
                     _ => num(0),
                 }
             }
@@ -1400,8 +1617,74 @@ pub fn find(src: &str) -> Option<F> {
             "pg_stat_get_ins_since_vacuum" => tended(v, |t, table| Val::Int(table.map_or(0, |o| t.since(o).0))),
             "pg_stat_get_mod_since_analyze" => tended(v, |t, table| Val::Int(table.map_or(0, |o| t.since(o).1))),
             "pg_stat_reset" | "pg_stat_reset_single_table_counters" => {
-                crate::stats::Tended::forget(db::the(), v.first().map(|_| oid(v, 0)));
+                let db = db::the();
+                let id = v.first().map(|_| oid(v, 0));
+                crate::stats::Tended::forget(db, id);
+                match id {
+                    Some(id) => {
+                        with_heap(id, |h| {
+                            h.forget_tallies();
+                            0
+                        });
+                    }
+                    None => {
+                        for t in db.tables() {
+                            t.heap.forget_tallies();
+                            t.indexes.iter().for_each(|i| i.tree.heap.forget_tallies());
+                        }
+                        tally::forget_calls(db.id, None);
+                    }
+                }
+                // Tables that all databases share have their numbers with none.
+                tally::reset_database(if id.is_some_and(is_everywhere) { 0 } else { db.id });
                 Ok(Val::Null)
+            }
+            "pg_stat_reset_backend_stats" => {
+                if let Some(p) = peers::all().iter().find(|p| i64::from(p.pid) == int(v, 0)) {
+                    p.numbers.reset();
+                }
+                Ok(Val::Null)
+            }
+            "pg_stat_reset_slru" => {
+                let name = v.first().filter(|v| !v.is_null()).map(|_| text(v, 0));
+                // A name that isn't known is that of all the others.
+                let wanted = name.map(|n| tally::CACHES.iter().copied().find(|c| *c == n).unwrap_or("other"));
+                tally::CACHES.iter().filter(|c| wanted.is_none_or(|w| w == **c)).for_each(|c| tally::set_reset_time(c));
+                Ok(Val::Null)
+            }
+            name if name != "pg_stat_get_db_numbackends" && name.starts_with("pg_stat_get_db_") => {
+                let id = oid(v, 0);
+                let (all, reset) = tally::of_database(id);
+                let count = |what: usize| num(at(&all, what).cast_signed());
+                let time = |us: u64| Ok(Val::Float(us as f64 / 1000.0));
+                match name.trim_start_matches("pg_stat_get_db_") {
+                    "xact_commit" => count(tally::COMMITS),
+                    "xact_rollback" => count(tally::ROLLBACKS),
+                    "blocks_fetched" => count(tally::PAGES),
+                    "blocks_hit" => num(at(&all, tally::PAGES).saturating_sub(*at(&all, tally::MISSES)).cast_signed()),
+                    "tuples_returned" => count(tally::RETURNED),
+                    "tuples_fetched" => count(tally::FETCHED),
+                    "tuples_inserted" => count(tally::INSERTED),
+                    "tuples_updated" => count(tally::UPDATED),
+                    "tuples_deleted" => count(tally::DELETED),
+                    "temp_files" => count(tally::TEMP_FILES),
+                    "temp_bytes" => count(tally::TEMP_BYTES),
+                    "deadlocks" => count(tally::DEADLOCKS),
+                    "sessions" => count(tally::SESSIONS),
+                    "session_time" => {
+                        let start = reset.max(0);
+                        let now = crate::session::now();
+                        let open = |p: &std::sync::Arc<peers::Peer>| (now - p.started.max(start)).max(0).cast_unsigned();
+                        let there: u64 = peers::all().iter().filter(|p| p.is_in(id)).map(open).sum();
+                        time(at(&all, tally::CONNECTED) + there)
+                    }
+                    "active_time" => time(*at(&all, tally::ACTIVE)),
+                    "idle_in_transaction_time" => time(*at(&all, tally::WAITING)),
+                    "stat_reset_time" => Ok(some_time(reset)),
+                    "checksum_failures" | "checksum_last_failure" => Ok(Val::Null),
+                    _ if i.ret == Ty::Float8 => Ok(Val::Float(0.0)),
+                    _ => num(0),
+                }
             }
             "pg_stat_get_db_numbackends" => num(peers::all().iter().filter(|p| p.is_in(oid(v, 0))).count() as i64),
             "pg_stat_reset_subscription_stats" => {
@@ -1413,17 +1696,44 @@ pub fn find(src: &str) -> Option<F> {
                     let hint = "Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"recovery_prefetch\", \"slru\", or \"wal\".";
                     crate::types::err_hint("22023", format!("unrecognized reset target: \"{what}\""), hint)
                 }
-                what if !matches!(what, Some(Val::Text(w)) if &**w != "archiver") => {
-                    *crate::archive::STATS.lock() = crate::archive::Stats { reset: crate::session::now(), ..Default::default() };
+                what => {
+                    let now = crate::session::now();
+                    let is = |name: &str| !matches!(what, Some(Val::Text(w)) if &**w != name);
+                    if is("archiver") {
+                        *crate::archive::STATS.lock() = crate::archive::Stats { reset: now, ..Default::default() };
+                    }
+                    if is("bgwriter") {
+                        tally::TAKEN.store(0, Ordering::Relaxed);
+                        tally::CLEANED.store(0, Ordering::Relaxed);
+                        tally::set_reset_time("bgwriter");
+                    }
+                    if is("checkpointer") {
+                        *tally::CHECKPOINTS.lock() = tally::Checkpoints { reset: now, ..Default::default() };
+                    }
+                    if is("io") {
+                        tally::reset_files();
+                    }
+                    if is("recovery_prefetch") {
+                        tally::set_reset_time("recovery_prefetch");
+                    }
+                    if is("slru") {
+                        tally::CACHES.iter().for_each(|c| tally::set_reset_time(c));
+                    }
+                    if is("wal") {
+                        tally::reset_log();
+                    }
                     Ok(Val::Null)
                 }
-                _ => Ok(Val::Null),
             },
             "pg_stat_have_stats" => match text(v, 0) {
-                "database" => truth(database(oid(v, 1)).is_some()),
-                "relation" => truth(db::the().object(low32(int(v, 2).cast_unsigned())).is_some()),
+                "database" => truth(int(v, 2) == 0 && database(oid(v, 1)).is_some()),
+                "relation" => {
+                    let id = low32(int(v, 2).cast_unsigned());
+                    truth(db::the().object(id).is_some() || db::the().index_by_id(id).is_some())
+                }
                 "archiver" | "bgwriter" | "checkpointer" | "io" | "slru" | "wal" => truth(true),
-                "function" | "replslot" | "subscription" | "backend" => truth(false),
+                "function" => truth(tally::calls(oid(v, 1), low32(int(v, 2).cast_unsigned()), false).is_some()),
+                "replslot" | "subscription" | "backend" => truth(false),
                 kind => err("22023", format!("invalid statistics kind: \"{kind}\"")),
             },
             _ if i.ret.is_int() => num(0),
@@ -1566,8 +1876,8 @@ pub fn find_set(src: &str) -> Option<crate::funcs::SetF> {
             }
             Ok(true)
         },
-        "pg_get_keywords" => |s, _, _, emit| {
-            for f in catalog::lines(catalog::KEYWORDS) {
+        "pg_get_keywords" | "pg_get_wait_events" => |s, _, _, emit| {
+            for f in catalog::lines(if s.info.name == "pg_get_keywords" { catalog::KEYWORDS } else { catalog::WAITS }) {
                 let row = (0..s.columns.len()).map(|i| f.get(i).map_or(Val::Null, |t| Val::text(t.to_string()))).collect();
                 if !emit(row)? {
                     return Ok(false);
@@ -1602,13 +1912,21 @@ pub fn find_set(src: &str) -> Option<crate::funcs::SetF> {
                 }
                 let doing = peer.doing.lock().clone();
                 let time = |t: i64| if t == 0 { Val::Null } else { Val::Time(t) };
+                let (me, owner) = (roles::current(), roles::oid_of(&peer.user));
+                // 3375 is pg_read_all_stats.
+                let may_see = roles::has_rights_of(me, 3375) || owner.is_some_and(|o| roles::is_member(me, o));
+                let card = peer.certificate.as_deref().and_then(crate::trust::Card::read);
+                let name_of = |is_issuer: bool| card.as_ref().map_or(Val::Null, |c| Val::text(c.slashed(is_issuer)));
                 let row = s.columns.iter().map(|(name, _)| match name.as_str() {
                     "datid" => Val::Int(peer.database_id() as i64),
                     "pid" => Val::Int(peer.pid as i64),
                     "usesysid" => Val::Int(roles::oid_of(&peer.user).unwrap_or(0) as i64),
                     "application_name" => Val::text(doing.app.clone()),
+                    "query" if !may_see => Val::text("<insufficient privilege>".to_string()),
+                    _ if !may_see => Val::Null,
                     "state" => Val::text(doing.state.to_string()),
                     "query" => Val::text(doing.query.clone()),
+                    "query_id" if doing.number != 0 => Val::Int(doing.number),
                     "xact_start" => time(doing.xact_start),
                     "query_start" => time(doing.query_start),
                     "backend_start" => Val::Time(peer.started),
@@ -1617,9 +1935,12 @@ pub fn find_set(src: &str) -> Option<crate::funcs::SetF> {
                     "wait_event" if doing.state != "active" => Val::text("ClientRead".to_string()),
                     "client_port" => Val::Int(peer.address.rsplit_once(':').and_then(|a| a.1.parse().ok()).unwrap_or(-1)),
                     "ssl" => Val::Bool(peer.has_tls),
-                    "sslversion" if peer.has_tls => Val::text("TLSv1.3".to_string()),
-                    "sslcipher" if peer.has_tls => Val::text("TLS_CHACHA20_POLY1305_SHA256".to_string()),
+                    "sslversion" if peer.has_tls => Val::text(crate::tls::VERSION_NAME.to_string()),
+                    "sslcipher" if peer.has_tls => Val::text(crate::tls::SUITE_NAME.to_string()),
                     "sslbits" if peer.has_tls => Val::Int(256),
+                    "ssl_client_dn" => name_of(false),
+                    "ssl_issuer_dn" => name_of(true),
+                    "ssl_client_serial" => card.as_ref().map_or(Ok(Val::Null), |c| crate::binary::read_text(c.serial.as_bytes(), NUMERIC)).unwrap_or(Val::Null),
                     "backend_type" => Val::text(peer.kind.lock().to_string()),
                     _ => Val::Null,
                 }).collect();
@@ -1630,43 +1951,35 @@ pub fn find_set(src: &str) -> Option<crate::funcs::SetF> {
             Ok(true)
         },
         "pg_lock_status" => |s, _, _, emit| {
+            let mut all: Vec<(Tag, u8, u32, bool)> = crate::twophase::tables().into_iter().map(|(db, id, strength, pid)| (Tag::Table(db, id), strength, pid, true)).collect();
             for peer in peers::all() {
-                let tables = peer.tables.lock().clone();
-                for (id, strength) in tables {
-                    let row = s.columns.iter().map(|(name, _)| match name.as_str() {
-                        "locktype" => Val::text("relation".to_string()),
-                        "database" => Val::Int(peer.database_id() as i64),
-                        "relation" => Val::Int(id as i64),
-                        "pid" => Val::Int(peer.pid as i64),
-                        "mode" => {
-                            // As `AccessShareLock` for `access share`.
-                            let words = crate::sql::LOCK_MODES.get(usize::from(strength).saturating_sub(1)).copied().unwrap_or_default();
-                            let words = words.split(' ').map(|w| w.get(..1).unwrap_or_default().to_uppercase() + w.get(1..).unwrap_or_default());
-                            Val::text(words.collect::<String>() + "Lock")
-                        }
-                        "granted" => Val::Bool(true),
-                        "fastpath" => Val::Bool(false),
-                        "virtualtransaction" => Val::text(format!("{}/0", peer.pid)),
-                        _ => Val::Null,
-                    }).collect();
-                    if !emit(row)? {
-                        return Ok(false);
-                    }
+                let held: Vec<(u32, u8)> = peer.tables.lock().clone();
+                let database = peer.database_id();
+                all.extend(held.into_iter().map(|(id, strength)| (Tag::Table(database, id), strength, peer.pid, true)));
+                if let Some(locks::Want::Lock(_, strength, tag)) = &*peer.want.lock() {
+                    all.push((*tag, *strength, peer.pid, false));
                 }
             }
-            for ((database, key, is_pair), pid, is_shared) in peers::held() {
-                let row = s.columns.iter().map(|(name, _)| match name.as_str() {
-                    "locktype" => Val::text("advisory".to_string()),
-                    "database" => Val::Int(database as i64),
-                    "classid" => Val::Int(key >> 32 & 0xffff_ffff),
-                    "objid" => Val::Int(key & 0xffff_ffff),
-                    "objsubid" => Val::Int(1 + is_pair as i64),
-                    "pid" if pid >= crate::twophase::FIRST_NUMBER => Val::Null,
-                    "pid" => Val::Int(pid as i64),
-                    "mode" => Val::text(if is_shared { "ShareLock" } else { "ExclusiveLock" }.to_string()),
-                    "granted" => Val::Bool(true),
-                    "fastpath" => Val::Bool(false),
-                    "virtualtransaction" => Val::text(format!("{pid}/0")),
+            all.extend(locks::held().into_iter().map(|(tag, pid, strength)| (tag, strength, pid, true)));
+            for (tag, strength, pid, is_granted) in all {
+                let row = s.columns.iter().map(|(name, _)| match (name.as_str(), tag) {
+                    ("locktype", Tag::Table(..)) => Val::text("relation".to_string()),
+                    ("locktype", Tag::Object(..)) => Val::text("object".to_string()),
+                    ("locktype", Tag::Key(..)) => Val::text("advisory".to_string()),
+                    ("database", Tag::Table(db, _) | Tag::Object(db, ..) | Tag::Key(db, ..)) => Val::Int(db as i64),
+                    ("relation", Tag::Table(_, id)) => Val::Int(id as i64),
+                    ("classid", Tag::Object(_, class, _)) => Val::Int(class as i64),
+                    ("classid", Tag::Key(_, key, _)) => Val::Int(key >> 32 & 0xffff_ffff),
+                    ("objid", Tag::Object(_, _, id)) => Val::Int(id as i64),
+                    ("objid", Tag::Key(_, key, _)) => Val::Int(key & 0xffff_ffff),
+                    ("objsubid", Tag::Object(..)) => Val::Int(0),
+                    ("objsubid", Tag::Key(_, _, is_pair)) => Val::Int(1 + is_pair as i64),
+                    ("pid", _) if pid >= crate::twophase::FIRST_NUMBER => Val::Null,
+                    ("pid", _) => Val::Int(pid as i64),
+                    ("mode", _) => Val::text(locks::mode_name(strength)),
+                    ("granted", _) => Val::Bool(is_granted),
+                    ("fastpath", _) => Val::Bool(false),
+                    ("virtualtransaction", _) => Val::text(format!("{pid}/0")),
                     _ => Val::Null,
                 }).collect();
                 if !emit(row)? {
@@ -1742,11 +2055,105 @@ pub fn find_set(src: &str) -> Option<crate::funcs::SetF> {
             }
             Ok(true)
         },
+        "pg_get_loaded_modules" => |_, _, _, emit| {
+            for name in crate::modules::loaded() {
+                if !emit(vec![Val::text(name.to_string()), Val::text(crate::SERVER_VERSION.to_string()), Val::text(format!("{name}.so"))])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
         // There is nothing that these could list.
-        "pg_hba_file_rules" | "pg_ident_file_mappings" | "pg_config"
-        | "pg_get_backend_memory_contexts" | "pg_get_shmem_allocations" | "pg_get_shmem_allocations_numa"
-        | "pg_timezone_abbrevs_abbrevs" | "pg_timezone_abbrevs_zone" | "pg_get_wait_events" | "pg_get_aios"
-        | "pg_get_multixact_members" | "pg_get_loaded_modules" => |_, _, _, _| Ok(true),
+        "pg_get_backend_memory_contexts" | "pg_get_shmem_allocations" | "pg_get_shmem_allocations_numa"
+        | "pg_get_aios"
+        | "pg_get_multixact_members" => |_, _, _, _| Ok(true),
+        "pg_ident_file_mappings" => |_, _, _, emit| {
+            let mut number = 0;
+            for e in crate::hba::entries(&crate::hba::ident_path()) {
+                let mut row = vec![Val::Null, Val::text(e.file.clone()), Val::Int(e.line as i64)];
+                match crate::hba::mapping(&e) {
+                    Err(fault) => row.extend([Val::Null, Val::Null, Val::Null, Val::text(fault)]),
+                    Ok((map, system, user)) => {
+                        number += 1;
+                        *at_mut(&mut row, 0) = Val::Int(number);
+                        row.extend([Val::text(map.text), Val::text(system.text), Val::text(user.text), Val::Null]);
+                    }
+                }
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_hba_file_rules" => |_, _, _, emit| {
+            let mut number = 0;
+            for e in crate::hba::entries(&crate::hba::path()) {
+                let texts = |all: Vec<String>| text_list(all.into_iter().map(Val::text).collect());
+                let maybe = |t: Option<String>| t.map_or(Val::Null, Val::text);
+                let mut row = vec![Val::Null, Val::text(e.file.clone()), Val::Int(e.line as i64)];
+                let fault = match crate::hba::rule(&e) {
+                    Err(fault) => {
+                        row.extend(vec![Val::Null; 7]);
+                        Val::text(fault)
+                    }
+                    Ok(r) => {
+                        number += 1;
+                        *at_mut(&mut row, 0) = Val::Int(number);
+                        let (address, mask) = r.address.shown();
+                        let names = |all: &[crate::hba::Word]| texts(all.iter().map(|w| w.text.clone()).collect());
+                        let options = r.options();
+                        let options = if options.is_empty() { Val::Null } else { texts(options) };
+                        row.extend([Val::text(r.kind.clone()), names(&r.databases), names(&r.users), maybe(address), maybe(mask), Val::text(r.method.name().to_string()), options]);
+                        Val::Null
+                    }
+                };
+                row.push(fault);
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_config" => |_, _, _, emit| {
+            // PostgreSQL says `not recorded` too where it doesn't know how it was built, and this has no such folders.
+            const NAMES: &str = "BINDIR DOCDIR HTMLDIR INCLUDEDIR PKGINCLUDEDIR INCLUDEDIR-SERVER LIBDIR PKGLIBDIR LOCALEDIR MANDIR SHAREDIR SYSCONFDIR PGXS CONFIGURE CC CPPFLAGS CFLAGS CFLAGS_SL LDFLAGS LDFLAGS_EX LDFLAGS_SL LIBS VERSION";
+            for name in NAMES.split(' ') {
+                if !emit(vec![Val::text(name.to_string()), Val::text(if name == "VERSION" { crate::VERSION.to_string() } else { "not recorded".to_string() })])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_timezone_abbrevs_abbrevs" | "pg_timezone_abbrevs_zone" => |s, _, _, emit| {
+            let now = crate::session::now();
+            let own = settings::current().zone.clone();
+            let meant = |zone: &settings::Zone, name: &str| {
+                let offset = zone.meaning(name, now.div_euclid(1_000_000));
+                (offset, if zone.at(now).0 == offset { zone.is_summer(now) } else { name.ends_with("ST") && !zone.is_summer(now) || name.ends_with("DT") })
+            };
+            let mut all: Vec<(String, (i64, bool))> = Vec::new();
+            if s.info.name.ends_with("_zone") {
+                all.extend(own.shorts().into_iter().map(|n| (n.clone(), meant(&own, &n))));
+            } else {
+                for f in &catalog::lines(crate::moment::SHORT_NAMES) {
+                    let what = match at(f, 1).parse() {
+                        Ok(offset) => (offset, f.get(2) == Some(&"D")),
+                        Err(_) => match settings::zone_named(at(f, 1)) {
+                            Some(zone) => meant(&zone, at(f, 0)),
+                            None => continue,
+                        },
+                    };
+                    all.push((at(f, 0).to_string(), what));
+                }
+                all.sort();
+            }
+            for (name, (offset, is_summer)) in all {
+                if !emit(vec![Val::text(name), Val::Interval(Interval { months: 0, days: 0, us: offset * 1_000_000 }), Val::Bool(is_summer)])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
         "show_all_file_settings" => |_, _, _, emit| {
             for (i, l) in crate::config::lines().into_iter().filter(|l| !l.file.is_empty()).enumerate() {
                 let fault = l.fault.map_or(Val::Null, Val::text);
@@ -1862,6 +2269,65 @@ pub fn find_set(src: &str) -> Option<crate::funcs::SetF> {
                 "stats_reset" => crate::subscribe::last_reset(id).map_or(Val::Null, Val::Time),
                 name => Val::Int(crate::subscribe::counted(id, name)),
             }).collect())
+        },
+        "pg_stat_get_io" | "pg_stat_get_backend_io" => |s, _, v, emit| {
+            let (lines, is_own) = match v.first() {
+                None => (tally::lines(), false),
+                Some(_) => (peers::all().iter().find(|p| has(v, 0) && i64::from(p.pid) == int(v, 0)).map_or(Vec::new(), |p| tally::lines_of_peer(p)), true),
+            };
+            for line in lines {
+                let row = s.columns.iter().map(|(name, ty)| match name.as_str() {
+                    "backend_type" => Val::text(line.kind.to_string()),
+                    "object" => Val::text(line.object.to_string()),
+                    "context" => Val::text(line.context.to_string()),
+                    "stats_reset" => if is_own { some_time(line.reset) } else { reset_or_start(line.reset) },
+                    // How long it took isn't measured, as with `track_io_timing` off.
+                    "read_time" | "write_time" | "writeback_time" | "extend_time" | "fsync_time" => {
+                        let op = match name.as_str() {
+                            "fsync_time" => "fsyncs",
+                            "read_time" => "reads",
+                            "write_time" => "writes",
+                            "writeback_time" => "writebacks",
+                            _ => "extends",
+                        };
+                        let is_known = tally::OP_NAMES.iter().position(|n| *n == op).is_some_and(|p| at(&line.counts, p).is_some());
+                        if is_known { Val::Float(0.0) } else { Val::Null }
+                    }
+                    name => match tally::OP_NAMES.iter().position(|n| *n == name).and_then(|p| *at(&line.counts, p)) {
+                        Some(n) if *ty == NUMERIC => Val::Num(Dec::int(n.cast_signed())),
+                        Some(n) => Val::Int(n.cast_signed()),
+                        None => Val::Null,
+                    },
+                }).collect();
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_stat_get_backend_idset" => |_, _, _, emit| {
+            for peer in peers::all() {
+                if !emit(vec![Val::Int(peer.pid as i64)])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_stat_get_slru" => |s, _, _, emit| {
+            for cache in tally::CACHES {
+                let row = s.columns.iter().map(|(name, _)| match name.as_str() {
+                    "name" => Val::text(cache.to_string()),
+                    "stats_reset" => reset_or_start(tally::reset_time(cache)),
+                    _ => Val::Int(0),
+                }).collect();
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "pg_stat_get_recovery_prefetch" => |s, _, _, emit| {
+            emit(s.columns.iter().map(|(name, _)| if name == "stats_reset" { reset_or_start(tally::reset_time("recovery_prefetch")) } else { Val::Int(0) }).collect())
         },
         src if src.starts_with("pg_stat_get_") => |_, _, _, _| Ok(true),
         _ => return crate::builtin::find_set(src),

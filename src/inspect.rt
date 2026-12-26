@@ -1,0 +1,563 @@
+//! The extensions that look at how tables and indexes are stored: pgstattuple, pg_freespacemap, pg_visibility, pgrowlocks,
+//! pg_prewarm and pg_buffercache. A page here isn't laid out as PostgreSQL's is, and an index's inner pages are only in
+//! memory, so the numbers are about what takes up the room here.
+
+use crate::ast::Strength;
+use crate::catalog;
+use crate::db::{self, Object};
+use crate::eval::{Ctx, F};
+use crate::funcs::{R, SetF, int, num, text};
+use crate::heap::{Heap, Index, Kind, PageRef, Table, tid};
+use crate::info::oid;
+use crate::kinds;
+use crate::peers;
+use crate::roles;
+use crate::store;
+use crate::types::{List, Res, Ty, Val, err, err_detail, err_hint};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+const PAGE: usize = 8192;
+/// The header that PostgreSQL counts as a part of a row.
+const HEADER: usize = 24;
+
+/// A relation that someone asks about.
+#[derive(Drop)]
+pub struct Target {
+    pub name: String,
+    /// As `pg_class.relkind`.
+    pub kind: u8,
+    pub table: Option<Arc<Table>>,
+    pub index: Option<Arc<Index>>,
+}
+
+impl Target {
+    pub fn find(id: u32) -> Res<Target> {
+        let db = db::the();
+        let bare = |name: &str, kind: u8| Target { name: name.to_string(), kind, table: None, index: None };
+        Ok(match db.object(id) {
+            Some(Object::Table(t)) => {
+                let kind = if t.kin.split.is_some() { b'p' } else if t.view.is_some() { b'm' } else if t.remote.is_some() { b'f' } else { b'r' };
+                Target { name: t.name.clone(), kind, table: Some(t), index: None }
+            }
+            Some(Object::View(v)) => bare(&v.name, b'v'),
+            Some(Object::Sequence(s)) => bare(&s.name, b'S'),
+            Some(Object::Composite(c)) => bare(&c.name, b'c'),
+            _ => match (db.index_by_id(id), catalog::system_rel(id)) {
+                (Some((t, i)), _) => Target { name: i.name.clone(), kind: if t.kin.split.is_some() { b'I' } else { b'i' }, table: Some(t), index: Some(i) },
+                (None, Some(rel)) => bare(rel.name, rel.kind),
+                _ => return err("XX000", format!("could not open relation with OID {id}")),
+            },
+        })
+    }
+
+    /// The one that an argument stands for, which is its oid or its name.
+    fn of(v: &[Val]) -> Res<Target> {
+        Target::find(match v.first() {
+            Some(Val::Text(name)) => catalog::reg_named(2205, name)?,
+            _ => oid(v, 0),
+        })
+    }
+
+    pub fn refuse<T: Drop>(&self, code: &'static str, msg: String) -> Res<T> {
+        let kind = match self.kind {
+            b'r' => "tables",
+            b'i' => "indexes",
+            b'S' => "sequences",
+            b'v' => "views",
+            b'm' => "materialized views",
+            b'c' => "composite types",
+            b'f' => "foreign tables",
+            b'p' => "partitioned tables",
+            _ => "partitioned indexes",
+        };
+        err_detail(code, msg, format!("This operation is not supported for {kind}."))
+    }
+
+    pub fn has_storage(&self) -> bool {
+        matches!(self.kind, b'r' | b'i' | b'S' | b'm' | b't')
+    }
+
+    /// What has its pages. The system's tables and sequences have none here.
+    fn heap(&self) -> Option<Arc<Heap>> {
+        match (&self.index, &self.table) {
+            (Some(i), _) => Some(i.tree.heap.clone()),
+            (None, Some(t)) => Some(t.heap.clone()),
+            _ => None,
+        }
+    }
+
+    fn pages(&self) -> Vec<PageRef> {
+        self.heap().map_or(Vec::new(), |h| h.pages.read().clone())
+    }
+
+    /// How many pages a file of PostgreSQL's would seem to have. What is empty here has some there.
+    fn page_count(&self) -> usize {
+        match (&self.index, &self.table) {
+            (None, Some(_)) => self.pages().len(),
+            _ => self.pages().len().max(1),
+        }
+    }
+}
+
+
+fn count(n: usize) -> Val<'static> {
+    Val::Int(n as i64)
+}
+
+fn percent(part: usize, whole: usize) -> f64 {
+    if whole == 0 { 0.0 } else { 100.0 * part as f64 / whole as f64 }
+}
+
+/// With two digits, as the functions of pgstattuple have it that give text at first.
+fn rounded(n: f64) -> Val<'static> {
+    Val::Float((n * 100.0).round() / 100.0)
+}
+
+/// What a table's pages, or an index's, have.
+#[derive(Default, Drop)]
+struct Load {
+    pages: usize,
+    live: usize,
+    live_size: usize,
+    dead: usize,
+    dead_size: usize,
+    free: usize,
+    empty: usize,
+}
+
+fn load(t: &Target, c: &Ctx) -> Res<Load> {
+    let me = peers::me();
+    let txns = &db::the().storage.txns;
+    let mut out = Load::default();
+    for frame in t.pages() {
+        me.check()?;
+        let page = frame.read();
+        out.pages += 1;
+        if t.index.is_some() {
+            let (entries, size) = page.leaf_ref().load();
+            out.live += entries;
+            out.live_size += size;
+            out.free += PAGE.saturating_sub(size);
+            out.empty += (entries == 0) as usize;
+            continue;
+        }
+        out.free += page.room();
+        for (i, s) in page.slots.iter().enumerate().filter(|(i, _)| page.holds_row(*i)) {
+            let size = page.row(i).len() + HEADER;
+            // What a transaction is still adding or taking away counts as there.
+            let is_live = txns.sees(s.xmin, s.xmax, &c.env.snap) || txns.is_running(s.xmin) || txns.is_running(s.xmax);
+            let (rows, sizes) = if is_live { (&mut out.live, &mut out.live_size) } else { (&mut out.dead, &mut out.dead_size) };
+            *rows += 1;
+            *sizes += size;
+        }
+    }
+    Ok(out)
+}
+
+fn stat_tuple(c: &Ctx, v: &[Val], is_rough: bool) -> Res<Vec<Val<'static>>> {
+    let t = Target::of(v)?;
+    if is_rough {
+        if !matches!(t.kind, b'r' | b'm' | b't') {
+            return t.refuse("0A000", format!("relation \"{}\" is of wrong relation kind", t.name));
+        }
+    } else if let (b'i', Some(i)) = (t.kind, &t.index) {
+        if !i.is_valid {
+            return err("55000", format!("index \"{}\" is not valid", t.name));
+        }
+        if !matches!(i.method.as_str(), "btree" | "hash" | "gist") {
+            return err("0A000", format!("index \"{}\" ({} index) is not supported", t.name, i.method));
+        }
+    } else if !matches!(t.kind, b'r' | b'm' | b't' | b'S') {
+        return t.refuse("0A000", format!("cannot get tuple-level statistics for relation \"{}\"", t.name));
+    }
+    let l = load(&t, c)?;
+    let len = l.pages * PAGE;
+    let shares = [percent(l.live_size, len), percent(l.dead_size, len), percent(l.free, len)];
+    let [live, dead, free] = shares.map(|n| if is_rough { Val::Float(n) } else { rounded(n) });
+    let mut out = vec![count(len)];
+    if is_rough {
+        // It looks at all pages, so that nothing is a guess.
+        out.push(Val::Float(if len == 0 { 0.0 } else { 100.0 }));
+    }
+    out.extend([count(l.live), count(l.live_size), live, count(l.dead), count(l.dead_size), dead, count(l.free), free]);
+    Ok(out)
+}
+
+/// The index that an argument stands for, if it is of a kind.
+fn index_of(v: &[Val], method: &str, word: &str) -> Res<Target> {
+    let t = Target::of(v)?;
+    match &t.index {
+        Some(i) if t.kind == b'i' && i.method == method => {
+            if i.is_valid { Ok(t) } else { err("55000", format!("index \"{}\" is not valid", t.name)) }
+        }
+        _ => err("42809", format!("relation \"{}\" is not a {word} index", t.name)),
+    }
+}
+
+fn stat_index(c: &Ctx, v: &[Val]) -> Res<Vec<Val<'static>>> {
+    let t = index_of(v, "btree", "btree")?;
+    let l = load(&t, c)?;
+    // An index without entries has no leaf there.
+    let leaves = if l.live == 0 { 0 } else { l.pages - l.empty };
+    let full = leaves * PAGE;
+    let density = if leaves == 0 { f64::NAN } else { 100.0 - percent(full - l.live_size.min(full), full) };
+    let level = Val::Int((leaves > 1) as i64);
+    let empty = if leaves == 0 { 0 } else { l.empty };
+    let fragments = if leaves == 0 { f64::NAN } else { 0.0 };
+    Ok(vec![Val::Int(4), level, count(t.page_count() * PAGE), Val::Int(0), Val::Int(0), count(leaves), count(empty), Val::Int(0), rounded(density), rounded(fragments)])
+}
+
+fn stat_hash(c: &Ctx, v: &[Val]) -> Res<Vec<Val<'static>>> {
+    let t = index_of(v, "hash", "hash")?;
+    let l = load(&t, c)?;
+    let none = Val::Int(0);
+    Ok(vec![Val::Int(4), count(l.pages), none.clone(), none.clone(), none.clone(), count(l.live), none, Val::Float(percent(l.free, l.pages * PAGE))])
+}
+
+fn stat_lists(v: &[Val]) -> Res<Vec<Val<'static>>> {
+    let t = index_of(v, "gin", "GIN")?;
+    let waiting = t.index.as_ref().map_or(0, |i| i.tree.waiting());
+    Ok(vec![Val::Int(2), count(waiting.div_ceil(PAGE / 32)), count(waiting)])
+}
+
+fn page_count(v: &[Val]) -> R {
+    let t = Target::of(v)?;
+    if !t.has_storage() {
+        return t.refuse("42809", format!("cannot get page count of relation \"{}\"", t.name));
+    }
+    num(t.page_count() as i64)
+}
+
+/// The bytes that are free in a page, as roughly as PostgreSQL notes them.
+fn free_space(v: &[Val]) -> R {
+    let t = Target::of(v)?;
+    if !t.has_storage() {
+        return t.refuse("42809", format!("relation \"{}\" does not have storage", t.name));
+    }
+    let number = int(v, 1);
+    if !(0..=0xffff_fffe).contains(&number) {
+        return err("22023", "invalid block number".to_string());
+    }
+    // An index has no such map for pages that are in use.
+    let page = if t.index.is_some() { None } else { t.heap().filter(|h| (number as usize) < h.page_count()).map(|h| h.page(number as usize)) };
+    num(page.map_or(0, |p| p.read().room() / 32 * 32) as i64)
+}
+
+/// A table whose pages can be all visible.
+fn with_map(v: &[Val]) -> Res<Target> {
+    let t = Target::of(v)?;
+    if matches!(t.kind, b'r' | b'm' | b't') { Ok(t) } else { t.refuse("42809", format!("relation \"{}\" is of wrong relation kind", t.name)) }
+}
+
+/// Whether everyone sees all of a page, `times` over. There is one mark for that here, which also says that the rows
+/// have no transaction ids any more.
+fn page_flags(v: &[Val], times: usize) -> Res<Vec<Val<'static>>> {
+    let t = with_map(v)?;
+    let number = int(v, 1);
+    if !(0..=0xffff_fffe).contains(&number) {
+        return err("22023", "invalid block number".to_string());
+    }
+    let is_open = t.pages().get(number as usize).is_some_and(|p| p.read().is_all_visible);
+    Ok(vec![Val::Bool(is_open); times])
+}
+
+fn doubt(v: &[Val]) -> R {
+    let t = with_map(v)?;
+    t.pages().iter().for_each(|p| p.write().doubt());
+    Ok(Val::text(String::new()))
+}
+
+fn prewarm(v: &[Val]) -> R {
+    if v.first().is_none_or(|v| v.is_null()) {
+        return err("22023", "relation cannot be null".to_string());
+    }
+    if v.get(1).is_none_or(|v| v.is_null()) {
+        return err("22023", "prewarm type cannot be null".to_string());
+    }
+    if !matches!(text(v, 1), "prefetch" | "read" | "buffer") {
+        return err_hint("22023", "invalid prewarm type".to_string(), "Valid prewarm types are \"prefetch\", \"read\", and \"buffer\".");
+    }
+    if v.get(2).is_none_or(|v| v.is_null()) {
+        return err("22023", "relation fork cannot be null".to_string());
+    }
+    let t = Target::of(v)?;
+    // An index has no privileges of its own.
+    roles::check(if let (Some(_), Some(table)) = (&t.index, &t.table) { table.id } else { oid(v, 0) }, b'r', 0)?;
+    if !t.has_storage() {
+        return t.refuse("42809", format!("relation \"{}\" does not have storage", t.name));
+    }
+    match text(v, 2) {
+        "main" => {}
+        "fsm" | "vm" | "init" => return err("22023", format!("fork \"{}\" does not exist for this relation", text(v, 2))),
+        _ => return err_hint("22023", "invalid fork name".to_string(), "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\"."),
+    }
+    let pages = t.pages();
+    let count = pages.len() as i64;
+    let bound = |i: usize, usual: i64, what: &str| match v.get(i) {
+        Some(Val::Int(n)) if *n < 0 || *n >= count => err("22023", format!("{what} block number must be between 0 and {}", count - 1)),
+        Some(Val::Int(n)) => Ok(*n),
+        _ => Ok(usual),
+    };
+    let (first, last) = (bound(3, 0, "starting")?, bound(4, count - 1, "ending")?);
+    let me = peers::me();
+    let mut done = 0;
+    for page in pages.iter().skip(first as usize).take((last - first + 1).max(0) as usize) {
+        me.check()?;
+        drop(page.read());
+        done += 1;
+    }
+    num(done)
+}
+
+/// A page that is in memory.
+#[derive(Drop)]
+struct Held {
+    database: u32,
+    relation: u32,
+    heap: Arc<Heap>,
+    frame: PageRef,
+    is_dirty: bool,
+    is_used: bool,
+}
+
+fn each_held(f: &mut dyn FnMut(Held) -> Res<bool>) -> Res<()> {
+    for db in db::the().databases() {
+        for t in db.every_table() {
+            let own = [(t.id, t.heap.clone())];
+            let heaps = own.into_iter().chain(t.indexes.iter().map(|i| (i.id, i.tree.heap.clone())));
+            for (relation, heap) in heaps {
+                let frames = heap.pages.read().clone();
+                for frame in frames {
+                    let Some((is_dirty, is_used)) = frame.held() else { continue };
+                    if !f(Held { database: db.id, relation, heap: heap.clone(), frame, is_dirty, is_used })? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cache(emit: &mut dyn FnMut(Vec<Val<'static>>) -> Res<bool>) -> Res<bool> {
+    let mut id = 0;
+    let mut goes_on = true;
+    each_held(&mut |h| {
+        id += 1;
+        // How often a page was used isn't counted, only that it was.
+        let row = vec![Val::Int(id), Val::Int(h.relation as i64), Val::Int(1663), Val::Int(h.database as i64), Val::Int(0), count(h.frame.number), Val::Bool(h.is_dirty), Val::Int(h.is_used as i64), Val::Int(0)];
+        goes_on = emit(row)?;
+        Ok(goes_on)
+    })?;
+    while goes_on && id < store::buffers() {
+        id += 1;
+        let mut row = vec![Val::Null; 9];
+        row.splice(..1, [Val::Int(id)]);
+        goes_on = emit(row)?;
+    }
+    Ok(goes_on)
+}
+
+/// How many pages are in memory, and how many of those lack a change in the file: first those that weren't used lately.
+fn uses() -> Res<[(i64, i64); 2]> {
+    let (mut idle, mut used) = ((0, 0), (0, 0));
+    each_held(&mut |h| {
+        let of = if h.is_used { &mut used } else { &mut idle };
+        of.0 += 1;
+        of.1 += h.is_dirty as i64;
+        Ok(true)
+    })?;
+    Ok([idle, used])
+}
+
+fn check_super(name: &str) -> Res<()> {
+    if roles::is_superuser(&crate::settings::current().user) { Ok(()) } else { err("42501", format!("must be superuser to use {name}()")) }
+}
+
+/// Drops the pages from memory that fit. How many went, how many of those had to be written, and how many are in use.
+fn evict(fits: &dyn Fn(&Held) -> bool) -> Res<[i64; 3]> {
+    let (mut gone, mut written, mut busy) = (0, 0, 0);
+    let Some(store) = store::get() else { return Ok([0; 3]) };
+    each_held(&mut |h| {
+        if fits(&h) {
+            match store.evict(&h.heap, &h.frame, &db::the().storage.txns) {
+                Some(was_dirty) => (gone, written) = (gone + 1, written + was_dirty as i64),
+                None => busy += 1,
+            }
+        }
+        Ok(true)
+    })?;
+    Ok([gone, written, busy])
+}
+
+fn evict_one(v: &[Val]) -> Res<Vec<Val<'static>>> {
+    check_super("pg_buffercache_evict")?;
+    let wanted = int(v, 0);
+    if wanted < 1 || wanted > store::buffers() {
+        return err("XX000", format!("bad buffer ID: {wanted}"));
+    }
+    let mut found = None;
+    let mut id = 0;
+    each_held(&mut |h| {
+        id += 1;
+        if id == wanted {
+            found = Some(h);
+        }
+        Ok(id < wanted)
+    })?;
+    let done = match (found, store::get()) {
+        (Some(h), Some(store)) => store.evict(&h.heap, &h.frame, &db::the().storage.txns),
+        _ => None,
+    };
+    Ok(vec![Val::Bool(done.is_some()), Val::Bool(done == Some(true))])
+}
+
+fn mode(strength: Strength) -> &'static str {
+    match strength {
+        Strength::KeyShare => "For Key Share",
+        Strength::Share => "For Share",
+        Strength::NoKeyUpdate => "For No Key Update",
+        Strength::Update => "For Update",
+    }
+}
+
+fn row_locks(c: &Ctx, v: &[Val], emit: &mut dyn FnMut(Vec<Val<'static>>) -> Res<bool>) -> Res<bool> {
+    let t = Target::of(v)?;
+    let table = match (&t.table, t.kind) {
+        (_, b'p') => return err_detail("42809", format!("\"{}\" is a partitioned table", t.name), "Partitioned tables do not contain rows.".to_string()),
+        (table, b'r') => table.clone(),
+        _ => return err("42809", format!("\"{}\" is not a table", t.name)),
+    };
+    let Some(table) = table else { return Ok(true) };
+    if let Err(e) = roles::check(table.id, b'r', 0) {
+        // The role pg_stat_scan_tables.
+        if !roles::has_rights_of(roles::current(), 3377) {
+            return Err(e);
+        }
+    }
+    let txns = &db::the().storage.txns;
+    let peers = peers::all();
+    let pid_of = |xid: u64| peers.iter().find(|p| p.xid.load(Ordering::Relaxed) == xid || txns.is_same(p.xid.load(Ordering::Relaxed), xid)).map_or(0, |p| p.pid);
+    for (i, frame) in t.pages().iter().enumerate() {
+        peers::me().check()?;
+        let mut found = Vec::new();
+        {
+            let page = frame.read();
+            for j in page.visible_slots(txns, &c.env.snap) {
+                let Some(s) = page.slots.get(j) else { continue };
+                let mut all: Vec<(u64, &str)> = table.heap.holders(tid(i, j)).into_iter().filter(|h| txns.is_running(h.0)).map(|h| (h.0, mode(h.1))).collect();
+                if s.xmax != 0 && txns.is_running(s.xmax) {
+                    all.push((s.xmax, if s.keeps_key { "No Key Update" } else { "Update" }));
+                }
+                if !all.is_empty() {
+                    found.push((j, all));
+                }
+            }
+        }
+        for (j, all) in found {
+            let first = all.first().map_or(0, |a| a.0);
+            let ids = List::array(Ty::from_oid(28), all.iter().map(|a| Val::Int(low(a.0))).collect());
+            let modes = List::array(Ty::Text, all.iter().map(|a| Val::text(a.1.to_string())).collect());
+            let pids = List::array(Ty::Int4, all.iter().map(|a| Val::Int(pid_of(a.0) as i64)).collect());
+            if !emit(vec![kinds::tid(i, j), Val::Int(low(first)), Val::Bool(all.len() > 1), ids, modes, pids])? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// An id as the type `xid` shows it.
+fn low(xid: u64) -> i64 {
+    (xid & 0xffff_ffff) as i64
+}
+
+pub fn find(symbol: &str) -> Option<F> {
+    Some(match symbol {
+        "pg_relpages_v1_5" | "pg_relpagesbyid_v1_5" => |_, _, v| page_count(v),
+        "pg_freespace" => |_, _, v| free_space(v),
+        "pg_truncate_visibility_map" => |_, _, v| doubt(v),
+        "pg_prewarm" => |_, _, v| prewarm(v),
+        "autoprewarm_start_worker" | "autoprewarm_dump_now" => |_, _, _| err("55000", "autoprewarm is disabled".to_string()),
+        _ => return None,
+    })
+}
+
+pub fn find_set(symbol: &str) -> Option<SetF> {
+    Some(match symbol {
+        "pgstattuple_v1_5" | "pgstattuplebyid_v1_5" => SetF(|_, c, v, emit| emit(stat_tuple(c, v, false)?)),
+        "pgstattuple_approx_v1_5" => SetF(|_, c, v, emit| emit(stat_tuple(c, v, true)?)),
+        "pgstatindex_v1_5" | "pgstatindexbyid_v1_5" => SetF(|_, c, v, emit| emit(stat_index(c, v)?)),
+        "pgstathashindex" => SetF(|_, c, v, emit| emit(stat_hash(c, v)?)),
+        "pgstatginindex_v1_5" => SetF(|_, _, v, emit| emit(stat_lists(v)?)),
+        "pg_visibility_map" => SetF(|_, _, v, emit| emit(page_flags(v, 2)?)),
+        "pg_visibility" => SetF(|_, _, v, emit| emit(page_flags(v, 3)?)),
+        "pg_visibility_map_rel" | "pg_visibility_rel" => SetF(|set, _, v, emit| {
+            let times = if set.info.name == "pg_visibility" { 3 } else { 2 };
+            for (i, page) in with_map(v)?.pages().iter().enumerate() {
+                let mut row = vec![count(i)];
+                row.resize(times + 1, Val::Bool(page.read().is_all_visible));
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }),
+        "pg_visibility_map_summary" => SetF(|_, _, v, emit| {
+            let n = with_map(v)?.pages().iter().filter(|p| p.read().is_all_visible).count();
+            emit(vec![count(n), count(n)])
+        }),
+        // Rows in a page that is marked which not everyone sees.
+        "pg_check_frozen" | "pg_check_visible" => SetF(|_, _, v, emit| {
+            for (i, page) in with_map(v)?.pages().iter().enumerate() {
+                let wrong: Vec<usize> = {
+                    let page = page.read();
+                    let is_wrong = |j: usize| page.slots.get(j).is_some_and(|s| matches!(s.kind, Kind::Root | Kind::HeapOnly) && (s.xmin != crate::txn::FROZEN || s.xmax != 0));
+                    if page.is_all_visible { (0..page.slots.len()).filter(|j| is_wrong(*j)).collect() } else { Vec::new() }
+                };
+                for j in wrong {
+                    if !emit(vec![kinds::tid(i, j)])? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }),
+        "pgrowlocks" => SetF(|_, c, v, emit| row_locks(c, v, emit)),
+        "pg_buffercache_pages" => SetF(|_, _, _, emit| cache(emit)),
+        "pg_buffercache_numa_pages" => SetF(|_, _, _, _| err("XX000", "libnuma initialization failed or NUMA is not supported on this platform".to_string())),
+        "pg_buffercache_summary" => SetF(|_, _, _, emit| {
+            let [idle, used] = uses()?;
+            let all = idle.0 + used.0;
+            let mean = if all == 0 { Val::Null } else { Val::Float(used.0 as f64 / all as f64) };
+            emit(vec![Val::Int(all), Val::Int((store::buffers() - all).max(0)), Val::Int(idle.1 + used.1), Val::Int(0), mean])
+        }),
+        "pg_buffercache_usage_counts" => SetF(|_, _, _, emit| {
+            let [idle, used] = uses()?;
+            let free = (store::buffers() - idle.0 - used.0).max(0);
+            let all = [(idle.0 + free, idle.1), used, (0, 0), (0, 0), (0, 0), (0, 0)];
+            for (i, (n, dirty)) in all.into_iter().enumerate() {
+                if !emit(vec![count(i), Val::Int(n), Val::Int(dirty), Val::Int(0)])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }),
+        "pg_buffercache_evict" => SetF(|_, _, v, emit| emit(evict_one(v)?)),
+        "pg_buffercache_evict_relation" => SetF(|_, _, v, emit| {
+            check_super("pg_buffercache_evict_relation")?;
+            let t = Target::of(v)?;
+            if t.table.as_ref().is_some_and(|t| t.is_temporary) {
+                return err("22023", "relation uses local buffers, pg_buffercache_evict_relation() is intended to be used for shared buffers only".to_string());
+            }
+            let wanted = t.heap();
+            emit(evict(&|h| wanted.as_ref().is_some_and(|w| Arc::ptr_eq(w, &h.heap)))?.map(Val::Int).to_vec())
+        }),
+        "pg_buffercache_evict_all" => SetF(|_, _, _, emit| {
+            check_super("pg_buffercache_evict_all")?;
+            emit(evict(&|_| true)?.map(Val::Int).to_vec())
+        }),
+        _ => return None,
+    })
+}

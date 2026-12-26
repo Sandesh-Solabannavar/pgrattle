@@ -1,0 +1,396 @@
+//! The rows of a query that are asked for bit by bit, which another thread may still be reading. They go to a file once they
+//! take too much memory.
+
+use crate::ast::Holding;
+use crate::eval::{Ctx, Env, Row};
+use crate::exec::Exec;
+use crate::expr::{SetCall, X, calls_routine, is_volatile, walk};
+use crate::heap::Table;
+use crate::peers::{Peer, me};
+use crate::plan::{FromCall, Plan, Query};
+use crate::safe::{len32, part};
+use crate::session::Output;
+use crate::spill::{room, temporary, unpack_row, weight};
+use crate::types::{PgErr, Res, Val, err};
+use crate::wal::u32_at;
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+type Vals = Vec<Val<'static>>;
+
+/// How many bytes of rows go to the file together.
+const BLOCK: usize = 1 << 16;
+
+/// Rows by their numbers.
+#[derive(Default, Drop)]
+pub struct Shelf {
+    /// Those that are in memory, and how much of it they take.
+    first: Vec<Vals>,
+    weight: usize,
+    /// The number of rows.
+    len: usize,
+    file: Option<File>,
+    /// Where each block of the file starts, and with which row, and where the last one ends.
+    blocks: Vec<(usize, u64)>,
+    end: u64,
+    /// The block that isn't in the file yet.
+    block: Vec<u8>,
+    /// The rows of the block that was read last, from this number on.
+    near: (usize, Vec<Vals>),
+}
+
+impl Shelf {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn push(&mut self, row: &Row) -> Res<()> {
+        if self.has_room() {
+            return self.push_row(row.owned());
+        }
+        self.pack(row)
+    }
+
+    fn has_room(&self) -> bool {
+        // The first rows are kept without asking how much memory there is.
+        self.len == self.first.len() && (self.weight < 1 << 16 || self.weight < room())
+    }
+
+    pub fn push_row(&mut self, row: Vals) -> Res<()> {
+        if !self.has_room() {
+            return self.pack(&Row::Vals(&row));
+        }
+        self.weight += weight(&row);
+        self.first.push(row);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pack(&mut self, row: &Row) -> Res<()> {
+        {
+            if self.block.is_empty() {
+                self.blocks.push((self.len, self.end));
+            }
+            let start = self.block.len();
+            self.block.extend_from_slice(&[0; 4]);
+            (0..row.width()).for_each(|i| row.get(i).pack(&mut self.block));
+            let size = len32(self.block.len() - start - 4).to_le_bytes();
+            crate::safe::put_at(&mut self.block, start, &size);
+            if self.block.len() >= BLOCK {
+                self.flush()?;
+            }
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn flush(&mut self) -> Res<()> {
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => temporary()?,
+        };
+        crate::spill::io(file.write_all(&self.block))?;
+        crate::tally::count(crate::tally::TEMP_BYTES, self.block.len() as u64);
+        self.file = Some(file);
+        self.end += self.block.len() as u64;
+        self.block.clear();
+        Ok(())
+    }
+
+    /// Hands out all rows in their order, until no more are wanted, which it tells.
+    pub fn each(mut self, emit: &mut dyn FnMut(Vals) -> Res<bool>) -> Res<bool> {
+        let first = std::mem::take(&mut self.first);
+        let from = first.len();
+        for row in first {
+            if !emit(row)? {
+                return Ok(false);
+            }
+        }
+        for i in from..self.len {
+            if let Some(row) = self.get(i)?
+                && !emit(row)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A row by its number, from 0.
+    #[unconfined]
+    pub fn get(&mut self, i: usize) -> Res<Option<Vals>> {
+        if i >= self.len || i < self.first.len() {
+            return Ok(self.first.get(i).cloned());
+        }
+        if i < self.near.0 || i >= self.near.0 + self.near.1.len() {
+            if !self.block.is_empty() {
+                self.flush()?;
+            }
+            let next = self.blocks.partition_point(|b| b.0 <= i);
+            let Some(&(first, from)) = next.checked_sub(1).and_then(|b| self.blocks.get(b)) else { return Ok(None) };
+            let to = self.blocks.get(next).map_or(self.end, |b| b.1);
+            let mut bytes = vec![0; (to - from) as usize];
+            if let Some(file) = &self.file {
+                crate::spill::io(file.read_exact_at(&mut bytes, from))?;
+            }
+            let (mut at, mut rows) = (0, Vec::new());
+            while at < bytes.len() {
+                let size = u32_at(&bytes, at) as usize;
+                rows.push(unpack_row(part(&bytes, at + 4, at + 4 + size)).into_iter().map(|v| v.owned()).collect());
+                at += 4 + size;
+            }
+            self.near = (first, rows);
+        }
+        Ok(self.near.1.get(i - self.near.0).cloned())
+    }
+}
+
+impl Output for Shelf {
+    fn row(&mut self, row: &Row) -> Res<bool> {
+        self.push(row)?;
+        Ok(true)
+    }
+
+    fn restart(&mut self) {
+        *self = Shelf::default();
+    }
+}
+
+#[derive(Default, Drop)]
+struct State {
+    shelf: Shelf,
+    /// What went wrong after those rows.
+    failure: Option<Box<PgErr>>,
+}
+
+/// A query that may still run.
+#[derive(Drop)]
+pub struct Flow {
+    state: Mutex<State>,
+    is_done: AtomicBool,
+    /// Who the thread works as, if there is one.
+    aide: Option<Arc<Peer>>,
+    /// Whether the rest of the rows is wanted after the transaction.
+    survives: bool,
+}
+
+impl Flow {
+    pub fn is_done(&self) -> bool {
+        self.is_done.load(Ordering::Acquire)
+    }
+
+    fn stop(&self) {
+        if let Some(aide) = &self.aide {
+            aide.stop.store(2, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until there is a row of this number, or no more.
+    #[unconfined]
+    fn wait(&self, i: usize, is_patient: bool) -> Res<()> {
+        let me = me();
+        let mut times = 0;
+        while !self.is_done() && self.state.lock().shelf.len <= i {
+            if !is_patient {
+                me.check()?;
+            }
+            times += 1;
+            if times < 100 {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_micros(if times < 200 { 50 } else { 500 }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for the end, as what it reads is about to change, or for good if nobody wants the rest.
+    pub fn settle(&self, is_over: bool) {
+        if is_over && !self.survives {
+            self.stop();
+        }
+        let _ = self.wait(usize::MAX, true);
+    }
+}
+
+/// Ends the wait for a thread, whatever ends the thread.
+struct Finish(Arc<Flow>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.is_done.store(true, Ordering::Release);
+    }
+}
+
+/// The rows of a query for someone who asks for them bit by bit. The thread stops when nobody can.
+pub struct Rows(Arc<Flow>);
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+impl Rows {
+    pub fn row(&self, i: usize) -> Res<Option<Vals>> {
+        self.0.wait(i, false)?;
+        self.0.state.lock().shelf.get(i)
+    }
+
+    /// How many there are, once that is known.
+    pub fn len(&self) -> Res<usize> {
+        self.0.wait(usize::MAX, false)?;
+        Ok(self.0.state.lock().shelf.len)
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.0.is_done() && self.0.state.lock().failure.is_some()
+    }
+
+    /// What went wrong. After that, it only says that it did.
+    pub fn failure(&self) -> Option<Box<PgErr>> {
+        let gone = err::<()>("55000", "portal cannot be run".to_string()).err();
+        let mut state = self.0.state.lock();
+        if state.failure.is_some() { std::mem::replace(&mut state.failure, gone) } else { None }
+    }
+}
+
+/// Takes a query's rows, or the query itself to run it in another thread.
+#[derive(Default, Drop)]
+pub struct Taker {
+    shelf: Shelf,
+    flow: Option<Arc<Flow>>,
+    /// How many pages its tables have to have at least for that.
+    least: usize,
+    survives: bool,
+}
+
+impl Taker {
+    /// For a cursor or a portal, whose client may not want all of the rows.
+    pub fn new(how: Holding) -> Taker {
+        Taker { survives: how.is_held, ..Taker::default() }
+    }
+
+    /// For a loop, which has few rows most of the time.
+    pub fn of_loop() -> Taker {
+        Taker { least: 1000, survives: true, ..Taker::default() }
+    }
+
+    pub fn rows(self, failure: Option<Box<PgErr>>) -> Rows {
+        let Taker { shelf, flow, .. } = self;
+        Rows(flow.unwrap_or_else(|| Arc::new(Flow { state: Mutex::new(State { shelf, failure }), is_done: AtomicBool::new(true), aide: None, survives: true })))
+    }
+}
+
+impl Output for Taker {
+    fn row(&mut self, row: &Row) -> Res<bool> {
+        self.shelf.row(row)
+    }
+
+    fn restart(&mut self) {
+        self.shelf.restart();
+    }
+
+    fn wants_query(&self, query: &Query, tables: &[Arc<Table>]) -> bool {
+        // A thread takes longer to start than a few pages to read.
+        let pages: usize = tables.iter().map(|t| t.heap.page_count()).sum();
+        pages >= 50 && pages >= self.least || self.least == 0 && !is_quick(&query.plan)
+    }
+
+    fn take_query(&mut self, query: Arc<Query>, env: Env) -> Option<Arc<Flow>> {
+        let aide = Arc::new(me().aide());
+        let flow = Arc::new(Flow { state: Mutex::default(), is_done: AtomicBool::new(false), aide: Some(aide.clone()), survives: self.survives });
+        let finish = Finish(flow.clone());
+        let work = move || {
+            let flow = finish.0.clone();
+            let result = run(&flow, &query, env, aide);
+            flow.state.lock().failure = result.err();
+            drop(finish);
+        };
+        if let Err(e) = thread::Builder::new().stack_size(64 << 20).spawn(work) {
+            // The work is gone with its thread.
+            flow.state.lock().failure = err::<()>("53000", format!("could not start a thread: {e}")).err();
+        }
+        self.flow = Some(flow.clone());
+        Some(flow)
+    }
+}
+
+/// What the thread does. Nothing of the query is in use any more when it ends.
+fn run(flow: &Flow, query: &Query, env: Env, aide: Arc<Peer>) -> Res<()> {
+    env.enter_alone(aide);
+    let c = Ctx { env: &env, vars: &[] };
+    Exec::new(&c).run(&query.plan, &mut |row| {
+        flow.state.lock().shelf.push(row)?;
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+/// Whether a plan has no more rows than its tables.
+fn is_quick(plan: &Plan) -> bool {
+    let mut all = matches!(plan, Plan::Once | Plan::Values(_) | Plan::Scan { .. } | Plan::Filter(..) | Plan::Project(..) | Plan::Sort { .. } | Plan::Limit { .. } | Plan::Agg { .. });
+    plan.each_input(&mut |p| all = all && is_quick(p));
+    all
+}
+
+/// Whether a plan needs nothing of the session that runs it, so that another thread can.
+pub fn is_apart(plan: &Plan) -> bool {
+    let mut all = match plan {
+        Plan::System(..) | Plan::Lock { .. } | Plan::Modify(_) | Plan::Ruled(_) => false,
+        Plan::Scan { table, .. } | Plan::Family { root: table, .. } => table.remote.is_none(),
+        Plan::Function { calls, .. } => calls.iter().all(|c| matches!(c, FromCall::Set(s) if is_simple(s))),
+        Plan::Agg { aggs, .. } => aggs.iter().all(|a| a.own.is_none()),
+        Plan::Window { overs, .. } => overs.iter().all(|o| o.agg.as_ref().is_none_or(|a| a.own.is_none())),
+        Plan::Expand { sets, .. } => sets.iter().all(is_simple),
+        _ => true,
+    };
+    plan.each_x(&mut |x| all = all && is_x_apart(x));
+    plan.each_input(&mut |p| all = all && is_apart(p));
+    all
+}
+
+fn is_simple(s: &SetCall) -> bool {
+    matches!(s.info.name, "generate_series" | "unnest")
+}
+
+fn is_x_apart(x: &X) -> bool {
+    let mut all = !is_volatile(x) && !calls_routine(x);
+    walk(x, &mut |x| if let X::Sub(p, _, _) = x {
+        all = all && is_apart(&p.query.plan);
+    });
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_come_back_from_the_file() {
+        let mut s = Shelf { weight: usize::MAX, ..Shelf::default() };
+        let row = |i: usize| vec![Val::Int(i as i64), Val::text("x".repeat(i % 300)), Val::Null];
+        let shown = |v: Option<Vals>| format!("{v:?}");
+        for i in 0..2000 {
+            s.push(&Row::Vals(&row(i))).unwrap();
+            if i % 700 == 0 {
+                assert_eq!(shown(s.get(i).unwrap()), shown(Some(row(i))));
+            }
+        }
+        for i in [1999, 0, 1000, 999, 1, 700, 701] {
+            assert_eq!(shown(s.get(i).unwrap()), shown(Some(row(i))));
+        }
+        assert_eq!(s.len(), 2000);
+        assert!(s.get(2000).unwrap().is_none() && s.blocks.len() > 3);
+    }
+}

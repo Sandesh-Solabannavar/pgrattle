@@ -1,0 +1,469 @@
+//! What the server has done, for those who watch it: the numbers behind `pg_stat_database`, `pg_stat_io` and the like.
+//!
+//! A thread counts for itself, and passes that on to its session when a statement ends. Only the session's threads write
+//! there, so that nobody waits for anybody. What a database or the whole server has done is what its sessions have, with
+//! those that are gone.
+
+use crate::safe::at;
+use crate::session::now;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+// What a session counts for its database. Times are in microseconds.
+pub const COMMITS: usize = 0;
+pub const ROLLBACKS: usize = 1;
+/// Pages that it looked at, and those of them that weren't in memory.
+pub const PAGES: usize = 2;
+pub const MISSES: usize = 3;
+pub const RETURNED: usize = 4;
+pub const FETCHED: usize = 5;
+pub const INSERTED: usize = 6;
+pub const UPDATED: usize = 7;
+pub const DELETED: usize = 8;
+pub const TEMP_FILES: usize = 9;
+pub const TEMP_BYTES: usize = 10;
+pub const DEADLOCKS: usize = 11;
+pub const SESSIONS: usize = 12;
+pub const CONNECTED: usize = 13;
+pub const ACTIVE: usize = 14;
+pub const WAITING: usize = 15;
+// What it adds to the log.
+pub const RECORDS: usize = 16;
+pub const LOGGED: usize = 17;
+/// How many threads helped it.
+pub const HELPERS: usize = 18;
+/// Where the numbers for files begin: `OPS` for each of `PLACES`.
+const FILES: usize = 19;
+const SIZE: usize = FILES + PLACES.len() * OPS;
+
+/// What it reads and writes, and how.
+const PLACES: [(&str, &str); 8] =
+    [("relation", "bulkread"), ("relation", "bulkwrite"), ("relation", "init"), ("relation", "normal"), ("relation", "vacuum"), ("temp relation", "normal"), ("wal", "init"), ("wal", "normal")];
+const BULKWRITE: usize = 1;
+const NORMAL: usize = 3;
+const VACUUM: usize = 4;
+/// Tables that aren't logged, which are mostly temporary ones.
+pub const TEMP: usize = 5;
+pub const WAL_INIT: usize = 6;
+pub const WAL: usize = 7;
+
+// The numbers for each of them, in the order of `pg_stat_io`.
+pub const READS: usize = 0;
+pub const READ_BYTES: usize = 1;
+pub const WRITES: usize = 2;
+pub const WRITE_BYTES: usize = 3;
+const WRITEBACKS: usize = 4;
+pub const EXTENDS: usize = 5;
+pub const EXTEND_BYTES: usize = 6;
+const HITS: usize = 7;
+pub const EVICTIONS: usize = 8;
+const REUSES: usize = 9;
+pub const SYNCS: usize = 10;
+const OPS: usize = 11;
+
+/// The kinds of processes that PostgreSQL has, and which of `PLACES` before the log's each has to do with, as bits.
+const KINDS: [(&str, u8); 14] = [
+    ("autovacuum launcher", 0b001101),
+    ("autovacuum worker", 0b011101),
+    ("background worker", 0b111111),
+    ("background writer", 0b001100),
+    ("checkpointer", 0b001100),
+    ("client backend", 0b111111),
+    ("io worker", 0b111111),
+    ("slotsync worker", 0b111111),
+    ("standalone backend", 0b011111),
+    ("startup", 0b011111),
+    ("walreceiver", 0),
+    ("walsender", 0b111111),
+    ("walsummarizer", 0),
+    ("walwriter", 0),
+];
+
+/// What a session has done.
+#[derive(Drop)]
+pub struct Numbers {
+    all: Vec<AtomicU64>,
+    /// What to take away since they were last reset, and when that was.
+    base: Mutex<Option<(Vec<u64>, i64)>>,
+}
+
+impl Numbers {
+    pub fn new() -> Numbers {
+        Numbers { all: (0..SIZE).map(|_| AtomicU64::new(0)).collect(), base: Mutex::new(None) }
+    }
+
+    fn add(&self, what: usize, n: u64) {
+        at(&self.all, what).fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Vec<u64> {
+        self.all.iter().map(|n| n.load(Ordering::Relaxed)).collect()
+    }
+
+    /// Some of them, of all time, and by how many pages it made tables longer, logged ones and others.
+    pub fn some(&self, which: &[usize]) -> Vec<u64> {
+        let one = |w: usize| at(&self.all, w).load(Ordering::Relaxed);
+        let grown = |place: usize| one(FILES + place * OPS + EXTENDS);
+        which.iter().map(|w| one(*w)).chain([(0..TEMP).map(grown).sum(), grown(TEMP)]).collect()
+    }
+
+    /// Those since the last reset, with the time of that.
+    pub fn own(&self) -> (Vec<u64>, i64) {
+        less(self.get(), self.base.lock().as_ref())
+    }
+
+    pub fn reset(&self) {
+        *self.base.lock() = Some((self.get(), now()));
+    }
+}
+
+fn less(mut all: Vec<u64>, base: Option<&(Vec<u64>, i64)>) -> (Vec<u64>, i64) {
+    let Some((base, time)) = base else { return (all, 0) };
+    all.iter_mut().zip(base).for_each(|(n, b)| *n = n.saturating_sub(*b));
+    (all, *time)
+}
+
+/// What a thread has counted and not passed on.
+struct Own {
+    counts: [Cell<u64>; FILES],
+    /// Where files' numbers go: one of `PLACES`.
+    place: Cell<usize>,
+    whose: RefCell<Option<Arc<Numbers>>>,
+    /// All pages that it had to read. See `missed`.
+    missed: Cell<u64>,
+    stripe: usize,
+    /// How long the functions took that the running one has called, in nanoseconds.
+    inner: Cell<u64>,
+    /// The functions that ran in the transaction, with how often, how long, and how long without those that they called.
+    calls: RefCell<Vec<(u32, [u64; 3])>>,
+}
+
+static THREADS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static OWN: Own = Own {
+        counts: [const { Cell::new(0) }; FILES],
+        place: Cell::new(NORMAL),
+        whose: RefCell::new(None),
+        missed: Cell::new(0),
+        stripe: THREADS.fetch_add(1, Ordering::Relaxed) as usize,
+        inner: Cell::new(0),
+        calls: RefCell::new(Vec::new()),
+    };
+}
+
+/// The column names of `pg_stat_io` with the numbers in the order of `Line`.
+pub const OP_NAMES: [&str; OPS] = ["reads", "read_bytes", "writes", "write_bytes", "writebacks", "extends", "extend_bytes", "hits", "evictions", "reuses", "fsyncs"];
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+impl Own {
+    fn flush(&self) {
+        let whose = self.whose.borrow();
+        let Some(whose) = &*whose else { return };
+        let hits = self.counts[PAGES].get().saturating_sub(self.counts[MISSES].get());
+        if hits > 0 {
+            whose.add(FILES + self.place.get() * OPS + HITS, hits);
+        }
+        for (what, n) in self.counts.iter().enumerate() {
+            if n.get() > 0 {
+                whose.add(what, n.take());
+            }
+        }
+    }
+}
+
+/// Has this thread count for a session.
+pub fn adopt(numbers: &Arc<Numbers>) {
+    OWN.with(|o| {
+        o.flush();
+        *o.whose.borrow_mut() = Some(numbers.clone());
+    });
+}
+
+#[inline]
+pub fn count(what: usize, n: u64) {
+    OWN.with(|o| {
+        let c = at(&o.counts, what);
+        c.set(c.get() + n);
+    });
+}
+
+/// Which of several copies of a number this thread changes.
+#[inline]
+pub fn stripe() -> usize {
+    OWN.with(|o| o.stripe)
+}
+
+/// Notes that a page wasn't in memory.
+pub fn miss() {
+    count(MISSES, 1);
+    OWN.with(|o| o.missed.set(o.missed.get() + 1));
+}
+
+/// How often the thread has called `miss`.
+pub fn missed() -> u64 {
+    OWN.with(|o| o.missed.get())
+}
+
+/// Passes on what the thread has counted.
+pub fn flush() {
+    OWN.with(|o| o.flush());
+}
+
+/// Counts what is done to files, which is slow enough not to wait for the statement's end. `log` is `WAL` or `WAL_INIT`
+/// for the log's, or `TEMP`.
+pub fn count_file(log: Option<usize>, what: usize, n: u64) {
+    OWN.with(|o| {
+        if let Some(whose) = &*o.whose.borrow() {
+            whose.add(FILES + log.unwrap_or(o.place.get()) * OPS + what, n);
+        }
+    });
+}
+
+/// What the thread does to files from now on.
+#[derive(Clone, Copy)]
+pub enum Way {
+    Normal,
+    BulkWrite,
+    Vacuum,
+}
+
+pub fn go(way: Way) {
+    OWN.with(|o| {
+        o.flush();
+        o.place.set(match way {
+            Way::Normal => NORMAL,
+            Way::BulkWrite => BULKWRITE,
+            Way::Vacuum => VACUUM,
+        });
+    });
+}
+
+/// What the sessions that are gone have done, by database and by what kind they were.
+static GONE: Mutex<BTreeMap<(u32, &'static str), Vec<u64>>> = Mutex::new(BTreeMap::new());
+
+pub fn retire(database: u32, kind: &'static str, numbers: &Numbers) {
+    let mut gone = GONE.lock();
+    let all = gone.entry((database, kind)).or_insert_with(|| vec![0; SIZE]);
+    all.iter_mut().zip(numbers.get()).for_each(|(n, more)| *n += more);
+}
+
+/// What all sessions have done together, of those that `is_wanted` says yes to.
+fn total(is_wanted: &dyn Fn(u32, &str) -> bool) -> Vec<u64> {
+    let mut out = vec![0; SIZE];
+    let gone = GONE.lock();
+    for (_, numbers) in gone.iter().filter(|g| is_wanted(g.0.0, g.0.1)) {
+        out.iter_mut().zip(numbers).for_each(|(n, more)| *n += more);
+    }
+    for p in crate::peers::all().iter().filter(|p| is_wanted(p.database_id(), *p.kind.lock())) {
+        out.iter_mut().zip(p.numbers.get()).for_each(|(n, more)| *n += more);
+    }
+    out
+}
+
+/// What something was at when it was last reset, and when that was: a database by its number, or a part of the server.
+static BASES: Mutex<BTreeMap<(&'static str, u32), (Vec<u64>, i64)>> = Mutex::new(BTreeMap::new());
+
+fn since(what: &'static str, id: u32, all: Vec<u64>) -> (Vec<u64>, i64) {
+    less(all, BASES.lock().get(&(what, id)))
+}
+
+/// A database's numbers since they were last reset, with the time of that or 0.
+pub fn of_database(id: u32) -> (Vec<u64>, i64) {
+    since("database", id, total(&|d, _| d == id))
+}
+
+pub fn reset_database(id: u32) {
+    let all = total(&|d, _| d == id);
+    BASES.lock().insert(("database", id), (all, now()));
+}
+
+/// The log's.
+pub fn of_log() -> (Vec<u64>, i64) {
+    since("wal", 0, total(&|_, _| true))
+}
+
+pub fn reset_log() {
+    let all = total(&|_, _| true);
+    BASES.lock().insert(("wal", 0), (all, now()));
+    crate::wal::FULL.store(0, Ordering::Relaxed);
+}
+
+/// One line of `pg_stat_io`: the kind of session, the object, how it is used, and the numbers that such ones have.
+#[derive(Drop)]
+pub struct Line {
+    pub kind: &'static str,
+    pub object: &'static str,
+    pub context: &'static str,
+    pub counts: Vec<Option<u64>>,
+    pub reset: i64,
+}
+
+fn lines_of((kind, places): (&'static str, u8), all: &[u64], reset: i64) -> Vec<Line> {
+    let mut out = Vec::new();
+    for (p, (object, context)) in PLACES.iter().enumerate() {
+        if p < WAL_INIT && places >> p & 1 == 0 {
+            continue;
+        }
+        let is_wal = p >= WAL_INIT;
+        let is_strategy = p == 0 || p == BULKWRITE || p == VACUUM;
+        let is_temporary = *object == "temp relation";
+        let is_one = |names: &[&str]| names.contains(&kind);
+        // Which PostgreSQL's processes never do.
+        let is_known = |op: usize| match op {
+            READS | READ_BYTES if is_wal => p == WAL && !is_one(&["walreceiver", "background writer", "autovacuum launcher", "autovacuum worker", "walwriter"]),
+            READS | READ_BYTES => !is_one(&["background writer", "checkpointer"]),
+            WRITES | WRITE_BYTES => true,
+            WRITEBACKS => !is_wal && !is_temporary,
+            EXTENDS | EXTEND_BYTES => !is_wal && p != 0 && !is_one(&["autovacuum launcher", "background writer", "checkpointer"]),
+            HITS | EVICTIONS => !is_wal && !is_one(&["background writer", "checkpointer"]),
+            REUSES => is_strategy,
+            _ => !is_strategy && !is_temporary,
+        };
+        let counts = (0..OPS).map(|op| Some(*at(all, FILES + p * OPS + op)).filter(|_| is_known(op))).collect();
+        out.push(Line { kind, object, context, counts, reset });
+    }
+    out
+}
+
+pub fn lines() -> Vec<Line> {
+    let mut out = Vec::new();
+    for (k, kind) in KINDS.iter().enumerate() {
+        let (all, reset) = since("io", crate::safe::len32(k), total(&|_, name| name == kind.0));
+        out.extend(lines_of(*kind, &all, reset));
+    }
+    out
+}
+
+pub fn reset_files() {
+    for (k, kind) in KINDS.iter().enumerate() {
+        let all = total(&|_, name| name == kind.0);
+        BASES.lock().insert(("io", crate::safe::len32(k)), (all, now()));
+    }
+}
+
+/// Those of one session. None if it is of a kind that has none.
+pub fn lines_of_peer(peer: &crate::peers::Peer) -> Vec<Line> {
+    let name = *peer.kind.lock();
+    // PostgreSQL has none for these.
+    if matches!(name, "checkpointer" | "background writer" | "autovacuum launcher" | "io worker" | "startup") {
+        return Vec::new();
+    }
+    let (all, reset) = peer.numbers.own();
+    KINDS.iter().find(|k| k.0 == name).map_or(Vec::new(), |kind| lines_of(*kind, &all, reset))
+}
+
+/// How a function's calls are noted. See `pg_stat_user_functions`.
+static CALLS: Mutex<BTreeMap<(u32, u32), [u64; 3]>> = Mutex::new(BTreeMap::new());
+
+/// Notes that a function has run for `took` nanoseconds. `before` is what `enter_call` gave.
+pub fn leave_call(function: u32, before: u64, took: u64) {
+    OWN.with(|o| {
+        let inner = o.inner.replace(before + took);
+        let more = [1, took, took.saturating_sub(inner)];
+        let mut calls = o.calls.borrow_mut();
+        match calls.iter_mut().find(|c| c.0 == function) {
+            Some(c) => c.1.iter_mut().zip(more).for_each(|(n, more)| *n += more),
+            None => calls.push((function, more)),
+        }
+    });
+}
+
+pub fn enter_call() -> u64 {
+    OWN.with(|o| o.inner.replace(0))
+}
+
+/// Passes on the calls of a transaction that ends.
+pub fn end_calls(database: u32) {
+    let calls = OWN.with(|o| {
+        o.inner.set(0);
+        if o.calls.borrow().is_empty() { Vec::new() } else { o.calls.take() }
+    });
+    if !calls.is_empty() {
+        let mut all = CALLS.lock();
+        for (function, more) in calls {
+            all.entry((database, function)).or_default().iter_mut().zip(more).for_each(|(n, more)| *n += more);
+        }
+    }
+}
+
+/// A function's calls, and how long they took with and without what they called, in nanoseconds: those of transactions
+/// that have ended, or of this one.
+pub fn calls(database: u32, function: u32, is_own: bool) -> Option<[u64; 3]> {
+    if is_own {
+        return OWN.with(|o| o.calls.borrow().iter().find(|c| c.0 == function).map(|c| c.1));
+    }
+    CALLS.lock().get(&(database, function)).copied()
+}
+
+pub fn forget_calls(database: u32, function: Option<u32>) {
+    CALLS.lock().retain(|k, _| k.0 != database || function.is_some_and(|f| f != k.1));
+}
+
+/// What `pg_stat_checkpointer` and `pg_stat_bgwriter` show. Times are in microseconds.
+#[derive(Clone, Copy, Default, Drop)]
+pub struct Checkpoints {
+    pub timed: i64,
+    pub asked: i64,
+    pub done: i64,
+    pub write_time: i64,
+    pub sync_time: i64,
+    pub pages: i64,
+    pub reset: i64,
+}
+
+pub static CHECKPOINTS: Mutex<Checkpoints> = Mutex::new(Checkpoints { timed: 0, asked: 0, done: 0, write_time: 0, sync_time: 0, pages: 0, reset: 0 });
+
+/// When parts without numbers of their own were last reset.
+static TIMES: Mutex<BTreeMap<&'static str, i64>> = Mutex::new(BTreeMap::new());
+
+pub fn reset_time(what: &'static str) -> i64 {
+    TIMES.lock().get(what).copied().unwrap_or(0)
+}
+
+pub fn set_reset_time(what: &'static str) {
+    TIMES.lock().insert(what, now());
+}
+
+/// Pages that were taken into memory, and those that were written to make room, since they were last reset.
+pub static TAKEN: AtomicU64 = AtomicU64::new(0);
+pub static CLEANED: AtomicU64 = AtomicU64::new(0);
+
+/// The caches of PostgreSQL for the states of transactions and the like. There are none here.
+pub const CACHES: [&str; 8] = ["commit_timestamp", "multixact_member", "multixact_offset", "notify", "serializable", "subtransaction", "transaction", "other"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_passes_on_what_it_counted() {
+        let numbers = Arc::new(Numbers::new());
+        let other = numbers.clone();
+        std::thread::spawn(move || {
+            adopt(&other);
+            count(PAGES, 5);
+            count(MISSES, 2);
+            count_file(Some(WAL), WRITES, 1);
+        })
+        .join()
+        .unwrap();
+        let all = numbers.get();
+        assert_eq!((all[PAGES], all[FILES + NORMAL * OPS + HITS], all[FILES + WAL * OPS + WRITES]), (5, 3, 1));
+        numbers.reset();
+        assert_eq!(numbers.own().0[PAGES], 0);
+    }
+
+    #[test]
+    fn there_are_as_many_lines_as_in_postgres() {
+        let zeros = vec![0; SIZE];
+        assert_eq!(KINDS.iter().map(|kind| lines_of(*kind, &zeros, 0).len()).sum::<usize>(), 79);
+    }
+}

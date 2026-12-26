@@ -16,8 +16,10 @@ use crate::plpgsql::{self, Block, Body, Code, Decl, Kind, Move, Raise, Source, S
 use crate::roles;
 use crate::routine;
 use crate::safe::{at, at_mut, text_part};
-use crate::session::{self, Compiled, First, Kept, Motion, Output, Session, is_planned};
+use crate::session::{self, Compiled, First, Motion, Nowhere, Output, Session, is_planned};
+use crate::shelf::{Shelf, Taker};
 use crate::settings;
+use crate::statements::{self, Watch};
 use crate::sql;
 use crate::txn::Snapshot;
 use crate::types::{List, PgErr, Res, Ty, Val, cast, err, err_detail, err_hint, is_same_value, show_string, unsupported};
@@ -132,7 +134,7 @@ pub struct Want {
 #[derive(Drop)]
 pub struct Gave {
     pub value: Val<'static>,
-    pub rows: Vec<Vec<Val<'static>>>,
+    pub rows: Shelf,
     /// The values of the variables that are its results.
     pub outs: Vec<Val<'static>>,
 }
@@ -154,6 +156,7 @@ enum Turn {
 }
 
 const INLINED: &str = "inlined";
+const CASTING: &str = "while casting return value to function's return type";
 
 /// Where a function is, for messages.
 #[derive(Drop)]
@@ -173,6 +176,10 @@ impl Frame {
         }
         if self.doing.get().is_empty() {
             return format!("PL/pgSQL function {}", self.shown);
+        }
+        // A result is turned after the last statement.
+        if self.doing.get() == CASTING {
+            return format!("PL/pgSQL function {} {CASTING}", self.shown);
         }
         format!("PL/pgSQL function {} line {} {}", self.shown, self.line.get(), self.doing.get())
     }
@@ -208,27 +215,18 @@ struct Run<'s> {
     tables: Vec<RowSet>,
     want: Want,
     result: Option<(Val<'static>, Ty)>,
-    rows: Vec<Vec<Val<'static>>>,
+    rows: Shelf,
     gives_set: bool,
     has_outs: bool,
     is_steady: bool,
     row_count: i64,
-    errors: Vec<Box<PgErr>>,
+    /// Those that are handled, with the line where each was and what was done there.
+    errors: Vec<(Box<PgErr>, usize, &'static str)>,
     /// How many blocks with handlers it is in.
     guards: usize,
     id: u32,
-}
-
-/// Forgets rows.
-#[derive(Drop)]
-struct Nowhere;
-
-impl Output for Nowhere {
-    fn row(&mut self, _: &crate::eval::Row) -> Res<bool> {
-        Ok(true)
-    }
-
-    fn restart(&mut self) {}
+    /// The parameters of the last `EXECUTE`, if errors show them.
+    params: String,
 }
 
 /// Converts a value as an assignment does, which goes by its text if there is no other way.
@@ -276,7 +274,13 @@ fn in_text<T>(result: Res<T>, text: &str, what: &str, shift: usize) -> Res<T> {
         // PostgreSQL finds that out only when it compares something.
         Err(e) if e.code == "42P22" && e.at == 0 => Err(e),
         Err(mut e) => {
-            let place = std::mem::take(&mut e.at);
+            let mut place = std::mem::take(&mut e.at);
+            let mut what = what;
+            // It turns up only when the expression is evaluated.
+            if e.code == "55000" && e.msg.ends_with("is not assigned yet") {
+                place = 0;
+                what = if shift > 0 { "PL/pgSQL expression" } else { what };
+            }
             let inner = e.inner();
             if place > 0 && inner.query.is_empty() && inner.context.is_empty() {
                 inner.query = text.to_string();
@@ -292,6 +296,31 @@ fn in_text<T>(result: Res<T>, text: &str, what: &str, shift: usize) -> Res<T> {
 }
 
 const SELECT: &str = "SELECT ";
+const MANY_ROWS: &str = "query returned more than one row";
+const ONE_ROW: &str = "Make sure the query returns a single row, or use LIMIT 1.";
+
+fn shown_params(params: impl Iterator<Item = (String, Val<'static>, Ty)> + Drop) -> String {
+    let shown: Vec<String> = params.map(|(name, v, ty)| if v.is_null() { format!("{name} = NULL") } else { format!("{name} = '{}'", text_of(&v, ty).replace('\'', "''")) }).collect();
+    if shown.is_empty() { String::new() } else { format!("parameters: {}", shown.join(", ")) }
+}
+
+/// Refuses a statement whose rows a loop, a cursor or `RETURN QUERY` needs, but that has none.
+fn no_rows<T>(text: &str, is_returned: bool) -> Res<T> {
+    let tag = match sql::parse(text)?.pop() {
+        Some(Sql::Insert(_)) => "INSERT".to_string(),
+        Some(Sql::Merge(_)) => "MERGE".to_string(),
+        Some(Sql::Change(c)) => if c.sets.is_none() { "DELETE" } else { "UPDATE" }.to_string(),
+        Some(stmt) => match crate::events::tag_of(&stmt) {
+            Some(tag) if tag == "CREATE TABLE AS" && !text.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("create")) => "SELECT INTO".to_string(),
+            tag => tag.unwrap_or("this".to_string()),
+        },
+        None => "empty".to_string(),
+    };
+    if is_returned {
+        return noted(err("42601", format!("{tag} query does not return tuples")), format!("SQL statement \"{text}\""));
+    }
+    err("42P11", format!("cannot open {tag} query as cursor"))
+}
 
 impl<'s> Run<'s> {
     fn new(s: &'s mut Session, unit: Rc<Unit>, shown: String, want: Want) -> Run<'s> {
@@ -313,7 +342,7 @@ impl<'s> Run<'s> {
             tables: Vec::new(),
             want,
             result: None,
-            rows: Vec::new(),
+            rows: Shelf::default(),
             gives_set: false,
             has_outs: false,
             is_steady: false,
@@ -321,6 +350,7 @@ impl<'s> Run<'s> {
             errors: Vec::new(),
             guards: 0,
             id: 0,
+            params: String::new(),
         }
     }
 
@@ -364,7 +394,7 @@ impl<'s> Run<'s> {
         let var = at(&unit.body.vars, slot);
         let new = match *at(&self.tys, slot) {
             Ty::Record(2249) => {
-                if !v.is_null() && !matches!(v, Val::List(_)) || v.is_null() && !is_row(from) && from != Ty::Unknown {
+                if !v.is_null() && !matches!(v, Val::List(_)) {
                     return err("42804", "cannot assign non-composite value to a record variable".to_string());
                 }
                 *at_mut(&mut self.shapes, slot) = shape_of(from, &v);
@@ -372,6 +402,7 @@ impl<'s> Run<'s> {
             }
             to @ Ty::Record(_) => match (v, at(&self.shapes, slot).clone()) {
                 (Val::List(l), Some(shape)) => {
+                    self.check_count(l.vals.len(), shape.tys.len())?;
                     // By their order. What is missing is null, and what is too much is left out.
                     let mut vals = Vec::with_capacity(shape.tys.len());
                     for (i, to) in shape.tys.iter().enumerate() {
@@ -462,11 +493,59 @@ impl<'s> Run<'s> {
                 return self.set(target.slot, v, Ty::Record(2249));
             }
         }
+        self.check_count(shape.tys.len(), targets.len())?;
         let mut row = row.unwrap_or_default().into_iter();
         for (i, target) in targets.iter().enumerate() {
             let v = row.next().unwrap_or(Val::Null);
             self.assign(target, v, shape.tys.get(i).copied().unwrap_or(Ty::Unknown))?;
         }
+        Ok(())
+    }
+
+    /// Says that a row doesn't have as many values as there are variables, if that should be said.
+    fn check_count(&mut self, given: usize, wanted: usize) -> Res<()> {
+        if given == wanted || given == 0 {
+            return Ok(());
+        }
+        let Some(level) = settings::current().extra_check("strict_multi_assignment") else { return Ok(()) };
+        let mut e = PgErr::new("42804", "number of source and target fields in assignment does not match".to_string());
+        e.detail = Some(format!("strict_multi_assignment check of extra_{}s is active.", level.to_ascii_lowercase()));
+        e.hint = Some("Make sure the query returns the exact list of columns.".to_string());
+        self.complain(level, e)
+    }
+
+    fn shows_params(&self) -> bool {
+        self.unit.body.shows_params.unwrap_or_else(|| settings::current().get("plpgsql.print_strict_params").is_some_and(|v| v == "on"))
+    }
+
+    /// The variables that some code uses, for messages.
+    fn used_params(&self, code: &Code, used: &[Place]) -> String {
+        // The fields of rows come last, in the order of their use.
+        let mut places = used.to_vec();
+        places.sort_by_key(|p| if p.1.is_none() { p.0 } else { usize::MAX });
+        places.dedup();
+        shown_params(places.into_iter().map(|(slot, field)| {
+            if let (Some(i), Some(shape)) = (field, at(&self.shapes, slot)) {
+                return (at(&shape.names, i).clone(), self.value((slot, field)), *at(&shape.tys, i));
+            }
+            let mut names = Some(&*code.names);
+            let mut name = at(&self.unit.body.vars, slot).name.clone();
+            while let Some(n) = names {
+                if let Some((known, _)) = n.vars.iter().find(|v| v.1 == slot && !v.0.starts_with('$')) {
+                    name = known.clone();
+                }
+                names = n.outer.as_deref();
+            }
+            (name, at(&self.vals, slot).clone(), *at(&self.tys, slot))
+        }))
+    }
+
+    /// Raises an error, or only says it.
+    fn complain(&mut self, level: &'static str, e: PgErr) -> Res<()> {
+        if level == "ERROR" {
+            return Err(Box::new(e));
+        }
+        self.s.tell_all(level, Err(Box::new(e)));
         Ok(())
     }
 
@@ -558,6 +637,7 @@ impl<'s> Run<'s> {
             let mut plan = if code.is_cursor { self.s.compile_cursor(&stmt, &|| Some(self.locals(code)))? } else { self.s.compile_in(&stmt, &[], Some(self.locals(code)))? };
             Ok((std::mem::take(&mut plan.used), How::Plan(Arc::new(plan))))
         });
+        let found = found.map_err(|e| self.not_a_table(e, true));
         if self.is_sql { found } else { in_code(found, code, 0) }
     }
 
@@ -587,11 +667,19 @@ impl<'s> Run<'s> {
     }
 
     /// Runs a statement's plan. Gives how many rows it was for.
-    fn run_plan(&mut self, r: &Ready, plan: &Compiled, out: &mut dyn Output) -> Res<i64> {
+    fn run_plan(&mut self, code: &Code, r: &Ready, plan: &Compiled, out: &mut dyn Output) -> Res<i64> {
         self.check_steady(plan)?;
+        let watch = self.watch(code, &r.used);
         let params = r.used.iter().map(|p| self.value(*p)).collect();
         let tag = self.s.run(plan, params, out)?;
+        statements::note(&tag);
+        watch.done();
         Ok(tag.rsplit(' ').next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0))
+    }
+
+    /// Begins to count a statement of the function, whose variables are parameters in it.
+    fn watch(&self, code: &Code, used: &[Place]) -> Watch {
+        statements::enter(&code.text, None, used.iter().map(|p| p.0 + 1).max().unwrap_or(0)).inside()
     }
 
     fn eval(&mut self, code: &Code) -> Res<(Val<'static>, Ty)> {
@@ -607,7 +695,7 @@ impl<'s> Run<'s> {
                     let v = eval(x, &NO_ROW, &Ctx { env: &env, vars: &[] })?.owned();
                     return Ok((v, *ty));
                 }
-                let (snap, is_kept) = self.s.snapshot();
+                let (snap, is_kept) = self.s.snapshot()?;
                 let env = Env::new(params, snap, self.s.began, 0, None);
                 let v = self.s.lend(|| eval(x, &NO_ROW, &Ctx { env: &env, vars: &[] }).map(|v| v.owned()));
                 self.s.unsee(is_kept);
@@ -615,7 +703,7 @@ impl<'s> Run<'s> {
             }
             How::Plan(plan) => {
                 let mut rows = First(Vec::new(), 2);
-                let result = self.run_plan(&r, plan, &mut rows);
+                let result = self.run_plan(code, &r, plan, &mut rows);
                 in_code(result, code, 1)?;
                 if rows.0.len() > 1 {
                     return noted(err("21000", "query returned more than one row".to_string()), format!("query: {}", code.text));
@@ -658,6 +746,9 @@ impl<'s> Run<'s> {
         }
         let text = text_of(&v, ty);
         let (vals, tys) = self.values(args)?;
+        if self.shows_params() {
+            self.params = shown_params(vals.iter().zip(&tys).enumerate().map(|(i, (v, ty))| (format!("${}", i + 1), v.clone(), *ty)));
+        }
         *self.frame.sql.borrow_mut() = (text.clone(), "SQL statement");
         let result = self.dynamic_text(&text, vals, &tys, out);
         in_text(result, &text, "SQL statement", 0)
@@ -665,15 +756,17 @@ impl<'s> Run<'s> {
 
     fn dynamic_text(&mut self, text: &str, vals: Vec<Val<'static>>, tys: &[Ty], out: &mut dyn Output) -> Res<(i64, Option<Shape>)> {
         let mut last = (0, None);
+        let mut places = if settings::ask(|s| s.watched == 0) { Vec::new() } else { statements::pieces(text) }.into_iter();
         sql::each(text, &mut |stmt| {
+            let watch = statements::enter(text, places.next(), tys.len());
             if !is_planned(&stmt) {
-                if matches!(stmt, Sql::Begin(_, _) | Sql::Commit(_) | Sql::Rollback(_) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_)) {
+                if matches!(stmt, Sql::Begin(_) | Sql::Commit(_) | Sql::Rollback(_) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_)) {
                     return unsupported("EXECUTE of transaction commands");
                 }
                 let (tag, answer) = self.other(&stmt)?;
-                for row in &answer.rows {
-                    out.row(&crate::eval::Row::Vals(row))?;
-                }
+                statements::note(&tag);
+                watch.done();
+                answer.rows.each(&mut |row| out.row(&crate::eval::Row::Vals(&row)))?;
                 last = (tag.rsplit(' ').next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0), None);
                 if !answer.names.is_empty() {
                     last.1 = Some(Shape { names: answer.names, tys: answer.tys });
@@ -696,6 +789,8 @@ impl<'s> Run<'s> {
             }
             self.check_steady(&plan)?;
             let tag = self.s.run(&plan, vals.clone(), out)?;
+            statements::note(&tag);
+            watch.done();
             let count = tag.rsplit(' ').next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0);
             last = (count, if plan.has_rows { Some(Shape { names: plan.names.clone(), tys: plan.tys.clone() }) } else { None });
             Ok(())
@@ -715,7 +810,7 @@ impl<'s> Run<'s> {
 
     /// Runs a statement without a plan.
     fn other(&mut self, stmt: &Sql) -> Res<(String, session::Answer)> {
-        if matches!(stmt, Sql::Begin(_, _) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_) | Sql::Commit(_) | Sql::Rollback(_)) {
+        if matches!(stmt, Sql::Begin(_) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_) | Sql::Commit(_) | Sql::Rollback(_)) {
             return err("0A000", "unsupported transaction command in PL/pgSQL".to_string());
         }
         if self.is_steady && !matches!(stmt, Sql::Show(_) | Sql::Fetch { .. } | Sql::Declare { .. } | Sql::Close(_)) {
@@ -725,17 +820,29 @@ impl<'s> Run<'s> {
             self.row_count = count as i64;
             return Ok((String::new(), Default::default()));
         }
-        self.s.utility(stmt)
+        self.s.utility(stmt).map_err(|e| self.not_a_table(e, false))
+    }
+
+    /// Says why a statement doesn't find the rows of a trigger, which it can read but nothing else.
+    fn not_a_table(&self, mut e: Box<PgErr>, is_target: bool) -> Box<PgErr> {
+        let found = self.tables.iter().find(|t| e.code == "42P01" && e.msg == format!("relation \"{}\" does not exist", t.name));
+        if let Some(t) = found {
+            (e.code, e.at) = ("0A000", 0);
+            e.msg = if is_target { format!("relation \"{}\" cannot be the target of a modifying statement", t.name) } else { format!("transition table \"{}\" cannot be referenced in a persistent object", t.name) };
+        }
+        e
     }
 
     /// Runs a query and keeps its rows.
-    fn rows(&mut self, source: &Source) -> Res<(Shape, Vec<Vec<Val<'static>>>)> {
-        let mut kept = Kept::default();
-        let shape = match source {
-            Source::Query(code) => self.query(code, &mut kept)?,
-            Source::Dynamic(text, args) => match self.dynamic(text, args, &mut kept)?.1 {
+    fn rows_to(&mut self, source: &Source, is_returned: bool, out: &mut dyn Output) -> Res<Shape> {
+        Ok(match source {
+            Source::Query(code) => self.query(code, out, is_returned)?,
+            Source::Dynamic(text, args) => match self.dynamic(text, args, out)?.1 {
                 Some(shape) => shape,
-                None => return err("42601", "query does not return rows".to_string()),
+                None => {
+                    let text = self.frame.sql.borrow().0.clone();
+                    return no_rows(&text, is_returned);
+                }
             },
             Source::Cursor(slot, args) => {
                 let unit = self.unit.clone();
@@ -745,21 +852,20 @@ impl<'s> Run<'s> {
                 for (((_, slot), v), ty) in names.iter().zip(vals).zip(tys) {
                     self.set(*slot, v, ty)?;
                 }
-                self.query(code, &mut kept)?
+                self.query(code, out, false)?
             }
-        };
-        Ok((shape, kept.0))
+        })
     }
 
-    fn query(&mut self, code: &Code, out: &mut dyn Output) -> Res<Shape> {
+    fn query(&mut self, code: &Code, out: &mut dyn Output, is_returned: bool) -> Res<Shape> {
         let r = self.locked(code, false)?;
         match &r.how {
             How::Plan(plan) if plan.has_rows => {
-                let result = self.run_plan(&r, plan, out);
+                let result = self.run_plan(code, &r, plan, out);
                 in_code(result, code, 0)?;
                 Ok(Shape { names: plan.names.clone(), tys: plan.tys.clone() })
             }
-            _ => err("42601", "query does not return rows".to_string()),
+            _ => no_rows(&code.text, is_returned),
         }
     }
 
@@ -805,7 +911,7 @@ impl<'s> Run<'s> {
             Kind::Execute { .. } => "at EXECUTE",
             Kind::Get { is_stacked: true, .. } => "at GET STACKED DIAGNOSTICS",
             Kind::Get { .. } => "at GET DIAGNOSTICS",
-            Kind::Open(_, _) => "at OPEN",
+            Kind::Open(..) => "at OPEN",
             Kind::Fetch { is_move: true, .. } => "at MOVE",
             Kind::Fetch { .. } => "at FETCH",
             Kind::Close(_) => "at CLOSE",
@@ -910,22 +1016,25 @@ impl<'s> Run<'s> {
                 return Ok(out);
             }
             Kind::Each { label, targets, source, body } => {
-                // shortcut: all rows are read before the first round, and stay in memory.
-                let (shape, mut rows) = self.rows(source)?;
+                let mut taker = Taker::of_loop();
+                let shape = self.rows_to(source, false, &mut taker)?;
+                let rows = taker.rows(None);
                 let cursor = match source {
-                    Source::Cursor(slot, _) => Some((*slot, self.portal_name(*slot))),
+                    Source::Cursor(slot, _) => Some((*slot, self.portal_name(*slot)?)),
                     _ => None,
                 };
-                let places = session::take_places(&mut rows, shape.names.len());
+                let was_named = cursor.as_ref().is_some_and(|c| !at(&self.vals, c.0).is_null());
                 if let Some((slot, name)) = &cursor {
                     *at_mut(&mut self.vals, *slot) = Val::text(name.clone());
                 }
                 let shape = Arc::new(shape);
                 let mut found = false;
                 let mut out = Flow::Next;
-                for (i, row) in rows.into_iter().enumerate() {
+                for i in 0.. {
+                    let Some(mut row) = rows.row(i)? else { break };
+                    let place = session::take_places(&mut row, shape.names.len());
                     if let Some((_, name)) = &cursor {
-                        session::note_place(name, places.get(i));
+                        session::note_place(name, place.as_ref());
                     }
                     self.s.peer.check()?;
                     found = true;
@@ -940,9 +1049,14 @@ impl<'s> Run<'s> {
                         }
                     }
                 }
+                if let Some(e) = rows.failure().filter(|_| matches!(out, Flow::Next)) {
+                    return Err(e);
+                }
                 if let Some((slot, name)) = &cursor {
                     session::forget_place(name);
-                    *at_mut(&mut self.vals, *slot) = Val::Null;
+                    if !was_named {
+                        *at_mut(&mut self.vals, *slot) = Val::Null;
+                    }
                 }
                 if !found {
                     self.into(targets, &shape, None)?;
@@ -969,14 +1083,15 @@ impl<'s> Run<'s> {
             }
             Kind::ReturnNext(code) => self.return_next(code.as_ref())?,
             Kind::ReturnQuery(source) => {
-                let (shape, rows) = self.rows(source)?;
+                let mut rows = Shelf::default();
+                let shape = self.rows_to(source, true, &mut rows)?;
                 self.row_count = rows.len() as i64;
                 self.set_found(!rows.is_empty());
                 self.give_rows(&shape, rows, "structure of query does not match function result type")?;
             }
             Kind::Raise(raise) => self.raise(raise)?,
             Kind::Assert(test, text) => {
-                if !self.is_true(test)? {
+                if settings::current().get("plpgsql.check_asserts").is_none_or(|v| v == "on") && !self.is_true(test)? {
                     let mut said = "assertion failed".to_string();
                     if let Some(text) = text {
                         let (v, ty) = self.eval(text)?;
@@ -991,7 +1106,7 @@ impl<'s> Run<'s> {
             Kind::Perform(code) => {
                 let r = self.locked(code, false)?;
                 let How::Plan(plan) = &r.how else { return unsupported("PERFORM of this statement") };
-                let result = self.run_plan(&r, plan, &mut Nowhere);
+                let result = self.run_plan(code, &r, plan, &mut Nowhere);
                 self.row_count = in_code(result, code, 0)?;
                 self.set_found(self.row_count != 0);
             }
@@ -1003,14 +1118,18 @@ impl<'s> Run<'s> {
                     let (_, shape) = self.dynamic(text, args, &mut rows)?;
                     let Some(shape) = shape else { return err("42601", "INTO used with a command that cannot return data".to_string()) };
                     self.row_count = rows.0.len() as i64;
+                    let detail = if *is_strict && rows.0.len() != 1 { std::mem::take(&mut self.params) } else { String::new() };
                     if let Err(mut e) = self.take(into, &Arc::new(shape), rows.0, *is_strict) {
+                        if !detail.is_empty() {
+                            e.detail = Some(detail);
+                        }
                         e.hint = None;
                         return Err(e);
                     }
                 }
             }
             Kind::Get { is_stacked, items } => self.diagnose(*is_stacked, items)?,
-            Kind::Open(slot, source) => self.open(*slot, source)?,
+            Kind::Open(slot, source, scrolls) => self.open(*slot, source, *scrolls)?,
             Kind::Fetch { slot, how, into, is_move } => {
                 let name = self.cursor_name(*slot)?;
                 let mut count = |code: &Option<Code>| match code {
@@ -1029,12 +1148,16 @@ impl<'s> Run<'s> {
                 };
                 let c = self.s.cursor_mut(&name)?;
                 let shape = Arc::new(Shape { names: c.names.clone(), tys: c.tys.clone() });
-                let rows = c.go(motion).map_err(|e| session::lame(e, &name))?;
-                session::note_place(&name, c.place());
-                self.row_count = rows.len() as i64;
-                self.set_found(!rows.is_empty());
+                let mut first = None;
+                let count = c.go(motion, &mut |row| {
+                    first.get_or_insert(row);
+                    Ok(())
+                }).map_err(|e| session::lame(e, &name))?;
+                session::note_place(&name, c.place().as_ref());
+                self.row_count = count as i64;
+                self.set_found(count > 0);
                 if !is_move {
-                    self.into(into, &shape, rows.into_iter().next())?;
+                    self.into(into, &shape, first)?;
                 }
             }
             Kind::Close(slot) => {
@@ -1096,10 +1219,10 @@ impl<'s> Run<'s> {
         let Some((_, body)) = block.handlers.iter().find(|h| h.0.iter().any(|c| is_meant(c, &e))) else { return Err(e) };
         *at_mut(&mut self.vals, block.state.0) = Val::text(e.code.to_string());
         *at_mut(&mut self.vals, block.state.1) = Val::text(e.msg.clone());
-        self.errors.push(e);
+        self.errors.push((e, self.frame.line.get(), self.frame.doing.get()));
         // Its place is where the error was, until the handler does something.
         let place = self.place();
-        if let Some(e) = self.errors.last_mut() {
+        if let Some((e, _, _)) = self.errors.last_mut() {
             e.inner().context.push(place);
         }
         let result = self.body(body);
@@ -1181,11 +1304,14 @@ impl<'s> Run<'s> {
                     let result = self.declare(code, name, query, *how);
                     return in_code(result, code, 0);
                 }
-                let (_, answer) = in_code(self.other(stmt), code, 0)?;
+                let watch = self.watch(code, &r.used);
+                let (tag, mut answer) = in_code(self.other(stmt), code, 0)?;
+                statements::note(&tag);
+                watch.done();
                 self.row_count = answer.rows.len() as i64;
                 if !into.is_empty() {
                     let shape = Shape { names: answer.names, tys: answer.tys };
-                    self.into(into, &Arc::new(shape), answer.rows.into_iter().next())?;
+                    self.into(into, &Arc::new(shape), answer.rows.get(0)?)?;
                 }
                 return Ok(());
             }
@@ -1202,7 +1328,7 @@ impl<'s> Run<'s> {
                     (e, _) => e,
                 };
             }
-            let result = self.run_plan(&r, plan, &mut Nowhere);
+            let result = self.run_plan(code, &r, plan, &mut Nowhere);
             self.row_count = in_code(result, code, 0)?;
             self.set_found(self.row_count != 0);
             return Ok(());
@@ -1211,8 +1337,9 @@ impl<'s> Run<'s> {
             return err("42601", "INTO used with a command that cannot return data".to_string());
         }
         let only_one = is_strict || plan.verb != "SELECT";
-        let mut rows = First(Vec::new(), if only_one { 2 } else { 1 });
-        let result = self.run_plan(&r, plan, &mut rows);
+        let level = if only_one { None } else { settings::current().extra_check("too_many_rows") };
+        let mut rows = First(Vec::new(), if only_one || level.is_some() { 2 } else { 1 });
+        let result = self.run_plan(code, &r, plan, &mut rows);
         let count = in_code(result, code, 0)?;
         self.row_count = if plan.verb == "SELECT" { rows.0.len() as i64 } else { count };
         self.set_found(!rows.0.is_empty());
@@ -1220,7 +1347,19 @@ impl<'s> Run<'s> {
         if rows.0.is_empty() && !is_strict {
             return self.into(into, &Arc::new(shape), None);
         }
-        self.take(into, &Arc::new(shape), rows.0, only_one)
+        let detail = if rows.0.len() != 1 && (only_one || level.is_some()) && self.shows_params() { self.used_params(code, &r.used) } else { String::new() };
+        if let (Some(level), true) = (level, rows.0.len() > 1) {
+            let mut e = PgErr::new("P0003", MANY_ROWS.to_string());
+            (e.detail, e.hint) = (Some(detail.clone()).filter(|d| !d.is_empty()), Some(ONE_ROW.to_string()));
+            self.complain(level, e)?;
+        }
+        let is_one = rows.0.len() == 1;
+        self.take(into, &Arc::new(shape), rows.0, only_one).map_err(|mut e| {
+            if !is_one && !detail.is_empty() {
+                e.detail = Some(detail);
+            }
+            e
+        })
     }
 
     fn take(&mut self, into: &[Target], shape: &Arc<Shape>, rows: Vec<Vec<Val<'static>>>, only_one: bool) -> Res<()> {
@@ -1228,7 +1367,7 @@ impl<'s> Run<'s> {
             return err("P0002", "query returned no rows".to_string());
         }
         if only_one && rows.len() > 1 {
-            return err_hint("P0003", "query returned more than one row".to_string(), "Make sure the query returns a single row, or use LIMIT 1.");
+            return err_hint("P0003", MANY_ROWS.to_string(), ONE_ROW);
         }
         self.into(into, shape, rows.into_iter().next())
     }
@@ -1275,36 +1414,38 @@ impl<'s> Run<'s> {
     }
 
     /// The name of a cursor's variable, or a new one.
-    fn portal_name(&self, slot: usize) -> String {
-        match at(&self.vals, slot) {
+    fn portal_name(&self, slot: usize) -> Res<String> {
+        let var = at(&self.unit.body.vars, slot);
+        Ok(match at(&self.vals, slot) {
             Val::Text(t) => t.to_string(),
+            _ if var.is_constant => return err("22005", format!("variable \"{}\" is declared CONSTANT", var.name)),
             _ => {
                 let n = CURSORS.with(|c| c.replace(c.get() + 1)) + 1;
                 format!("<unnamed portal {n}>")
             }
-        }
+        })
     }
 
-    fn open(&mut self, slot: usize, source: &Source) -> Res<()> {
-        let name = self.portal_name(slot);
+    fn open(&mut self, slot: usize, source: &Source, scrolls: Option<bool>) -> Res<()> {
+        let name = self.portal_name(slot)?;
         if self.s.cursor(&name).is_ok() {
             return err("42P03", format!("cursor \"{name}\" already in use"));
         }
-        let (shape, mut rows) = self.rows(source)?;
+        let mut taker = Taker::new(Default::default());
+        let shape = self.rows_to(source, false, &mut taker)?;
         let text = match source {
             Source::Query(code) => code.text.clone(),
             Source::Cursor(slot, _) => at(&self.unit.body.vars, *slot).cursor.as_ref().map_or(String::new(), |c| c.1.text.clone()),
             Source::Dynamic(_, _) => String::new(),
         };
-        let places = session::take_places(&mut rows, shape.names.len());
-        self.s.keep_cursor(name.clone(), session::Cursor { names: shape.names, tys: shape.tys, rows, places, failure: None, at: 0, how: Default::default(), text, made: self.s.began, level: Some(0) });
+        self.s.keep_cursor(name.clone(), session::Cursor { names: shape.names, tys: shape.tys, rows: taker.rows(None), at: 0, how: crate::ast::Holding { scrolls, ..Default::default() }, text, made: self.s.began, level: Some(0) });
         *at_mut(&mut self.vals, slot) = Val::text(name);
         Ok(())
     }
 
     fn diagnose(&mut self, is_stacked: bool, items: &[(Target, String)]) -> Res<()> {
         for (target, item) in items {
-            let last = self.errors.last();
+            let last = self.errors.last().map(|e| &e.0);
             if is_stacked && last.is_none() {
                 return err("0Z002", "GET STACKED DIAGNOSTICS cannot be used outside an exception handler".to_string());
             }
@@ -1330,6 +1471,7 @@ impl<'s> Run<'s> {
                 "table_name" => about(1),
                 "column_name" => about(2),
                 "constraint_name" => about(3),
+                "pg_datatype_name" => about(4),
                 _ => String::new(),
             };
             self.assign(target, Val::text(v), Ty::Text)?;
@@ -1340,13 +1482,20 @@ impl<'s> Run<'s> {
     fn raise(&mut self, raise: &Raise) -> Res<()> {
         if raise.is_again {
             return match self.errors.last() {
-                Some(e) => Err(e.clone()),
+                Some((e, line, doing)) => {
+                    // It is still from where it was.
+                    let mut e = e.clone();
+                    e.inner().context.pop();
+                    self.frame.line.set(*line);
+                    self.frame.doing.set(doing);
+                    Err(e)
+                }
                 None => err("0Z002", "RAISE without parameters cannot be used outside an exception handler".to_string()),
             };
         }
         let mut code = None;
         let (mut msg, mut detail, mut hint) = (None, None, None);
-        let mut about: [String; 4] = Default::default();
+        let mut about: [String; 5] = Default::default();
         if let Some(name) = &raise.condition {
             code = Some(code_of(name).unwrap_or_else(|| code_named(name)));
             msg = Some(name.clone());
@@ -1399,6 +1548,7 @@ impl<'s> Run<'s> {
                 "table" => *at_mut(&mut about, 1) = text,
                 "column" => *at_mut(&mut about, 2) = text,
                 "constraint" => *at_mut(&mut about, 3) = text,
+                "datatype" => *at_mut(&mut about, 4) = text,
                 _ => {}
             }
         }
@@ -1420,29 +1570,31 @@ impl<'s> Run<'s> {
     // Results.
 
     /// Adds rows to the result, if they are of its form.
-    fn give_rows(&mut self, shape: &Shape, rows: Vec<Vec<Val<'static>>>, what: &str) -> Res<()> {
+    fn give_rows(&mut self, shape: &Shape, rows: Shelf, what: &str) -> Res<()> {
         let columns = self.want.columns.clone();
         check_shape(shape, &columns, what)?;
         let is_same = shape.tys.iter().zip(&columns).all(|(a, b)| *a == b.1);
-        for row in rows {
+        if is_same && self.rows.is_empty() {
+            self.rows = rows;
+            return Ok(());
+        }
+        rows.each(&mut |row| {
             if is_same {
-                self.rows.push(row);
-                continue;
+                return self.rows.push_row(row).map(|()| true);
             }
             let mut out = Vec::with_capacity(row.len());
             for ((v, from), (_, to)) in row.into_iter().zip(&shape.tys).zip(&columns) {
                 out.push(self.turned(v, *from, *to)?);
             }
-            self.rows.push(out);
-        }
+            self.rows.push_row(out).map(|()| true)
+        })?;
         Ok(())
     }
 
     fn return_next(&mut self, code: Option<&Code>) -> Res<()> {
         let Some(code) = code else {
             let row = self.out_values()?;
-            self.rows.push(row);
-            return Ok(());
+            return self.rows.push_row(row);
         };
         let (v, ty) = self.eval(code)?;
         let columns = self.want.columns.clone();
@@ -1452,17 +1604,17 @@ impl<'s> Run<'s> {
                 return err("42804", "wrong result type supplied in RETURN NEXT".to_string());
             }
             let v = self.turned(v, ty, to)?;
-            self.rows.push(vec![v]);
-            return Ok(());
+            return self.rows.push_row(vec![v]);
         }
         match v {
             Val::List(l) if is_row(ty) => {
                 let shape = Shape { names: Vec::new(), tys: l.tys.clone() };
-                self.give_rows(&shape, vec![l.vals.clone()], "wrong record type supplied in RETURN NEXT")
+                let mut one = Shelf::default();
+                one.push_row(l.vals.clone())?;
+                self.give_rows(&shape, one, "wrong record type supplied in RETURN NEXT")
             }
             Val::Null => {
-                self.rows.push(columns.iter().map(|_| Val::Null).collect());
-                Ok(())
+                self.rows.push_row(columns.iter().map(|_| Val::Null).collect())
             }
             _ => err("42804", "cannot return non-composite value from function returning composite type".to_string()),
         }
@@ -1533,19 +1685,22 @@ impl<'s> Run<'s> {
                 How::Plan(plan) if is_result && plan.has_rows => {
                     let shape = Shape { names: plan.names.clone(), tys: plan.tys.clone() };
                     if self.gives_set {
-                        let mut kept = Kept::default();
-                        self.run_plan(&r, plan, &mut kept)?;
-                        self.sql_rows(&shape, kept.0)?;
+                        let mut kept = Shelf::default();
+                        self.run_plan(code, &r, plan, &mut kept)?;
+                        self.sql_rows(&shape, kept)?;
                     } else {
                         let mut first = First(Vec::new(), 1);
-                        self.run_plan(&r, plan, &mut first)?;
-                        self.sql_rows(&shape, first.0)?;
+                        self.run_plan(code, &r, plan, &mut first)?;
+                        let mut one = Shelf::default();
+                        first.0.into_iter().try_for_each(|row| one.push_row(row))?;
+                        self.sql_rows(&shape, one)?;
                     }
                 }
                 How::Plan(plan) => {
-                    self.run_plan(&r, plan, &mut Nowhere)?;
+                    self.run_plan(code, &r, plan, &mut Nowhere)?;
                 }
                 How::Other(stmt) => {
+                    let watch = self.watch(code, &r.used);
                     if let Sql::CallProcedure(call) = &**stmt {
                         let locals = self.locals(code);
                         let vals = self.vals.clone();
@@ -1553,8 +1708,9 @@ impl<'s> Run<'s> {
                     } else if let Sql::Declare { name, query, how } = &**stmt {
                         self.declare(code, name, query, *how)?;
                     } else {
-                        self.other(stmt)?;
+                        statements::note(&self.other(stmt)?.0);
                     }
+                    watch.done();
                 }
                 How::Simple(_, _, _, _) => {}
             }
@@ -1562,7 +1718,7 @@ impl<'s> Run<'s> {
         Ok(())
     }
 
-    fn sql_rows(&mut self, shape: &Shape, rows: Vec<Vec<Val<'static>>>) -> Res<()> {
+    fn sql_rows(&mut self, shape: &Shape, rows: Shelf) -> Res<()> {
         let columns = self.want.columns.clone();
         let ret = self.want.ret.name();
         let mismatch = |detail: String| err_detail("42P13", format!("return type mismatch in function declared to return {ret}"), detail);
@@ -1578,9 +1734,16 @@ impl<'s> Run<'s> {
                 }
             }
         }
-        for row in rows {
-            if is_whole {
-                self.rows.push(match row.into_iter().next() {
+        if columns.is_empty() && !is_whole && !rows.is_empty() {
+            self.want.columns = shape.names.iter().cloned().zip(shape.tys.iter().copied()).collect();
+        }
+        if !is_whole && self.rows.is_empty() && shape.tys.iter().zip(&columns).all(|(a, b)| *a == b.1) {
+            self.rows = rows;
+            return Ok(());
+        }
+        rows.each(&mut |row| {
+            let row = if is_whole {
+                match row.into_iter().next() {
                     Some(Val::List(l)) => {
                         let mut out = Vec::new();
                         for (i, (_, to)) in columns.iter().enumerate() {
@@ -1589,20 +1752,18 @@ impl<'s> Run<'s> {
                         if columns.is_empty() { l.vals.clone() } else { out }
                     }
                     _ => columns.iter().map(|_| Val::Null).collect(),
-                });
-                continue;
-            }
-            if columns.is_empty() {
-                self.want.columns = shape.names.iter().cloned().zip(shape.tys.iter().copied()).collect();
-                self.rows.push(row);
-                continue;
-            }
-            let mut out = Vec::with_capacity(columns.len());
-            for ((v, from), (_, to)) in row.into_iter().zip(&shape.tys).zip(&columns) {
-                out.push(self.turned(v, *from, *to)?);
-            }
-            self.rows.push(out);
-        }
+                }
+            } else if columns.is_empty() {
+                row
+            } else {
+                let mut out = Vec::with_capacity(columns.len());
+                for ((v, from), (_, to)) in row.into_iter().zip(&shape.tys).zip(&columns) {
+                    out.push(self.turned(v, *from, *to)?);
+                }
+                out
+            };
+            self.rows.push_row(row).map(|()| true)
+        })?;
         Ok(())
     }
 }
@@ -1635,10 +1796,15 @@ pub fn real_type(f: &Function, declared: Ty, actual: &[Ty]) -> Ty {
 
 /// The statements of a function in SQL.
 pub fn split(f: &Function) -> Res<Vec<String>> {
+    Ok(parts(f)?.into_iter().map(|p| p.0).collect())
+}
+
+/// The same, each with whether it is a `RETURN`, which stands for a query.
+pub fn parts(f: &Function) -> Res<Vec<(String, bool)>> {
     let mut text = f.body.trim();
     if f.is_bare {
         if !text.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("begin")) {
-            return Ok(vec![format!("SELECT {}", text_part(text, 6, text.len()).trim_end_matches(';'))]);
+            return Ok(vec![(format!("SELECT {}", text_part(text, 6, text.len()).trim_end_matches(';')), true)]);
         }
         // Between `BEGIN ATOMIC` and `END`.
         let head = text.to_ascii_lowercase().find("atomic").map_or(0, |i| i + 6);
@@ -1660,7 +1826,10 @@ pub fn split(f: &Function) -> Res<Vec<String>> {
     if let Some(from) = start {
         out.push(text_part(text, from, text.len()).trim_end().to_string());
     }
-    Ok(out)
+    Ok(out.into_iter().map(|one| match one.get(..6) {
+        Some(w) if f.is_bare && w.eq_ignore_ascii_case("return") => (format!("SELECT {}", text_part(&one, 6, one.len())), true),
+        _ => (one, false),
+    }).collect())
 }
 
 /// Reads a function for arguments of some types, or for the rows of a table.
@@ -1766,6 +1935,17 @@ pub fn check(s: &mut Session, f: &Arc<Function>) -> Res<()> {
     let actual: Vec<Ty> = f.args.iter().filter(|a| !matches!(a.mode, b'o' | b't')).map(|a| a.ty).collect();
     let is_trigger = f.ret == routine::TRIGGER;
     let unit = Rc::new(read(f, &actual, 0)?);
+    if let Some(level) = settings::current().extra_check("shadowed_variables").filter(|_| f.language != "sql") {
+        for (name, place) in &unit.body.shadows {
+            let mut e = PgErr::new("42712", format!("variable \"{name}\" shadows a previously defined variable"));
+            e.at = *place;
+            if level == "ERROR" {
+                return Err(Box::new(e));
+            }
+            let e = at_source(s, Box::new(e), &f.body, &f.name);
+            s.tell_all(level, Err(e));
+        }
+    }
     if f.language != "sql" || is_trigger || f.args.iter().any(|a| real_type(f, a.ty, &[]) != a.ty || a.ty.name().starts_with("any")) {
         return Ok(());
     }
@@ -1846,7 +2026,11 @@ fn within<T: Drop>(s: &mut Session, f: Option<&Function>, fixed: Option<Snapshot
     s.is_atomic = is_atomic;
     s.depth += 1;
     let frames = FRAMES.with(|f| f.borrow().len());
+    let counted = f.filter(|f| old.counts_calls > (f.language == "sql") as u8).map(|f| (f.id, crate::tally::enter_call(), crate::explain::clock()));
     let result = go(s);
+    if let Some((id, before, start)) = counted {
+        crate::tally::leave_call(id, before, crate::explain::since(start));
+    }
     FRAMES.with(|f| f.borrow_mut().truncate(frames));
     s.depth -= 1;
     (s.is_atomic, s.fixed) = was;
@@ -1909,13 +2093,16 @@ impl Run<'_> {
     fn finish(&mut self, f: &Function) -> Res<Gave> {
         if f.is_procedure {
             let outs = self.out_values()?;
-            return Ok(Gave { value: Val::Null, rows: Vec::new(), outs });
+            return Ok(Gave { value: Val::Null, rows: Shelf::default(), outs });
         }
         if f.gives_set {
             return Ok(Gave { value: Val::Null, rows: std::mem::take(&mut self.rows), outs: Vec::new() });
         }
+        if self.result.is_some() {
+            self.frame.doing.set(CASTING);
+        }
         let value = self.one_value()?;
-        Ok(Gave { value, rows: Vec::new(), outs: Vec::new() })
+        Ok(Gave { value, rows: Shelf::default(), outs: Vec::new() })
     }
 
     fn sql_result(&mut self) -> Res<Gave> {
@@ -1924,15 +2111,15 @@ impl Run<'_> {
             return Ok(Gave { value: Val::Null, rows, outs: Vec::new() });
         }
         if self.want.ret == Ty::Void {
-            return Ok(Gave { value: Val::text(String::new()), rows: Vec::new(), outs: Vec::new() });
+            return Ok(Gave { value: Val::text(String::new()), rows: Shelf::default(), outs: Vec::new() });
         }
-        let row = if rows.is_empty() { None } else { Some(rows.swap_remove(0)) };
+        let row = rows.get(0)?;
         let value = match &row {
             None => Val::Null,
             Some(row) if is_row(self.want.ret) => List::row(self.want.columns.iter().map(|c| c.1).collect(), row.clone()),
             Some(row) => row.first().cloned().unwrap_or(Val::Null),
         };
-        Ok(Gave { value, rows: Vec::new(), outs: row.unwrap_or_default() })
+        Ok(Gave { value, rows: Shelf::default(), outs: row.unwrap_or_default() })
     }
 }
 
@@ -2051,7 +2238,7 @@ fn fire_deeper(s: &mut Session, event: &Event) -> Res<Option<Vec<Val<'static>>>>
     }
     let Some(f) = s.db.function(t.function) else { return err("XX000", format!("the function of trigger \"{}\" is missing", t.name)) };
     if f.language == "c" {
-        return crate::extra::fire(f.linked().map_or("", |l| l.1), event);
+        return s.lend(|| crate::extra::fire(f.linked().map_or("", |l| l.1), event));
     }
     let unit = unit(s, &f, &[], table.id, 0)?;
     within(s, Some(&f), None, true, |s| {
@@ -2083,7 +2270,7 @@ fn fire_deeper(s: &mut Session, event: &Event) -> Res<Option<Vec<Val<'static>>>>
         for (i, v) in given.into_iter().enumerate() {
             *at_mut(&mut run.vals, i) = v;
         }
-        if let Some(moved) = &event.moved {
+        if let Some(moved) = event.moved.as_ref().filter(|_| t.old_table.is_some() || t.new_table.is_some()) {
             let shape = Arc::new(Shape { names: table.columns.iter().map(|c| c.name.clone()).collect(), tys: table.tys.clone() });
             let rows = moved.rows();
             for (name, rows) in [(&t.old_table, &rows.0), (&t.new_table, &rows.1)] {

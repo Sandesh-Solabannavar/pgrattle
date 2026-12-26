@@ -1,0 +1,1080 @@
+//! The extension pg_stat_statements: how often each statement ran, how long that took, and what else it cost. Statements
+//! that differ only in their constants count as one. It has to be in `shared_preload_libraries`, and costs nothing else.
+
+use crate::catalog::Setting;
+use crate::eval::F;
+use crate::explain::{clock, since};
+use crate::funcs::{R, SetF, flag, int};
+use crate::safe::{at, text_part};
+use crate::sql::{Tok, lex};
+use crate::tally;
+use crate::types::{Dec, Res, Val, err};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+const NAME: &str = "pg_stat_statements";
+
+/// Whether the server loaded it when it started.
+pub static IS_ON: AtomicBool = AtomicBool::new(false);
+
+pub static SETTINGS: [Setting; 5] = [
+    Setting { name: "pg_stat_statements.max", value: "5000", unit: "\\N", context: "postmaster", kind: "integer", choices: "", range: ["100", "1073741823"] },
+    Setting { name: "pg_stat_statements.save", value: "on", unit: "\\N", context: "sighup", kind: "bool", choices: "", range: ["\\N", "\\N"] },
+    Setting { name: "pg_stat_statements.track", value: "top", unit: "\\N", context: "superuser", kind: "enum", choices: "{none,top,all}", range: ["\\N", "\\N"] },
+    Setting { name: "pg_stat_statements.track_planning", value: "off", unit: "\\N", context: "superuser", kind: "bool", choices: "", range: ["\\N", "\\N"] },
+    Setting { name: "pg_stat_statements.track_utility", value: "on", unit: "\\N", context: "superuser", kind: "bool", choices: "", range: ["\\N", "\\N"] },
+];
+
+// What a session's settings say, as bits.
+pub const TOP: u8 = 1;
+pub const NESTED: u8 = 2;
+pub const UTILITY: u8 = 4;
+pub const PLANNING: u8 = 8;
+/// Whether statements get their numbers, which `pg_stat_activity` shows.
+pub const NUMBERS: u8 = 16;
+
+/// Whether `auto_explain` would log plans.
+pub const PLANS: u8 = 32;
+
+/// Reads the settings into bits.
+pub fn wanted(value: &dyn Fn(&str) -> Option<String>) -> u8 {
+    let is_on = IS_ON.load(Ordering::Relaxed);
+    let numbers = match value("compute_query_id").as_deref() {
+        Some("on" | "regress") => NUMBERS,
+        Some("off") => 0,
+        _ => if is_on { NUMBERS } else { 0 },
+    };
+    let plans = if value("auto_explain.log_min_duration").is_some_and(|v| !v.starts_with('-')) { PLANS } else { 0 };
+    let numbers = numbers | plans;
+    if !is_on || numbers & NUMBERS == 0 {
+        return numbers;
+    }
+    let levels = match value("pg_stat_statements.track").as_deref() {
+        Some("none") => 0,
+        Some("all") => TOP | NESTED,
+        _ => TOP,
+    };
+    let is_so = |name: &str, usual: bool| value(name).map_or(usual, |v| v == "on");
+    let utility = if is_so("pg_stat_statements.track_utility", true) { UTILITY } else { 0 };
+    let planning = if is_so("pg_stat_statements.track_planning", false) { PLANNING } else { 0 };
+    numbers | levels | utility | planning
+}
+
+// What statements have in common.
+
+/// Where the statements of a text are, as the parser sees them.
+pub fn pieces(text: &str) -> Vec<(usize, usize)> {
+    let Ok(all) = lex(text) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut from = None;
+    // Inside a function's body that isn't a string.
+    let mut depth = 0;
+    let mut before = "";
+    for (tok, (start, _)) in all.toks.iter().zip(&all.spans) {
+        let word = if let Tok::Word(w) = tok { w.as_str() } else { "" };
+        match word {
+            "atomic" if before == "begin" => depth = 1,
+            "case" if depth > 0 => depth += 1,
+            "end" if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        before = word;
+        if depth == 0 && matches!(tok, Tok::Op(";")) {
+            if let Some(from) = from.take() {
+                out.push((from, text_part(text, 0, *start).trim_end().len()));
+            }
+        } else {
+            from = from.or(Some(*start));
+        }
+    }
+    if let Some(from) = from {
+        out.push((from, text.trim_end().len()));
+    }
+    out
+}
+
+/// A statement without its constants.
+#[derive(Clone, Debug, Drop)]
+struct Normal {
+    text: Arc<str>,
+    number: i64,
+    is_utility: bool,
+    /// The same for the query of an `EXPLAIN` or the like, which runs as a statement of its own.
+    inner: Option<(Arc<str>, i64)>,
+}
+
+/// What stands in a text for something that isn't the statement's own.
+#[derive(Clone, Copy, PartialEq)]
+enum Hole {
+    Constant,
+    /// A list of constants.
+    List,
+    Param(usize),
+}
+
+/// What an open parenthesis is for.
+#[derive(Clone, Copy, Default)]
+struct Level {
+    /// Whether it has a query of its own.
+    is_query: bool,
+    /// Whether a number alone means a column of the result.
+    has_places: bool,
+    /// Whether what follows `AS` is only the name of a result's column.
+    has_names: bool,
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    toks: &'a [Tok],
+    spans: &'a [(usize, usize)],
+    holes: Vec<(usize, usize, Hole)>,
+    key: Vec<String>,
+}
+
+fn is_op(tok: Option<&Tok>, op: &str) -> bool {
+    matches!(tok, Some(Tok::Op(o)) if *o == op)
+}
+
+/// What a sign may come after, where a minus isn't a difference.
+const SIGNED: [&str; 24] = [
+    "select", "where", "and", "or", "not", "by", "limit", "offset", "when", "then", "else", "case", "between", "like", "values", "set", "on", "having", "returning", "distinct", "all", "from", "for", "in",
+];
+
+const TYPES: [&str; 21] = [
+    "char", "character", "varying", "varchar", "bpchar", "nchar", "numeric", "decimal", "dec", "float", "bit", "time", "timestamp", "timestamptz", "timetz", "interval", "second", "text", "int", "zone", "name",
+];
+
+impl Reader<'_> {
+    fn word(&self, i: usize) -> &str {
+        match self.toks.get(i) {
+            Some(Tok::Word(w)) => w,
+            _ => "",
+        }
+    }
+
+    fn before(&self, i: usize) -> Option<&Tok> {
+        i.checked_sub(1).and_then(|i| self.toks.get(i))
+    }
+
+    fn word_before(&self, i: usize) -> &str {
+        i.checked_sub(1).map_or("", |i| self.word(i))
+    }
+
+    /// The end of a constant that starts here, and what kind it is.
+    fn constant(&self, i: usize) -> Option<(usize, &'static str)> {
+        match self.toks.get(i)? {
+            Tok::Str(_) => Some((i + 1, "text")),
+            Tok::Num(n) => Some((i + 1, if n.parse::<i32>().is_ok() { "int4" } else if n.parse::<i64>().is_ok() { "int8" } else { "numeric" })),
+            // `b'01'` is two tokens in one place.
+            Tok::Quoted(_) if self.spans.get(i).is_some() && self.spans.get(i) == self.spans.get(i + 1) => Some((i + 2, "bit")),
+            Tok::Op("-") => {
+                let is_sign = match self.before(i) {
+                    None => true,
+                    Some(Tok::Op(o)) => !matches!(*o, ")" | "]"),
+                    Some(Tok::Word(w)) => SIGNED.contains(&w.as_str()),
+                    _ => false,
+                };
+                match self.toks.get(i + 1) {
+                    Some(Tok::Num(_)) if is_sign => self.constant(i + 1),
+                    _ => None,
+                }
+            }
+            Tok::Word(w) if matches!(w.as_str(), "null" | "true" | "false") => {
+                let before = self.word_before(i);
+                let is_test = before == "is" || before == "not" && i.checked_sub(1).is_some_and(|i| self.word_before(i) == "is");
+                let is_name = is_op(self.before(i), ".") || before == "as";
+                let is_clause = self.word(i + 1) == "on" || matches!(before, "on") && matches!(self.word(i + 1), "") && i.checked_sub(1).is_some_and(|i| matches!(self.word_before(i), "null" | "absent"));
+                if is_test || is_name || is_clause { None } else { Some((i + 1, if w == "null" { "null" } else { "bool" })) }
+            }
+            Tok::Word(w) if w == "all" && self.word_before(i) == "limit" => Some((i + 1, "null")),
+            _ => None,
+        }
+    }
+
+    /// The end of an element of a list that is a constant or a parameter, and how often it becomes another type.
+    fn element(&self, i: usize) -> Option<(usize, usize)> {
+        let mut casts = 0;
+        let mut end = if is_op(self.toks.get(i), "(") {
+            let (end, inner) = self.element(i + 1)?;
+            casts = inner;
+            if !is_op(self.toks.get(end), ")") {
+                return None;
+            }
+            end + 1
+        } else if let Some(Tok::Param(_)) = self.toks.get(i) {
+            i + 1
+        } else if self.word(i) == "cast" && is_op(self.toks.get(i + 1), "(") {
+            let (end, inner) = self.element(i + 2)?;
+            casts = inner + 1;
+            if self.word(end) != "as" {
+                return None;
+            }
+            let end = self.type_end(end + 1)?;
+            if !is_op(self.toks.get(end), ")") {
+                return None;
+            }
+            end + 1
+        } else if matches!(self.word(i), "int2" | "int4" | "int8") && is_op(self.toks.get(i + 1), "(") {
+            let (end, inner) = self.element(i + 2)?;
+            casts = inner;
+            if !is_op(self.toks.get(end), ")") {
+                return None;
+            }
+            end + 1
+        } else {
+            self.constant(i)?.0
+        };
+        while is_op(self.toks.get(end), "::") {
+            end = self.type_end(end + 1)?;
+            casts += 1;
+        }
+        Some((end, casts))
+    }
+
+    fn type_end(&self, i: usize) -> Option<usize> {
+        let mut end = match self.toks.get(i)? {
+            Tok::Word(_) | Tok::Quoted(_) => i + 1,
+            _ => return None,
+        };
+        while is_op(self.toks.get(end), ".") {
+            end += 2;
+        }
+        while matches!(self.word(end), "varying" | "precision" | "with" | "without" | "time" | "zone") {
+            end += 1;
+        }
+        if is_op(self.toks.get(end), "(") {
+            while !is_op(self.toks.get(end), ")") {
+                self.toks.get(end)?;
+                end += 1;
+            }
+            end += 1;
+        }
+        while is_op(self.toks.get(end), "[") && is_op(self.toks.get(end + 1), "]") {
+            end += 2;
+        }
+        Some(end)
+    }
+
+    /// The end of a list of at least two elements that starts here, without what closes it.
+    fn list(&self, i: usize) -> Option<usize> {
+        let (mut end, first) = self.element(i)?;
+        let (mut count, mut casts) = (1, first);
+        while is_op(self.toks.get(end), ",") {
+            let next = self.element(end + 1)?;
+            // Those that are of different types have none that the list could have.
+            if next.1.max(casts) > 1 && next.1 != casts {
+                return None;
+            }
+            (end, casts) = next;
+            count += 1;
+        }
+        (count > 1 && matches!(self.toks.get(end), Some(Tok::Op(")" | "]")))).then_some(end)
+    }
+
+    fn hole(&mut self, from: usize, to: usize, hole: Hole) {
+        let (Some(first), Some(last)) = (self.spans.get(from), to.checked_sub(1).and_then(|i| self.spans.get(i))) else { return };
+        self.holes.push((first.0, last.1, hole));
+    }
+
+    fn literal(&mut self, i: usize) {
+        let shown = match self.toks.get(i) {
+            Some(Tok::Word(w) | Tok::Quoted(w)) => w.clone(),
+            Some(Tok::Str(s)) => format!("'{s}"),
+            Some(Tok::Num(n)) => n.clone(),
+            Some(Tok::Param(n)) => format!("${}", n + 1),
+            Some(Tok::Op(o)) => o.to_string(),
+            _ => String::new(),
+        };
+        self.key.push(shown);
+    }
+
+    /// Reads what is planned, with its constants.
+    fn query(&mut self, start: usize) {
+        let mut levels = vec![Level { is_query: true, ..Level::default() }];
+        let mut i = start;
+        while let Some(tok) = self.toks.get(i) {
+            let top = levels.last().copied().unwrap_or_default();
+            let mut set = |change: &dyn Fn(&mut Level)| levels.last_mut().into_iter().for_each(|l| change(l));
+            match tok {
+                Tok::Op("(") => {
+                    let before = self.word_before(i).to_string();
+                    let is_list = before == "in";
+                    if let Some(end) = if is_list { self.list(i + 1) } else { None } {
+                        self.hole(i + 1, end, Hole::List);
+                        self.key.extend(["(", "list", ")"].map(|k| k.to_string()));
+                        i = end + 1;
+                        continue;
+                    }
+                    // How long a type is belongs to the statement.
+                    if TYPES.contains(&before.as_str()) {
+                        let end = i + 1 + self.toks.iter().skip(i + 1).take_while(|t| matches!(t, Tok::Num(_) | Tok::Op(","))).count();
+                        if end > i + 1 && is_op(self.toks.get(end), ")") {
+                            (i..=end).for_each(|i| self.literal(i));
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                    let is_query = matches!(self.word(i + 1), "select" | "with" | "values" | "table");
+                    let goes_on = matches!(before.as_str(), "by" | "sets" | "rollup" | "cube") || is_op(self.before(i), ",") || is_op(self.before(i), "(");
+                    let has_distinct = before == "on" && i.checked_sub(1).is_some_and(|i| self.word_before(i) == "distinct");
+                    levels.push(Level { is_query, has_places: top.has_places && goes_on || has_distinct, has_names: false });
+                    self.literal(i);
+                }
+                Tok::Op(")") => {
+                    if levels.len() > 1 {
+                        levels.pop();
+                    }
+                    self.literal(i);
+                }
+                Tok::Op("[") if self.word_before(i) == "array" && self.list(i + 1).is_some() => {
+                    let end = self.list(i + 1).unwrap_or(i + 1);
+                    self.hole(i + 1, end, Hole::List);
+                    self.key.extend(["[", "list", "]"].map(|k| k.to_string()));
+                    i = end + 1;
+                    continue;
+                }
+                Tok::Param(n) => {
+                    self.hole(i, i + 1, Hole::Param(*n));
+                    self.literal(i);
+                }
+                Tok::Num(_) if top.has_places && self.is_place(i) => self.literal(i),
+                Tok::Word(_) if self.word_before(i.wrapping_sub(1)) == "extract" && is_op(self.before(i), "(") => {
+                    self.hole(i, i + 1, Hole::Constant);
+                    self.key.push("?text".to_string());
+                }
+                _ => {
+                    if let Some((end, kind)) = self.constant(i) {
+                        self.hole(i, end, Hole::Constant);
+                        self.key.push(format!("?{kind}"));
+                        i = end;
+                        continue;
+                    }
+                    let word = self.word(i).to_string();
+                    match word.as_str() {
+                        "by" if matches!(self.word_before(i), "order" | "group") => set(&|l| (l.has_places, l.has_names) = (l.is_query, false)),
+                        "select" | "returning" => set(&|l| (l.has_places, l.has_names) = (false, true)),
+                        "from" | "where" | "having" | "window" | "union" | "intersect" | "except" | "limit" | "offset" | "fetch" | "for" | "values" | "set" | "into" => {
+                            set(&|l| (l.has_places, l.has_names) = (false, false));
+                        }
+                        "as" if top.has_names => {
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    self.literal(i);
+                    // Which schema a table is in makes no difference.
+                    if matches!(word.as_str(), "from" | "join" | "into" | "update" | "only" | "table") && is_op(self.toks.get(i + 2), ".") && matches!(self.toks.get(i + 1), Some(Tok::Word(_) | Tok::Quoted(_))) {
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.settle_limits();
+        self.settle_lists();
+    }
+
+    /// Whether a number stands alone between commas.
+    fn is_place(&self, i: usize) -> bool {
+        let has_start = matches!(self.before(i), Some(Tok::Op("," | "("))) || self.word_before(i) == "by";
+        let has_end = match self.toks.get(i + 1) {
+            None => true,
+            Some(Tok::Op(o)) => matches!(*o, "," | ")"),
+            Some(Tok::Word(w)) => matches!(w.as_str(), "asc" | "desc" | "nulls" | "using" | "limit" | "offset" | "fetch" | "having" | "window" | "order" | "union" | "intersect" | "except" | "for"),
+            _ => false,
+        };
+        has_start && has_end
+    }
+
+    /// `= ANY (ARRAY[…])` is what `IN` becomes.
+    fn settle_lists(&mut self) {
+        let mut from = 0;
+        while let Some(i) = (from..self.key.len()).find(|i| self.key.get(*i).is_some_and(|k| k == "array")) {
+            from = i + 1;
+            let before = |n: usize| i.checked_sub(n).and_then(|i| self.key.get(i)).map_or("", |k| k.as_str());
+            let word: &[&str] = match (before(3), before(2), before(1)) {
+                ("=", "any", "(") => &["in", "("],
+                ("<>", "all", "(") => &["not", "in", "("],
+                _ => continue,
+            };
+            let mut depth = 0;
+            let close = self.key.iter().enumerate().skip(i + 1).find(|(_, k)| {
+                depth += (*k == "[") as i32 - (*k == "]") as i32;
+                depth == 0
+            });
+            let Some(close) = close.map(|c| c.0).filter(|c| *c > i + 1 && self.key.get(c + 1).is_some_and(|k| k == ")")) else { continue };
+            self.key.remove(close);
+            self.key.splice(i - 3..i + 2, word.iter().map(|w| w.to_string()));
+        }
+    }
+
+    /// `LIMIT` and `OFFSET` mean the same in both orders, and as `FETCH FIRST`.
+    fn settle_limits(&mut self) {
+        let mut out: Vec<String> = Vec::with_capacity(self.key.len());
+        let mut i = 0;
+        let is_simple = |k: Option<&String>| k.is_some_and(|k| k.starts_with(['?', '$']));
+        while let Some(k) = self.key.get(i) {
+            let next = |n: usize| self.key.get(i + n).map_or("", |k| k.as_str());
+            if k == "fetch" && matches!(next(1), "first" | "next") && is_simple(self.key.get(i + 2)) && matches!(next(3), "row" | "rows") && next(4) == "only" {
+                out.extend(["limit".to_string(), next(2).to_string()]);
+                i += 5;
+            } else if k == "offset" && is_simple(self.key.get(i + 1)) && matches!(next(2), "row" | "rows") {
+                out.extend(["offset".to_string(), next(1).to_string()]);
+                i += 3;
+            } else {
+                out.push(k.clone());
+                i += 1;
+            }
+        }
+        for i in 0..out.len().saturating_sub(3) {
+            if let Some([a, b, c, d]) = out.get_mut(i..i + 4) {
+                if a == "offset" && c == "limit" && b.starts_with(['?', '$']) && d.starts_with(['?', '$']) {
+                    std::mem::swap(a, c);
+                    std::mem::swap(b, d);
+                }
+            }
+        }
+        self.key = out;
+    }
+
+    /// Reads the start of a statement that isn't planned as it is, up to a place.
+    fn literals(&mut self, to: usize) {
+        (0..to.min(self.toks.len())).for_each(|i| self.literal(i));
+    }
+
+    /// One of the last kind whose last token is a name or the like.
+    fn last(&mut self, to: usize) {
+        self.literals(to);
+        self.hole(to, self.toks.len(), Hole::Constant);
+        self.key.push("?".to_string());
+    }
+
+    /// Reads a statement. Gives whether it is a utility statement, and where the query begins that runs inside.
+    fn statement(&mut self) -> (bool, Option<usize>) {
+        let count = self.toks.len();
+        let is_query = |i: usize| matches!(self.word(i), "select" | "values" | "with" | "table" | "insert" | "update" | "delete" | "merge") || is_op(self.toks.get(i), "(");
+        let find = |word: &str| (0..count).find(|i| self.word(*i) == word);
+        let same = |key: &[&str]| key.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        if is_query(0) {
+            self.query(0);
+            return (false, None);
+        }
+        match (self.word(0), self.word(1), self.word(2)) {
+            ("explain", _, _) => {
+                let mut i = 1;
+                if is_op(self.toks.get(1), "(") && !matches!(self.word(2), "select" | "values" | "with" | "table") && !is_op(self.toks.get(2), "(") {
+                    while i < count && !is_op(self.toks.get(i), ")") {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                while matches!(self.word(i), "analyze" | "verbose") {
+                    i += 1;
+                }
+                let from = if is_query(i) { Some(i) } else if matches!(self.word(i), "declare" | "create") { (i..count).find(|i| is_query(*i)) } else { None };
+                self.literals(from.unwrap_or(count));
+                if let Some(from) = from {
+                    self.query(from);
+                }
+                (true, from)
+            }
+            ("declare", _, _) => {
+                let from = find("for").map_or(count, |i| i + 1);
+                self.literals(from);
+                self.query(from);
+                (true, Some(from).filter(|f| *f < count))
+            }
+            // `EXECUTE` counts for what was prepared.
+            ("prepare", what, _) if what != "transaction" => {
+                let from = find("as").map_or(count, |i| i + 1);
+                self.literals(from);
+                self.query(from);
+                (false, None)
+            }
+            ("create", _, _) if matches!(self.word(1), "table" | "temp" | "temporary" | "unlogged" | "local" | "global" | "materialized") => {
+                let runs = self.word(1) != "materialized";
+                let from = (2..count).find(|i| self.word(i - 1) == "as" && (is_query(*i) || self.word(*i) == "execute"));
+                self.literals(from.unwrap_or(count));
+                if let Some(from) = from {
+                    self.query(from);
+                }
+                (true, from.filter(|i| runs && self.word(*i) != "execute"))
+            }
+            // Only what runs inside is without its constants.
+            ("copy", _, _) if is_op(self.toks.get(1), "(") => {
+                self.query(1);
+                (true, Some(1))
+            }
+            ("create", _, _) if matches!(self.word(1), "function" | "procedure" | "or") => {
+                // The values that it sets, but not those of a body that isn't a string.
+                let end = find("begin").unwrap_or(count);
+                let sets: Vec<usize> = (0..end).filter(|i| self.word(*i) == "set" && (is_op(self.toks.get(*i + 2), "=") || self.word(*i + 2) == "to")).collect();
+                self.literals(count);
+                for i in sets {
+                    if let Some(k) = self.key.get_mut(i + 3) {
+                        *k = "?".to_string();
+                    }
+                    self.hole(i + 3, i + 4, Hole::Constant);
+                }
+                (true, None)
+            }
+            ("call", _, _) => {
+                self.literal(0);
+                self.query(1);
+                // NULL is mostly for arguments that only come back.
+                self.key.iter_mut().filter(|k| *k == "?null").for_each(|k| *k = "?int4".to_string());
+                (true, None)
+            }
+            ("set", _, _) => {
+                let i = if matches!(self.word(1), "local" | "session") && !matches!(self.word(2), "authorization" | "characteristics") { 2 } else { 1 };
+                let mut name = i + 1;
+                while is_op(self.toks.get(name), ".") {
+                    name += 2;
+                }
+                let is_plain = is_op(self.toks.get(name), "=") || self.word(name) == "to";
+                if self.word(i) == "schema" {
+                    self.last(i + 1);
+                } else if is_plain && self.word(name + 1) == "default" {
+                    self.literals(name);
+                    self.key.push("default".to_string());
+                } else if is_plain {
+                    self.literals(name);
+                    let end = if is_op(self.toks.get(name + 1), "-") { name + 3 } else { name + 2 };
+                    self.hole(name + 1, end, Hole::Constant);
+                    self.key.push("?".to_string());
+                } else if self.word(count.saturating_sub(1)) == "local" {
+                    self.literals(count - 1);
+                    self.key.push("default".to_string());
+                } else {
+                    self.literals(count);
+                }
+                if self.word(1) == "session" && i == 2 {
+                    self.key.remove(1);
+                }
+                (true, None)
+            }
+            ("begin", _, _) | ("start", "transaction", _) => {
+                self.literals(count);
+                self.key.retain(|k| !matches!(k.as_str(), "work" | "transaction" | "start" | "begin"));
+                self.key.insert(0, "begin".to_string());
+                (true, None)
+            }
+            ("commit" | "rollback", "prepared", _) | ("prepare", "transaction", _) => {
+                self.last(2);
+                (true, None)
+            }
+            ("commit" | "end" | "rollback" | "abort", _, _) => {
+                if let Some(i) = find("to") {
+                    self.last(if self.word(i + 1) == "savepoint" { i + 2 } else { i + 1 });
+                    self.key = same(&["rollback", "to", "?"]);
+                    return (true, None);
+                }
+                let is_end = matches!(self.word(0), "commit" | "end");
+                let has_chain = find("chain").is_some() && find("no").is_none();
+                self.key = same(&[if is_end { "commit" } else { "rollback" }, if has_chain { "chain" } else { "" }]);
+                (true, None)
+            }
+            ("savepoint", _, _) => {
+                self.last(1);
+                (true, None)
+            }
+            ("release", _, _) => {
+                self.last(if self.word(1) == "savepoint" { 2 } else { 1 });
+                self.key = same(&["release", "?"]);
+                (true, None)
+            }
+            ("deallocate", _, _) => {
+                let i = if self.word(1) == "prepare" && count > 2 { 2 } else { 1 };
+                if self.word(i) == "all" { self.literals(count) } else { self.last(i) }
+                self.key.retain(|k| k != "prepare");
+                (true, None)
+            }
+            ("reset", _, _) => {
+                self.literals(count);
+                (true, None)
+            }
+            _ => {
+                self.literals(count);
+                (true, None)
+            }
+        }
+    }
+}
+
+/// Reads one statement of a text. `params` is the highest number that a parameter has besides those that it names.
+fn normal(text: &str, place: (usize, usize), params: usize) -> Normal {
+    let own = text_part(text, place.0, place.1);
+    let Ok(all) = lex(own) else {
+        return Normal { text: own.into(), number: number_of(&[own.to_string()]), is_utility: false, inner: None };
+    };
+    let mut r = Reader { toks: &all.toks, spans: &all.spans, holes: Vec::new(), key: Vec::new() };
+    let (is_utility, inner) = r.statement();
+    let inner = inner.map(|from| number_of(r.key.get(from..).unwrap_or(&[])));
+    r.holes.sort_by_key(|h| h.0);
+    let has_lists = r.holes.iter().any(|h| h.2 == Hole::List);
+    let named = r.holes.iter().map(|h| if let Hole::Param(n) = h.2 { n + 1 } else { 0 }).max().unwrap_or(0).max(params);
+    let mut next = if has_lists { 1 } else { named + 1 };
+    let mut out = String::with_capacity(own.len());
+    let mut from = 0;
+    for (start, end, hole) in &r.holes {
+        if matches!(hole, Hole::Param(_)) && !has_lists {
+            continue;
+        }
+        out.push_str(text_part(own, from, *start));
+        out.push_str(&format!("${next}{}", if *hole == Hole::List { " /*, ... */" } else { "" }));
+        next += 1;
+        from = *end;
+    }
+    out.push_str(text_part(own, from, own.len()));
+    if r.key.first().is_some_and(|k| k == "copy") || toks_start_with(&all.toks, "copy") {
+        return Normal { text: own.into(), number: number_of(&[own.to_string()]), is_utility, inner: inner.map(|n| (out.into(), n)) };
+    }
+    let text: Arc<str> = out.into();
+    Normal { inner: inner.map(|n| (text.clone(), n)), text, number: number_of(&r.key), is_utility }
+}
+
+fn toks_start_with(toks: &[Tok], word: &str) -> bool {
+    matches!(toks.first(), Some(Tok::Word(w)) if w == word)
+}
+
+fn number_of(key: &[String]) -> i64 {
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    // 0 stands for a statement without a number.
+    match h.finish().cast_signed() {
+        0 => 1,
+        n => n,
+    }
+}
+
+// What is known of each.
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Drop)]
+struct Key {
+    user: u32,
+    database: u32,
+    number: i64,
+    is_top: bool,
+}
+
+/// How long something took, in milliseconds.
+#[derive(Clone, Default, Drop)]
+struct Times {
+    count: i64,
+    total: f64,
+    least: f64,
+    most: f64,
+    mean: f64,
+    /// The sum of the squares of what they are off the mean.
+    off: f64,
+    /// Whether the least and the most are of none so far.
+    is_new: bool,
+}
+
+impl Times {
+    fn add(&mut self, ms: f64) {
+        self.count += 1;
+        self.total += ms;
+        let before = self.mean;
+        self.mean += (ms - before) / self.count as f64;
+        self.off += (ms - before) * (ms - self.mean);
+        if self.count == 1 || self.is_new {
+            (self.least, self.most, self.is_new) = (ms, ms, false);
+        } else {
+            (self.least, self.most) = (self.least.min(ms), self.most.max(ms));
+        }
+    }
+
+    fn show(&self, row: &mut Vec<Val<'static>>) {
+        row.push(Val::Int(self.count));
+        let spread = if self.count > 1 { (self.off / self.count as f64).sqrt() } else { 0.0 };
+        row.extend([self.total, self.least, self.most, self.mean, spread].map(Val::Float));
+    }
+
+    fn forget_extremes(&mut self) {
+        (self.least, self.most, self.is_new) = (0.0, 0.0, true);
+    }
+}
+
+/// The numbers of `tally` that count for a statement.
+const COUNTED: [usize; 6] = [tally::PAGES, tally::MISSES, tally::TEMP_BYTES, tally::RECORDS, tally::LOGGED, tally::HELPERS];
+
+#[derive(Drop)]
+struct Entry {
+    text: Arc<str>,
+    plans: Times,
+    calls: Times,
+    rows: i64,
+    counts: [u64; COUNTED.len() + 2],
+    since: i64,
+    extremes_since: i64,
+    /// What decides about who has to go when there are too many.
+    usage: f64,
+}
+
+#[derive(Drop)]
+struct All {
+    entries: HashMap<Key, Entry>,
+    /// How often some had to go.
+    lost: i64,
+    reset: i64,
+    /// How often all were forgotten.
+    resets: u64,
+}
+
+static ALL: Mutex<Option<All>> = Mutex::new(None);
+
+/// Starts to count, if the server's settings say so.
+pub fn load(libraries: &str) {
+    if libraries.split(',').any(|l| l.trim().trim_matches(['\'', '"']).trim_start_matches("$libdir/") == NAME) {
+        *ALL.lock() = Some(All { entries: HashMap::new(), lost: 0, reset: crate::session::now(), resets: 0 });
+        IS_ON.store(true, Ordering::Release);
+    }
+}
+
+/// Changes what is known of a statement, which may be new.
+fn with_entry(key: Key, text: &Arc<str>, f: &mut dyn FnMut(&mut Entry)) {
+    let mut all = ALL.lock();
+    let Some(all) = all.as_mut() else { return };
+    if !all.entries.contains_key(&key) {
+        let most = crate::settings::current().get("pg_stat_statements.max").and_then(|m| m.parse().ok()).unwrap_or(5000);
+        if all.entries.len() >= most {
+            // Those that ran least lately go, a twentieth of all.
+            let mut usages: Vec<f64> = all.entries.values().map(|e| e.usage).collect();
+            usages.sort_by(|a, b| a.total_cmp(b));
+            let limit = usages.get((most / 20).max(10)).copied().unwrap_or(f64::MAX);
+            let mut room = (most / 20).max(10);
+            all.entries.retain(|_, e| {
+                e.usage *= 0.99;
+                let goes = room > 0 && e.usage <= limit;
+                room -= goes as usize;
+                !goes
+            });
+            all.lost += 1;
+        }
+        let now = crate::session::now();
+        let (plans, calls) = (Times::default(), Times::default());
+        all.entries.insert(key, Entry { text: text.clone(), plans, calls, rows: 0, counts: [0; COUNTED.len() + 2], since: now, extremes_since: now, usage: 0.0 });
+    }
+    if let Some(e) = all.entries.get_mut(&key) {
+        f(e);
+    }
+}
+
+thread_local! {
+    /// How many statements are within each other.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// How many rows the last statement was for.
+    static ROWS: Cell<i64> = const { Cell::new(0) };
+    /// The number of the query inside the last statement.
+    static INNER: Cell<i64> = const { Cell::new(0) };
+    /// Statements that were read lately, since many come again and again.
+    static READ: RefCell<HashMap<(usize, String), Normal>> = RefCell::new(HashMap::new());
+}
+
+/// A statement that runs.
+pub struct Watch {
+    start: Option<Instant>,
+    /// What it counts under, with its text.
+    key: Option<(Key, Arc<str>)>,
+    before: Vec<u64>,
+    /// The query inside, with its own text.
+    inner: Option<Normal>,
+    plans: bool,
+    /// Where it is in what the client sent, and how often all was forgotten before.
+    place: (usize, usize),
+    resets: u64,
+    /// The text of the statement around it, if plans are logged.
+    outer: Option<(Arc<str>, bool)>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            crate::modules::leave_text(outer);
+        }
+        if self.start.is_some() {
+            DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+}
+
+fn known(text: &str, place: (usize, usize), params: usize) -> Normal {
+    let own = text_part(text, place.0, place.1);
+    READ.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(n) = r.get(&(params, own.to_string())) {
+            return n.clone();
+        }
+        let n = normal(text, place, params);
+        // Few are longer, and those aren't worth the memory.
+        if own.len() < 4096 {
+            if r.len() >= 256 {
+                r.clear();
+            }
+            r.insert((params, own.to_string()), n.clone());
+        }
+        n
+    })
+}
+
+/// Begins to count one of the statements of a text, or all of it. It ends when the result is dropped.
+pub fn enter(text: &str, place: Option<(usize, usize)>, params: usize) -> Watch {
+    let mut w = Watch::none();
+    if crate::settings::ask(|s| s.watched == 0) {
+        return w;
+    }
+    let now = crate::settings::current();
+    if now.watched & PLANS != 0 {
+        w.outer = Some(crate::modules::enter_text(text));
+    }
+    if now.watched & !PLANS == 0 {
+        return w;
+    }
+    let depth = DEPTH.with(|d| d.replace(d.get() + 1));
+    w.start = Some(clock());
+    ROWS.with(|r| r.set(0));
+    let is_wanted = now.watched & if depth == 0 { TOP } else { NESTED } != 0;
+    if !is_wanted && depth > 0 && !text.trim_start().get(..7).is_some_and(|w| w.eq_ignore_ascii_case("explain")) {
+        return w;
+    }
+    let place = place.unwrap_or_else(|| {
+        // What `PREPARE` has made keeps all that came with it.
+        let all = pieces(text);
+        let is_prepare = |p: &&(usize, usize)| text_part(text, p.0, p.1).get(..7).is_some_and(|w| w.eq_ignore_ascii_case("prepare"));
+        all.iter().find(is_prepare).or(all.first()).copied().unwrap_or((0, text.len()))
+    });
+    let n = known(text, place, params);
+    INNER.with(|i| i.set(n.inner.as_ref().map_or(0, |i| i.1)));
+    if depth == 0 {
+        crate::peers::me().doing.lock().number = n.number;
+    }
+    if !is_wanted {
+        return w;
+    }
+    let peer = crate::peers::me();
+    let key = |number: i64, is_top: bool| Key { user: crate::roles::current(), database: crate::db::get().map_or(0, |d| d.id), number, is_top };
+    w.plans = now.watched & PLANNING != 0;
+    if let (Some((inner, number)), true) = (&n.inner, now.watched & NESTED != 0) {
+        // It counts under all that the client sent, in which only its own constants are gone.
+        let is_copy = inner.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("copy"));
+        let whole = if is_copy { inner.to_string() } else { format!("{}{inner}{}", text_part(text, 0, place.0), text_part(text, place.1, text.len())) };
+        w.inner = Some(Normal { text: whole.trim_end().into(), number: *number, is_utility: true, inner: None });
+    }
+    w.place = place;
+    if !n.is_utility || now.watched & UTILITY != 0 {
+        w.key = Some((key(n.number, depth == 0), n.text));
+        tally::flush();
+        w.before = peer.numbers.some(&COUNTED);
+        w.resets = ALL.lock().as_ref().map_or(0, |a| a.resets);
+    }
+    w
+}
+
+/// The number that `EXPLAIN` shows for the query that it is about.
+pub fn explained() -> Option<i64> {
+    if crate::settings::ask(|s| s.watched == 0) {
+        return None;
+    }
+    let now = crate::settings::current();
+    (now.watched & NUMBERS != 0 && now.get("compute_query_id").as_deref() != Some("regress")).then(|| INNER.with(|i| i.get())).filter(|n| *n != 0)
+}
+
+/// Notes what a statement's tag says about its rows.
+pub fn note(tag: &str) {
+    // Its own tag doesn't tell.
+    if IS_ON.load(Ordering::Relaxed) && tag != "REFRESH MATERIALIZED VIEW" {
+        let count = if tag.starts_with("MOVE") { None } else { tag.rsplit(' ').next().and_then(|n| n.parse().ok()) };
+        ROWS.with(|r| r.set(count.unwrap_or(0)));
+    }
+}
+
+pub fn note_rows(rows: i64) {
+    ROWS.with(|r| r.set(rows));
+}
+
+impl Watch {
+    /// One that counts nothing.
+    pub fn none() -> Watch {
+        Watch { start: None, key: None,  before: Vec::new(), inner: None, plans: false, place: (0, 0), resets: 0, outer: None }
+    }
+
+    /// The same for a statement whose parameters are a function's variables.
+    pub fn inside(self) -> Watch {
+        if self.outer.is_some() {
+            crate::modules::hide_params();
+        }
+        self
+    }
+
+    /// Notes that the statement got its plan, and how long that took.
+    pub fn planned(&self, nanos: u64) {
+        if let (true, Some((key, text))) = (self.plans, &self.key) {
+            with_entry(*key, text, &mut |e| e.plans.add(nanos as f64 / 1e6));
+        }
+    }
+
+    /// Counts a statement that has ended well.
+    pub fn done(self) {
+        let Some(start) = self.start else { return };
+        let ms = since(start) as f64 / 1e6;
+        let rows = ROWS.with(|r| r.get());
+        if let Some(inner) = &self.inner {
+            let key = Key { user: crate::roles::current(), database: crate::db::get().map_or(0, |d| d.id), number: inner.number, is_top: false };
+            with_entry(key, &inner.text, &mut |e| {
+                e.calls.add(ms);
+                e.usage += 1.0;
+            });
+        }
+        let Some((key, text)) = &self.key else { return };
+        // It counts for whoever the session is by now.
+        let key = Key { user: crate::roles::current(), ..*key };
+        let is_forgotten = key.is_top && ALL.lock().as_ref().is_some_and(|a| a.resets != self.resets);
+        let text = if is_forgotten { text_part(&crate::peers::me().doing.lock().query, self.place.0, self.place.1).into() } else { text.clone() };
+        tally::flush();
+        let after = crate::peers::me().numbers.some(&COUNTED);
+        with_entry(key, &text, &mut |e| {
+            e.calls.add(ms);
+            e.rows += rows;
+            e.usage += 1.0;
+            for (sum, (now, before)) in e.counts.iter_mut().zip(after.iter().zip(&self.before)) {
+                *sum += now.saturating_sub(*before);
+            }
+        });
+    }
+}
+
+// The functions.
+
+fn check() -> Res<()> {
+    if IS_ON.load(Ordering::Relaxed) { Ok(()) } else { err("55000", "pg_stat_statements must be loaded via \"shared_preload_libraries\"".to_string()) }
+}
+
+pub fn find(symbol: &str) -> Option<F> {
+    Some(match symbol {
+        "pg_stat_statements_reset_1_11" => |_, _, v| reset(int(v, 0), int(v, 1), int(v, 2), flag(v, 3)),
+        _ => return None,
+    })
+}
+
+pub fn find_set(symbol: &str) -> Option<SetF> {
+    Some(match symbol {
+        "pg_stat_statements_1_12" => SetF(|_, _, v, emit| {
+            for row in rows(flag(v, 0))? {
+                if !emit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }),
+        "pg_stat_statements_info" => SetF(|_, _, _, emit| {
+            check()?;
+            let row = ALL.lock().as_ref().map(|a| vec![Val::Int(a.lost), Val::Time(a.reset)]);
+            row.map_or(Ok(true), |r| emit(r))
+        }),
+        _ => return None,
+    })
+}
+
+/// Forgets what fits, where 0 fits all, or only the longest and shortest times.
+fn reset(user: i64, database: i64, number: i64, is_extremes: bool) -> R {
+    check()?;
+    let now = crate::session::now();
+    let mut all = ALL.lock();
+    if let Some(all) = all.as_mut() {
+        let fits = |k: &Key| (user == 0 || k.user as i64 == user) && (database == 0 || k.database as i64 == database) && (number == 0 || k.number == number);
+        if is_extremes {
+            for (_, e) in all.entries.iter_mut().filter(|(k, _)| fits(k)) {
+                e.plans.forget_extremes();
+                e.calls.forget_extremes();
+                e.extremes_since = now;
+            }
+        } else {
+            all.entries.retain(|k, _| !fits(k));
+            if user == 0 && database == 0 && number == 0 {
+                (all.reset, all.lost) = (now, 0);
+                all.resets += 1;
+            }
+        }
+    }
+    Ok(Val::Time(now))
+}
+
+fn rows(has_text: bool) -> Res<Vec<Vec<Val<'static>>>> {
+    check()?;
+    let me = crate::roles::current();
+    // `pg_read_all_stats`
+    let sees_all = crate::roles::has_rights_of(me, 3375);
+    let all = ALL.lock();
+    let mut out = Vec::new();
+    for (k, e) in all.iter().flat_map(|a| &a.entries).filter(|(_, e)| e.calls.count + e.plans.count > 0) {
+        let is_shown = sees_all || k.user == me;
+        let mut row = vec![Val::Int(k.user as i64), Val::Int(k.database as i64), Val::Bool(k.is_top)];
+        row.push(if is_shown { Val::Int(k.number) } else { Val::Null });
+        row.push(match (has_text, is_shown) {
+            (false, _) => Val::Null,
+            (_, false) => Val::text("<insufficient privilege>".to_string()),
+            _ => Val::text(e.text.to_string()),
+        });
+        e.plans.show(&mut row);
+        e.calls.show(&mut row);
+        let n = |i: usize| at(&e.counts, i).cast_signed();
+        // shortcut: of the pages that a statement changes only new ones count, and no time for any.
+        row.extend([e.rows, n(0) - n(1), n(1), n(6), n(6), 0, 0, n(7), n(7), 0, (n(2) + 8191) / 8192].map(Val::Int));
+        row.extend([0.0; 6].map(Val::Float));
+        row.extend([Val::Int(n(3)), Val::Int(0), Val::Num(Dec::int(n(4))), Val::Int(0)]);
+        // There is no JIT compiler.
+        for _ in 0..5 {
+            row.extend([Val::Int(0), Val::Float(0.0)]);
+        }
+        // Those that are wanted always start.
+        row.extend([n(5), n(5)].map(Val::Int));
+        row.extend([e.since, e.extremes_since].map(Val::Time));
+        out.push(row);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(text: &str) -> String {
+        normal(text, (0, text.len()), 0).text.to_string()
+    }
+
+    fn are_same(a: &str, b: &str) -> bool {
+        normal(a, (0, a.len()), 0).number == normal(b, (0, b.len()), 0).number
+    }
+
+    #[test]
+    fn constants() {
+        assert_eq!(shown("SELECT -1, a - 1, 'x'::char(20) FROM t WHERE b IS NULL ORDER BY 1 LIMIT 5"), "SELECT $1, a - $2, $3::char(20) FROM t WHERE b IS NULL ORDER BY 1 LIMIT $4");
+        assert_eq!(shown("SELECT $2, 5, b'01'"), "SELECT $2, $3, $4");
+        assert_eq!(shown("SELECT 1 WHERE a IN (1, 2, $5) AND b = $1"), "SELECT $1 WHERE a IN ($2 /*, ... */) AND b = $3");
+        assert_eq!(shown("SET x = 'a'"), "SET x = $1");
+        assert_eq!(shown("explain (costs off) select 1"), "explain (costs off) select $1");
+    }
+
+    #[test]
+    fn numbers() {
+        assert!(are_same("select 1 as a", "SELECT  2 /* b */ AS b"));
+        assert!(are_same("select a limit 1 offset 2", "select a offset 3 fetch first 4 rows only"));
+        assert!(are_same("select 1 where a in (1, 2)", "select 2 where a = any (array[1, 2, 3])"));
+        assert!(!are_same("select 1", "select 'a'"));
+        assert!(!are_same("select a from t order by 1", "select a from t order by 2"));
+    }
+
+    #[test]
+    fn places() {
+        let text = " select 1; ;create function f() returns int begin atomic select case when true then 1 end; end; x ";
+        let found: Vec<&str> = pieces(text).iter().map(|p| text_part(text, p.0, p.1)).collect();
+        assert_eq!(found, ["select 1", "create function f() returns int begin atomic select case when true then 1 end; end", "x"]);
+    }
+}

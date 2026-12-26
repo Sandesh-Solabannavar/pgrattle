@@ -1,0 +1,280 @@
+//! The modules that change how the server works and have no SQL of their own: `auto_explain` writes the plans of slow
+//! statements to the server's log, `passwordcheck` refuses weak passwords, and `auth_delay` slows down those who guess them.
+//! Each has to be loaded, by the server as it starts, by a session as it starts, or with `LOAD`.
+
+use crate::ast::ExplainOptions;
+use crate::auth;
+use crate::catalog::Setting;
+use crate::settings::{self, in_unit};
+use crate::types::{Res, Ty, Val, err, err_detail};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+
+const NAMES: [(&str, u8); 3] = [("auto_explain", PLANS), ("passwordcheck", PASSWORDS), ("auth_delay", DELAY)];
+const PLANS: u8 = 1;
+const PASSWORDS: u8 = 2;
+const DELAY: u8 = 4;
+
+const fn own(name: &'static str, value: &'static str, kind: &'static str) -> Setting {
+    Setting { name, value, unit: "\\N", context: "superuser", kind, choices: "", range: ["\\N", "\\N"] }
+}
+
+const LEVELS: &str = "{debug5,debug4,debug3,debug2,debug1,debug,info,notice,warning,log}";
+
+pub static SETTINGS: [Setting; 15] = [
+    Setting { unit: "ms", range: ["-1", "2147483647"], ..own("auto_explain.log_min_duration", "-1", "integer") },
+    Setting { unit: "B", range: ["-1", "2147483647"], ..own("auto_explain.log_parameter_max_length", "-1", "integer") },
+    own("auto_explain.log_analyze", "off", "bool"),
+    own("auto_explain.log_settings", "off", "bool"),
+    own("auto_explain.log_verbose", "off", "bool"),
+    own("auto_explain.log_buffers", "off", "bool"),
+    own("auto_explain.log_wal", "off", "bool"),
+    own("auto_explain.log_triggers", "off", "bool"),
+    Setting { choices: "{text,xml,json,yaml}", ..own("auto_explain.log_format", "text", "enum") },
+    Setting { choices: LEVELS, ..own("auto_explain.log_level", "log", "enum") },
+    own("auto_explain.log_nested_statements", "off", "bool"),
+    own("auto_explain.log_timing", "on", "bool"),
+    Setting { range: ["0", "1"], ..own("auto_explain.sample_rate", "1", "real") },
+    Setting { range: ["0", "2147483647"], ..own("passwordcheck.min_password_length", "8", "integer") },
+    Setting { unit: "ms", context: "sighup", range: ["0", "2147483"], ..own("auth_delay.milliseconds", "0", "integer") },
+];
+
+/// What the server has loaded for all.
+static SHARED: AtomicU8 = AtomicU8::new(0);
+
+thread_local! {
+    /// What the session has loaded.
+    static OWN: Cell<u8> = const { Cell::new(0) };
+    /// The text that the statement which now runs came in, and whether its parameters are of interest.
+    static TEXT: RefCell<(Arc<str>, bool)> = RefCell::new(("".into(), true));
+    /// How many statements are within each other, and whether the outermost was picked.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static IS_PICKED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_loaded(module: u8) -> bool {
+    (SHARED.load(Ordering::Relaxed) | OWN.with(|o| o.get())) & module != 0
+}
+
+/// The names in a list of libraries, without what may come around them.
+fn listed(libraries: &str) -> impl Iterator<Item = &str> + Drop {
+    libraries.split(',').map(|l| l.trim().trim_matches(['\'', '"'])).filter(|l| !l.is_empty())
+}
+
+fn bare(file: &str) -> &str {
+    file.strip_prefix("$libdir/").unwrap_or(file).trim_end_matches(".so")
+}
+
+fn bit(file: &str) -> Res<u8> {
+    let name = bare(file);
+    match NAMES.iter().find(|n| n.0 == name) {
+        Some((_, bit)) => Ok(*bit),
+        None if crate::ext::is_known(name) || matches!(name, "basic_archive" | "pgoutput") => Ok(0),
+        None => err("58P01", format!("could not access file \"{file}\": No such file or directory")),
+    }
+}
+
+/// Loads what the server's own settings list.
+pub fn load_shared(libraries: &str) -> Res<()> {
+    crate::statements::load(libraries);
+    for file in listed(libraries) {
+        SHARED.fetch_or(bit(file)?, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Loads what a session's settings list, as it starts.
+pub fn load_listed() -> Res<()> {
+    let list = settings::current().get("session_preload_libraries").unwrap_or_default();
+    for file in listed(&list) {
+        load(file)?;
+    }
+    Ok(())
+}
+
+/// Loads a library for the session. The names of a module's settings are then only its own.
+pub fn load(file: &str) -> Res<()> {
+    let bit = bit(file)?;
+    if bit == 0 || is_loaded(bit) {
+        return Ok(());
+    }
+    OWN.with(|o| o.set(o.get() | bit));
+    let prefix = bare(file);
+    let mut gone = Vec::new();
+    settings::change(&mut |s| gone = s.forget(prefix));
+    // Those that the session would start with count as well.
+    let now = settings::current();
+    let the = crate::db::the();
+    if let Some(d) = the.database_named(&now.database) {
+        let role = crate::roles::oid_of(&now.login);
+        gone.extend(d.settings.iter().filter(|s| s.0 == 0 || Some(s.0) == role).map(|s| s.1.clone()));
+    }
+    if let Some(r) = the.role_named(&now.login) {
+        gone.extend(r.settings.iter().map(|s| s.0.clone()));
+    }
+    gone.retain(|name| name.split('.').next() == Some(prefix) && crate::catalog::setting(name).is_none());
+    gone.sort();
+    gone.dedup();
+    for name in gone {
+        let text = format!("invalid configuration parameter name \"{name}\", removing it");
+        crate::session::tell_all("WARNING", err_detail("42602", text, format!("\"{prefix}\" is now a reserved prefix.")));
+    }
+    Ok(())
+}
+
+/// Whether no others may name a setting so.
+pub fn is_reserved(prefix: &str) -> bool {
+    prefix == "plpgsql" || NAMES.iter().any(|n| n.0 == prefix && is_loaded(n.1))
+}
+
+/// The modules that are loaded.
+pub fn loaded() -> Vec<&'static str> {
+    let mut out: Vec<&str> = NAMES.iter().filter(|n| is_loaded(n.1)).map(|n| n.0).collect();
+    if crate::statements::IS_ON.load(Ordering::Relaxed) {
+        out.push("pg_stat_statements");
+    }
+    out
+}
+
+// auto_explain.
+
+/// Notes what text a statement came in. Gives what to go back to.
+pub fn enter_text(text: &str) -> (Arc<str>, bool) {
+    TEXT.with(|t| t.replace((text.into(), true)))
+}
+
+pub fn leave_text(before: (Arc<str>, bool)) {
+    TEXT.with(|t| drop(t.replace(before)));
+}
+
+/// Notes that the parameters of the statement are a function's variables.
+pub fn hide_params() {
+    TEXT.with(|t| t.borrow_mut().1 = false);
+}
+
+/// How the plan of a statement is to be logged.
+#[derive(Drop)]
+pub struct Log {
+    pub options: ExplainOptions,
+    /// Milliseconds.
+    least: f64,
+    level: &'static str,
+}
+
+/// Runs a statement one level deeper.
+pub fn nested<T: Drop>(go: impl FnOnce() -> T + Drop) -> T {
+    DEPTH.with(|d| d.set(d.get() + 1));
+    let result = go();
+    DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    result
+}
+
+/// How to log the plan of the statement that starts now, unless its time can't matter.
+pub fn begin() -> Option<Log> {
+    if !is_loaded(PLANS) {
+        return None;
+    }
+    let now = settings::current();
+    let get = |name: &str| now.get(&format!("auto_explain.{name}")).unwrap_or_default();
+    let depth = DEPTH.with(|d| d.get());
+    if depth == 0 {
+        let rate = get("sample_rate").parse().unwrap_or(1.0);
+        IS_PICKED.with(|p| p.set(rate >= 1.0 || crate::math::random() < rate));
+    }
+    let is_on = |name: &str| get(name) == "on";
+    if !IS_PICKED.with(|p| p.get()) || depth > 0 && !is_on("log_nested_statements") {
+        return None;
+    }
+    let analyze = is_on("log_analyze");
+    let format = Some(get("log_format")).filter(|f| f != "text").unwrap_or_default();
+    let level = match get("log_level").as_str() {
+        "log" => "LOG",
+        "warning" => "WARNING",
+        "notice" => "NOTICE",
+        "info" => "INFO",
+        _ => "DEBUG",
+    };
+    let options = ExplainOptions { analyze, verbose: is_on("log_verbose"), costs: true, timing: is_on("log_timing"), format, ..ExplainOptions::default() };
+    // shortcut: what log_buffers, log_wal, log_triggers and log_settings add isn't there, until EXPLAIN shows that.
+    Some(Log { options, least: in_unit(&get("log_min_duration"), "ms").parse().unwrap_or(-1.0), level })
+}
+
+impl Log {
+    pub fn is_due(&self, ms: f64) -> bool {
+        self.least >= 0.0 && ms >= self.least
+    }
+
+    /// What comes before the plan: the statement, and what its parameters were.
+    pub fn heads(&self, params: &[Val], tys: &[Ty]) -> Vec<(&'static str, String)> {
+        let (text, shows_params) = TEXT.with(|t| t.borrow().clone());
+        let mut out = vec![("Query Text", text.to_string())];
+        let most = settings::current().get("auto_explain.log_parameter_max_length").map_or(-1, |m| in_unit(&m, "B").parse::<i64>().unwrap_or(-1));
+        if shows_params && !params.is_empty() && most != 0 {
+            let shown = params.iter().zip(tys).enumerate().map(|(i, (v, ty))| format!("${} = {}", i + 1, short(v, *ty, usize::try_from(most).ok())));
+            out.push(("Query Parameters", shown.collect::<Vec<_>>().join(", ")));
+        }
+        out
+    }
+
+    /// Writes a plan to the log, and tells the client if it wants to know so much.
+    pub fn write(&self, ms: f64, plan: &str) {
+        let text = format!("duration: {ms:.3} ms  plan:\n{plan}");
+        let rank = |level: &str| ["DEBUG", "INFO", "NOTICE", "WARNING", "ERROR", "LOG", "FATAL", "PANIC"].iter().position(|l| level.starts_with(l)).unwrap_or(0);
+        let least = settings::current().get("log_min_messages").unwrap_or_default().to_ascii_uppercase();
+        if rank(self.level) >= rank(&least) {
+            eprintln!("{}: {}", self.level, text.replace('\n', "\n\t"));
+        }
+        crate::session::tell(self.level, "00000", text);
+    }
+}
+
+fn short(v: &Val, ty: Ty, most: Option<usize>) -> String {
+    if let Val::Null = v {
+        return "NULL".to_string();
+    }
+    let text = crate::types::show_string(v, ty);
+    let end = most.filter(|m| *m < text.len()).map(|m| (0..=m).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0));
+    match end {
+        Some(end) => format!("'{}...'", crate::safe::text_part(&text, 0, end).replace('\'', "''")),
+        None => format!("'{}'", text.replace('\'', "''")),
+    }
+}
+
+// passwordcheck.
+
+/// Fails if a role's new password is too easy to guess.
+pub fn check_password(user: &str, password: &str) -> Res<()> {
+    if !is_loaded(PASSWORDS) {
+        return Ok(());
+    }
+    if auth::is_secret(password) {
+        // All that can be tried is the name.
+        return if auth::is_password(password, user, user) { err("22023", "password must not equal user name".to_string()) } else { Ok(()) };
+    }
+    let least = settings::current().get("passwordcheck.min_password_length").and_then(|n| n.parse().ok()).unwrap_or(8);
+    if password.len() < least {
+        let detail = format!("password must be at least \"passwordcheck.min_password_length\" ({least}) bytes long");
+        return err_detail("22023", "password is too short".to_string(), detail);
+    }
+    if password.contains(user) {
+        return err("22023", "password must not contain user name".to_string());
+    }
+    let is_letter = |b: u8| b.is_ascii_alphabetic();
+    if !password.bytes().any(is_letter) || password.bytes().all(is_letter) {
+        return err("22023", "password must contain both letters and nonletters".to_string());
+    }
+    Ok(())
+}
+
+// auth_delay.
+
+/// Waits before a client hears that it may not come in.
+#[unconfined]
+pub fn delay() {
+    if SHARED.load(Ordering::Relaxed) & DELAY != 0 {
+        let ms = in_unit(&crate::config::get("auth_delay.milliseconds"), "ms").parse().unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}

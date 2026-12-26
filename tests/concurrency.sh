@@ -37,6 +37,77 @@ cross 'an advisory lock and a row' 'select from pg_advisory_xact_lock(1)' 'updat
 is 'a long wait is no deadlock' "$(db -c 'select count(*) from d')" 1; wait
 db -c 'drop table d, e'
 
+# Which of the eight table locks keep which others out.
+db -c 'drop table if exists w, w2' 2> /dev/null; db -c 'create table w (a int)' -c 'insert into w values (1)' -c 'create table w2 (a int)'
+modes=('access share' 'row share' 'row exclusive' 'share update exclusive' share 'share row exclusive' exclusive 'access exclusive')
+for has in 0 1 2 3 4 5 6 7; do
+  (db -c "begin; lock table w in ${modes[has]} mode; select pg_sleep(0.8)" -c commit > /dev/null) & sleep 0.3
+  for want in 0 1 2 3 4 5 6 7; do
+    printf 'begin; lock table w in %s mode nowait; rollback;\n' "${modes[want]}"
+  done | db 2>&1 | grep -c 'could not obtain lock' || true
+  wait
+done > /tmp/locks.$$
+is 'each lock keeps out as many as it should' "$(paste -sd' ' /tmp/locks.$$)" '1 2 4 5 5 6 7 8'
+tried() { # What someone holds, and what another then does: `ok` if it doesn't wait.
+  (printf '%s\n' 'begin;' "$1;" '\! sleep 0.8' 'commit;' | db > /dev/null) & sleep 0.3
+  db -c "set lock_timeout = '100ms'" -c "$2" 2>&1 | grep -c 'lock timeout' | sed 's/0/ok/; s/1/waits/' || true; wait
+}
+is 'reading goes on beside a new index' "$(tried 'create index on w (a)' 'select a from w')" ok
+is 'writing waits for it' "$(tried 'create index on w (a)' 'insert into w values (2)')" waits
+is 'reading goes on beside a new trigger' "$(tried 'create trigger t before update on w for each row execute function suppress_redundant_updates_trigger()' 'select a from w')" ok
+is 'and beside a new foreign key' "$(tried 'alter table w2 add primary key (a); alter table w add foreign key (a) references w2 not valid' 'select a from w')" ok
+is 'writing goes on beside a changed setting' "$(tried 'alter table w alter a set statistics 10' 'insert into w values (3)')" ok
+is 'a new column keeps readers out' "$(tried 'alter table w add b int' 'select a from w')" waits
+is 'a savepoint gives its locks back' "$(tried 'select from w; savepoint s; lock table w; select pg_advisory_xact_lock(7); rollback to s' 'select pg_advisory_xact_lock(7); insert into w values (null)')" ok
+is 'but keeps those from before' "$(tried 'lock table w in share mode; savepoint s; lock table w; rollback to s' 'insert into w values (null)')" waits
+is 'a row lock keeps out a truncate' "$(tried 'select from w for update' 'truncate w')" waits
+is 'a reader lets an index be made' "$(tried 'select from w' 'create index on w (a)')" ok
+is 'one that waits keeps later ones out' "$( (db -c 'begin; select from w; select pg_sleep(1); commit' > /dev/null) & sleep 0.2; (db -c 'begin; lock table w; commit' > /dev/null 2>&1 || true) & sleep 0.2
+  db -c "set lock_timeout = '100ms'" -c 'select count(*) from w' 2>&1 | grep -c 'lock timeout' || true
+  db -c "select mode, granted, cardinality(pg_blocking_pids(pid)) from pg_locks where relation = 'w'::regclass order by 1"; wait)" "$(printf '1\nAccessExclusiveLock|f|1\nAccessShareLock|t|0')"
+db -c 'create table ws (a int)' -c 'insert into ws values (7)' -c 'create materialized view wm as select a, a % 3 as b from generate_series(1, 5) a union all select max(a), null from ws' -c 'create unique index on wm (a)'
+is 'a view refreshed concurrently goes on being read' "$(tried 'refresh materialized view concurrently wm' 'select from wm')" ok
+is 'but not one refreshed at once' "$(tried 'refresh materialized view wm' 'select from wm')" waits
+db -c 'create table wk as select ctid as at, * from wm' -c 'insert into ws values (8)' -c 'refresh materialized view concurrently wm'
+is 'only the rows that differ are written' "$(db -c 'select count(*), count(*) filter (where wm.ctid = at) from wm left join wk using (a)')" '6|5'
+is 'two equal rows are refused' "$(db -c 'create table wd as select 1 as a' -c 'create materialized view we as select * from wd' -c 'create unique index on we (a)' -c 'insert into wd values (1)' -c 'refresh materialized view concurrently we' 2>&1 | paste -sd' ')" \
+  'ERROR:  new data for materialized view "we" contains duplicate rows without any null columns DETAIL:  Row: (1)'
+db -c 'drop materialized view wm, we' -c 'drop table wk, wd, ws'
+# Indexes made and made again while others write have all rows in the end.
+db -c 'drop table if exists ci' 2> /dev/null; db -c 'create table ci (id int primary key, a int, b text, u int)' -c "insert into ci select i, i % 1000, repeat('x', i % 50), i from generate_series(1, 60000) i"
+write() {
+  local i=$1
+  while [ ! -e /tmp/stop.$$ ]; do
+    for _ in $(seq 20); do
+      i=$((i + 8)) r=$((RANDOM * 2 % 60000 + 1))
+      echo "update ci set a = $((RANDOM % 1000)) where id = $r; update ci set b = b || 'y' where id = $r + 1; delete from ci where id = $r + 2; insert into ci values (100000 + $i, $((RANDOM % 1000)), 'new', 100000 + $i); begin; update ci set a = -1, u = -$i where id = $r + 3; rollback; update ci set u = u where id = $r + 4;"
+    done | db
+    i=$((i + 160))
+  done
+}
+rm -f /tmp/stop.$$; for i in $(seq 8); do write "$i" & done
+sleep 0.3
+db -c 'create index concurrently ci_a on ci (a)' -c 'create unique index concurrently ci_u on ci (u)' -c "create index concurrently ci_b on ci (b) where a < 500" -c 'create index concurrently ci_g on ci using gin (string_to_array(b, null))' -c 'reindex table concurrently ci' -c 'reindex index concurrently ci_a'
+is 'indexes are made beside others that write' "$(db -c "select string_agg(relname, ',' order by relname) from pg_index join pg_class c on c.oid = indexrelid where indrelid = 'ci'::regclass and indisvalid")" ci_a,ci_b,ci_g,ci_pkey,ci_u
+touch /tmp/stop.$$; wait; rm /tmp/stop.$$
+for q in 'a >= -5' 'u >= -1000000' "b >= '' and a < 500" 'id > 0'; do
+  sums="select count(*), sum(hashtext(ci::text)::bigint) from ci where $q"
+  is "all rows are there by $q" "$(db -c 'set enable_seqscan = off' -c "$sums")" "$(db -c 'set enable_indexscan = off; set enable_bitmapscan = off; set enable_indexonlyscan = off' -c "$sums")"
+  db -c 'set enable_seqscan = off' -c "explain $sums" | grep -q 'Index.* on ci' || { echo "FAILED: no index for $q"; exit 1; }
+done
+is 'writers go on while an index waits for one of them' "$( (db -c 'begin; insert into ci values (1000000, 1, null, 1000000); select pg_sleep(1); commit' > /dev/null) & sleep 0.2; (db -c 'create index concurrently ci_late on ci (a, b)') & sleep 0.2
+  db -c "set lock_timeout = '100ms'" -c 'insert into ci values (1000001, 1, null, 1000001) returning id'; wait; db -c 'set enable_seqscan = off' -c 'select count(*) from ci where a = 1 and b is null')" "$(printf '1000001\n2')"
+is 'an index that fails stays without being used' "$(db -c 'insert into ci values (1000002, 1, null, 1000001)' 2>&1 | grep -c 'duplicate key'; db -c 'drop index concurrently ci_u' -c 'insert into ci values (1000002, 1, null, 1000001)' -c 'create unique index concurrently ci_u on ci (u)' 2>&1 | paste -sd' '; db -c "select indisvalid from pg_index where indexrelid = 'ci_u'::regclass" -c 'delete from ci where id = 1000002' -c 'reindex index concurrently ci_u' -c "select indisvalid from pg_index where indexrelid = 'ci_u'::regclass")" \
+  "$(printf '1\nERROR:  could not create unique index "ci_u" DETAIL:  Key (u)=(1000001) is duplicated.\nf\nt')"
+is 'readers go on beside a dropped index' "$(tried 'select from ci limit 1' 'drop index concurrently ci_late')" ok
+db -c 'drop table ci'
+# An index made meanwhile lacks what an older snapshot sees.
+db -c 'create table w3 (a int, b int)' -c 'insert into w3 select i, i from generate_series(1, 20000) i'
+(printf '%s\n' 'begin isolation level repeatable read;' 'select count(*) from w3;' '\! sleep 1' 'set enable_seqscan = off; select b from w3 where a = 7;' 'commit;' 'select count(*) from w3 where a = 7;' | db > /tmp/old.$$) & sleep 0.4
+db -c 'update w3 set a = 0 where a = 7' -c 'create index on w3 (a)'; wait
+is 'an old snapshot does without a new index' "$(paste -sd, /tmp/old.$$)" 20000,7,0
+rm -f /tmp/locks.$$ /tmp/old.$$; db -c 'drop table w, w2, w3'
+
 # What a transaction makes, changes and drops is there for others once it has committed, and not before.
 db -c 'create table old_one (a int); insert into old_one values (1)' -c 'create view old_view as select 1 as a' -c 'create function old_f() returns int language sql as $$ select 1 $$'
 look() { db -c "select concat_ws(',', to_regclass('new_one'), to_regclass('old_view'), old_f(), (select count(*) from pg_attribute where attrelid = to_regclass('old_one') and attnum > 0),
