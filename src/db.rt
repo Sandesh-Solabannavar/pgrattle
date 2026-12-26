@@ -16,10 +16,11 @@ use crate::rules::Rewrite;
 use crate::safe::{at, len32, low32, part};
 use crate::settings;
 use crate::things::{Sort, Thing};
+use crate::stats::Tended;
 use crate::store::Frame;
 use crate::tree::{Key, Tree};
 use crate::twophase::{Promise, Record};
-use crate::txn::{FIRST, Own, Txns};
+use crate::txn::{FIRST, FROZEN, Own, Txns};
 use crate::types::{Res, Ty, Val, err};
 use crate::wal::{self, Wal, u32_at, u64_at};
 use std::collections::{HashMap, HashSet};
@@ -543,7 +544,7 @@ pub const STATS: u32 = 3;
 /// Those of real comments are higher.
 pub const NOTES: u32 = 4;
 
-const MAGIC: &[u8] = b"pgrattle base 16\n";
+const MAGIC: &[u8] = b"pgrattle base 17\n";
 
 impl Object {
     pub fn id(&self) -> u32 {
@@ -868,6 +869,7 @@ impl State {
                 match t.sort {
                     Sort::Cast => crate::things::HAS_CASTS.store(true, Ordering::Relaxed),
                     Sort::Publication => crate::things::HAS_PUBLICATIONS.store(true, Ordering::Relaxed),
+                    Sort::Subscription => crate::subscriber::HAS_ANY.store(true, Ordering::Relaxed),
                     Sort::EventTrigger => crate::events::HAS_EVENTS.store(true, Ordering::Relaxed),
                     Sort::Space => crate::space::HAS_SPACES.store(true, Ordering::Relaxed),
                     Sort::Rights => crate::things::HAS_RIGHTS.store(true, Ordering::Relaxed),
@@ -1698,12 +1700,14 @@ impl Db {
     /// The objects that a stored expression over a table's columns uses.
     pub fn needs_in<'t>(&self, table: impl Into<Of<'t>> + Drop, columns: &[Named], text: &str) -> Res<Vec<u32>> {
         let mut b = Binder::new(self, Vec::new());
+        b.keeps_calls = true;
         catalog::trusting(|| self.bind_by(&mut b, table, columns, &crate::sql::parse_expr(text)?, ""))?;
         Ok(b.needs())
     }
 
     fn bind_by<'t>(&self, b: &mut Binder, table: impl Into<Of<'t>> + Drop, columns: &[Named], e: &Expr, clause: &'static str) -> Res<(X, Ty, derive::State)> {
         let Of { name: table, id: own } = table.into();
+        b.keeps_calls |= matches!(clause, "column generation expressions" | "publication WHERE expressions");
         let mut scope = Scope { clause, own, ..Scope::default() };
         for (name, ty, _) in columns {
             scope.columns.push(ScopeColumn { table: table.into(), name: name.clone(), ty: *ty, is_merged: false, is_system: false });
@@ -1769,14 +1773,26 @@ impl Db {
             Err(e) => return Ok(Err(e)),
         };
         // The logs from the last checkpoint on. Without one, nothing had begun yet.
+        let older: Vec<u64> = logs.iter().copied().filter(|n| *n < newest).collect();
         logs.retain(|n| newest > 0 && *n >= newest);
         let txns = Txns::new();
         txns.load(head.floor, head.next, &head.committed);
+        // Those before are there for slots, and each ends where the next one begins.
+        let (mut starts, mut start) = (Vec::new(), head.start);
+        for n in older.into_iter().rev() {
+            let len = fs::metadata(format!("{folder}/wal.{n}"))?.len();
+            if len == 0 || len > start {
+                break;
+            }
+            start -= len;
+            starts.insert(0, (start, n));
+        }
         // The first pass finds which transactions committed.
         let (mut end, mut next, mut promises) = (head.start, head.next, head.promises);
         for (i, n) in logs.iter().enumerate() {
             let path = format!("{folder}/wal.{n}");
             let before = end;
+            starts.push((end, *n));
             let read = wal::replay(&path, end, &mut |r, _| {
                 next = next.max(r.xid + 1);
                 match r.kind {
@@ -1806,6 +1822,9 @@ impl Db {
             }
         }
         let log = logs.last().copied().unwrap_or(newest) + 1;
+        starts.push((end, log));
+        crate::changes::found_logs(starts);
+        crate::changes::load(folder)?;
         let file = File::create(format!("{folder}/wal.{log}"))?;
         File::open(folder)?.sync_all()?;
         let cluster = CLUSTER.get_or_init(|| Cluster {
@@ -1833,6 +1852,7 @@ impl Db {
         if let Err(e) = all.load(&base, head.end, &mut files) {
             return Ok(Err(e));
         }
+        crate::origin::load(&head.origins);
         // The second pass brings the pages up to date, whoever changed them, and the catalog.
         let mut at = head.start;
         for n in &logs {
@@ -2080,7 +2100,19 @@ impl Db {
 
     fn redo(&self, r: &wal::Record, lsn: u64, files: &mut Found) -> Res<()> {
         match r.kind {
-            wal::COMMIT | wal::PREPARE | wal::ABORT => Ok(()),
+            wal::COMMIT | wal::PREPARE | wal::ABORT | wal::CHANGES => Ok(()),
+            wal::ORIGIN => {
+                if self.storage.txns.is_committed(r.xid) {
+                    let remote = u64_at(r.body, 0);
+                    // One that was set may go back, but a commit doesn't.
+                    if r.xid == FROZEN {
+                        crate::origin::set(r.table, remote);
+                    } else {
+                        crate::origin::note(r.table, remote, lsn);
+                    }
+                }
+                Ok(())
+            }
             wal::SEQUENCE => {
                 // Numbers that were given out stay so, whatever became of who took them.
                 if !files.promised.is_empty() {
@@ -2127,9 +2159,14 @@ impl Db {
     }
 
     /// Vacuums tables of which much has died. Who wants one alone needn't wait for that.
-    fn tidy(&self) {
+    fn tidy(&'static self) {
+        let mut due = Vec::new();
         for table in self.every_table() {
-            if !table.is_worn() || table.lock(false, false, false).is_err() {
+            let (is_worn, is_unknown) = Tended::is_due(self, &table);
+            if is_unknown {
+                due.push(table.id);
+            }
+            if !is_worn || table.lock(false, false, false).is_err() {
                 continue;
             }
             // Whoever had it alone may have changed it.
@@ -2137,10 +2174,11 @@ impl Db {
                 if let Err(e) = now.vacuum(&self.storage, &|| now.is_wanted()) {
                     eprintln!("ERROR: could not vacuum \"{}\": {}", now.name, e.msg);
                 }
-                crate::stats::Tended::vacuumed(self, &now, true);
+                Tended::vacuumed(self, &now, true);
             }
             table.unlock(false);
         }
+        crate::stats::analyze_all(self, &due);
     }
 }
 
@@ -2195,9 +2233,9 @@ impl Cluster {
         File::open(&self.folder)?.sync_all()?;
         // Most of the log is written before anyone has to wait.
         storage.wal.sync(storage.wal.end()).map_err(fail)?;
-        let (start, oldest, promises) = {
+        let (start, oldest, promises, origins) = {
             let _gate = storage.gate.write();
-            (storage.wal.switch(file).map_err(fail)?, storage.txns.oldest(), self.promises.lock().clone())
+            (storage.wal.switch(file, next).map_err(fail)?, storage.txns.oldest(), self.promises.lock().clone(), crate::origin::all())
         };
         files.log = next;
         // Every page that was changed before `start` is written once from here on.
@@ -2260,6 +2298,11 @@ impl Cluster {
         out.long(next_xid.cast_signed());
         out.blob(&committed);
         out.list(&promises, |out, p| p.record.write(out));
+        out.list(&origins, |out, (id, p)| {
+            out.num(*id);
+            out.long(p.remote.cast_signed());
+            out.long(p.local.cast_signed());
+        });
         out.num(len32(heaps.len()));
         for (heap, pages) in heaps.iter().zip(&places) {
             out.num(heap.id);
@@ -2310,10 +2353,12 @@ impl Cluster {
             files.forgotten = limit;
         }
         self.checked.store(start, Ordering::Relaxed);
+        crate::changes::save()?;
+        let first = crate::changes::trim_logs(next);
         for entry in fs::read_dir(&self.folder)? {
             let name = entry?.file_name().to_string_lossy().to_string();
-            let number = name.strip_prefix("base.").or_else(|| name.strip_prefix("wal.")).and_then(|n| n.parse::<u64>().ok());
-            if number.is_some_and(|n| n < next) {
+            let is_older = |kind: &str, than: u64| name.strip_prefix(kind).and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n < than);
+            if is_older("base.", next) || is_older("wal.", first) {
                 let _ = fs::remove_file(format!("{}/{name}", self.folder));
             }
         }
@@ -2322,9 +2367,12 @@ impl Cluster {
 
     /// Vacuums each database's tables now and then, for as long as the server runs.
     #[unconfined]
+    #[unconfined]
     pub fn tidy(&self) {
         loop {
-            thread::sleep(Duration::from_secs(20));
+            // PostgreSQL looks every minute.
+            let pause = crate::config::given("autovacuum_naptime").and_then(|n| crate::settings::read_amount(&n, "s"));
+            thread::sleep(Duration::from_secs_f64(pause.unwrap_or(20.0).max(1.0)));
             for db in self.databases() {
                 enter(db);
                 db.tidy();
@@ -2341,6 +2389,8 @@ impl Cluster {
             if let Some(store) = crate::store::get() {
                 store.make_room(&self.storage.txns);
             }
+            // What `synchronous_commit = off` has left.
+            let _ = self.storage.wal.sync(self.storage.wal.owed.load(Ordering::Acquire));
             let grown = self.storage.wal.end() - self.checked.load(Ordering::Relaxed);
             if grown > MOST_LOG || (grown > 0 && last.elapsed() > Duration::from_secs(300)) {
                 if let Err(e) = self.checkpoint(false) {
@@ -2787,7 +2837,7 @@ impl<'a> Reader<'a> {
         String::from_utf8_lossy(part(self.bytes, self.at - len, self.at)).to_string()
     }
 
-    fn blob(&mut self) -> Vec<u8> {
+    pub fn blob(&mut self) -> Vec<u8> {
         let len = self.num() as usize;
         self.at += len;
         part(self.bytes, self.at - len, self.at).to_vec()
@@ -2857,7 +2907,7 @@ impl Out {
         self.num(b as u32);
     }
 
-    fn blob(&mut self, bytes: &[u8]) {
+    pub fn blob(&mut self, bytes: &[u8]) {
         self.num(len32(bytes.len()));
         self.0.extend_from_slice(bytes);
     }
@@ -3372,13 +3422,14 @@ struct Head {
     next: u64,
     committed: Vec<u8>,
     promises: Vec<Record>,
+    origins: Vec<(u32, u64, u64)>,
     /// Where the rest of the file starts.
     end: usize,
 }
 
 fn read_head(base: &[u8]) -> Res<Head> {
     if base.is_empty() {
-        return Ok(Head { next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), end: 0 });
+        return Ok(Head { next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), origins: Vec::new(), end: 0 });
     }
     let end = base.len().saturating_sub(8);
     if !base.starts_with(MAGIC) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {
@@ -3393,6 +3444,7 @@ fn read_head(base: &[u8]) -> Res<Head> {
         next: r.long().cast_unsigned(),
         committed: r.blob(),
         promises: r.list(Record::read),
+        origins: r.list(|r| (r.num(), r.long().cast_unsigned(), r.long().cast_unsigned())),
         end: r.at,
     })
 }

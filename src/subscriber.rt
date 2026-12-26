@@ -1,0 +1,654 @@
+//! What keeps this server's subscriptions up to date: a thread for each, which copies the tables and then does whatever
+//! their publisher did to them.
+// shortcut: tables are copied one after another, before the first change is applied, and each transaction is applied by one
+// thread once it has committed there. Use more threads if a subscriber can't keep up.
+
+use crate::ast::{Name, Stmt};
+use crate::binary::read_binary;
+use crate::catalog::{quote_name, quote_text};
+use crate::changes;
+use crate::db::{self, Cluster, Db, Object};
+use crate::foreign::items;
+use crate::heap::Table;
+use crate::link::{Link, Parts};
+use crate::peers::{self, Peer};
+use crate::roles;
+use crate::safe::at;
+use crate::sender::{read_place, show_place};
+use crate::session::{Compiled, Kept, Session, now};
+use crate::settings::{self, Settings};
+use crate::subscribe::{self, read_connection};
+use crate::things::{Sort, Thing};
+use crate::types::{Res, Ty, Val, err, parse};
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+thread_local! {
+    /// Whether this thread writes what another server has, so that columns take values that nobody else may give them.
+    pub static IS_APPLYING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether there has ever been a subscription.
+pub static HAS_ANY: AtomicBool = AtomicBool::new(false);
+
+/// In place of a client's number.
+static NEXT: AtomicU32 = AtomicU32::new(1 << 30);
+
+/// How long to wait after an error, as `wal_retrieve_retry_interval` says.
+const PAUSE: Duration = Duration::from_secs(5);
+
+/// The thread of a subscription.
+#[derive(Drop)]
+pub struct Worker {
+    pub id: u32,
+    pub peer: Arc<Peer>,
+    /// What it has got of the publisher's log, when that was sent and when it came.
+    pub received: AtomicU64,
+    pub sent: AtomicI64,
+    pub heard: AtomicI64,
+    has_ended: AtomicBool,
+}
+
+static WORKERS: Mutex<Vec<Arc<Worker>>> = Mutex::new(Vec::new());
+/// Subscriptions that are being dropped, and get no new thread.
+static BARRED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn worker(id: u32) -> Option<Arc<Worker>> {
+    WORKERS.lock().iter().find(|w| w.id == id && !w.has_ended.load(Ordering::Acquire)).cloned()
+}
+
+/// Ends a subscription's thread for good, or lets it start again.
+#[unconfined]
+pub fn bar(id: u32, is_over: bool) {
+    let mut barred = BARRED.lock();
+    barred.retain(|b| *b != id);
+    if is_over {
+        barred.push(id);
+    }
+    drop(barred);
+    while is_over {
+        let Some(w) = worker(id) else { return };
+        w.peer.stop.store(2, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Starts the threads that subscriptions need, for as long as the server runs.
+#[unconfined]
+pub fn launch(cluster: &'static Cluster) {
+    let mut failed: HashMap<u32, Instant> = HashMap::new();
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        if !HAS_ANY.load(Ordering::Relaxed) {
+            continue;
+        }
+        WORKERS.lock().retain(|w| !w.has_ended.load(Ordering::Acquire));
+        failed.retain(|_, since| since.elapsed() < PAUSE);
+        for db in cluster.databases() {
+            db::enter(db);
+            for sub in subscriptions(db) {
+                if sub.part("subenabled") != "t" || failed.contains_key(&sub.id) || worker(sub.id).is_some() || BARRED.lock().contains(&sub.id) {
+                    continue;
+                }
+                // It is only counted as failed if it runs for less than the pause.
+                failed.insert(sub.id, Instant::now());
+                start(db, sub);
+            }
+        }
+    }
+}
+
+pub fn subscriptions(db: &Db) -> Vec<Arc<Thing>> {
+    let is_one = |o: Object| match o {
+        Object::Thing(t) if t.sort == Sort::Subscription => Some(t),
+        _ => None,
+    };
+    db.own().into_iter().filter_map(is_one).collect()
+}
+
+/// The number of another session that no client has.
+pub fn next_number() -> u32 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[unconfined]
+fn start(db: &'static Db, sub: Arc<Thing>) {
+    let Some(owner) = db.role(sub.owner) else { return };
+    let number = next_number();
+    let name = match db.object(db.id) {
+        Some(Object::Database(d)) => d.name.clone(),
+        _ => return,
+    };
+    let peer = Arc::new(Peer::new(number, 0, &owner.name, &name, "", false, None));
+    *peer.kind.lock() = "logical replication apply worker";
+    let new = Arc::new(Worker { id: sub.id, peer: peer.clone(), received: AtomicU64::new(0), sent: AtomicI64::new(0), heard: AtomicI64::new(0), has_ended: AtomicBool::new(false) });
+    WORKERS.lock().push(new.clone());
+    let me = new.clone();
+    let started = thread::Builder::new().stack_size(64 << 20).spawn(move || {
+        db::enter(db);
+        if peers::join(peer.clone(), None, true).is_ok() {
+            let mut own = Settings::new(&owner.name, &name);
+            let given = [("session_replication_role", "replica"), ("synchronous_commit", sub.part("subsynccommit")), ("search_path", ""), ("application_name", sub.name.as_str())];
+            given.iter().for_each(|(name, value)| drop(own.set(name, Some(value))));
+            settings::enter(Arc::new(own));
+            IS_APPLYING.set(true);
+            let mut s = Session::new(peer, number as usize);
+            work(&mut s, &me, &sub);
+            s.close();
+        }
+        me.has_ended.store(true, Ordering::Release);
+    });
+    if started.is_err() {
+        new.has_ended.store(true, Ordering::Release);
+    }
+}
+
+fn work(s: &mut Session, me: &Worker, sub: &Arc<Thing>) {
+    let result = copy_tables(s, me, sub).map_err(|e| (true, e)).and_then(|_| follow(s, me, sub).map_err(|e| (false, e)));
+    let Err((in_copy, e)) = result else { return };
+    s.fail();
+    if me.peer.stop.load(Ordering::Relaxed) == 2 {
+        return;
+    }
+    eprintln!("ERROR: subscription \"{}\": {}{}", sub.name, e.msg, e.detail.as_ref().map_or(String::new(), |d| format!(" ({d})")));
+    subscribe::count(sub.id, if in_copy { "sync_error_count" } else { "apply_error_count" });
+    if sub.part("subdisableonerr") == "t" && s.db.thing(sub.id).is_some() {
+        eprintln!("LOG: subscription \"{}\" has been disabled because of an error", sub.name);
+        let _ = change(s, sub.id, "subenabled", "f");
+    }
+}
+
+/// Changes a part of something, in a transaction of its own.
+fn change(s: &mut Session, id: u32, part: &str, value: &str) -> Res<()> {
+    let Some(old) = s.db.thing(id) else { return Ok(()) };
+    let mut new = Thing::clone(&old);
+    new.set_part(part, value);
+    s.store(Object::Thing(Arc::new(new)))?;
+    s.end(true)
+}
+
+/// Whether a subscription is as it was when its thread began, with no table that has to be copied.
+fn is_same(db: &Db, sub: &Arc<Thing>) -> bool {
+    let is_kept = |t: Arc<Thing>| t.owner == sub.owner && t.parts.iter().filter(|p| p.0 != "subskiplsn").eq(sub.parts.iter().filter(|p| p.0 != "subskiplsn"));
+    db.thing(sub.id).is_some_and(is_kept) && !tables(db, sub.id).iter().any(|t| t.part("srsubstate") == "i")
+}
+
+/// The entries of a subscription's tables.
+pub fn tables(db: &Db, id: u32) -> Vec<Arc<Thing>> {
+    let of = id.to_string();
+    let is_its = |o: Object| match o {
+        Object::Thing(t) if t.sort == Sort::SubscribedTable && t.part("srsubid") == of => Some(t),
+        _ => None,
+    };
+    db.own().into_iter().filter_map(is_its).collect()
+}
+
+fn connect(sub: &Thing, app: &str) -> Res<Link> {
+    Link::open(&read_connection(sub.part("subconninfo"))?, app)
+}
+
+/// `'a', 'b'`, of the names of the subscription's publications.
+pub fn listed(names: &[String]) -> String {
+    names.iter().map(|n| quote_text(n)).collect::<Vec<_>>().join(", ")
+}
+
+fn whole_name(schema: &str, name: &str) -> String {
+    format!("{}.{}", quote_name(schema), quote_name(name))
+}
+
+// The first copy.
+
+fn copy_tables(s: &mut Session, me: &Worker, sub: &Thing) -> Res<()> {
+    let db = s.db;
+    let left: Vec<Arc<Thing>> = tables(db, sub.id).into_iter().filter(|t| t.part("srsubstate") == "i").collect();
+    for entry in left {
+        me.peer.check()?;
+        let Some(table) = entry.part("srrelid").parse().ok().and_then(|id| db.table_by_id(id)) else { continue };
+        copy_table(s, sub, &entry, &table)?;
+    }
+    Ok(())
+}
+
+fn copy_table(s: &mut Session, sub: &Thing, entry: &Thing, table: &Arc<Table>) -> Res<()> {
+    let schema = s.db.schema_name(table.schema).unwrap_or_default();
+    let whole = whole_name(&schema, &table.name);
+    let name = format!("pg_{}_sync_{}_{}", sub.id, table.id, crate::builtin::system_id());
+    let mut link = connect(sub, &name)?;
+    let what = "could not start the initial table synchronization";
+    link.query("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ", what)?;
+    let how = if link.version >= 15 { "(SNAPSHOT 'use')" } else { "USE_SNAPSHOT" };
+    let slot = link.query(&format!("CREATE_REPLICATION_SLOT \"{name}\" TEMPORARY LOGICAL pgoutput {how}"), "could not create a replication slot")?;
+    let first = |rows: &[Vec<Option<String>>], i: usize| rows.first().and_then(|r| r.get(i).cloned().flatten()).unwrap_or_default();
+    let place = first(&slot, 1);
+    let what = "could not fetch table info from the publisher";
+    let of = format!("n.nspname = {} AND c.relname = {}", quote_text(&schema), quote_text(&table.name));
+    let found = link.query(&format!("SELECT c.oid, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE {of}"), what)?;
+    if found.is_empty() {
+        return err("55000", format!("table \"{schema}.{}\" not found on publisher", table.name));
+    }
+    let id = first(&found, 0);
+    let published = format!("t.schemaname = {} AND t.tablename = {} AND t.pubname IN ({})", quote_text(&schema), quote_text(&table.name), listed(&items(sub.part("subpublications"))));
+    let (columns, filters) = if link.version >= 15 {
+        let columns = format!("SELECT DISTINCT a.attname, a.attnum FROM pg_catalog.pg_publication_tables t, pg_catalog.pg_attribute a WHERE {published} AND a.attrelid = {id} AND a.attname = ANY(t.attnames) ORDER BY a.attnum");
+        let filters = format!("SELECT DISTINCT t.rowfilter FROM pg_catalog.pg_publication_tables t WHERE {published}");
+        (link.query(&columns, what)?, link.query(&filters, what)?)
+    } else {
+        let is_plain = if link.version >= 12 { " AND attgenerated = ''" } else { "" };
+        (link.query(&format!("SELECT attname, attnum FROM pg_catalog.pg_attribute WHERE attrelid = {id} AND attnum > 0 AND NOT attisdropped{is_plain} ORDER BY attnum"), what)?, Vec::new())
+    };
+    let names: Vec<String> = columns.into_iter().filter_map(|c| c.into_iter().next().flatten()).collect();
+    let places = places(table, &names)?;
+    let quoted: Vec<String> = names.iter().zip(&places).filter(|(_, p)| p.is_some()).map(|(n, _)| quote_name(n)).collect();
+    let quoted = quoted.join(", ");
+    let filters: Vec<Option<String>> = filters.into_iter().filter_map(|f| f.into_iter().next()).collect();
+    // A publication without a condition has all rows.
+    let filter = if filters.iter().any(|f| f.is_none()) { String::new() } else { filters.into_iter().flatten().map(|f| format!("({f})")).collect::<Vec<_>>().join(" OR ") };
+    let filter = if filter.is_empty() { filter } else { format!(" WHERE {filter}") };
+    let only = if first(&found, 1) == "p" { "" } else { "ONLY " };
+    link.start(&format!("COPY (SELECT {quoted} FROM {only}{whole}{filter}) TO STDOUT"), &format!("could not start initial contents copy for table \"{schema}.{}\"", table.name))?;
+    s.began = now();
+    let into = if quoted.is_empty() { String::new() } else { format!(" ({quoted})") };
+    let copy = crate::sql::parse(&format!("COPY {whole}{into} FROM STDIN"))?;
+    if let Some(Stmt::CopyIn { table: into, columns, options, filter }) = copy.first() {
+        as_role(s, sub, table.owner, |s| s.copy_in(into, columns, options, filter.as_ref(), &mut link))?;
+    }
+    let mut new = Thing::clone(entry);
+    new.set_part("srsubstate", "s");
+    new.set_part("srsublsn", &place);
+    s.store(Object::Thing(Arc::new(new)))?;
+    s.end(true)?;
+    link.query("COMMIT", "could not end the initial table synchronization").map(|_| ())
+}
+
+/// Where a table has some columns. None for one that it computes itself.
+fn places(table: &Table, names: &[String]) -> Res<Vec<Option<usize>>> {
+    let find = |name: &String| table.columns.iter().position(|c| c.name == *name).map(|i| Some(i).filter(|i| !at(&table.columns, *i).is_generated));
+    let missing: Vec<String> = names.iter().filter(|n| find(n).is_none()).map(|n| format!("\"{n}\"")).collect();
+    if !missing.is_empty() {
+        let schema = db::the().schema_name(table.schema).unwrap_or_default();
+        let word = if missing.len() == 1 { "column" } else { "columns" };
+        return err("55000", format!("logical replication target relation \"{schema}.{}\" is missing replicated {word}: {}", table.name, missing.join(", ")));
+    }
+    Ok(names.iter().filter_map(find).collect())
+}
+
+/// Does something as a table's owner, unless the subscription's owner is to do it.
+fn as_role<T: Drop>(s: &mut Session, sub: &Thing, owner: u32, f: impl FnOnce(&mut Session) -> Res<T> + Drop) -> Res<T> {
+    if sub.part("subrunasowner") == "t" || roles::current() == owner { f(s) } else { s.as_owner(owner, f) }
+}
+
+// Changes.
+
+/// A table as the publisher has it.
+#[derive(Drop)]
+struct Relation {
+    schema: String,
+    name: String,
+    replica: u8,
+    /// Its columns, and whether they are part of the key.
+    columns: Vec<(String, bool)>,
+    /// The table here, in a version of the catalog.
+    here: Option<(u64, Arc<Here>)>,
+}
+
+#[derive(Drop)]
+struct Here {
+    table: Arc<Table>,
+    /// None if the subscription doesn't have the table, or has yet to copy it. Otherwise, changes before this place are in the copy already.
+    from: Option<u64>,
+    places: Vec<Option<usize>>,
+}
+
+/// A statement for one kind of change, and its plan.
+#[derive(Drop)]
+struct Ready {
+    stmt: Stmt,
+    plan: Arc<Compiled>,
+}
+
+/// A column's value as it came. None if it hasn't changed, and isn't sent.
+type Field = Option<Option<(Vec<u8>, bool)>>;
+
+#[derive(Drop)]
+struct Applier<'a> {
+    s: &'a mut Session,
+    sub: &'a Thing,
+    relations: HashMap<u32, Relation>,
+    /// By the kind of change, the table and which columns it has.
+    ready: HashMap<(u8, u32, Vec<u8>), Ready>,
+    /// Where the current transaction's commit is in the publisher's log, and whether it is left out.
+    commit: u64,
+    skips: bool,
+}
+
+/// Follows the publisher until something about the subscription changes.
+#[unconfined]
+fn follow(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<()> {
+    let db = s.db;
+    let mut link = connect(sub, &sub.name)?;
+    let from = crate::origin::progress(sub.id).remote;
+    let names: Vec<String> = items(sub.part("subpublications")).iter().map(|n| format!("\"{}\"", n.replace('"', "\"\""))).collect();
+    let mut options = format!("proto_version '1', publication_names {}", quote_text(&names.join(",")));
+    if sub.part("subbinary") == "t" {
+        options.push_str(", binary 'true'");
+    }
+    if link.version >= 16 {
+        options.push_str(&format!(", origin {}", quote_text(sub.part("suborigin"))));
+    }
+    let slot = sub.part("subslotname");
+    link.start(&format!("START_REPLICATION SLOT \"{slot}\" LOGICAL {} ({options})", show_place(from)), "could not start WAL streaming")?;
+    let mut a = Applier { s, sub, relations: HashMap::new(), ready: HashMap::new(), commit: 0, skips: false };
+    // Each transaction's end there and here, until it is on disk here.
+    let mut waiting: VecDeque<(u64, u64)> = VecDeque::new();
+    let (mut applied, mut flushed, mut told, mut told_at) = (from, from, (0, 0), Instant::now());
+    let (mut version, mut in_transaction) = (0, false);
+    let mut patience = Duration::ZERO;
+    let mut has_syncing = tables(db, sub.id).iter().any(|t| t.part("srsubstate") == "s");
+    loop {
+        me.peer.check()?;
+        if !in_transaction && version != db.version.load(Ordering::Acquire) {
+            version = db.version.load(Ordering::Acquire);
+            if !is_same(db, sub) {
+                return Ok(());
+            }
+        }
+        let wanted = Duration::from_millis(if waiting.is_empty() { 500 } else { 20 });
+        if patience != wanted {
+            patience = wanted;
+            link.patience(Some(wanted))?;
+        }
+        let mut is_asked = false;
+        if link.has_more()? {
+            // The rest of a message is on its way, however long it takes.
+            let Some(body) = link.piece()? else { return err("08006", "the publisher has ended the replication".to_string()) };
+            me.heard.store(now(), Ordering::Relaxed);
+            let mut p = Parts(&body);
+            match p.number(1)? as u8 {
+                b'w' => {
+                    let (_, end, sent) = (p.number(8)?, p.number(8)?, p.number(8)?);
+                    me.received.fetch_max(end, Ordering::Relaxed);
+                    me.sent.store(sent.cast_signed(), Ordering::Relaxed);
+                    match p.0.first() {
+                        Some(b'B') => in_transaction = true,
+                        Some(b'C') => in_transaction = false,
+                        _ => {}
+                    }
+                    if let Some((there, here)) = a.apply(p)? {
+                        applied = there;
+                        waiting.push_back((there, here));
+                    }
+                }
+                b'k' => {
+                    let (end, sent) = (p.number(8)?, p.number(8)?);
+                    me.received.fetch_max(end, Ordering::Relaxed);
+                    me.sent.store(sent.cast_signed(), Ordering::Relaxed);
+                    is_asked = p.number(1)? != 0;
+                }
+                _ => {}
+            }
+        }
+        if !link.is_idle() && !is_asked {
+            continue;
+        }
+        let received = me.received.load(Ordering::Relaxed);
+        let done = db.storage.wal.flushed();
+        while let Some((there, _)) = waiting.pop_front_if(|w| w.1 <= done) {
+            flushed = there;
+        }
+        if waiting.is_empty() && !in_transaction {
+            (applied, flushed) = (received.max(applied), received.max(flushed));
+        }
+        if has_syncing && !in_transaction {
+            has_syncing = a.finish_syncing(applied)?;
+        }
+        if is_asked || told != (received, flushed) || told_at.elapsed() > Duration::from_secs(10) {
+            let mut body = vec![b'r'];
+            [received, flushed, applied, now().cast_unsigned()].iter().for_each(|n| body.extend_from_slice(&n.to_be_bytes()));
+            body.push(0);
+            link.send(&body)?;
+            (told, told_at) = ((received, flushed), Instant::now());
+        }
+    }
+}
+
+impl Applier<'_> {
+    /// Does what a message says. Gives where a transaction ended, there and here.
+    fn apply(&mut self, mut p: Parts) -> Res<Option<(u64, u64)>> {
+        let kind = p.number(1)? as u8;
+        match kind {
+            b'B' => {
+                self.commit = p.number(8)?;
+                let skipped = self.s.db.thing(self.sub.id).map_or(0, |t| read_place(t.part("subskiplsn")).unwrap_or(0));
+                self.skips = skipped != 0 && skipped == self.commit;
+                if self.skips {
+                    eprintln!("LOG: subscription \"{}\" skips the transaction that finished at {}", self.sub.name, show_place(self.commit));
+                }
+                self.s.begin_statement("");
+            }
+            b'C' => {
+                p.bytes(9)?;
+                let end = p.number(8)?;
+                let time = p.number(8)?.cast_signed();
+                if self.skips {
+                    if let Some(old) = self.s.db.thing(self.sub.id) {
+                        let mut new = Thing::clone(&old);
+                        new.set_part("subskiplsn", "0/0");
+                        self.s.store(Object::Thing(Arc::new(new)))?;
+                    }
+                }
+                if self.s.has_written() {
+                    self.s.origin = crate::origin::From { id: self.sub.id, place: end, time };
+                }
+                let result = self.s.end(true);
+                self.s.origin = Default::default();
+                result?;
+                self.s.end_statement();
+                return Ok(Some((end, self.s.db.storage.wal.end())));
+            }
+            b'R' => {
+                let id = p.number(4)? as u32;
+                let (schema, name) = (p.text()?.to_string(), p.text()?.to_string());
+                let schema = if schema.is_empty() { "pg_catalog".to_string() } else { schema };
+                let replica = p.number(1)? as u8;
+                let mut columns = Vec::new();
+                for _ in 0..p.number(2)? {
+                    let is_key = p.number(1)? & 1 != 0;
+                    columns.push((p.text()?.to_string(), is_key));
+                    p.bytes(8)?;
+                }
+                self.ready.retain(|k, _| k.1 != id);
+                self.relations.insert(id, Relation { schema, name, replica, columns, here: None });
+            }
+            b'I' | b'U' | b'D' if !self.skips => {
+                let id = p.number(4)? as u32;
+                let (mut old, mut new) = (None, None);
+                while let Ok(how) = p.number(1) {
+                    let fields = Some(read_fields(&mut p)?);
+                    if how as u8 == b'N' { new = fields } else { old = fields }
+                }
+                self.change(kind, id, old, new)?;
+            }
+            b'T' if !self.skips => {
+                let count = p.number(4)?;
+                let flags = p.number(1)?;
+                let (mut names, mut owner) = (Vec::new(), 0);
+                for _ in 0..count {
+                    let id = p.number(4)? as u32;
+                    let here = self.here(id)?;
+                    if here.from.is_some_and(|from| from <= self.commit) {
+                        names.push(whole_name(&self.s.db.schema_name(here.table.schema).unwrap_or_default(), &here.table.name));
+                        owner = here.table.owner;
+                    }
+                }
+                if !names.is_empty() {
+                    let restart = if flags & 2 != 0 { " RESTART IDENTITY" } else { "" };
+                    let stmts = crate::sql::parse(&format!("TRUNCATE {}{restart}", names.join(", ")))?;
+                    for stmt in &stmts {
+                        as_role(self.s, self.sub, owner, |s| s.utility(stmt).map(|_| ()))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// Notes that tables are past their copies. Gives whether some aren't.
+    fn finish_syncing(&mut self, applied: u64) -> Res<bool> {
+        let mut is_left = false;
+        for t in tables(self.s.db, self.sub.id).iter().filter(|t| t.part("srsubstate") == "s") {
+            if read_place(t.part("srsublsn"))? <= applied { change(self.s, t.id, "srsubstate", "r")? } else { is_left = true }
+        }
+        Ok(is_left)
+    }
+
+    /// The table here for one of the publisher's.
+    fn here(&mut self, id: u32) -> Res<Arc<Here>> {
+        let db = self.s.db;
+        let version = db.version.load(Ordering::Acquire);
+        let Some(r) = self.relations.get_mut(&id) else { return err("08P01", format!("no relation map entry for remote relation ID {id}")) };
+        if let Some((_, here)) = r.here.as_ref().filter(|h| h.0 == version) {
+            return Ok(here.clone());
+        }
+        let name = Name { schema: Some(r.schema.clone()), ..Name::plain(&r.name) };
+        let Ok(table) = db.table(&name) else {
+            return err("55000", format!("logical replication target relation \"{}.{}\" does not exist", r.schema, r.name));
+        };
+        let entry = db.thing_named(Sort::SubscribedTable, 0, &format!("{}/{}", table.id, self.sub.id)).and_then(|t| db.thing(t));
+        let from = match &entry {
+            Some(t) if t.part("srsubstate") == "s" => Some(read_place(t.part("srsublsn"))?),
+            // One that was added while this transaction was on its way will be copied, with this change.
+            Some(t) if t.part("srsubstate") == "i" => None,
+            Some(_) => Some(0),
+            None => None,
+        };
+        let names: Vec<String> = r.columns.iter().map(|c| c.0.clone()).collect();
+        let places = if from.is_some() { places(&table, &names)? } else { Vec::new() };
+        let here = Arc::new(Here { table, from, places });
+        r.here = Some((version, here.clone()));
+        self.ready.retain(|k, _| k.1 != id);
+        Ok(here)
+    }
+
+    fn change(&mut self, kind: u8, id: u32, old: Option<Vec<Field>>, new: Option<Vec<Field>>) -> Res<()> {
+        let here = self.here(id)?;
+        if here.from.is_none_or(|from| from > self.commit) {
+            return Ok(());
+        }
+        let Some(r) = self.relations.get(&id) else { return Ok(()) };
+        // What finds the row: the old key if that has changed, or else the new one.
+        let mut key: Vec<(usize, Option<(Vec<u8>, bool)>)> = Vec::new();
+        let is_full = r.replica == b'f';
+        if kind != b'I' {
+            for (i, field) in old.as_ref().or(new.as_ref()).into_iter().flatten().enumerate() {
+                if let (Some(Some(place)), Some((_, true)), Some(value)) = (here.places.get(i), r.columns.get(i), field) {
+                    key.push((*place, value.clone()));
+                }
+            }
+            if key.is_empty() {
+                return err("55000", format!("publisher did not send replica identity column expected by the logical replication target relation \"{}.{}\"", r.schema, r.name));
+            }
+        }
+        let mut values: Vec<(usize, Option<(Vec<u8>, bool)>)> = Vec::new();
+        if kind != b'D' {
+            for (place, field) in here.places.iter().zip(new.into_iter().flatten()) {
+                if let (Some(place), Some(value)) = (place, field) {
+                    values.push((*place, value));
+                }
+            }
+        }
+        if kind == b'U' && values.is_empty() {
+            return Ok(());
+        }
+        // Which columns it has, as another change of the same kind may have others.
+        let mut shape: Vec<u8> = Vec::new();
+        for list in [&values, &key] {
+            shape.extend_from_slice(&crate::safe::len16(list.len()).to_le_bytes());
+            list.iter().for_each(|v| shape.extend_from_slice(&crate::safe::len16(v.0).to_le_bytes()));
+        }
+        let shape = (kind, id, shape);
+        let known = match self.ready.remove(&shape) {
+            Some(known) => known,
+            None => {
+                let text = statement(self.s.db, kind, &here.table, &values.iter().map(|v| v.0).collect::<Vec<_>>(), &key.iter().map(|k| k.0).collect::<Vec<_>>(), is_full);
+                let Some(stmt) = crate::sql::parse(&text)?.pop() else { return Ok(()) };
+                let plan = as_role(self.s, self.sub, here.table.owner, |s| s.fresh_plan(&stmt, &[], None))?;
+                Ready { stmt, plan }
+            }
+        };
+        let count = as_role(self.s, self.sub, here.table.owner, |s| {
+            let plan = s.fresh_plan(&known.stmt, &[], Some(known.plan.clone()))?;
+            let mut params = Vec::new();
+            for ((_, value), ty) in values.iter().chain(&key).zip(&plan.params) {
+                params.push(match value {
+                    None => Val::Null,
+                    Some((bytes, true)) => read_binary(bytes, *ty)?,
+                    Some((bytes, false)) => read(bytes, *ty)?,
+                });
+            }
+            let tag = s.run(&plan, params, &mut Kept::default())?;
+            Ok(tag.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0))
+        })?;
+        self.ready.insert(shape, known);
+        if count == 0 && kind != b'I' {
+            // As PostgreSQL does, it goes on without a row that isn't there.
+            let what = if kind == b'U' { "update_missing" } else { "delete_missing" };
+            subscribe::count(self.sub.id, &format!("confl_{what}"));
+            eprintln!("LOG: conflict detected on relation \"{}\" in subscription \"{}\": conflict={what}", here.table.name, self.sub.name);
+        }
+        Ok(())
+    }
+}
+
+fn read(bytes: &[u8], ty: Ty) -> Res<Val<'static>> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(parse(text, ty)?.owned()),
+        Err(_) => err("22021", "invalid byte sequence for encoding \"UTF8\"".to_string()),
+    }
+}
+
+fn read_fields(p: &mut Parts) -> Res<Vec<Field>> {
+    let mut out = Vec::new();
+    for _ in 0..p.number(2)? {
+        out.push(match p.number(1)? as u8 {
+            b'n' => Some(None),
+            b'u' => None,
+            kind => {
+                let size = p.number(4)? as usize;
+                Some(Some((p.bytes(size)?.to_vec(), kind == b'b')))
+            }
+        });
+    }
+    Ok(out)
+}
+
+/// The statement that does a change. Its parameters are the values, and then the key.
+fn statement(db: &Db, kind: u8, t: &Table, values: &[usize], key: &[usize], is_full: bool) -> String {
+    let whole = whole_name(&db.schema_name(t.schema).unwrap_or_default(), &t.name);
+    let only = if t.kin.split.is_some() { "" } else { "ONLY " };
+    let name = |i: &usize| quote_name(&at(&t.columns, *i).name);
+    if kind == b'I' {
+        if values.is_empty() {
+            return format!("INSERT INTO {whole} DEFAULT VALUES");
+        }
+        let names: Vec<String> = values.iter().map(name).collect();
+        let holes: Vec<String> = (1..=values.len()).map(|n| format!("${n}")).collect();
+        return format!("INSERT INTO {whole} ({}) OVERRIDING SYSTEM VALUE VALUES ({})", names.join(", "), holes.join(", "));
+    }
+    // Without a key, any of several rows that are the same will do.
+    let same = if is_full { "IS NOT DISTINCT FROM" } else { "=" };
+    let tests: Vec<String> = key.iter().enumerate().map(|(n, i)| format!("{} {same} ${}", name(i), values.len() + n + 1)).collect();
+    let mut filter = tests.join(" AND ");
+    if is_full {
+        filter = format!("(tableoid, ctid) = (SELECT tableoid, ctid FROM {only}{whole} WHERE {filter} LIMIT 1)");
+    }
+    if kind == b'D' {
+        return format!("DELETE FROM {only}{whole} WHERE {filter}");
+    }
+    let sets: Vec<String> = values.iter().enumerate().map(|(n, i)| format!("{} = ${}", name(i), n + 1)).collect();
+    format!("UPDATE {only}{whole} SET {} WHERE {filter}", sets.join(", "))
+}

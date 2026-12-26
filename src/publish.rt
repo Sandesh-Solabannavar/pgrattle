@@ -1,0 +1,523 @@
+//! What a slot's reader gets of the log: the messages of `pgoutput`, which subscribers know, or the lines of
+//! `test_decoding`.
+// shortcut: publications and types are seen as they are when a change is read, not as they were when it was made, and a
+// transaction is only sent once it has committed, however large it is. Subscribers may ask for more, but have to take that.
+
+use crate::catalog::{quote_name, quote_text};
+use crate::changes::{self, Commit, Event, Shape};
+use crate::db::{Db, Object, named};
+use crate::eval::{Ctx, Env, Row, is_true};
+use crate::expr::X;
+use crate::family;
+use crate::heap::Table;
+use crate::rare;
+use crate::row;
+use crate::safe::{at, len16, len32, low32};
+use crate::settings::split_path;
+use crate::things::Sort;
+use crate::txn::Snapshot;
+use crate::types::{Res, Ty, Val, err, show};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// Takes each message, with its place in the log and its transaction.
+pub type Emit<'e> = &'e mut dyn FnMut(u64, u64, Vec<u8>) -> Res<()>;
+
+#[derive(Default, Drop)]
+pub struct Decoder {
+    /// Whether it gives lines, as `test_decoding` does.
+    pub is_text: bool,
+    names: Vec<String>,
+    pub is_binary: bool,
+    has_messages: bool,
+    /// Whether changes that came from elsewhere are left out.
+    only_local: bool,
+    hides_xids: bool,
+    has_times: bool,
+    skips_empty: bool,
+    /// How each table is published, in a version of the catalog.
+    routes: (u64, HashMap<u32, Arc<Route>>),
+    /// What the reader knows of each table.
+    sent: HashMap<u32, Vec<u8>>,
+}
+
+/// How some publications have a table's changes.
+#[derive(Drop)]
+struct Route {
+    /// The table that they are shown as, which may be one that it is a partition of.
+    table: Arc<Table>,
+    /// The names of the columns, if not all are published.
+    columns: Option<Vec<String>>,
+    has_generated: bool,
+    /// Each publication's kinds of changes, and its condition.
+    parts: Vec<(u8, Option<Arc<X>>)>,
+}
+
+/// A table as it was for some changes, and how they are sent.
+#[derive(Drop)]
+struct Ready {
+    route: Arc<Route>,
+    /// For each column that is sent, where it is in the row, its type and whether it is part of the key.
+    picks: Vec<(Option<usize>, Ty, bool)>,
+    /// Where each column of the published table is in the row, for conditions.
+    all: Vec<Option<usize>>,
+}
+
+fn bit(kind: u8) -> u8 {
+    match kind {
+        changes::INSERT => 1,
+        changes::UPDATE => 2,
+        changes::DELETE => 4,
+        _ => 8,
+    }
+}
+
+impl Route {
+    fn has(&self, kind: u8) -> bool {
+        self.parts.iter().any(|p| p.0 & bit(kind) != 0)
+    }
+}
+
+fn is_on(name: &str, value: Option<&str>) -> Res<bool> {
+    match value.map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("on" | "true" | "yes" | "1" | "t") => Ok(true),
+        Some("off" | "false" | "no" | "0" | "f") => Ok(false),
+        Some(v) => err("22023", format!("could not parse value \"{v}\" for parameter \"{name}\"")),
+    }
+}
+
+/// A type's schema and name.
+fn type_place(db: &Db, ty: Ty) -> (String, String) {
+    if let Ty::Array(elem) = ty {
+        let (schema, name) = type_place(db, Ty::from_oid(elem));
+        return (schema, format!("_{name}"));
+    }
+    let (schema, name) = match db.object(ty.oid()) {
+        Some(Object::Enum(t)) => (t.schema, t.name.clone()),
+        Some(Object::Composite(t)) => (t.schema, t.name.clone()),
+        Some(Object::Domain(t)) => (t.schema, t.name.clone()),
+        Some(Object::Range(t)) => (t.schema, t.name.clone()),
+        Some(Object::Base(t)) => (t.schema, t.name.clone()),
+        _ => return ("public".to_string(), ty.name()),
+    };
+    (db.schema_name(schema).unwrap_or_default(), name)
+}
+
+fn put_name(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+fn pack(vals: &[(usize, &Val)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    vals.iter().for_each(|v| v.1.pack(&mut out));
+    out
+}
+
+/// The row as it was, as far as others need it to find theirs. None if they know it, or nothing tells it apart.
+fn old_row<'a>(shape: &Shape, kind: u8, old: &'a [u8], new: &[u8]) -> Option<Vec<Val<'a>>> {
+    let is_key = |i: usize| shape.replica == b'f' || at(&shape.columns, i).is_key;
+    if old.is_empty() || !(0..shape.columns.len()).any(is_key) {
+        return None;
+    }
+    let mut vals = row::decode(&shape.tys, old);
+    if shape.replica == b'f' {
+        return Some(vals);
+    }
+    if kind == changes::UPDATE {
+        let now = row::decode(&shape.tys, new);
+        let keys = |vals: &[Val]| pack(&vals.iter().enumerate().filter(|(i, _)| is_key(*i)).collect::<Vec<_>>());
+        if keys(&vals) == keys(&now) {
+            return None;
+        }
+    }
+    vals.iter_mut().enumerate().filter(|(i, _)| !is_key(*i)).for_each(|(_, v)| *v = Val::Null);
+    Some(vals)
+}
+
+impl Decoder {
+    pub fn new(plugin: &str, options: &[(String, Option<String>)]) -> Res<Decoder> {
+        let mut out = Decoder { is_text: plugin == "test_decoding", ..Decoder::default() };
+        let mut has_version = false;
+        for (name, value) in options {
+            let given = value.as_deref();
+            match (name.as_str(), out.is_text) {
+                ("include-xids", true) => out.hides_xids = !is_on(name, given)?,
+                ("include-timestamp", true) => out.has_times = is_on(name, given)?,
+                ("skip-empty-xacts", true) => out.skips_empty = is_on(name, given)?,
+                ("only-local", true) => out.only_local = is_on(name, given)?,
+                ("force-binary", true) => out.is_binary = is_on(name, given)?,
+                ("include-rewrites" | "stream-changes", true) => {
+                    is_on(name, given)?;
+                }
+                (_, true) => return err("22023", format!("option \"{name}\" = \"{}\" is unknown", given.unwrap_or("(null)"))),
+                ("proto_version", _) => match given.and_then(|v| v.parse::<u32>().ok()) {
+                    Some(1..=4) => has_version = true,
+                    Some(n @ 5..) => return err("0A000", format!("client sent proto_version={n} but server only supports protocol 4 or lower")),
+                    Some(n) => return err("0A000", format!("client sent proto_version={n} but server only supports protocol 1 or higher")),
+                    None => return err("22023", "invalid proto_version".to_string()),
+                },
+                ("publication_names", _) => out.names = split_path(given.unwrap_or("")),
+                ("binary", _) => out.is_binary = is_on(name, given)?,
+                ("messages", _) => out.has_messages = is_on(name, given)?,
+                ("streaming" | "two_phase", _) => {}
+                ("origin", _) => match given {
+                    Some("none") => out.only_local = true,
+                    Some("any") => {}
+                    other => return err("22023", format!("unrecognized origin value: \"{}\"", other.unwrap_or(""))),
+                },
+                _ => return err("XX000", format!("unrecognized pgoutput option: {name}")),
+            }
+        }
+        if !out.is_text && !has_version {
+            return err("22023", "option \"proto_version\" missing".to_string());
+        }
+        if !out.is_text && out.names.is_empty() {
+            return err("22023", "option \"publication_names\" missing".to_string());
+        }
+        Ok(out)
+    }
+
+    fn find_routes(&mut self, db: &'static Db) -> Res<()> {
+        let version = db.version.load(Ordering::Acquire);
+        if self.routes.0 == version {
+            return Ok(());
+        }
+        let mut all: HashMap<u32, Route> = HashMap::new();
+        for name in &self.names {
+            let Some(p) = db.thing_named(Sort::Publication, 0, name).and_then(|id| db.thing(id)) else { continue };
+            let flag = |name: &str, bit: u8| if p.part(name) == "t" { bit } else { 0 };
+            let kinds = flag("pubinsert", 1) | flag("pubupdate", 2) | flag("pubdelete", 4) | flag("pubtruncate", 8);
+            for (t, entry) in rare::published(db, &p) {
+                let entry = |part: &str| entry.as_ref().map(|e| e.part(part).to_string()).filter(|text| !text.is_empty());
+                let columns: Option<Vec<String>> = entry("prattrs").map(|list| rare::numbers(&list).iter().filter_map(|n| t.columns.get(n.checked_sub(1)?)).map(|c| c.name.clone()).collect());
+                let filter = match entry("prqual") {
+                    Some(text) => Some(Arc::new(db.bind_over(&*t, &named(&t.columns), &text)?.0)),
+                    None => None,
+                };
+                let leaves = if t.kin.split.is_some() { family::below(db, &t) } else { Vec::new() };
+                for of in std::iter::once(&t).chain(&leaves) {
+                    if let Some(known) = all.get_mut(&of.id) {
+                        if known.table.id == t.id {
+                            if known.columns != columns {
+                                return err("0A000", format!("cannot use different column lists for table \"{}\" in different publications", t.name));
+                            }
+                            known.parts.push((kinds, filter.clone()));
+                            continue;
+                        }
+                        // The topmost one that anybody wants counts.
+                        if family::above(db, &t).iter().any(|a| a.id == known.table.id) {
+                            continue;
+                        }
+                    }
+                    let has_generated = p.part("pubgencols") == "s";
+                    all.insert(of.id, Route { table: t.clone(), columns: columns.clone(), has_generated, parts: vec![(kinds, filter.clone())] });
+                }
+            }
+        }
+        self.routes = (version, all.into_iter().map(|(id, r)| (id, Arc::new(r))).collect());
+        Ok(())
+    }
+
+    /// Gets ready to send a table's changes, and tells the reader of the table if it doesn't know it yet.
+    fn ready(&mut self, db: &'static Db, shape: &Shape, tell: &mut dyn FnMut(Vec<u8>) -> Res<()>) -> Res<Option<Ready>> {
+        self.find_routes(db)?;
+        let Some(route) = self.routes.1.get(&shape.id).cloned() else { return Ok(None) };
+        let t = &route.table;
+        let place = |name: &str| shape.columns.iter().position(|c| c.name == name);
+        let is_sent = |name: &str, is_generated: bool| match &route.columns {
+            Some(list) => list.iter().any(|n| n == name),
+            None => !is_generated || route.has_generated,
+        };
+        let mut names = Vec::new();
+        let mut picks = Vec::new();
+        if t.id == shape.id {
+            for (i, c) in shape.columns.iter().enumerate().filter(|(_, c)| !c.is_virtual && is_sent(&c.name, c.is_generated)) {
+                names.push(c.name.clone());
+                picks.push((Some(i), c.ty, c.is_key));
+            }
+        } else {
+            let keys = crate::cluster::identity(t).unwrap_or_default();
+            for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| !c.is_virtual && is_sent(&c.name, c.is_generated)) {
+                names.push(c.name.clone());
+                picks.push((place(&c.name), c.ty, keys.contains(&i)));
+            }
+        }
+        let mut messages = Vec::new();
+        for (_, ty, _) in picks.iter().filter(|p| p.1.oid() >= 10_000) {
+            let (schema, name) = type_place(db, *ty);
+            let mut out = vec![b'Y'];
+            out.extend_from_slice(&ty.oid().to_be_bytes());
+            put_name(&mut out, &schema);
+            put_name(&mut out, &name);
+            messages.push(out);
+        }
+        let mut out = vec![b'R'];
+        out.extend_from_slice(&t.id.to_be_bytes());
+        put_name(&mut out, &db.schema_name(t.schema).unwrap_or_default());
+        put_name(&mut out, &t.name);
+        out.push(t.replica.0);
+        out.extend_from_slice(&len16(picks.len()).to_be_bytes());
+        for (name, (_, ty, is_key)) in names.iter().zip(&picks) {
+            out.push(*is_key as u8);
+            put_name(&mut out, name);
+            out.extend_from_slice(&ty.oid().to_be_bytes());
+            out.extend_from_slice(&ty.typmod().to_be_bytes());
+        }
+        messages.push(out);
+        let all = messages.concat();
+        if self.sent.get(&t.id) != Some(&all) {
+            messages.into_iter().try_for_each(|m| tell(m))?;
+            self.sent.insert(t.id, all);
+        }
+        let all = t.columns.iter().map(|c| place(&c.name)).collect();
+        Ok(Some(Ready { route, picks, all }))
+    }
+
+    fn put_tuple(&self, out: &mut Vec<u8>, how: u8, ready: &Ready, vals: &[Val]) -> Res<()> {
+        out.push(how);
+        out.extend_from_slice(&len16(ready.picks.len()).to_be_bytes());
+        for (place, ty, _) in &ready.picks {
+            let v = place.map_or(&Val::Null, |i| at(vals, i));
+            if v.is_null() {
+                out.push(b'n');
+                continue;
+            }
+            out.push(if self.is_binary { b'b' } else { b't' });
+            let from = out.len();
+            out.extend_from_slice(&[0; 4]);
+            if self.is_binary {
+                crate::binary::show_binary(v, *ty, out)?;
+            } else {
+                show(v, *ty, out);
+            }
+            let size = len32(out.len() - from - 4);
+            crate::safe::put_at(out, from, &size.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    /// Shows a transaction. One that has nothing for this reader is left out.
+    pub fn show(&mut self, db: &'static Db, commit: &Commit, emit: Emit) -> Res<()> {
+        if self.only_local && commit.origin != 0 {
+            return Ok(());
+        }
+        if self.is_text { self.show_lines(commit, emit) } else { self.show_messages(db, commit, emit) }
+    }
+
+    fn show_messages(&mut self, db: &'static Db, commit: &Commit, emit: Emit) -> Res<()> {
+        let env = Env::new(Vec::new(), Snapshot::default(), crate::session::now(), 0, None);
+        let mut has_begun = false;
+        let mut send = |bytes: Vec<u8>| {
+            if !has_begun {
+                has_begun = true;
+                let mut out = vec![b'B'];
+                out.extend_from_slice(&commit.from.to_be_bytes());
+                out.extend_from_slice(&commit.at.to_be_bytes());
+                out.extend_from_slice(&low32(commit.xid).to_be_bytes());
+                emit(commit.from, commit.xid, out)?;
+                if commit.origin != 0 {
+                    let mut out = vec![b'O'];
+                    out.extend_from_slice(&commit.place.to_be_bytes());
+                    put_name(&mut out, &crate::origin::name(commit.origin).unwrap_or_default());
+                    emit(commit.from, commit.xid, out)?;
+                }
+            }
+            emit(commit.from, commit.xid, bytes)
+        };
+        let mut known: Vec<(Arc<Shape>, Option<Arc<Ready>>)> = Vec::new();
+        let mut loose = Vec::new();
+        changes::each(&commit.bytes, &mut |event| {
+            let (kind, shape, old, new) = match event {
+                Event::Row(kind, shape, old, new) => (kind, shape, old, new),
+                Event::Truncate(shapes, flags) => {
+                    let mut ids = Vec::new();
+                    for shape in &shapes {
+                        self.find_routes(db)?;
+                        let is_meant = self.routes.1.get(&shape.id).is_some_and(|r| r.has(changes::TRUNCATE) && r.table.id == shape.id);
+                        if is_meant && self.ready(db, shape, &mut send)?.is_some() {
+                            ids.push(shape.id);
+                        }
+                    }
+                    if ids.is_empty() {
+                        return Ok(());
+                    }
+                    let mut out = vec![b'T'];
+                    out.extend_from_slice(&len32(ids.len()).to_be_bytes());
+                    out.push(flags);
+                    ids.iter().for_each(|id| out.extend_from_slice(&id.to_be_bytes()));
+                    return send(out);
+                }
+                Event::Message(prefix, content) => {
+                    if self.has_messages {
+                        let is_loose = commit.is_loose();
+                        let mut out = vec![b'M', !is_loose as u8];
+                        out.extend_from_slice(&commit.from.to_be_bytes());
+                        put_name(&mut out, prefix);
+                        out.extend_from_slice(&len32(content.len()).to_be_bytes());
+                        out.extend_from_slice(content);
+                        if is_loose { loose.push(out) } else { send(out)? }
+                    }
+                    return Ok(());
+                }
+            };
+            let ready = match known.iter().find(|k| Arc::ptr_eq(&k.0, shape)) {
+                Some((_, ready)) => ready.clone(),
+                None => {
+                    let ready = self.ready(db, shape, &mut send)?.map(Arc::new);
+                    known.push((shape.clone(), ready.clone()));
+                    ready
+                }
+            };
+            let Some(ready) = ready.filter(|r| r.route.has(kind)) else { return Ok(()) };
+            let old = old_row(shape, kind, old, new);
+            if kind == changes::DELETE && old.is_none() {
+                return Ok(());
+            }
+            let new = if new.is_empty() { None } else { Some(row::decode(&shape.tys, new)) };
+            let c = Ctx { env: &env, vars: &[] };
+            let is_in = |vals: &[Val<'_>]| -> Res<bool> {
+                let parts: Vec<&Option<Arc<X>>> = ready.route.parts.iter().filter(|p| p.0 & bit(kind) != 0).map(|p| &p.1).collect();
+                if parts.iter().any(|p| p.is_none()) {
+                    return Ok(true);
+                }
+                let vals: Vec<Val> = ready.all.iter().map(|i| i.map_or(Val::Null, |i| at(vals, i).owned())).collect();
+                for x in parts.into_iter().flatten() {
+                    if is_true(x, &Row::Vals(&vals), &c)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            // A row that comes to meet the conditions is new to the reader, and one that no longer does is gone.
+            let is_new_in = new.as_ref().map_or(Ok(false), |v| is_in(v))?;
+            let is_old_in = match &old {
+                Some(old) => {
+                    let whole: Vec<Val> = match &new {
+                        Some(new) if shape.replica != b'f' => old.iter().zip(new).enumerate().map(|(i, (o, n))| if at(&shape.columns, i).is_key { o.owned() } else { n.owned() }).collect(),
+                        _ => old.iter().map(|v| v.owned()).collect(),
+                    };
+                    is_in(&whole)?
+                }
+                None => is_new_in,
+            };
+            let kind = match (kind, is_old_in, is_new_in) {
+                (changes::INSERT, _, true) => changes::INSERT,
+                (changes::DELETE, true, _) => changes::DELETE,
+                (changes::UPDATE, true, true) => changes::UPDATE,
+                (changes::UPDATE, true, false) => changes::DELETE,
+                (changes::UPDATE, false, true) => changes::INSERT,
+                _ => return Ok(()),
+            };
+            let mut out = vec![kind];
+            out.extend_from_slice(&ready.route.table.id.to_be_bytes());
+            if let Some(old) = old.filter(|_| kind != changes::INSERT) {
+                self.put_tuple(&mut out, if shape.replica == b'f' { b'O' } else { b'K' }, &ready, &old)?;
+            }
+            if let Some(new) = new.filter(|_| kind != changes::DELETE) {
+                self.put_tuple(&mut out, b'N', &ready, &new)?;
+            }
+            send(out)
+        })?;
+        if has_begun {
+            let mut out = vec![b'C', 0];
+            out.extend_from_slice(&commit.from.to_be_bytes());
+            out.extend_from_slice(&commit.end.to_be_bytes());
+            out.extend_from_slice(&commit.at.to_be_bytes());
+            emit(commit.end, commit.xid, out)?;
+        }
+        loose.into_iter().try_for_each(|m| emit(commit.from, commit.xid, m))
+    }
+
+    fn show_lines(&mut self, commit: &Commit, emit: Emit) -> Res<()> {
+        let xid = if self.hides_xids { String::new() } else { format!(" {}", commit.xid) };
+        let is_loose = commit.is_loose();
+        let mut has_begun = is_loose;
+        let mut lines = Vec::new();
+        if !self.skips_empty && !is_loose {
+            lines.push(format!("BEGIN{xid}"));
+            has_begun = true;
+        }
+        let name = |shape: &Shape| format!("{}.{}", quote_name(&shape.schema), quote_name(&shape.name));
+        let put_row = |line: &mut String, shape: &Shape, vals: &[Val], is_key: bool| {
+            for (c, v) in shape.columns.iter().zip(vals) {
+                if c.is_virtual || is_key && v.is_null() {
+                    continue;
+                }
+                line.push_str(&format!(" {}[{}]:", quote_name(&c.name), c.ty.name()));
+                let mut text = Vec::new();
+                show(v, c.ty, &mut text);
+                let text = String::from_utf8_lossy(&text).to_string();
+                line.push_str(&match c.ty.base() {
+                    _ if v.is_null() => "null".to_string(),
+                    Ty::Int2 | Ty::Int4 | Ty::Int8 | Ty::Oid | Ty::Float4 | Ty::Float8 | Ty::Numeric(..) => text,
+                    Ty::Bit(_) | Ty::Varbit(_) => format!("B'{text}'"),
+                    Ty::Bool => (if text == "t" { "true" } else { "false" }).to_string(),
+                    _ => quote_text(&text),
+                });
+            }
+        };
+        changes::each(&commit.bytes, &mut |event| {
+            if !std::mem::replace(&mut has_begun, true) {
+                lines.push(format!("BEGIN{xid}"));
+            }
+            let line = match event {
+                Event::Row(kind, shape, old, new) => {
+                    let mut line = format!("table {}: ", name(shape));
+                    let before = old_row(shape, kind, old, new);
+                    match kind {
+                        changes::INSERT => {
+                            line.push_str("INSERT:");
+                            put_row(&mut line, shape, &row::decode(&shape.tys, new), false);
+                        }
+                        changes::UPDATE => {
+                            line.push_str("UPDATE:");
+                            if let Some(before) = before {
+                                line.push_str(" old-key:");
+                                put_row(&mut line, shape, &before, true);
+                                line.push_str(" new-tuple:");
+                            }
+                            put_row(&mut line, shape, &row::decode(&shape.tys, new), false);
+                        }
+                        _ => {
+                            line.push_str("DELETE:");
+                            match before {
+                                Some(before) => put_row(&mut line, shape, &before, true),
+                                None => line.push_str(" (no-tuple-data)"),
+                            }
+                        }
+                    }
+                    line
+                }
+                Event::Truncate(shapes, flags) => {
+                    let names: Vec<String> = shapes.iter().map(|s| name(s)).collect();
+                    let how = match flags {
+                        0 => " (no-flags)",
+                        1 => " cascade",
+                        2 => " restart_seqs",
+                        _ => " restart_seqs cascade",
+                    };
+                    format!("table {}: TRUNCATE:{how}", names.join(", "))
+                }
+                Event::Message(prefix, content) => {
+                    format!("message: transactional: {} prefix: {prefix}, sz: {} content:{}", !is_loose as u8, content.len(), String::from_utf8_lossy(content))
+                }
+            };
+            lines.push(line);
+            Ok(())
+        })?;
+        for line in lines {
+            emit(commit.from, commit.xid, line.into_bytes())?;
+        }
+        if has_begun && !is_loose {
+            let mut time = Vec::new();
+            if self.has_times {
+                show(&Val::Time(commit.at), Ty::Timestamptz(7), &mut time);
+            }
+            let time = if time.is_empty() { String::new() } else { format!(" (at {})", String::from_utf8_lossy(&time)) };
+            emit(commit.end, commit.xid, format!("COMMIT{xid}{time}").into_bytes())?;
+        }
+        Ok(())
+    }
+}

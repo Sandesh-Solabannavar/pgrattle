@@ -8,10 +8,11 @@ use crate::db::{self, Db, FIRST_OID, Object, Out, Reader, Relation, STATS};
 use crate::eval::{Ctx, Row, eval, is_true};
 use crate::expr::X;
 use crate::heap::{Index, Table};
-use crate::peers;
+use crate::peers::{self, Peer};
 use crate::roles;
 use crate::safe::{at, at_mut, part};
 use crate::session::Session;
+use crate::settings::{self, Settings};
 use crate::things::{Sort, Thing};
 use crate::types::{List, PgErr, Res, Ty, Val, err, show_string};
 use std::cell::{Cell, RefCell};
@@ -235,15 +236,17 @@ thread_local! {
     static IS_BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-/// When a table was last vacuumed, by its owner and by itself, and last analyzed, with how often. And how many rows had
+/// When a table was last vacuumed, by its owner and by itself, and last analyzed, by either too, with how often. And how many rows had
 /// been inserted then, and how many had changed.
 #[derive(Clone, Copy, Default, Drop)]
 pub struct Tended {
-    pub vacuums: [(i64, i64); 2],
-    pub analyzes: (i64, i64),
+    times: [(i64, i64); 4],
     inserted: i64,
     changed: i64,
 }
+
+/// What does the work that nobody asked for.
+const WORKER: &str = "autovacuum worker";
 
 static TENDED: Mutex<BTreeMap<(u32, u32), Tended>> = Mutex::new(BTreeMap::new());
 
@@ -260,12 +263,9 @@ impl Tended {
         TENDED.lock().retain(|k, _| k.0 != db.id || id.is_some_and(|id| id != k.1));
     }
 
-    /// When something was last done, or how often: vacuums, those that nobody asked for, and `ANALYZE`.
+    /// When something was last done, or how often: vacuums, those that nobody asked for, and the same of `ANALYZE`.
     pub fn at(&self, what: usize, counts: bool) -> Val<'static> {
-        let (time, count) = match self.vacuums.get(what) {
-            Some(v) => *v,
-            None => self.analyzes,
-        };
+        let (time, count) = *at(&self.times, what);
         if counts { Val::Int(count) } else if count == 0 { Val::Null } else { Val::Time(time) }
     }
 
@@ -274,10 +274,30 @@ impl Tended {
         ((t.heap.tallied(0) - self.inserted).max(0), (changes(t) - self.changed).max(0))
     }
 
+    /// Whether a table should be vacuumed, and whether it should be analyzed, with nobody asking.
+    pub fn is_due(db: &Db, t: &Table) -> (bool, bool) {
+        let of = |name: &str| t.options.iter().find(|o| o.0 == name).map(|o| o.1.clone());
+        let is_on = |v: &str| !matches!(v, "false" | "off" | "no" | "0" | "f" | "n");
+        if t.kin.split.is_some() || t.remote.is_some() || !is_on(&crate::config::get("autovacuum")) || !of("autovacuum_enabled").is_none_or(|v| is_on(&v)) {
+            return (false, false);
+        }
+        let number = |name: &str| of(name).unwrap_or_else(|| crate::config::get(name)).parse().unwrap_or(0.0);
+        let rows = t.heap.row_count() as f64;
+        let mut most = number("autovacuum_vacuum_threshold") + number("autovacuum_vacuum_scale_factor") * rows;
+        let limit = number("autovacuum_vacuum_max_threshold");
+        if limit >= 0.0 {
+            most = most.min(limit);
+        }
+        let changed = Tended::of(db, t.id).since(t).1 as f64;
+        // Others can't read the temporary tables of a session.
+        let is_open = !t.is_temporary && t.view.as_ref().is_none_or(|v| v.1);
+        (t.heap.dead.load(std::sync::atomic::Ordering::Relaxed) as f64 > most, is_open && changed > number("autovacuum_analyze_threshold") + number("autovacuum_analyze_scale_factor") * rows)
+    }
+
     pub fn vacuumed(db: &Db, t: &Table, by_itself: bool) {
         let mut all = TENDED.lock();
         let new = all.entry((db.id, t.id)).or_default();
-        let last = at_mut(&mut new.vacuums, by_itself as usize);
+        let last = at_mut(&mut new.times, by_itself as usize);
         *last = (crate::session::now(), last.1 + 1);
         new.inserted = t.heap.tallied(0);
     }
@@ -285,7 +305,9 @@ impl Tended {
     fn analyzed(db: &Db, t: &Table) {
         let mut all = TENDED.lock();
         let new = all.entry((db.id, t.id)).or_default();
-        new.analyzes = (crate::session::now(), new.analyzes.1 + 1);
+        let by_itself = *peers::me().kind.lock() == WORKER;
+        let last = at_mut(&mut new.times, 2 + by_itself as usize);
+        *last = (crate::session::now(), last.1 + 1);
         new.changed = changes(t);
     }
 }
@@ -966,6 +988,35 @@ pub fn is_of_sizes(c: &Change) -> bool {
         && c.returning.items.is_empty()
         && c.sets.as_ref().is_some_and(|s| s.iter().all(is_size))
         && roles::is_superuser(&crate::settings::current().user)
+}
+
+/// Analyzes tables that have changed much, in a session of its own.
+pub fn analyze_all(db: &'static Db, tables: &[u32]) {
+    let (Some(Object::Database(d)), Some(owner)) = (db.object(db.id), db.role(db::FIRST_ROLE)) else { return };
+    if tables.is_empty() {
+        return;
+    }
+    let number = crate::subscriber::next_number();
+    let peer = Arc::new(Peer::new(number, 0, &owner.name, &d.name, "", false, None));
+    *peer.kind.lock() = WORKER;
+    if peers::join(peer.clone(), None, true).is_err() {
+        return;
+    }
+    let mut own = Settings::new(&owner.name, &d.name);
+    // Whoever has a table to itself for longer will have changed it.
+    let _ = own.set("lock_timeout", Some("1s"));
+    settings::enter(Arc::new(own));
+    let mut s = Session::new(peer, number as usize);
+    for id in tables {
+        let work = Work { vacuums: false, is_full: false, analyzes: true };
+        if let Err(e) = s.maintain_one(*id, &[], work, true).and_then(|_| s.end(true)) {
+            s.fail();
+            if e.code != "55P03" {
+                eprintln!("ERROR: could not analyze \"{}\": {}", db.table_by_id(*id).map_or(String::new(), |t| t.name.clone()), e.msg);
+            }
+        }
+    }
+    s.close();
 }
 
 impl Session {

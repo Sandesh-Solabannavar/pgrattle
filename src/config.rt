@@ -1,0 +1,307 @@
+//! The server's own settings: those of postgresql.conf, those that `ALTER SYSTEM` puts into postgresql.auto.conf, and
+//! those of the command line, of which the last ones count.
+
+use crate::catalog;
+use crate::safe::{at, text_part};
+use crate::settings::{self, Settings};
+use crate::types::{Res, err};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// What a new data folder gets.
+const DEFAULT: &str = "\
+# The server's settings, one in each line as in PostgreSQL: NAME = VALUE
+# What isn't set has its default. pg_reload_conf() has this read again, but these need a restart.
+#
+#listen_addresses = 'localhost'                    # where to listen; '*' is everywhere, '' nowhere
+#port = 5432
+#unix_socket_directories = '/var/run/postgresql'   # or /tmp, if that can't be written to
+#max_connections = 100
+#shared_buffers = 1GB                              # memory for tables, or else half of the machine's
+#wal_level = replica                               # logical lets others subscribe to changes
+#max_replication_slots = 10
+";
+
+/// Settings that belong to a session or can't be chosen.
+const NOT_HERE: [&str; 10] = [
+    "role", "session_authorization", "is_superuser", "transaction_isolation", "transaction_read_only", "transaction_deferrable",
+    "config_file", "seed", "server_version", "data_directory",
+];
+
+/// A line of a file, or an argument, which has no file.
+#[derive(Clone, Drop)]
+pub struct Line {
+    pub file: String,
+    pub number: u32,
+    pub name: String,
+    pub value: String,
+    pub fault: Option<String>,
+    /// Whether it is the one that counts.
+    pub is_used: bool,
+}
+
+/// What sessions start with.
+static BASE: RwLock<Option<Arc<Settings>>> = RwLock::new(None);
+static LINES: RwLock<Vec<Line>> = RwLock::new(Vec::new());
+static ARGS: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+/// Goes up whenever the base changes.
+pub static ROUND: AtomicU64 = AtomicU64::new(0);
+/// Held while postgresql.auto.conf changes.
+static WRITING: Mutex<()> = Mutex::new(());
+
+pub fn base() -> Option<Arc<Settings>> {
+    BASE.read().clone()
+}
+
+/// What a setting is for the server as a whole.
+pub fn get(name: &str) -> String {
+    let base = base();
+    base.map_or_else(|| Settings::new("", "").get(name), |b| b.get(name)).unwrap_or_default()
+}
+
+/// A setting that is a whole number.
+pub fn number(name: &str) -> usize {
+    get(name).parse().unwrap_or(0)
+}
+
+/// What a setting was given for the server, if it was.
+pub fn given(name: &str) -> Option<String> {
+    base()?.from_server(name).map(|v| v.to_string())
+}
+
+pub fn lines() -> Vec<Line> {
+    LINES.read().clone()
+}
+
+/// The line that a setting's value comes from.
+pub fn source(name: &str) -> Option<Line> {
+    LINES.read().iter().rfind(|l| l.is_used && l.name.eq_ignore_ascii_case(name)).cloned()
+}
+
+pub fn path(name: &str) -> String {
+    format!("{}/{name}", crate::db::cluster().map_or("", |c| c.folder.as_str()))
+}
+
+/// Gives a new data folder its file.
+#[unconfined]
+pub fn prepare() {
+    if !std::path::Path::new(&path("postgresql.conf")).exists() {
+        let _ = fs::write(path("postgresql.conf"), DEFAULT);
+    }
+}
+
+#[unconfined]
+fn read_file(path: &str) -> Result<Vec<Line>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => read(path, &text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("could not open configuration file \"{path}\": {e}")),
+    }
+}
+
+/// Reads lines such as `name = 'value'  # why`.
+fn read(path: &str, text: &str) -> Result<Vec<Line>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let number = i as u32 + 1;
+        let fault = |near: &str| {
+            let near = if near.is_empty() { "end of line".to_string() } else { format!("token \"{near}\"") };
+            Err(format!("syntax error in file \"{path}\" line {number}, near {near}"))
+        };
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))).unwrap_or(line.len());
+        let name = text_part(line, 0, end);
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            return fault(line.split(' ').next().unwrap_or(""));
+        }
+        let rest = text_part(line, end, line.len()).trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        let (value, rest) = match rest.strip_prefix('\'') {
+            Some(rest) => {
+                let Some((value, used)) = quoted(rest) else { return fault(rest) };
+                (value, text_part(rest, used, rest.len()))
+            }
+            None => {
+                let end = rest.find(|c: char| c.is_whitespace() || c == '#').unwrap_or(rest.len());
+                (text_part(rest, 0, end).to_string(), text_part(rest, end, rest.len()))
+            }
+        };
+        let is_empty = value.is_empty() && !line.contains('\'');
+        if is_empty || !(rest.trim_start().is_empty() || rest.trim_start().starts_with('#')) {
+            return fault(rest.trim());
+        }
+        out.push(Line { file: path.to_string(), number, name: name.to_string(), value, fault: None, is_used: false });
+    }
+    Ok(out)
+}
+
+/// A text up to its closing quote, and how long that was with it. Two quotes or a backslash before one stand for one.
+fn quoted(s: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\'' if chars.peek().is_some_and(|n| n.1 == '\'') => {
+                chars.next();
+                out.push('\'');
+            }
+            '\'' => return Some((out, i + 1)),
+            '\\' => match chars.next()?.1 {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Has the server start with some arguments, and with what the folder's files say.
+pub fn start(folder: &str, args: Vec<(String, String)>) -> Result<(), String> {
+    *ARGS.write() = args;
+    load(folder, true)
+}
+
+/// Reads the files again. What is wrong is told, and the rest counts from now on.
+pub fn reload(folder: &str) {
+    if let Err(e) = load(folder, false) {
+        eprintln!("LOG: {e}");
+    }
+}
+
+fn load(folder: &str, is_start: bool) -> Result<(), String> {
+    let mut lines = Vec::new();
+    for name in ["postgresql.conf", "postgresql.auto.conf"] {
+        lines.extend(read_file(&format!("{folder}/{name}"))?);
+    }
+    for (name, value) in ARGS.read().iter() {
+        lines.push(Line { file: String::new(), number: 0, name: name.clone(), value: value.clone(), fault: None, is_used: false });
+    }
+    let last: BTreeMap<String, usize> = lines.iter().enumerate().map(|(i, l)| (l.name.to_ascii_lowercase(), i)).collect();
+    let old = base();
+    let mut new = Settings::plain();
+    let mut faults = Vec::new();
+    for i in last.into_values() {
+        let line = crate::safe::at_mut(&mut lines, i);
+        let known = catalog::setting(&line.name);
+        // A running server keeps what only a start can change.
+        let before = old.as_ref().filter(|_| !is_start && known.is_some_and(|k| k.context == "postmaster")).map(|o| o.from_server(&line.name).cloned());
+        let result = if known.is_some_and(|k| k.context == "internal" || NOT_HERE.contains(&k.name)) {
+            Err(format!("parameter \"{}\" cannot be changed", line.name))
+        } else {
+            new.give(&line.name, &line.value).map_err(|e| e.msg.clone())
+        };
+        let result = result.and_then(|()| match before {
+            Some(before) if before.as_ref() != new.from_server(&line.name) => Err(format!("parameter \"{}\" cannot be changed without restarting the server", line.name)),
+            _ => Ok(()),
+        });
+        match result {
+            Ok(()) => line.is_used = true,
+            Err(e) => {
+                new.take_back(&line.name);
+                let place = if line.file.is_empty() { String::new() } else { format!(" in \"{}\" line {}", line.file, line.number) };
+                faults.push(format!("{e}{place}"));
+                line.fault = Some(e);
+            }
+        }
+    }
+    if is_start && !faults.is_empty() {
+        return Err(faults.join("; "));
+    }
+    // Those that stay also do if their line is gone.
+    if let Some(old) = &old {
+        for (name, value) in old.all_from_server() {
+            if catalog::setting(name).is_some_and(|k| k.context == "postmaster") {
+                let _ = new.give(name, value);
+            }
+        }
+    }
+    faults.iter().for_each(|f| eprintln!("LOG: {f}"));
+    *LINES.write() = lines;
+    *BASE.write() = Some(Arc::new(new));
+    ROUND.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
+/// Does `ALTER SYSTEM`: sets a setting for the next start or reload, takes that back, or takes all back.
+#[unconfined]
+pub fn alter(name: Option<&str>, value: Option<&str>) -> Res<()> {
+    if let Some(name) = name {
+        let Some(known) = catalog::setting(name) else {
+            if !name.contains('.') {
+                return err("42704", format!("unrecognized configuration parameter \"{name}\""));
+            }
+            return write(Some(name), value);
+        };
+        if known.context == "internal" || NOT_HERE.contains(&known.name) {
+            return err("55P02", format!("parameter \"{}\" cannot be changed", known.name));
+        }
+        if let Some(value) = value {
+            Settings::plain().give(known.name, value)?;
+            if value.contains('\n') {
+                return err("22023", "parameter value for ALTER SYSTEM must not contain a newline".to_string());
+            }
+        }
+        return write(Some(known.name), value);
+    }
+    write(None, None)
+}
+
+#[unconfined]
+fn write(name: Option<&str>, value: Option<&str>) -> Res<()> {
+    let _guard = WRITING.lock();
+    let path = path("postgresql.auto.conf");
+    let mut lines = match read_file(&path) {
+        Ok(lines) => lines,
+        Err(e) => return err("F0000", format!("could not parse contents of file \"{path}\": {e}")),
+    };
+    lines.retain(|l| name.is_some_and(|n| !l.name.eq_ignore_ascii_case(n)));
+    let mut out = "# Do not edit this file manually!\n# It will be overwritten by the ALTER SYSTEM command.\n".to_string();
+    let new = name.zip(value);
+    for (name, value) in lines.iter().map(|l| (l.name.as_str(), l.value.as_str())).chain(new) {
+        out.push_str(&format!("{name} = '{}'\n", value.replace('\\', "\\\\").replace('\'', "''")));
+    }
+    let save = || -> io::Result<()> {
+        let part = format!("{path}.new");
+        let mut file = File::create(&part)?;
+        file.write_all(out.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&part, &path)?;
+        File::open(crate::db::cluster().map_or(".", |c| c.folder.as_str()))?.sync_all()
+    };
+    save().or_else(|e| err("58030", format!("could not write to file \"{path}\": {e}")))
+}
+
+/// The words of a list such as `localhost, 10.0.0.1`.
+pub fn list(name: &str) -> Vec<String> {
+    get(name).split(',').map(|w| w.trim().trim_matches('"').to_string()).filter(|w| !w.is_empty()).collect()
+}
+
+/// Whether a setting waits for a restart.
+pub fn is_pending(name: &str) -> bool {
+    LINES.read().iter().any(|l| l.name.eq_ignore_ascii_case(name) && l.fault.as_ref().is_some_and(|f| f.ends_with("without restarting the server")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files() {
+        let read = |text: &str| read("f", text).map(|l| l.into_iter().map(|l| (l.number, l.name, l.value)).collect::<Vec<_>>());
+        let line = |n: u32, name: &str, value: &str| (n, name.to_string(), value.to_string());
+        let text = "# a\n\nport = 5433 # why\nwork_mem 4MB\nsearch_path='\"$user\", it''s \\\\'#x\n my.own = ''\n";
+        assert_eq!(read(text), Ok(vec![line(3, "port", "5433"), line(4, "work_mem", "4MB"), line(5, "search_path", "\"$user\", it's \\"), line(6, "my.own", "")]));
+        for bad in ["port", "port =", "= 5", "port = 'x", "port = 5 6", "port = 'a' b"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+}

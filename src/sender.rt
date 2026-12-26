@@ -1,0 +1,322 @@
+//! What a connection for replication may say beside SQL, and what else reads slots.
+
+use crate::builtin::{lsn, lsn_ty, system_id};
+use crate::changes::{self, Held, How, Log};
+use crate::eval::F;
+use crate::funcs::{flag, text};
+use crate::publish::Decoder;
+use crate::session::{self, Session};
+use crate::types::{List, Res, Ty, Val, err, unsupported};
+
+/// What a command has the server do.
+#[derive(Drop)]
+pub enum Reply {
+    /// Rows, with their columns, and the command's tag.
+    Rows(Vec<(&'static str, Ty)>, Vec<Val<'static>>, &'static str),
+    /// Sends changes from a place on.
+    Stream(Held, u64, Decoder),
+}
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+enum Word {
+    Name(String),
+    Text(String),
+    Sign(char),
+}
+
+type Words = std::iter::Peekable<std::vec::IntoIter<Word>>;
+
+const COMMANDS: [&str; 7] = ["IDENTIFY_SYSTEM", "CREATE_REPLICATION_SLOT", "DROP_REPLICATION_SLOT", "ALTER_REPLICATION_SLOT", "READ_REPLICATION_SLOT", "START_REPLICATION", "TIMELINE_HISTORY"];
+
+/// Splits a command into its words. One with quotes stays as it is.
+fn split(text: &str) -> Res<Vec<Word>> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' | ';' => {}
+            '(' | ')' | ',' => out.push(Word::Sign(c)),
+            '"' | '\'' => {
+                let mut word = String::new();
+                loop {
+                    match chars.next() {
+                        Some(d) if d == c => {
+                            if chars.next_if_eq(&c).is_none() {
+                                break;
+                            }
+                            word.push(c);
+                        }
+                        Some(d) => word.push(d),
+                        None => return err("42601", "unterminated quoted string".to_string()),
+                    }
+                }
+                out.push(if c == '"' { Word::Name(word) } else { Word::Text(word) });
+            }
+            c => {
+                let mut word = c.to_string();
+                while let Some(d) = chars.next_if(|d| !d.is_ascii_whitespace() && !matches!(d, '(' | ')' | ',' | ';')) {
+                    word.push(d);
+                }
+                out.push(Word::Name(word));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn wrong<T>() -> Res<T> {
+    err("42601", "syntax error in a replication command".to_string())
+}
+
+fn name(words: &mut Words) -> Res<String> {
+    match words.next() {
+        Some(Word::Name(n)) => Ok(n),
+        _ => wrong(),
+    }
+}
+
+/// Takes the next word if it is a certain one.
+fn takes(words: &mut Words, what: &str) -> bool {
+    words.next_if(|w| matches!(w, Word::Name(n) if n.eq_ignore_ascii_case(what))).is_some()
+}
+
+/// Options in parentheses, each a name and maybe a value.
+fn options(words: &mut Words) -> Res<Vec<(String, Option<String>)>> {
+    let mut out = Vec::new();
+    if words.next_if_eq(&Word::Sign('(')).is_none() {
+        return Ok(out);
+    }
+    loop {
+        let name = match words.next() {
+            Some(Word::Sign(')')) => return Ok(out),
+            Some(Word::Name(n)) => n,
+            _ => return wrong(),
+        };
+        let value = match words.next_if(|w| !matches!(w, Word::Sign(_))) {
+            Some(Word::Name(v) | Word::Text(v)) => Some(v),
+            _ => None,
+        };
+        out.push((name, value));
+        match words.next() {
+            Some(Word::Sign(',')) => {}
+            Some(Word::Sign(')')) => return Ok(out),
+            _ => return wrong(),
+        }
+    }
+}
+
+fn is_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "false" | "off" | "0"))
+}
+
+pub fn show_place(n: u64) -> String {
+    format!("{:X}/{:X}", n >> 32, n & 0xffff_ffff)
+}
+
+pub fn read_place(text: &str) -> Res<u64> {
+    let part = |t: &str| u64::from_str_radix(t, 16).ok().filter(|n| *n <= 0xffff_ffff);
+    match text.split_once('/').and_then(|(a, b)| Some(part(a)? << 32 | part(b)?)) {
+        Some(n) => Ok(n),
+        None => err("22P02", format!("invalid input syntax for type pg_lsn: \"{text}\"")),
+    }
+}
+
+/// Does a command for replication. None if it is SQL.
+pub fn command(s: &mut Session, text: &str) -> Res<Option<Reply>> {
+    let first = text.trim_start().split(|c: char| !c.is_ascii_alphabetic() && c != '_').next().unwrap_or("").to_ascii_uppercase();
+    let Some(first) = COMMANDS.into_iter().find(|c| *c == first) else { return Ok(None) };
+    let mut words: Words = split(text)?.into_iter().peekable();
+    words.next();
+    let reply = match first {
+        "IDENTIFY_SYSTEM" => {
+            let wal = &s.db.storage.wal;
+            let row = vec![Val::text(system_id().to_string()), Val::Int(1), Val::text(show_place(wal.flushed())), Val::text(crate::settings::current().database.clone())];
+            Reply::Rows(vec![("systemid", Ty::Text), ("timeline", Ty::Int8), ("xlogpos", Ty::Text), ("dbname", Ty::Text)], row, first)
+        }
+        "CREATE_REPLICATION_SLOT" => {
+            let slot = name(&mut words)?;
+            let mut how = How { is_temporary: takes(&mut words, "TEMPORARY"), ..How::default() };
+            if !takes(&mut words, "LOGICAL") {
+                return unsupported("physical replication");
+            }
+            let plugin = name(&mut words)?;
+            let mut asked = options(&mut words)?;
+            // As before PostgreSQL 15.
+            while let Some(word) = words.next() {
+                asked.push(match word {
+                    Word::Name(w) if w.eq_ignore_ascii_case("USE_SNAPSHOT") => ("snapshot".to_string(), Some("use".to_string())),
+                    Word::Name(w) if w.eq_ignore_ascii_case("NOEXPORT_SNAPSHOT") => ("snapshot".to_string(), Some("nothing".to_string())),
+                    Word::Name(w) if w.eq_ignore_ascii_case("EXPORT_SNAPSHOT") => ("snapshot".to_string(), None),
+                    Word::Name(w) if w.eq_ignore_ascii_case("TWO_PHASE") => ("two_phase".to_string(), None),
+                    _ => return wrong(),
+                });
+            }
+            for (name, value) in &asked {
+                match name.to_ascii_lowercase().as_str() {
+                    // shortcut: a reader that asks for a snapshot to be exported gets none. That takes `pg_export_snapshot`.
+                    "snapshot" => how.keeps_view = value.as_deref() == Some("use"),
+                    "failover" => how.failover = is_on(value.as_deref()),
+                    "two_phase" if is_on(value.as_deref()) => return unsupported("two-phase decoding"),
+                    "two_phase" => {}
+                    _ => return err("42601", format!("unrecognized option: {name}")),
+                }
+            }
+            if how.keeps_view && !s.can_keep_view() {
+                return err("25001", "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') must be called before any query, in a transaction with REPEATABLE READ isolation mode".to_string());
+            }
+            let slot = changes::create(s, &slot, &plugin, &how)?;
+            let row = vec![Val::text(slot.name.clone()), Val::text(show_place(slot.place())), Val::Null, Val::text(plugin)];
+            Reply::Rows(vec![("slot_name", Ty::Text), ("consistent_point", Ty::Text), ("snapshot_name", Ty::Text), ("output_plugin", Ty::Text)], row, first)
+        }
+        "DROP_REPLICATION_SLOT" => {
+            let slot = name(&mut words)?;
+            changes::drop_slot(&slot, takes(&mut words, "WAIT"))?;
+            Reply::Rows(Vec::new(), Vec::new(), first)
+        }
+        "ALTER_REPLICATION_SLOT" => {
+            let slot = changes::slot(&name(&mut words)?)?;
+            changes::check_use()?;
+            for (name, value) in options(&mut words)? {
+                match name.to_ascii_lowercase().as_str() {
+                    "failover" => slot.set_failover(is_on(value.as_deref())),
+                    "two_phase" if is_on(value.as_deref()) => return unsupported("two-phase decoding"),
+                    "two_phase" => {}
+                    _ => return err("42601", format!("unrecognized option: {name}")),
+                }
+            }
+            slot.hold()?.release();
+            Reply::Rows(Vec::new(), Vec::new(), first)
+        }
+        "START_REPLICATION" => {
+            if !takes(&mut words, "SLOT") {
+                return unsupported("physical replication");
+            }
+            let slot = name(&mut words)?;
+            if !takes(&mut words, "LOGICAL") {
+                return unsupported("physical replication");
+            }
+            let from = read_place(&name(&mut words)?)?;
+            let options = options(&mut words)?;
+            changes::check_use()?;
+            let held = changes::slot(&slot)?.hold()?;
+            match Decoder::new(&held.0.plugin, &options) {
+                Ok(decoder) => Reply::Stream(held, from, decoder),
+                Err(e) => {
+                    held.release();
+                    return Err(e);
+                }
+            }
+        }
+        _ => return unsupported("physical replication"),
+    };
+    Ok(Some(reply))
+}
+
+/// Moves a slot on, and gives where it then is.
+pub fn advance(name: &str, to: u64) -> Res<u64> {
+    changes::check_role()?;
+    if to == 0 {
+        return err("22023", "invalid target WAL LSN".to_string());
+    }
+    let held = changes::slot(name)?.hold()?;
+    let result = (|| {
+        let from = held.0.place();
+        let to = to.min(crate::db::the().storage.wal.flushed());
+        if to < from {
+            return err("55000", format!("cannot advance replication slot to {}, minimum is {}", show_place(to), show_place(from)));
+        }
+        let mut log = Log::new(from, held.0.database);
+        while let Some(commit) = log.next(crate::db::the().storage.wal.flushed())? {
+            if commit.end > to {
+                break;
+            }
+            held.0.confirm(commit.end);
+        }
+        Ok(held.0.place())
+    })();
+    held.release();
+    result
+}
+
+/// What a slot has for its reader, up to a place in the log or about so many rows. A look at it leaves that there.
+pub fn read_slot(name: &str, limit: Option<u64>, most: Option<usize>, options: &[Option<String>], is_binary: bool, is_look: bool) -> Res<Vec<(u64, u64, Vec<u8>)>> {
+    changes::check_use()?;
+    if options.len() % 2 != 0 {
+        return err("22023", "array must have even number of elements".to_string());
+    }
+    let pairs: Vec<(String, Option<String>)> = options.chunks_exact(2).map(|p| (p.first().cloned().flatten().unwrap_or_default(), p.last().cloned().flatten())).collect();
+    let held = changes::slot(name)?.hold()?;
+    let result = (|| {
+        let mut decoder = Decoder::new(&held.0.plugin, &pairs).map_err(|mut e| {
+            e.inner().context.push(format!("slot \"{}\", output plugin \"{}\", in the startup callback", held.0.name, held.0.plugin));
+            e
+        })?;
+        if (!decoder.is_text || decoder.is_binary) && !is_binary {
+            let what = format!("pg_logical_slot_{}_changes(name,pg_lsn,integer,text[])", if is_look { "peek" } else { "get" });
+            return err("0A000", format!("logical decoding output plugin \"{}\" produces binary output, but function \"{what}\" expects textual data", held.0.plugin));
+        }
+        let db = crate::db::the();
+        let end = db.storage.wal.flushed();
+        let mut log = Log::new(held.0.place(), held.0.database);
+        let (mut rows, mut done) = (Vec::new(), held.0.place());
+        while limit.is_none_or(|l| done < l) && most.is_none_or(|m| rows.len() < m) {
+            let Some(commit) = log.next(end)? else {
+                done = log.place();
+                break;
+            };
+            held.0.count(&commit);
+            decoder.show(db, &commit, &mut |place, xid, bytes| {
+                rows.push((place, xid, bytes));
+                Ok(())
+            })?;
+            done = commit.end;
+        }
+        if !is_look {
+            held.0.confirm(done);
+        }
+        Ok(rows)
+    })();
+    held.release();
+    result
+}
+
+/// The functions among these that need the session.
+pub fn find(src: &str) -> Option<F> {
+    let f: F = match src {
+        "pg_export_snapshot" => |_, _, _| session::borrow(|s| s.export_view()).map(Val::text),
+        "pg_logical_emit_message_text" | "pg_logical_emit_message_bytea" => |_, _, v| {
+            let content = match v.get(2) {
+                Some(Val::Bytes(b)) => b.to_vec(),
+                _ => text(v, 2).as_bytes().to_vec(),
+            };
+            session::borrow(|s| changes::emit_message(s, flag(v, 0), text(v, 1), &content, flag(v, 3))).map(lsn)
+        },
+        "pg_create_logical_replication_slot" => |_, _, v| {
+            if flag(v, 3) {
+                return unsupported("two-phase decoding");
+            }
+            let how = How { is_temporary: flag(v, 2), failover: flag(v, 4), ..How::default() };
+            let slot = session::borrow(|s| changes::create(s, text(v, 0), text(v, 1), &how))?;
+            Ok(List::row(vec![Ty::Name, lsn_ty()], vec![Val::text(slot.name.clone()), lsn(slot.place())]))
+        },
+        _ => return None,
+    };
+    session::needs_session();
+    Some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands() {
+        let words = split("START_REPLICATION SLOT \"a\"\"b\" LOGICAL 0/1A (proto_version '4', x)").unwrap();
+        let mut words: Words = words.into_iter().skip(2).collect::<Vec<_>>().into_iter().peekable();
+        assert_eq!(name(&mut words).unwrap(), "a\"b");
+        assert!(takes(&mut words, "logical"));
+        assert_eq!(read_place(&name(&mut words).unwrap()).unwrap(), 26);
+        assert_eq!(options(&mut words).unwrap(), [("proto_version".to_string(), Some("4".to_string())), ("x".to_string(), None)]);
+        assert_eq!(show_place(0x1_0000_00ab), "1/AB");
+    }
+}

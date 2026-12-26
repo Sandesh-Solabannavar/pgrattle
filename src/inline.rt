@@ -1,0 +1,110 @@
+//! Functions in SQL that are no more than an expression. Those go into the statement that calls them, as in PostgreSQL.
+
+use crate::ast::{Expr, Item, Stmt};
+use crate::collation::DEFAULT;
+use crate::db::{FIRST_OID, Function};
+use crate::expr::{Scope, X, is_changing, is_volatile, rewrite, walk};
+use crate::locals::{Kind, Locals, Names, Prefer};
+use crate::plan::Binder;
+use crate::safe::at;
+use crate::types::{Ty, Val};
+use std::sync::Arc;
+
+/// How large an argument may be that is worked out more than once.
+const SMALL: usize = 8;
+
+/// The one expression that a function's body gives.
+fn body_of(f: &Function) -> Option<Expr> {
+    let texts = crate::interp::split(f).ok()?;
+    let [text] = texts.as_slice() else { return None };
+    let mut stmts = crate::sql::parse(text).ok()?;
+    let Some(Stmt::Select(s)) = stmts.pop().filter(|_| stmts.is_empty()) else { return None };
+    let is_more = s.distinct.is_some() || !s.values.is_empty() || !s.from.is_empty() || s.filter.is_some() || !s.groups.is_empty() || s.having.is_some()
+        || !s.windows.is_empty() || s.set.is_some() || !s.order.is_empty() || s.limit.is_some() || s.offset.is_some() || !s.locks.is_empty() || !s.with.ctes.is_empty();
+    match s.items.as_slice() {
+        [Item::Expr(e, _)] if !is_more => Some(e.clone()),
+        _ => None,
+    }
+}
+
+/// Whether an expression is null as soon as anything in it is.
+fn is_strict(x: &X) -> bool {
+    let mut found = true;
+    walk(x, &mut |x| found &= match x {
+        X::Const(v) => !v.is_null(),
+        X::Param(_) | X::Cmp(_, _, _) | X::Arith(_, _, _, _) | X::Like(_, _, _, _) | X::Neg(_, _) | X::Not(_) | X::Cast(_, _, _, _) => true,
+        X::Call(info, _) => crate::catalog::proc(info.proc).is_some_and(|p| p.is_strict),
+        _ => false,
+    });
+    found
+}
+
+/// Whether an expression costs next to nothing, so that it may be worked out twice.
+fn is_cheap(x: &X) -> bool {
+    let mut count = 0;
+    walk(x, &mut |x| count += match x {
+        X::Sub(_, _, _) | X::AnyOf(_, _, _, _) => SMALL + 1,
+        X::Call(info, _) if info.proc >= FIRST_OID => SMALL + 1,
+        _ => 1,
+    });
+    count <= SMALL && !is_volatile(x)
+}
+
+impl Binder<'_> {
+    /// What a call gives as an expression over its arguments, if the function is of that kind.
+    pub fn inlined(&mut self, f: &Function, args: &[X], tys: &[Ty], coll: u32) -> Option<X> {
+        let is_other = |ty: Ty| crate::routine::is_any(ty) || matches!(ty, Ty::Record(_) | Ty::Void | Ty::Unknown);
+        if f.language != "sql" || f.gives_set || f.is_procedure || f.is_definer || !f.settings.is_empty() || f.agg.is_some() || !matches!(coll, 0 | DEFAULT) {
+            return None;
+        }
+        if f.args.len() != args.len() || f.args.iter().zip(tys).any(|(a, ty)| a.mode != b'i' || a.ty != *ty || is_other(a.ty)) || is_other(f.ret) || self.inlining.contains(&f.id) {
+            return None;
+        }
+        let e = body_of(f)?;
+        let vars = f.args.iter().enumerate().filter(|(_, a)| !a.name.is_empty()).map(|(i, a)| (a.name.clone(), i)).collect();
+        let names = Arc::new(Names { label: f.name.clone(), vars, outer: None });
+        let kinds = f.args.iter().map(|a| Kind { name: a.name.clone(), ty: a.ty, coll: 0, shape: None }).collect();
+        let mut b = Binder::new(self.db, Vec::new());
+        b.locals = Some(Locals { names, kinds, prefers: Prefer::Column, args: (0..args.len()).collect(), tables: Vec::new(), used: Vec::new() });
+        b.inlining = self.inlining.iter().copied().chain([f.id]).collect();
+        // Whatever is wrong with it shows when it runs.
+        let bound = b.bind(&e, &mut Scope::default()).ok()?;
+        let (x, ty) = b.known(bound).ok()?;
+        let mut counts = vec![0; args.len()];
+        let mut is_plain = ty == f.ret && !b.has_marks && b.effects.is_empty() && b.also.is_empty();
+        let used = b.locals.take()?.used;
+        walk(&x, &mut |x| match x {
+            X::Param(n) => match used.get(*n) {
+                Some((slot, None)) => *crate::safe::at_mut(&mut counts, *slot) += 1,
+                _ => is_plain = false,
+            },
+            X::Sub(_, _, _) | X::Agg(_) | X::Over(_) | X::Set(_) | X::Var(_) | X::Col(_) => is_plain = false,
+            _ => {}
+        });
+        let is_steady = match f.volatile {
+            b'i' => !is_changing(&x),
+            b's' => !is_volatile(&x),
+            _ => true,
+        };
+        let fits = |(count, x): (&usize, &X)| match count {
+            0 => !f.is_strict && !is_volatile(x),
+            1 => true,
+            _ => is_cheap(x),
+        };
+        if !is_plain || !is_steady || !counts.iter().zip(args).all(fits) || f.is_strict && !is_strict(&x) {
+            return None;
+        }
+        let new = rewrite(&x, &mut |x| Ok(match x {
+            X::Param(n) => Some(at(args, at(&used, *n).0).clone()),
+            _ => None,
+        })).ok()?;
+        // An index or a statistics object on it isn't one on the column.
+        if matches!(new, X::Col(_)) {
+            return None;
+        }
+        for u in b.uses {
+            self.uses(u.id, u.right);
+        }
+        Some(new)
+    }
+}
