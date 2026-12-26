@@ -63,3 +63,12 @@ delete from noted where id > 2500;
 insert into noted (m, note) values ('sad', 'only here');
 \c postgres
 drop database gone;
+
+-- Which transaction wrote a row stays known.
+create table versions (a int primary key, b text);
+insert into versions select g, md5(g::text) from generate_series(1, 700) g;
+insert into versions values (701, 'one more');
+update versions set b = 'changed' where a % 100 = 0;
+begin; insert into versions values (702, 'x'); savepoint s; insert into versions values (703, 'y'); rollback to s; insert into versions values (704, 'z'); commit;
+vacuum versions;
+update versions set b = 'again' where a = 5;

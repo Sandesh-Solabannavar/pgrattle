@@ -143,6 +143,8 @@ pub struct Answer {
 pub struct Txn {
     /// 0 until it first writes. Savepoints put earlier ids among the others.
     pub own: Own,
+    /// Whether it only has an id as that was asked for, and has changed nothing with it.
+    is_bare: bool,
     snap: Option<Snapshot>,
     pub level: Level,
     is_read_only: bool,
@@ -165,6 +167,7 @@ struct Save {
     others: usize,
     undo: usize,
     later: usize,
+    notes: usize,
     changes: (usize, usize),
     settings: Arc<Settings>,
     is_read_only: bool,
@@ -495,15 +498,29 @@ pub fn tell(severity: &'static str, code: &'static str, text: String) {
 }
 
 pub fn tell_all(severity: &'static str, what: Res<()>) {
-    match what {
+    match in_place(what) {
         // A place says nothing if the statement is a function's, which only the session knows.
         Err(e) if e.at == 0 => {
+            crate::journal::report(severity, &e);
             if is_wanted(severity) && !crate::server::say(severity, &e) {
                 TOLD.with(|t| t.borrow_mut().push((severity, Err(e))));
             }
         }
         what => TOLD.with(|t| t.borrow_mut().push((severity, what))),
     }
+}
+
+/// Has a warning or the like say in which functions it came up.
+fn in_place(what: Res<()>) -> Res<()> {
+    what.map_err(|mut e| {
+        if e.inner.is_none() {
+            let place = crate::interp::places_of(true);
+            if !place.is_empty() {
+                e.inner().context.push(place);
+            }
+        }
+        e
+    })
 }
 
 /// Whether the client wants to know of something that is so severe.
@@ -655,7 +672,7 @@ fn is_same_path(a: &Arc<Vec<String>>, b: &Arc<Vec<String>>) -> bool {
 
 pub fn is_planned(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Change(c) => !crate::stats::is_of_sizes(c),
+        Stmt::Change(c) => !crate::stats::is_of_catalog(c),
         stmt => matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Merge(_) | Stmt::Explain(_, _)),
     }
 }
@@ -769,7 +786,11 @@ impl Session {
 
     pub fn pass_told(&mut self) {
         for (severity, what) in TOLD.with(|t| std::mem::take(&mut *t.borrow_mut())) {
-            self.tell_all(severity, what);
+            // The log has those without a place already.
+            if let Some(e) = what.as_ref().err().filter(|e| e.at != 0) {
+                crate::journal::report(severity, e);
+            }
+            self.pass(severity, what);
         }
     }
 
@@ -785,8 +806,16 @@ impl Session {
         self.tell_all(severity, err(code, text));
     }
 
-    /// Tells the client what an error would say, if it wants to know of such.
+    /// Tells the client what an error would say, if it wants to know of such, and the log.
     pub fn tell_all(&mut self, severity: &'static str, what: Res<()>) {
+        let what = in_place(what);
+        if let Err(e) = &what {
+            crate::journal::report(severity, e);
+        }
+        self.pass(severity, what);
+    }
+
+    fn pass(&mut self, severity: &'static str, what: Res<()>) {
         if let (Err(mut e), true) = (what, is_wanted(severity)) {
             if self.depth > 0 {
                 // A place in a statement of a function says nothing to the client.
@@ -806,6 +835,7 @@ impl Session {
             let (level, is_read_only) = (settings.level, settings.is_read_only || crate::standby::is_on());
             Txn {
                 own: Own::default(),
+                is_bare: false,
                 snap: None,
                 level,
                 is_read_only,
@@ -841,7 +871,9 @@ impl Session {
         self.settle_running(false);
         let db = self.db;
         let seen = self.seen;
-        let own = &mut self.txn().own;
+        let txn = self.txn();
+        txn.is_bare = false;
+        let own = &mut txn.own;
         if own.xid != 0 && own.xid <= seen {
             // A statement around this one mustn't see what this one changes, so that gets another id.
             // shortcut: each statement's snapshot copies all of them, which is slow for a transaction with over 10,000.
@@ -860,11 +892,27 @@ impl Session {
         own.xid
     }
 
+    /// The id that stands for the whole transaction. Its first change will have it too.
+    pub fn first_xid(&mut self) -> u64 {
+        if !self.has_written() {
+            self.xid();
+            self.txn().is_bare = true;
+        }
+        self.txn().own.top()
+    }
+
+    /// Its ids that a statement may see changes of.
+    fn known(&mut self) -> Own {
+        let txn = self.txn();
+        let xid = if txn.is_bare { 0 } else { txn.own.xid };
+        Own { xid, others: txn.own.others.clone() }
+    }
+
     pub fn writer(&mut self) -> Writer {
         self.xid();
-        let stripe = self.stripe;
+        let (stripe, origin) = (self.stripe, self.origin.id);
         let txn = self.txn();
-        let changes = if changes::is_needed() { Some(txn.changes.get_or_insert_default().clone()) } else { None };
+        let changes = if changes::is_logical() { Some(txn.changes.get_or_insert_with(|| Arc::new(Mutex::new(changes::Batch::new(origin)))).clone()) } else { None };
         Writer { own: txn.own.clone(), is_repeatable: txn.level >= Level::Repeatable, stripe, held: txn.held.clone(), changes }
     }
 
@@ -886,10 +934,14 @@ impl Session {
     /// view, all of its statements have it.
     pub fn view_from_here(&mut self, keeps: bool) -> Res<u64> {
         let storage = &self.db.storage;
+        // On a standby, whoever does the log shows several commits at once.
+        let _replay = if crate::standby::is_on() { Some(self.db.cluster.replay.lock()) } else { None };
         let _gate = storage.gate.write();
-        let end = storage.wal.end();
-        storage.wal.sync(end)?;
-        storage.txns.make_visible(end);
+        let end = if _replay.is_some() { changes::done() } else { storage.wal.end() };
+        if _replay.is_none() {
+            storage.wal.sync(end)?;
+            storage.txns.make_visible(end);
+        }
         if keeps {
             let snap = storage.txns.snapshot(Own::default(), &self.horizon);
             self.txn().snap = Some(snap);
@@ -950,7 +1002,7 @@ impl Session {
         }
     }
 
-    fn lock_or_fail(&mut self, table: &Arc<Table>, strength: u8, waits: bool) -> Res<()> {
+    pub fn lock_or_fail(&mut self, table: &Arc<Table>, strength: u8, waits: bool) -> Res<()> {
         let locks = &mut self.txn().locks;
         if let Some((_, has)) = locks.iter_mut().find(|(t, _)| Arc::ptr_eq(&t.guard, &table.guard)) {
             return table.lock(strength, has, waits);
@@ -1030,6 +1082,12 @@ impl Session {
                 b.inside(&v.text, Some(&v), &mut |b, s| b.select(s))?;
                 found.extend(b.uses.iter().filter(|u| u.right == b'r').map(|u| (u.id, u.role)));
             }
+            // shortcut: other sessions that read or change a system catalog don't mind such a lock, but for DROP DATABASE.
+            crate::db::Relation::System(s) if strength == 1 || roles::is_superuser(&settings::current().user) => {
+                let database = if crate::info::is_everywhere(s.oid) { 0 } else { self.db.id };
+                let has = crate::locks::lock(crate::locks::Tag::Table(database, s.oid), strength, true, waits)?;
+                return if has { Ok(()) } else { err("55P03", format!("could not obtain lock on relation \"{}\"", name.name)) };
+            }
             _ => found.push((self.db.table(name)?.id, 0)),
         }
         for (id, role) in found {
@@ -1062,7 +1120,7 @@ impl Session {
             txn.own.others.push(xid);
         }
         let locks = txn.locks.iter().map(|l| l.1).collect();
-        let save = Save { locks, shown, keys, name: name.to_string(), others: txn.own.others.len(), undo: txn.undo.len(), later: txn.later.len(), changes: txn.changes.as_ref().map_or((0, 0), |c| c.lock().mark()), settings: settings::current(), is_read_only: txn.is_read_only };
+        let save = Save { locks, shown, keys, name: name.to_string(), others: txn.own.others.len(), undo: txn.undo.len(), later: txn.later.len(), notes: NOTES.with(|n| n.borrow().notifications.len()), changes: txn.changes.as_ref().map_or((0, 0), |c| c.lock().mark()), settings: settings::current(), is_read_only: txn.is_read_only };
         txn.saves.push(save);
         let depth = txn.saves.len();
         self.peer.depth.store(crate::safe::len32(depth), Ordering::Relaxed);
@@ -1115,6 +1173,7 @@ impl Session {
         }
         txn.is_read_only = save.is_read_only;
         txn.later.truncate(save.later);
+        NOTES.with(|n| n.borrow_mut().notifications.truncate(save.notes));
         if let Some(changes) = &txn.changes {
             changes.lock().cut(save.changes);
         }
@@ -1135,7 +1194,11 @@ impl Session {
     pub fn before_commit(&mut self, is_promise: bool) -> Res<()> {
         let later = std::mem::take(&mut self.txn().later);
         if !later.is_empty() {
-            let env = self.env();
+            let mut env = self.env();
+            if let Some(snap) = self.txn().snap.clone().filter(|_| self.txn().level >= Level::Repeatable) {
+                let own = std::mem::replace(&mut env.snap, snap).own;
+                env.snap.own = own;
+            }
             *env.later.lock() = later;
             let db = self.db;
             self.lend(|| modify::settle(db, &env, true))?;
@@ -1202,11 +1265,16 @@ impl Session {
         if own.xid == 0 {
             own.xid = own.others.pop().unwrap_or(0);
         }
+        // Those that read the changes that are in the log already get to know if they don't count.
+        let key = txn.changes.as_ref().map_or(0, |c| c.lock().key());
+        if key != 0 && !(is_commit && own.xid != 0) {
+            drop(storage.wal.append(wal::ABORT, key, wal::TIMED, &[now().cast_unsigned()], &[]));
+        }
         if own.xid != 0 {
             if is_commit {
-                let noted = txn.changes.map_or(Vec::new(), |c| c.lock().take());
+                let mut noted = txn.changes.map_or_else(Default::default, |c| std::mem::take(&mut *c.lock()));
                 let gate = storage.gate.read();
-                let logged = changes::commit(storage, &own, self.db.id, self.origin, &noted, false);
+                let logged = changes::commit(storage, &own, self.db.id, self.origin, &mut noted, false);
                 drop(gate);
                 let mut told = None;
                 let logged = logged.and_then(|end| {
@@ -1243,6 +1311,7 @@ impl Session {
             for (heap, place) in txn.held.lock().drain(..) {
                 heap.release(place, &own);
             }
+            self.peer.xid.store(0, Ordering::Relaxed);
         }
         crate::serial::end(is_commit);
         for (table, _) in txn.locks {
@@ -1264,6 +1333,9 @@ impl Session {
             });
         }
         self.horizon.store(0, Ordering::Release);
+        if crate::family::drop_view() {
+            self.db.version.fetch_add(1, Ordering::AcqRel);
+        }
         self.has_places = false;
         self.peer.tables.lock().clear();
         self.open_larges.clear();
@@ -1351,6 +1423,8 @@ impl Session {
             tally::count(tally::WAITING, (now - doing.state_change).max(0).cast_unsigned());
         }
         doing.state = "active";
+        // A cancel that came too late for the statement before is not for this one.
+        let _ = self.peer.stop.compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed);
         doing.number = 0;
         doing.query.clear();
         doing.query.push_str(text);
@@ -1367,6 +1441,7 @@ impl Session {
     pub fn end_statement(&mut self) {
         self.pass_told();
         self.peer.deadline.store(0, Ordering::Relaxed);
+        *self.peer.progress.lock() = None;
         let mut doing = self.peer.doing.lock();
         doing.state = match self.status() {
             b'E' => "idle in transaction (aborted)",
@@ -1495,8 +1570,8 @@ impl Session {
         let is_many = |p: &Plan| matches!(p, Plan::Ruled(r) if r.steps.len() > 1);
         let has_steps = has_plan(&query.plan, &is_many) || b.effects.iter().any(|e| has_plan(&e.1.plan, &is_many));
         let mut reads_own = false;
-        for plan in std::iter::once(&query.plan).chain(b.effects.iter().map(|e| &e.1.plan)).filter(|_| b.cells > 0) {
-            each_modify(plan, &mut |m| reads_own |= m.is_read(&b.scanned));
+        for plan in std::iter::once(&query.plan).chain(b.effects.iter().map(|e| &e.1.plan)) {
+            each_modify(plan, &mut |m| reads_own |= b.cells > 0 && m.is_read(&b.scanned) || m.asks_while_changing());
         }
         let writes = locks_rows || verb != "SELECT" || !b.effects.is_empty();
         let (mut names, mut tys) = (query.names.clone(), query.tys.clone());
@@ -1684,7 +1759,7 @@ impl Session {
         let is_apart = plan.writes && (plan.reads_own && !plan.has_steps || db.has_routines.load(Ordering::Acquire) && plan.uses.iter().any(|u| u.right == b'X' && db.function(u.id).is_some_and(|f| f.volatile != b'v')));
         let writer = if is_apart {
             let before = self.seen;
-            self.seen = before.max(self.txn().own.newest());
+            self.seen = before.max(self.known().newest());
             let writer = self.writer();
             self.seen = before;
             Some(writer)
@@ -1769,8 +1844,8 @@ impl Session {
         // Inside of another statement, that one's horizon is older, and has to stay.
         let is_inside = self.horizon.load(Ordering::Acquire) != 0;
         let horizon = if is_inside { Arc::new(AtomicU64::new(0)) } else { self.horizon.clone() };
+        let own = self.known();
         let txn = self.txn();
-        let own = txn.own.clone();
         let is_repeatable = txn.level >= Level::Repeatable;
         let snap = match &txn.snap {
             Some(snap) if is_repeatable => {
@@ -1786,6 +1861,7 @@ impl Session {
         };
         if is_repeatable {
             txn.snap = Some(snap.clone());
+            crate::family::keep_view(&snap);
         }
         Ok((snap, is_inside || is_repeatable))
     }
@@ -2187,16 +2263,15 @@ impl Session {
             Stmt::Notify(..) => crate::standby::check("NOTIFY")?,
             Stmt::LockTable(_, strength, _) if *strength > 3 => crate::standby::check("LOCK TABLE")?,
             Stmt::Reindex(..) => crate::standby::check("REINDEX")?,
-            Stmt::Analyze(_) => crate::standby::check("ANALYZE")?,
             Stmt::Cluster(..) => crate::standby::check("CLUSTER")?,
-            Stmt::Vacuum(..) => crate::standby::check("VACUUM")?,
+            Stmt::Vacuum(_, work) => crate::standby::check(if work.vacuums { "VACUUM" } else { "ANALYZE" })?,
             Stmt::PrepareTransaction(_) => crate::standby::check("PREPARE TRANSACTION")?,
             Stmt::FinishPrepared { commits, .. } => crate::standby::check(if *commits { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" })?,
             _ => {}
         }
         let tag = match stmt {
             Stmt::Change(c) => {
-                let count = self.set_sizes(c)?;
+                let count = self.set_catalog(c)?;
                 return Ok((format!("UPDATE {count}"), answer));
             }
             Stmt::SetSnapshot(name) => {
@@ -2382,6 +2457,9 @@ impl Session {
                 "SHOW"
             }
             Stmt::Prepare { name, tys, stmt } => {
+                if self.txn().level >= Level::Repeatable {
+                    self.snapshot()?;
+                }
                 let text = self.peer.doing.lock().query.clone();
                 self.prepare(name, Some(Stmt::clone(stmt)), &text, tys.clone(), true)?;
                 "PREPARE"
@@ -2458,18 +2536,16 @@ impl Session {
                 self.reindex(*kind, name.as_ref(), *is_concurrent, space.as_deref())?;
                 "REINDEX"
             }
-            Stmt::Analyze(names) => {
-                self.maintain(names, Work { vacuums: false, is_full: false, analyzes: true, cuts: None })?;
-                "ANALYZE"
-            }
             Stmt::Cluster(table, index) => {
                 self.cluster(table.as_ref(), index.as_deref())?;
                 "CLUSTER"
             }
-            Stmt::Vacuum(names, is_full, analyzes, cuts) => {
-                self.outside("VACUUM")?;
-                self.maintain(names, Work { vacuums: true, is_full: *is_full, analyzes: *analyzes, cuts: *cuts })?;
-                "VACUUM"
+            Stmt::Vacuum(names, work) => {
+                if work.vacuums {
+                    self.outside("VACUUM")?;
+                }
+                self.maintain(names, *work)?;
+                if work.vacuums { "VACUUM" } else { "ANALYZE" }
             }
             Stmt::Checkpoint => {
                 if !roles::has_rights_of(roles::current(), 4544) {

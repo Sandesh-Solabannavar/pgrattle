@@ -29,7 +29,7 @@ is "ALTER SYSTEM" "$(at -c "alter system set search_path to \"\$user\", public; 
 is "taken back" "$(at -c "alter system reset timezone" -c "select pg_reload_conf()" -c "show timezone" -c "alter system reset all" -c "select pg_reload_conf()" -c "show work_mem" -c "create role joe login")" $'t\nUTC\nt\n6MB'
 is "others may not" "$(psql -X -qAt -h "$d" -p $port -U joe postgres -c "alter system set work_mem = '1MB'" -c "select count(sourcefile) from pg_settings" -c "select pg_reload_conf()" 2>&1)" $'ERROR:  permission denied to set parameter "work_mem"\n0\nERROR:  permission denied for function pg_reload_conf'
 echo 'oops' >> "$d/data/postgresql.conf"; is "a broken file changes nothing" "$(at -c "select pg_reload_conf()" -c "show work_mem"; grep -c 'syntax error in file .*, near end of line' "$d/log")" $'t\n6MB\n1'
-stop; start; is "a broken file stops a start" "$(tail -n 1 "$d/log" | sed 's/file ".*" line [0-9]*/file/')" 'FATAL: syntax error in file, near end of line'
+stop; start; is "a broken file stops a start" "$(tail -n 1 "$d/log" | sed 's/.*FATAL/FATAL/; s/file ".*" line [0-9]*/file/')" 'FATAL:  syntax error in file, near end of line'
 sed -i '$d' "$d/data/postgresql.conf"; start -c work_mem=9MB --enable-sort=off -h ''
 is "after a restart" "$(at -c "show max_connections; show work_mem; show enable_sort; show listen_addresses; select source from pg_settings where name = 'work_mem'"; psql -h 127.0.0.1 -p $port -U postgres -c 'select 1' 2>&1 | grep -c refused)" $'12\n9MB\noff\n\ncommand line\n1'
 at -c "alter system set autovacuum_naptime = '1s'" -c "select pg_reload_conf()" -c "create table public.worn (a int); create table public.left_alone (a int) with (autovacuum_enabled = off)" \
@@ -40,11 +40,51 @@ for _ in $(seq 9); do at -c 'select pg_sleep(1)' > /dev/null & done; sleep 0.5
 is "too many" "$(psql -X -qAt -h "$d" -p $port -U joe postgres -c 'select 1' 2>&1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  sorry, too many clients already'
 is "room for one that helps" "$(at -c 'select 1')" 1
 sed -i 's/^local .*/local all joe reject/' "$d/data/pg_hba.conf"; is "pg_hba.conf" "$(psql -X -h "$d" -p $port -U joe postgres 2>&1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  pg_hba.conf rejects connection for host "[local]", user "joe", database "postgres", no encryption'
-echo 'local all all trust' > "$d/data/pg_hba.conf"; stop; start -c shared_preload_libraries=nothing; is "an unknown library stops a start" "$(tail -n 1 "$d/log")" 'FATAL: could not access file "nothing": No such file or directory'
-start -c shared_preload_libraries=auth_delay,passwordcheck -c auth_delay.milliseconds=300 -c session_preload_libraries=auto_explain -c auto_explain.log_min_duration=0; : > "$d/log"
+echo 'local all all trust' > "$d/data/pg_hba.conf"; stop; start -c shared_preload_libraries=nothing; is "an unknown library stops a start" "$(tail -n 1 "$d/log" | sed 's/.*FATAL/FATAL/')" 'FATAL:  could not access file "nothing": No such file or directory'
+start -c log_line_prefix= -c shared_preload_libraries=auth_delay,passwordcheck -c auth_delay.milliseconds=300 -c session_preload_libraries=auto_explain -c auto_explain.log_min_duration=0; : > "$d/log"
 is "a weak password" "$(at -c "create role eve login password 'eve'" | head -1)$(at -c "create role eve login password 'good 1 for all'")" 'ERROR:  password is too short'
 at -c "prepare p (int) as select count(*) from public.worn where a < \$1; execute p(7)" -c "set auto_explain.log_min_duration = '1min'; select 5" > /dev/null
-is "auto_explain" "$(grep -v '^LOG: duration' "$d/log" | sed 's/ *(cost.*//')" $'\tQuery Text: prepare p (int) as select count(*) from public.worn where a < $1; execute p(7)\n\tQuery Parameters: $1 = \'7\'\n\tAggregate\n\t  ->  Seq Scan on worn\n\t        Filter: (a < $1)'
+is "auto_explain" "$(grep -A 9 '^LOG:  duration' "$d/log" | grep -v '^[A-Z]' | sed 's/ *(cost.*//')" $'\tQuery Text: prepare p (int) as select count(*) from public.worn where a < $1; execute p(7)\n\tQuery Parameters: $1 = \'7\'\n\tAggregate\n\t  ->  Seq Scan on worn\n\t        Filter: (a < $1)'
 echo 'host all eve all scram-sha-256' > "$d/data/pg_hba.conf"; before=$(date +%s%N); PGPASSWORD=no psql -X -h 127.0.0.1 -p $port -U eve postgres 2> /dev/null
 is "auth_delay" $(( $(date +%s%N) - before > 300000000 )) 1
+# The log: each step of a connection, statements with their parameters and times, errors, waits, and other forms and files.
+echo 'local all all trust' > "$d/data/pg_hba.conf"; stop; : > "$d/log"
+start -c log_statement=mod -c log_connections=all -c log_disconnections=on -c log_lock_waits=on -c deadlock_timeout=100ms -c 'log_line_prefix=%q%a|%u@%d|%l|%e|%-7i|' -c log_checkpoints=off
+: > "$d/log"
+at -c "create table public.q (a int primary key, b text)" -c "select 1" -c "select nope" -c "prepare p as insert into public.q values (\$1, \$2)" -c "execute p(1, 'x')" -c "do \$\$ begin raise log 'noted'; raise notice 'not noted'; end \$\$" > /dev/null
+printf '%s\n' "insert into public.q values (\$1, \$2) \\bind 2 'it''s' \\g" "select 1/\$1 \\bind 0 \\g" "set log_min_duration_statement = 0;" "select 7;" | at > /dev/null
+is "the log" "$(sed 's/time: [0-9:.]*/time: T/; s/[0-9.]* ms/N ms/g; s/ (.*pg_hba.conf:/ (pg_hba.conf:/' "$d/log")" "$(cat <<'END'
+[unknown]|[unknown]@[unknown]|1|00000|       |LOG:  connection received: host=[local]
+[unknown]|[unknown]@[unknown]|2|00000|       |LOG:  connection authenticated: user="postgres" method=trust (pg_hba.conf:1)
+psql|postgres@postgres|3|00000|idle   |LOG:  connection authorized: user=postgres database=postgres application_name=psql
+psql|postgres@postgres|4|00000|idle   |LOG:  connection ready: setup total=N ms, fork=N ms, authentication=N ms
+psql|postgres@postgres|5|00000|CREATE TABLE|LOG:  statement: create table public.q (a int primary key, b text)
+psql|postgres@postgres|6|42703|SELECT |ERROR:  column "nope" does not exist at character 8
+psql|postgres@postgres|6|42703|SELECT |STATEMENT:  select nope
+psql|postgres@postgres|7|00000|PREPARE|LOG:  statement: prepare p as insert into public.q values ($1, $2)
+psql|postgres@postgres|8|00000|EXECUTE|LOG:  statement: execute p(1, 'x')
+psql|postgres@postgres|8|00000|EXECUTE|DETAIL:  prepare: prepare p as insert into public.q values ($1, $2)
+psql|postgres@postgres|9|00000|DO     |LOG:  noted
+psql|postgres@postgres|9|00000|DO     |CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+psql|postgres@postgres|9|00000|DO     |STATEMENT:  do $$ begin raise log 'noted'; raise notice 'not noted'; end $$
+psql|postgres@postgres|10|00000|idle   |LOG:  disconnection: session time: T user=postgres database=postgres host=[local]
+[unknown]|[unknown]@[unknown]|1|00000|       |LOG:  connection received: host=[local]
+[unknown]|[unknown]@[unknown]|2|00000|       |LOG:  connection authenticated: user="postgres" method=trust (pg_hba.conf:1)
+psql|postgres@postgres|3|00000|idle   |LOG:  connection authorized: user=postgres database=postgres application_name=psql
+psql|postgres@postgres|4|00000|idle   |LOG:  connection ready: setup total=N ms, fork=N ms, authentication=N ms
+psql|postgres@postgres|5|00000|INSERT |LOG:  execute <unnamed>: insert into public.q values ($1, $2) 
+psql|postgres@postgres|5|00000|INSERT |DETAIL:  Parameters: $1 = '2', $2 = 'it''s'
+psql|postgres@postgres|6|22012|SELECT |ERROR:  division by zero
+psql|postgres@postgres|6|22012|SELECT |STATEMENT:  select 1/$1 
+psql|postgres@postgres|7|00000|SET    |LOG:  duration: N ms  statement: set log_min_duration_statement = 0;
+psql|postgres@postgres|8|00000|SELECT |LOG:  duration: N ms  statement: select 7;
+psql|postgres@postgres|9|00000|idle   |LOG:  disconnection: session time: T user=postgres database=postgres host=[local]
+END
+)"
+: > "$d/log"; at -c "begin; delete from public.q; select pg_sleep(0.6); commit" > /dev/null & waited=$!; sleep 0.2; at -c "delete from public.q" > /dev/null; wait $waited
+is "a wait for a lock" "$(grep -oE 'still waiting for ShareLock on transaction|acquired ShareLock on transaction|Process holding the lock' "$d/log")" $'still waiting for ShareLock on transaction\nProcess holding the lock\nacquired ShareLock on transaction'
+stop; start -c logging_collector=on -c log_destination=stderr,csvlog,jsonlog -c log_filename=a.log
+is "its files" "$(at -c "select pg_current_logfile(), pg_current_logfile('jsonlog'), pg_rotate_logfile()" -c "select 'a,\"b', nope"; cat "$d/data/current_logfiles"; grep -c 'nope' "$d/data/log/a.log")" \
+  $'log/a.log|log/a.json|t\nERROR:  column "nope" does not exist\nLINE 1: select \'a,"b\', nope\n                       ^\nstderr log/a.log\ncsvlog log/a.csv\njsonlog log/a.json\n2'
+is "their forms" "$(grep -c ',ERROR,42703,"column ""nope"" does not exist",,,,,,"select '"'a,\"\"b'"', nope",16,,"psql","client backend",,0$' "$d/data/log/a.csv"; grep -c '"message":"column \\"nope\\" does not exist","statement":"select '"'a,\\\\\"b'"', nope","cursor_position":16' "$d/data/log/a.json")" $'1\n1'
 [[ $failed == 0 ]] && echo "settings: passed" || { echo "settings: FAILED"; exit 1; }

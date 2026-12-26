@@ -8,9 +8,11 @@ use crate::copy::{BINARY_HEAD, Feed, put_binary, put_header, put_line};
 use crate::encoding;
 use crate::db::Role;
 use crate::eval::Row;
-use crate::backup::{Backup, How};
+use crate::backup::{Backup, How, Shelf};
+use crate::flate::Packer;
 use crate::changes::{Held, Log, Slot};
 use crate::hba::{self, Check, Method, Visitor};
+use crate::journal;
 use crate::math::secret_bytes;
 use crate::peers::{self, Peer};
 use crate::safe::{at, len16, len32, low32, part, put_at};
@@ -67,6 +69,22 @@ struct Portal {
     formats: Vec<u16>,
     /// The rows, how many of them the client has, and the statement's tag.
     rest: Option<(crate::shelf::Rows, usize, String)>,
+}
+
+impl Portal {
+    /// What the log calls it: the statement's name, its own if it has one, and the text.
+    fn shown(&self, own: &str) -> String {
+        let name = if self.name.is_empty() { "<unnamed>" } else { self.name.as_str() };
+        let own = if own.is_empty() { String::new() } else { format!("/{own}") };
+        format!("{name}{own}: {}", self.prepared.text)
+    }
+
+    /// What its parameters are, if the log is to tell.
+    fn shown_params(&self) -> Option<String> {
+        let most = settings::current().get("log_parameter_max_length").and_then(|m| settings::in_unit(&m, "B").parse().ok()).unwrap_or(-1);
+        let tys: &[Ty] = self.prepared.plan.as_ref().map_or(&[], |p| &p.params);
+        if self.params.is_empty() || most == 0 { None } else { Some(format!("Parameters: {}", crate::modules::show_params(&self.params, tys, most))) }
+    }
 }
 
 /// What messages come through.
@@ -138,6 +156,8 @@ pub fn say(severity: &str, e: &PgErr) -> bool {
 /// The connection, apart from the session, so that one can be used while the other is.
 #[derive(Drop)]
 struct Wire {
+    /// Why a client isn't let in, which only the log tells.
+    reason: Option<String>,
     input: BufReader<Link>,
     /// For what goes out without TLS, and to set or end the connection.
     output: Socket,
@@ -339,6 +359,8 @@ struct Rows<'a> {
     begin: usize,
     can_send: bool,
     has_head: bool,
+    /// The lines and their bytes that others may know of.
+    told: (i64, i64),
 }
 
 impl Output for Rows<'_> {
@@ -361,6 +383,7 @@ impl Output for Rows<'_> {
                     }
                 }
                 finish(out, at);
+                self.told.0 += 1;
             }
             None => {
                 let from = out.len();
@@ -371,6 +394,10 @@ impl Output for Rows<'_> {
             }
         }
         if self.can_send && out.len() > FULL_BUFFER {
+            if self.copy.is_some() {
+                self.told.1 += out.len() as i64;
+                peers::progress(&[(0, self.told.1), (2, self.told.0)]);
+            }
             if let Err(e) = self.wire.flush() {
                 return client_gone(e);
             }
@@ -424,6 +451,10 @@ impl Wire {
     }
 
     fn refuse(&mut self, e: &PgErr) -> io::Result<()> {
+        match self.reason.take() {
+            Some(reason) => journal::report("FATAL", &PgErr { detail: Some(reason), ..e.clone() }),
+            None => journal::report("FATAL", e),
+        }
         put_error(&mut self.out, "FATAL", e, None);
         self.flush()?;
         if let Link::Secure(tls) = self.input.get_mut() {
@@ -509,11 +540,18 @@ const PATIENCE: i64 = 30_000_000;
 /// Serves one client until it leaves.
 #[unconfined]
 pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
+    let began = crate::session::now();
     let from = stream.begin()?;
     let address = from.map_or(String::new(), |(ip, port)| std::net::SocketAddr::new(ip, port).to_string());
+    journal::meet(low32(number as u64), &address);
+    let (host, port) = journal::split_address(&address);
+    let port = if port.is_empty() { port } else { format!(" port={port}") };
+    if journal::wants_step("receipt") {
+        journal::log(format!("connection received: host={host}{port}"));
+    }
     let input = BufReader::with_capacity(1 << 16, Link::Plain(stream.try_clone()?));
     let stopper = stream.try_clone()?;
-    let mut wire = Wire { input, output: stream, out: Vec::new() };
+    let mut wire = Wire { reason: None, input, output: stream, out: Vec::new() };
     if !peers::arrive(number, stopper.try_clone()?) {
         return Ok(());
     }
@@ -530,7 +568,7 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     } else {
         match crate::database::open_door(&settings.database, &role) {
             Ok((content, door, database)) => (content, Some(door), Some(database)),
-            Err(e) => return wire.fatal(e.code, e.msg),
+            Err(e) => return wire.refuse(&e),
         }
     };
     crate::db::enter(content);
@@ -538,6 +576,12 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     let mut peer = Peer::new(pid, secret, &settings.login, &settings.database, &address, matches!(link, Link::Secure(_)), Some(stopper));
     peer.certificate = link.certificate();
     let peer = Arc::new(peer);
+    if is_sender {
+        let most = crate::config::number("max_wal_senders");
+        if peers::all().iter().filter(|p| *p.kind.lock() == "walsender").count() >= most {
+            return wire.fatal("53300", format!("number of requested standby connections exceeds \"max_wal_senders\" (currently {most})"));
+        }
+    }
     if let Err(e) = peers::join(peer.clone(), usize::try_from(role.limit).ok().filter(|_| !role.is_super), role.is_super) {
         return wire.fatal(e.code, e.msg);
     }
@@ -550,7 +594,7 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     let of = |id: u32| database.iter().flat_map(|d| &d.settings).filter(|s| s.0 == id).map(|s| (&s.1, &s.2)).collect::<Vec<_>>();
     for (name, value) in of(0).into_iter().chain(role.settings.iter().map(|s| (&s.0, &s.1))).chain(of(role.id)) {
         if let Err(e) = crate::session::apply(name, Some(value), false) {
-            eprintln!("WARNING: {}, in the settings of role {} or database {}", e.msg, role.name, settings::current().database);
+            journal::report("WARNING", &crate::types::PgErr::new("XX000", format!("{}, in the settings of role {} or database {}", e.msg, role.name, settings::current().database)));
         }
     }
     for (name, value) in asked {
@@ -567,6 +611,13 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     }
     settings::change(&mut |s| s.begin());
     let told = settings::current();
+    peer.doing.lock().app = told.app.clone();
+    if journal::wants_step("authorization") {
+        let (what, database) = if is_sender { ("replication connection", String::new()) } else { ("connection", format!(" database={}", peer.database)) };
+        let app = if told.app.is_empty() { String::new() } else { format!(" application_name={}", told.app) };
+        let tls = if peer.has_tls { format!(" SSL enabled (protocol=TLSv1.3, cipher={}, bits=256)", tls::SUITE_NAME) } else { String::new() };
+        journal::log(format!("{what} authorized: user={}{database}{app}{tls}", peer.user));
+    }
     let secure = match wire.input.get_ref() {
         Link::Secure(tls) => Some(tls.clone()),
         Link::Plain(_) => None,
@@ -589,13 +640,23 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     }
     client.session.end_statement();
     client.ready();
+    if journal::wants_step("setup_durations") {
+        let ms = |from: i64, to: i64| (to - from) as f64 / 1000.0;
+        journal::log(format!("connection ready: setup total={:.3} ms, fork=0.000 ms, authentication={:.3} ms", ms(began, crate::session::now()), ms(began, client.session.peer.started)));
+    }
+    let tells_end = settings::current().get("log_disconnections").as_deref() == Some("on");
     let result = client.run();
     if client.session.peer.stop.load(Ordering::Relaxed) == 2 {
         let why = client.session.peer.last_words();
-        let _ = client.wire.fatal(why.code, why.msg.clone());
+        let _ = client.wire.refuse(&why);
         let _ = client.wire.output.shutdown(Shutdown::Both);
     }
     client.session.close();
+    if tells_end {
+        let ms = (crate::session::now() - began) / 1000;
+        let time = format!("{}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        journal::log(format!("disconnection: session time: {time} user={} database={} host={host}{port}", client.session.peer.user, client.session.peer.database));
+    }
     result
 }
 
@@ -671,6 +732,14 @@ fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>,
         wire.fatal("28000", "no PostgreSQL user name specified in startup packet".to_string())?;
         return Ok(None);
     }
+    if crate::control::is_ending() {
+        wire.fatal("57P03", "the database system is shutting down".to_string())?;
+        return Ok(None);
+    }
+    if let Some((what, why)) = crate::standby::refusal() {
+        wire.refuse(&PgErr { detail: Some(why.to_string()), ..PgErr::new("57P03", what.to_string()) })?;
+        return Ok(None);
+    }
     if database.is_empty() {
         database = user.clone();
     }
@@ -711,7 +780,7 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
     let found = match hba::find(hba::entries(&hba::path()), who, &is_member) {
         Ok(found) => found,
         Err(e) => {
-            eprintln!("LOG: {e}");
+            journal::log(e.to_string());
             return Ok(Err(("F0000", "could not load pg_hba.conf".to_string())));
         }
     };
@@ -732,6 +801,8 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
             return Ok(Err(("28000", "connection requires a valid client certificate".to_string())));
         }
     }
+    let (file, line, text) = &rule.place;
+    let matched = format!("Connection matched file \"{file}\" line {line}: \"{text}\"");
     let (mut kind, mut code) = ("password", "28P01");
     let mut is_right = match rule.method {
         Method::Reject => return Ok(Err(("28000", format!("pg_hba.conf rejects connection for {place}")))),
@@ -760,19 +831,34 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
         is_right = match name.filter(|n| !n.is_empty() && !n.contains('\0')) {
             Some(name) => hba::is_mapped(&rule.map, user, name, &is_member),
             None => {
-                eprintln!("LOG: certificate authentication failed for user \"{user}\": client certificate contains no user name");
+                journal::log(format!("certificate authentication failed for user \"{user}\": client certificate contains no user name"));
                 false
             }
         };
     }
     if is_right {
+        if journal::wants_step("authentication") {
+            let name = card.as_ref().filter(|_| rule.method == Method::Cert).map_or(user.to_string(), |c| c.whole_name());
+            let what = if rule.method == Method::Trust { "user" } else { "identity" };
+            journal::log(format!("connection authenticated: {what}=\"{name}\" method={} ({file}:{line})", rule.method.name()));
+        }
         return Ok(Ok(match (rule.method, &card) {
             (Method::Trust, _) => String::new(),
             (Method::Cert, Some(card)) => format!("cert:{}", card.whole_name()),
             (method, _) => format!("{}:{user}", method.name()),
         }));
     }
-    eprintln!("LOG: {kind} authentication failed for {place}");
+    let why = match role {
+        None => format!("Role \"{user}\" does not exist.\n"),
+        Some(r) if matches!(rule.method, Method::Password | Method::Md5 | Method::Scram) => match kept {
+            None if has_expired(r) => format!("User \"{user}\" has an expired password.\n"),
+            None => format!("User \"{user}\" has no password assigned.\n"),
+            Some(_) if rule.method == Method::Password || is_md5 && rule.method == Method::Md5 => format!("Password does not match for user \"{user}\".\n"),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    wire.reason = Some(why + &matched);
     crate::modules::delay();
     Ok(Err((code, format!("{kind} authentication failed for user \"{user}\""))))
 }
@@ -903,13 +989,23 @@ impl Client {
             self.put_notifications();
         }
         self.report();
+        if self.session.peer.is_ending() {
+            return;
+        }
         message(&mut self.wire.out, b'Z', &[status]);
     }
 
     fn error(&mut self, e: &PgErr, text: Option<&str>) {
+        if !self.session.peer.is_ending() {
+            journal::report("ERROR", e);
+        }
         self.session.fail();
+        crate::changes::drop_temporary(self.session.peer.pid);
         self.tell();
-        put_error(&mut self.wire.out, "ERROR", e, text);
+        // The session's end says why.
+        if !self.session.peer.is_ending() {
+            put_error(&mut self.wire.out, "ERROR", e, text);
+        }
     }
 
     /// Waits for the client, and sends notifications that come meanwhile.
@@ -982,7 +1078,12 @@ impl Client {
                 }
                 b'F' => {
                     is_skipping = false;
-                    if let Err(e) = self.on_call(&body) {
+                    let began = crate::session::now();
+                    let result = self.on_call(&body);
+                    if result.is_ok() {
+                        journal::ends(began, false, || (format!("fastpath function call: OID {}", Body(&body).i32().unwrap_or(0)), None));
+                    }
+                    if let Err(e) = result {
                         self.error(&e, None);
                     }
                     self.session.end_statement();
@@ -996,7 +1097,13 @@ impl Client {
                 }
                 _ if is_skipping => continue,
                 b'P' => self.on_parse(&body, &mut text),
-                b'B' => self.on_bind(&body),
+                b'B' => self.on_bind(&body).inspect_err(|_| {
+                    // The log is to show the statement that got no parameters.
+                    let mut body = Body(&body);
+                    if let Some(p) = body.text().and_then(|_| body.text()).ok().and_then(|name| self.session.prepared(&name).ok()) {
+                        self.session.begin_statement(&p.text);
+                    }
+                }),
                 b'D' => self.on_describe(&body),
                 b'E' => self.on_execute(&body),
                 b'C' => self.on_close(&body),
@@ -1016,6 +1123,7 @@ impl Client {
 
     fn query(&mut self, text: &str) -> Res<()> {
         self.session.begin_statement(text);
+        let mut was_logged = false;
         if self.is_sender {
             if let Some(reply) = sender::command(&mut self.session, text, self.wants_log)? {
                 self.answer(reply)?;
@@ -1023,7 +1131,7 @@ impl Client {
             }
         }
         // A logged plan has the statement's own constants.
-        let shape = if crate::settings::ask(|s| s.watched & statements::PLANS == 0) { shapes::shape(text) } else { None };
+        let shape = if crate::settings::ask(|s| s.watched & statements::PLANS == 0 && s.logs.statements == 0) { shapes::shape(text) } else { None };
         let known = match &shape {
             Some(shape) => shapes::recall(&mut self.session, shape)?,
             None => None,
@@ -1046,6 +1154,7 @@ impl Client {
                         message(&mut self.wire.out, b'I', &[]);
                     }
                     self.session.is_many = stmts.len() > 1;
+                    was_logged = self.log_begin(text, &stmts);
                     for stmt in stmts {
                         self.session.check(&stmt)?;
                         let watch = self.watch(&stmt, text, places.next())?;
@@ -1056,6 +1165,10 @@ impl Client {
                 // The missing type or schema may be one that an earlier statement makes.
                 Err(e) if e.code == "42704" || e.code == "3F000" => {
                     self.session.is_many = true;
+                    if settings::ask(|s| s.logs.statements > 0) {
+                        journal::alone(format!("statement: {text}"), None);
+                        was_logged = true;
+                    }
                     sql::each_sent(text, &mut |stmt| {
                         self.session.check(&stmt)?;
                         let watch = self.watch(&stmt, text, places.next())?;
@@ -1080,7 +1193,20 @@ impl Client {
             return Err(e);
         }
         self.tell();
+        journal::ends(self.session.began, was_logged, || (format!("statement: {text}"), None));
         Ok(())
+    }
+
+    /// Has the log tell what begins, if it is to know of one of the statements.
+    fn log_begin(&self, text: &str, stmts: &[Stmt]) -> bool {
+        let least = settings::ask(|s| s.logs.statements);
+        let prepared = |name: &str| self.session.prepared(name).ok();
+        if least == 0 || !stmts.iter().any(|s| journal::kind(s, &|name| prepared(name)?.stmt.clone()) <= least) {
+            return false;
+        }
+        let detail = stmts.iter().find_map(|s| if let Stmt::Execute { name, .. } = s { prepared(name) } else { None });
+        journal::alone(format!("statement: {text}"), detail.map(|p| format!("prepare: {}", p.text)));
+        true
     }
 
     fn answer(&mut self, reply: Reply) -> Res<()> {
@@ -1129,14 +1255,43 @@ impl Client {
 
     #[unconfined]
     fn give_backup(&mut self, backup: &mut Backup, how: &How) -> Res<()> {
+        let mut shelf = match how.folder.as_deref().filter(|f| !f.is_empty()) {
+            Some(folder) => Some(Shelf::open(folder)?),
+            None => None,
+        };
+        let mut packer = Some(how.packs).filter(|p| !p.is_empty()).map(Packer::new);
         self.show_place(backup.start)?;
         let (names, tys) = (["spcoid", "spclocation", "size"].map(|n| n.to_string()), [Ty::Oid, Ty::Text, Ty::Int8]);
         put_columns(&mut self.wire.out, &names, &tys, &[]);
+        for (id, place) in &backup.spaces {
+            let size = if how.shows_size { Val::Int(0) } else { Val::Null };
+            put_row(&mut self.wire.out, &Row::Vals(&[Val::Int(*id as i64), Val::text(place.clone()), size]), &tys, &[])?;
+        }
         let size = if how.shows_size { Val::Int((backup.size() / 1024).cast_signed()) } else { Val::Null };
         put_row(&mut self.wire.out, &Row::Vals(&[Val::Null, Val::Null, size]), &tys, &[])?;
         complete(&mut self.wire.out, "SELECT");
         message(&mut self.wire.out, b'H', &[0, 0, 0]);
-        message(&mut self.wire.out, b'd', b"nbase.tar\0\0");
+        let ending = match how.packs { "gzip" => ".gz", "lz4" => ".lz4", _ => "" };
+        for (id, place) in &backup.spaces {
+            let name = format!("{id}.tar{ending}");
+            let mut bytes = crate::backup::empty_space();
+            if !how.packs.is_empty() {
+                bytes = Packer::new(how.packs).add(&bytes, true);
+            }
+            message(&mut self.wire.out, b'd', format!("n{name}\0{place}\0").as_bytes());
+            if let Some(shelf) = &mut shelf {
+                shelf.begin(Some(&name))?;
+                shelf.write(&bytes)?;
+            } else if how.folder.is_none() {
+                message(&mut self.wire.out, b'd', &[b"d", bytes.as_slice()].concat());
+            }
+        }
+        let name = format!("base.tar{ending}");
+        message(&mut self.wire.out, b'd', format!("n{name}\0\0").as_bytes());
+        if let Some(shelf) = &mut shelf {
+            shelf.begin(Some(&name))?;
+        }
+        let shelf = std::cell::RefCell::new(shelf);
         let wire = std::cell::RefCell::new(&mut self.wire);
         let send = |kind: u8, bytes: &[u8]| -> Res<()> {
             let mut wire = wire.borrow_mut();
@@ -1146,11 +1301,24 @@ impl Client {
             finish(&mut wire.out, at);
             if wire.out.len() > FULL_BUFFER { wire.flush().or_else(client_gone) } else { Ok(()) }
         };
+        // Part of a file goes to the client, to a file here or to nobody.
+        let give = |bytes: &[u8]| -> Res<()> {
+            match (&mut *shelf.borrow_mut(), &how.folder) {
+                (Some(shelf), _) => shelf.write(bytes),
+                (None, Some(_)) => Ok(()),
+                (None, None) if bytes.is_empty() => Ok(()),
+                (None, None) => send(b'd', bytes),
+            }
+        };
+        let packer = std::cell::RefCell::new(&mut packer);
         let mut last = crate::session::now();
         let mut sent = 0u64;
-        let mut is_archive = std::cell::Cell::new(true);
+        let is_archive = std::cell::Cell::new(true);
         let end = backup.give(how, &mut |bytes| {
-            send(b'd', bytes)?;
+            match &mut *packer.borrow_mut() {
+                Some(packer) if is_archive.get() => give(&packer.add(bytes, false))?,
+                _ => give(bytes)?,
+            }
             sent += bytes.len() as u64;
             if is_archive.get() && crate::session::now() - last > 1_000_000 {
                 last = crate::session::now();
@@ -1159,11 +1327,21 @@ impl Client {
             Ok(())
         }, &mut |sent| {
             is_archive.set(false);
+            if let Some(packer) = &mut *packer.borrow_mut() {
+                give(&packer.add(&[], true))?;
+            }
+            if let Some(shelf) = &mut *shelf.borrow_mut() {
+                shelf.begin(Some("backup_manifest").filter(|_| how.has_manifest))?;
+            }
             send(b'p', &sent.to_be_bytes())?;
             if how.has_manifest { send(b'm', &[]) } else { Ok(()) }
         })?;
+        if let Some(shelf) = &mut *shelf.borrow_mut() {
+            shelf.begin(None)?;
+        }
         message(&mut self.wire.out, b'c', &[]);
         if how.waits {
+            crate::peers::progress(&[(0, 4)]);
             self.wire.flush().or_else(client_gone)?;
             let is_kept = crate::archive::wait(self.session.db.cluster, end)?;
             self.session.notice(if is_kept { "all required WAL segments have been archived" } else { "WAL archiving is not enabled; you must ensure that all required WAL segments are copied through other means to complete the backup" }.to_string());
@@ -1197,6 +1375,7 @@ impl Client {
         let (mut is_asked, mut is_over) = (false, false);
         loop {
             self.session.peer.check()?;
+            settings::catch_up();
             // In this order, as a new history starts only after it says where the old one ended.
             let (flushed, fork) = (wal.flushed(), db.fork(timeline));
             let (limit, place) = (fork.map_or(flushed, |f| f.0.min(flushed)), log.at);
@@ -1223,7 +1402,7 @@ impl Client {
                 self.wire.flush().or_else(client_gone)?;
             }
             if self.hear_reader(slot, log.at < limit, &mut |s, flushed| {
-                s.confirm(flushed);
+                s.confirm(flushed, flushed);
                 log.at
             }, &mut is_asked)? {
                 let Some((end, next)) = fork.filter(|_| is_over) else {
@@ -1298,7 +1477,11 @@ impl Client {
                     let mut body = Body(part(&body, 9, body.len()));
                     let mut number = || body.bytes(4).map(|b| u32::from_be_bytes(b.try_into().unwrap_or([0; 4])) as u64);
                     let (low, high) = (number()?, number()?);
-                    self.session.hold_back(high << 32 | low);
+                    if slot.name.is_empty() {
+                        self.session.hold_back(high << 32 | low);
+                    } else {
+                        crate::changes::hold_back(slot, high << 32 | low);
+                    }
                 }
                 (b'd', _) => {}
                 (b'c', _) => return Ok(true),
@@ -1314,10 +1497,17 @@ impl Client {
     fn stream(&mut self, held: &Held, from: u64, decoder: &mut Decoder) -> Res<()> {
         let (db, slot) = (self.session.db, &held.0);
         let mut log = Log::new(slot.place(), db.id);
-        // Places that the reader may confirm.
-        let mut places: VecDeque<u64> = VecDeque::new();
-        let (mut shown, mut is_asked) = (slot.place(), false);
-        slot.sent.store(shown, Ordering::Relaxed);
+        decoder.start(slot, from);
+        let detail = format!("Streaming transactions committing after {}, reading WAL from {}.", sender::show_place(slot.confirmed().max(from)), sender::show_place(slot.place()));
+        journal::report("LOG", &PgErr { detail: Some(detail), ..PgErr::new("00000", format!("starting logical decoding for slot \"{}\"", slot.name)) });
+        // Places that the reader may confirm, and from where on the log is needed after each.
+        let mut places: VecDeque<(u64, u64)> = VecDeque::new();
+        // The reader gets one place at first, even if nothing comes, and says where it is in turn.
+        let (mut shown, mut is_asked) = (0, false);
+        // A transaction without anything for the reader still moves its place.
+        let mut is_told = false;
+        let mut waits_for = String::new();
+        slot.sent.store(slot.place(), Ordering::Relaxed);
         slot.is_current.store(false, Ordering::Release);
         slot.heard.store(crate::session::now(), Ordering::Relaxed);
         message(&mut self.wire.out, b'W', &[0, 0, 0]);
@@ -1325,36 +1515,35 @@ impl Client {
         self.wire.output.set_read_timeout(Some(pause())).or_else(client_gone)?;
         loop {
             self.session.peer.check()?;
-            let limit = db.storage.wal.flushed();
+            settings::catch_up();
+            let limit = crate::failover::limit(slot, crate::changes::done(), &mut waits_for);
             let mut is_behind = false;
-            while let Some(commit) = log.next(limit)? {
-                if commit.from >= from {
-                    let wire = &mut self.wire;
-                    slot.count(&commit);
-                    decoder.show(db, &commit, &mut |place, _, bytes| {
-                        let out = &mut wire.out;
-                        let at = start(out, b'd');
-                        out.push(b'w');
-                        [place, place, crate::session::now().cast_unsigned()].iter().for_each(|n| out.extend_from_slice(&n.to_be_bytes()));
-                        out.extend_from_slice(&bytes);
-                        finish(out, at);
-                        if out.len() > FULL_BUFFER { wire.flush().or_else(client_gone) } else { Ok(()) }
-                    })?;
-                }
-                shown = commit.end;
-                places.push_back(shown);
+            while let Some(step) = log.next(limit)? {
+                let wire = &mut self.wire;
+                decoder.take(db, &mut log, step, slot, &mut |place, _, bytes| {
+                    let out = &mut wire.out;
+                    let at = start(out, b'd');
+                    out.push(b'w');
+                    [place, place, crate::session::now().cast_unsigned()].iter().for_each(|n| out.extend_from_slice(&n.to_be_bytes()));
+                    out.extend_from_slice(&bytes);
+                    finish(out, at);
+                    if out.len() > FULL_BUFFER { wire.flush().or_else(client_gone) } else { Ok(()) }
+                })?;
+                shown = log.at;
+                places.push_back((shown, log.oldest()));
                 slot.sent.store(shown, Ordering::Relaxed);
                 if !self.wire.out.is_empty() {
-                    is_behind = true;
+                    (is_behind, is_told) = (true, true);
                     break;
                 }
+                is_told = false;
             }
             if !is_behind {
                 slot.is_current.store(true, Ordering::Release);
             }
-            if !is_behind && log.place() > shown {
-                shown = log.place();
-                places.push_back(shown);
+            if !is_behind && (log.at > shown || !is_told) {
+                (shown, is_told) = (log.at, true);
+                places.push_back((shown, log.oldest()));
                 slot.sent.store(shown, Ordering::Relaxed);
                 self.keep_alive(shown, false);
             }
@@ -1363,8 +1552,8 @@ impl Client {
                 self.wire.flush().or_else(client_gone)?;
             }
             if self.hear_reader(slot, is_behind, &mut |s, flushed| {
-                while let Some(place) = places.pop_front_if(|p| *p <= flushed) {
-                    s.confirm(place);
+                while let Some((place, oldest)) = places.pop_front_if(|p| p.0 <= flushed) {
+                    s.confirm(place, oldest);
                 }
                 shown
             }, &mut is_asked)? {
@@ -1421,7 +1610,7 @@ impl Client {
             put_columns(&mut self.wire.out, &plan.names, &plan.tys, formats);
         }
         let begin = self.wire.out.len();
-        let mut rows = Rows { wire: &mut self.wire, tys: &plan.tys, formats, copy: None, begin, can_send: plan.is_open(), has_head: false };
+        let mut rows = Rows { wire: &mut self.wire, tys: &plan.tys, formats, copy: None, begin, can_send: plan.is_open(), has_head: false, told: (0, 0) };
         let tag = self.session.run(plan, params, &mut rows)?;
         self.tell();
         complete(&mut self.wire.out, &tag);
@@ -1465,14 +1654,18 @@ impl Client {
                 }
                 let plan = self.session.copy_plan(table.as_ref(), columns, query.as_deref())?;
                 let options = &options.for_columns(&plan.names)?;
+                crate::copy::note_output(self.session.db, table.as_ref(), 3);
                 self.wire.start_copy(b'H', plan.tys.len(), options.is_binary);
+                if options.is_binary {
+                    crate::bases::check_binary(&plan.tys, false)?;
+                }
                 if options.header {
                     let at = start(&mut self.wire.out, b'd');
                     put_header(&mut self.wire.out, &plan.names, options)?;
                     finish(&mut self.wire.out, at);
                 }
                 let begin = self.wire.out.len();
-                let mut rows = Rows { wire: &mut self.wire, tys: &plan.tys, formats: &[], copy: Some(options), begin, can_send: plan.is_open(), has_head: false };
+                let mut rows = Rows { wire: &mut self.wire, tys: &plan.tys, formats: &[], copy: Some(options), begin, can_send: plan.is_open(), has_head: false, told: (0, 0) };
                 let tag = self.session.run(&plan, Vec::new(), &mut rows)?;
                 let has_head = rows.has_head;
                 if options.is_binary {
@@ -1522,6 +1715,7 @@ impl Client {
         self.session.prepare(&name, stmts.pop(), &text, declared, false)?;
         message(&mut self.wire.out, b'1', &[]);
         *place = None;
+        journal::ends(self.session.began, false, || (format!("parse {}: {text}", if name.is_empty() { "<unnamed>" } else { name.as_str() }), None));
         Ok(())
     }
 
@@ -1580,6 +1774,7 @@ impl Client {
     }
 
     fn on_bind(&mut self, body: &[u8]) -> Res<()> {
+        let began = if settings::ask(|s| s.logs.is_timed) { crate::session::now() } else { 0 };
         let mut body = Body(body);
         let (portal, name) = (body.text()?, body.text()?);
         let prepared = self.session.prepared(&name)?;
@@ -1610,7 +1805,9 @@ impl Client {
         for _ in 0..body.u16()? {
             formats.push(body.u16()?);
         }
-        self.portals.insert(portal, Portal { name, prepared, params, formats, rest: None });
+        let new = Portal { name, prepared, params, formats, rest: None };
+        journal::ends(began, false, || (format!("bind {}", new.shown(&portal)), new.shown_params()));
+        self.portals.insert(portal, new);
         message(&mut self.wire.out, b'2', &[]);
         Ok(())
     }
@@ -1664,7 +1861,26 @@ impl Client {
             return err("34000", format!("portal \"{name}\" does not exist"));
         };
         let is_end = matches!(portal.prepared.stmt.as_deref(), Some(Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_)));
+        let logs = settings::ask(|s| s.logs);
+        let mut was_logged = false;
+        // What the log is to say, before the parameters are gone.
+        let shown = if logs.is_quiet() { None } else {
+            let what = if portal.rest.is_some() { "execute fetch from" } else { "execute" };
+            Some((format!("{what} {}", portal.shown(&name)), portal.shown_params()))
+        };
+        let begins = match (&shown, portal.prepared.stmt.clone()) {
+            (Some(shown), Some(stmt)) if logs.statements > 0 && journal::kind(&stmt, &|name| self.session.prepared(name).ok()?.stmt.clone()) <= logs.statements => Some(shown.clone()),
+            _ => None,
+        };
+        if let Some((what, detail)) = begins {
+            self.session.begin_statement(&portal.prepared.text);
+            journal::alone(what, detail);
+            was_logged = true;
+        }
         self.execute(&mut portal, most)?;
+        if let Some(shown) = shown {
+            journal::ends(self.session.began, was_logged, || shown);
+        }
         // What comes before the next `Sync` is in the same transaction.
         self.session.is_many = !is_end;
         self.portals.insert(name, portal);

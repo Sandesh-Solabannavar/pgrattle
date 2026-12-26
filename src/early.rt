@@ -1,0 +1,368 @@
+//! Finds the first rows of a result without all rows of its input: the first groups, values and windows of an order that
+//! an index has, and the first rows of several tables' ones.
+
+use crate::exec::{Exec, Given, Share, compare_by, is_shareable};
+use crate::expr::{Agg, AggFunc, Over, X, is_constant, rewrite};
+use crate::eval::{NO_ROW, Row, eval};
+use crate::plan::{Plan, SortKey, is_tiny};
+use crate::safe::{at, part};
+use crate::spill::put_key;
+use crate::types::{Res, Val};
+use crate::walk::{Walk, ends_of, walk_in};
+use std::cmp::Ordering;
+
+/// What rows are ordered by, whether that is falling, and whether nulls come first.
+pub type Order = Vec<(X, bool, bool)>;
+
+type Rows = Vec<Vec<Val<'static>>>;
+
+/// More rows than these aren't kept in the hope that they are enough.
+const MOST: usize = 50_000;
+
+/// What some columns of a plan are in terms of those of another one. Those that can't be said are left out with all
+/// after them.
+pub fn through(order: Order, list: &[X]) -> Order {
+    let put = |x: &X| rewrite(x, &mut |x| match x {
+        X::Col(c) => list.get(*c).cloned().map(Some).ok_or_else(|| crate::types::PgErr::new("XX000", "no such column".to_string()).into()),
+        _ => Ok(None),
+    });
+    order.into_iter().map_while(|(x, desc, nulls)| Some((put(&x).ok()?, desc, nulls))).collect()
+}
+
+pub fn order_of(keys: &[SortKey]) -> Order {
+    keys.iter().map(|k| (X::Col(k.column), k.desc, k.nulls_first)).collect()
+}
+
+/// The several plans below some that take rows one by one, and how many they are.
+pub fn branches(mut plan: &Plan) -> Option<(&Plan, usize)> {
+    loop {
+        match plan {
+            Plan::Append(list) => return Some((plan, list.len())),
+            Plan::Filter(input, _, _) | Plan::Project(input, _) | Plan::Gate(input, _) => plan = input,
+            _ => return None,
+        }
+    }
+}
+
+/// Several plans whose rows a plan takes one by one, an order of its rows as those have it, and how many plans they are.
+pub fn merged<'p>(plan: &'p Plan, keys: &[SortKey]) -> Option<(&'p Plan, Order, usize)> {
+    merged_by(plan, order_of(keys))
+}
+
+pub fn merged_by(mut plan: &Plan, order: Order) -> Option<(&Plan, Order, usize)> {
+    let mut order = order;
+    let count = order.len();
+    loop {
+        match plan {
+            Plan::Append(list) if order.len() == count => return Some((plan, order, list.len())),
+            Plan::Filter(input, _, _) | Plan::Gate(input, _) => plan = input,
+            Plan::Project(input, list) => {
+                order = through(order, list);
+                plan = input;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The input of the groups or distinct rows that a plan's first rows are of, and the part of an order that is known there.
+pub fn grouped<'p>(mut plan: &'p Plan, keys: &[SortKey]) -> Option<(&'p Plan, Order)> {
+    let mut order = order_of(keys);
+    let from = loop {
+        match plan {
+            Plan::Filter(input, x, _) if is_shareable(x) => plan = input,
+            Plan::Project(input, list) if list.iter().all(is_shareable) => {
+                order = through(order, list);
+                plan = input;
+            }
+            Plan::Agg { input, groups, sets, .. } if sets.is_empty() => {
+                order = through(order, groups);
+                break input;
+            }
+            Plan::Distinct(input, None) => break input,
+            _ => return None,
+        }
+    };
+    if order.is_empty() { None } else { Some((from, order)) }
+}
+
+/// The input of a `DISTINCT ON`, and the part of its order that tells its groups apart.
+pub fn first_of_each(mut plan: &Plan) -> Option<(&Plan, Order)> {
+    while let Plan::Project(input, _) = plan {
+        plan = input;
+    }
+    let Plan::Distinct(input, Some(columns)) = plan else { return None };
+    let Plan::Sort { input, keys, .. } = &**input else { return None };
+    let width = keys.iter().take_while(|k| columns.contains(&k.column)).count();
+    let is_all = columns.iter().all(|c| part(keys, 0, width).iter().any(|k| k.column == *c));
+    if width == 0 || !is_all { None } else { Some((input, order_of(part(keys, 0, width)))) }
+}
+
+/// What the rows of window functions are sorted by, if these only need the rows up to one and those that sort like it.
+/// Then come whether they only count rows, and whether there is one partition.
+pub fn counted(overs: &[Over]) -> Option<(Vec<SortKey>, bool, bool)> {
+    let keys = |o: &Over| -> Option<Vec<SortKey>> {
+        let key = |x: &X, desc: bool, nulls_first: bool| if let X::Col(c) = x { Some(SortKey { column: *c, desc, nulls_first }) } else { None };
+        let first = o.partition.iter().map(|x| key(x, false, false));
+        first.chain(o.order.iter().map(|(x, desc, nulls_first)| key(x, *desc, *nulls_first))).collect()
+    };
+    let first = overs.first()?;
+    let own = keys(first)?;
+    let is_same = |o: &Over| {
+        o.partition.len() == first.partition.len() && o.looks_back() && keys(o).is_some_and(|k| k.len() == own.len() && k.iter().zip(&own).all(|(a, b)| (a.column, a.desc, a.nulls_first) == (b.column, b.desc, b.nulls_first)))
+    };
+    if first.order.is_empty() || !overs.iter().all(is_same) { None } else { Some((own, overs.iter().all(|o| o.is_quick()), first.partition.is_empty())) }
+}
+
+/// Whether plans down to one take rows one by one and could do that again.
+fn takes_rows(mut plan: &Plan, end: &Plan) -> bool {
+    while !std::ptr::eq(plan, end) {
+        match plan {
+            Plan::Project(input, list) if list.iter().all(is_shareable) => plan = input,
+            Plan::Filter(input, x, _) if is_shareable(x) => plan = input,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_equal(keys: &[SortKey], a: &[Val], b: &[Val]) -> bool {
+    keys.iter().all(|k| compare_by(at(a, k.column), at(b, k.column), k.desc, k.nulls_first) == Ordering::Equal)
+}
+
+impl Exec<'_> {
+    /// This one, for plans in which some rows are given or one of several plans is alone.
+    pub fn with<'b>(&'b self, given: Given<'b>) -> Exec<'b> {
+        Exec { db: self.db, snap: self.snap, constants: self.constants, given }
+    }
+
+    fn order_key(&self, order: &Order, row: &Row) -> Res<Vec<u8>> {
+        let mut key = Vec::new();
+        for (x, desc, nulls_first) in order {
+            put_key(&eval(x, row, self.constants)?, *desc, *nulls_first, &mut key);
+        }
+        Ok(key)
+    }
+
+    /// The rows with the first `most` values of an order, and whether those are all rows. None if no index leads there.
+    fn first_values(&self, input: &Plan, order: &Order, most: usize) -> Res<Option<(Rows, bool)>> {
+        if let (Given::Nothing, Some((append, count))) = (self.given, branches(input)) {
+            let (mut rows, mut is_all) = (Vec::new(), true);
+            for i in 0..count {
+                let Some((own, is_whole)) = self.with(Given::Branch(append, i)).first_values(input, order, most)? else { return Ok(None) };
+                is_all &= is_whole;
+                for row in own {
+                    rows.push((self.order_key(order, &Row::Vals(&row))?, row));
+                }
+            }
+            // Of values after those, one of the plans may have more rows.
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut count = 0;
+            let mut last: Option<&Vec<u8>> = None;
+            let end = rows.iter().position(|(key, _)| {
+                if last != Some(key) {
+                    count += 1;
+                    last = Some(key);
+                }
+                count > most
+            });
+            is_all &= end.is_none();
+            rows.truncate(end.unwrap_or(usize::MAX));
+            return Ok(Some((rows.into_iter().map(|r| r.1).collect(), is_all)));
+        }
+        if self.is_small(input) {
+            return Ok(Some((self.rows(input)?, true)));
+        }
+        let Some(walk) = self.walk_by(input, order, most) else { return Ok(None) };
+        if walk.near.is_some() || walk.known < order.len() {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let (mut count, mut last, mut is_done, mut is_full) = (0, Vec::new(), false, false);
+        let is_all = self.run_share(input, Some(Share::walk(&walk)), &mut |row| {
+            let key = self.order_key(order, row)?;
+            if count == 0 || key != last {
+                count += 1;
+                is_done = count > most;
+                last = key;
+            }
+            is_full = rows.len() >= MOST;
+            if is_done || is_full {
+                return Ok(false);
+            }
+            rows.push(row.owned());
+            Ok(true)
+        })?;
+        Ok(if is_all || is_done { Some((rows, is_all)) } else { None })
+    }
+
+    /// Whether a plan's rows are all on one page.
+    fn is_small(&self, input: &Plan) -> bool {
+        self.source_table(input).is_some_and(|p| matches!(p, Plan::Scan { table, .. } if is_tiny(table) && table.remote.is_none()))
+    }
+
+    fn walk_by(&self, input: &Plan, order: &Order, most: usize) -> Option<Walk> {
+        walk_in(self.given, input, order.clone(), Some(most))
+    }
+
+    /// The scan below plans that take rows one by one.
+    fn source_table<'p>(&self, mut plan: &'p Plan) -> Option<&'p Plan> {
+        loop {
+            match plan {
+                Plan::Scan { .. } => return Some(plan),
+                Plan::Filter(input, _, _) | Plan::Project(input, _) | Plan::Gate(input, _) => plan = input,
+                Plan::Append(list) => plan = self.given.branch(plan).and_then(|i| list.get(i))?,
+                _ => return None,
+            }
+        }
+    }
+
+    /// The first `most` rows and maybe more of a plan that groups its input, by an order of its result.
+    pub fn first_groups(&self, plan: &Plan, keys: &[SortKey], most: usize) -> Res<Option<Rows>> {
+        let (Given::Nothing, Some((from, order))) = (self.given, grouped(plan, keys)) else { return Ok(None) };
+        // An index may only know the first keys, of which each value has several groups then.
+        let known = match (branches(from), &order) {
+            (Some((append, count)), order) => (0..count).map(|i| self.with(Given::Branch(append, i))).filter(|e| !e.is_small(from)).map(|e| e.walk_by(from, order, most).map_or(0, |w| w.known)).min().unwrap_or(order.len()),
+            (None, order) => if self.is_small(from) { order.len() } else { self.walk_by(from, order, most).map_or(0, |w| w.known) },
+        };
+        let order = part(&order, 0, known.min(order.len())).to_vec();
+        if order.is_empty() {
+            return Ok(None);
+        }
+        let mut count = most;
+        while count <= MOST {
+            let Some((rows, is_all)) = self.first_values(from, &order, count)? else { return Ok(None) };
+            let out = self.with(Given::Rows(from, &rows)).rows(plan)?;
+            if is_all || out.len() >= most {
+                return Ok(Some(out));
+            }
+            count *= 8;
+        }
+        Ok(None)
+    }
+
+    /// The rows somewhere below a plan that its first `most` rows are made of, if finding those is less work than all.
+    pub fn first_input<'p>(&self, plan: &'p Plan, most: usize) -> Res<Option<(&'p Plan, Rows)>> {
+        if !matches!(self.given, Given::Nothing) {
+            return Ok(None);
+        }
+        if let Some((from, order)) = first_of_each(plan) {
+            return Ok(if most <= MOST { self.first_values(from, &order, most)?.map(|r| (from, r.0)) } else { None });
+        }
+        let mut below = plan;
+        let mut keeps_all = true;
+        loop {
+            match below {
+                Plan::Project(input, _) => below = input,
+                Plan::Filter(input, _, _) => (below, keeps_all) = (input, false),
+                _ => break,
+            }
+        }
+        let Plan::Window { input, overs, stages, .. } = below else { return Ok(None) };
+        let runs = stages.last().map_or(&[][..], |s| &s.runs);
+        if keeps_all && (runs.is_empty() || counted(overs).is_some_and(|c| c.1 && c.2)) {
+            return Ok(self.first_counted(input, overs, runs, most)?.map(|rows| (&**input, rows)));
+        }
+        if !takes_rows(plan, below) {
+            return Ok(None);
+        }
+        // More rows are read until enough are left.
+        let mut count = most;
+        while count <= MOST {
+            let Some(rows) = self.first_counted(input, overs, &[], count)? else { return Ok(None) };
+            let out = self.with(Given::Rows(input, &rows)).rows(plan)?;
+            if out.len() >= most || rows.len() < count {
+                return Ok(Some((plan, out)));
+            }
+            count *= 8;
+        }
+        Ok(None)
+    }
+
+    /// The first rows of a window's input, of which there are `most` or those that its functions stop at.
+    fn first_counted(&self, input: &Plan, overs: &[Over], runs: &[X], most: usize) -> Res<Option<Rows>> {
+        let Some((keys, is_quick, is_one)) = counted(overs) else { return Ok(None) };
+        let mut count = most;
+        for run in runs.iter().filter(|_| is_quick && is_one) {
+            let X::Cmp(_, a, b) = run else { continue };
+            for x in [a, b].into_iter().filter(|x| is_constant(x)) {
+                if let Val::Int(n) = eval(x, &NO_ROW, self.constants)? {
+                    count = count.min(usize::try_from(n).unwrap_or(0) + 1);
+                }
+            }
+        }
+        if count == most && !runs.is_empty() {
+            // Which rows of each partition are left can't be foreseen.
+            return Ok(None);
+        }
+        while count > 0 && count <= MOST {
+            let wanted = if is_quick { count } else { count.saturating_mul(2) + 1 };
+            let mut rows = self.top(input, &keys, wanted)?;
+            if rows.len() < wanted || is_quick && (count >= most || self.is_past(&rows, &keys, overs, runs)?) {
+                return Ok(Some(rows));
+            }
+            if !is_quick {
+                // Those that sort like the last one may not all be there.
+                let end = rows.last().and_then(|last| rows.iter().rposition(|r| !is_equal(&keys, r, last))).map_or(0, |i| i + 1);
+                if end >= count {
+                    rows.truncate(end);
+                    return Ok(Some(rows));
+                }
+            }
+            count *= 8;
+        }
+        Ok(None)
+    }
+
+    /// Whether the last of some rows is one at which window functions stop.
+    fn is_past(&self, rows: &Rows, keys: &[SortKey], overs: &[Over], runs: &[X]) -> Res<bool> {
+        let Some(last) = rows.last() else { return Ok(true) };
+        let rank = rows.iter().rposition(|r| !is_equal(keys, r, last)).map_or(1, |i| i + 2);
+        let groups = 1 + rows.windows(2).filter(|w| matches!(w, [a, b] if !is_equal(keys, a, b))).count();
+        let mut row = last.clone();
+        row.extend(overs.iter().map(|o| Val::Int(o.count(rows.len() as i64, rank as i64, groups as i64))));
+        Ok(!self.is_within(runs, &row)?)
+    }
+
+    /// The least or greatest values of columns that indexes have in order.
+    pub fn walk_ends(&self, input: &Plan, groups: &[X], aggs: &[Agg]) -> Res<Option<Vec<Val<'static>>>> {
+        if let (Given::Nothing, Some((append, count))) = (self.given, branches(input)) {
+            let has_ends = |i: usize| {
+                let own = self.with(Given::Branch(append, i));
+                ends_of(own.given, input, groups, aggs).is_some() || own.is_small(input)
+            };
+            if aggs.is_empty() || !groups.is_empty() || !aggs.iter().all(|a| matches!(a.func, AggFunc::Min | AggFunc::Max)) || !(0..count).all(has_ends) {
+                return Ok(None);
+            }
+            let mut out = vec![Val::Null; aggs.len()];
+            for i in 0..count {
+                self.with(Given::Branch(append, i)).aggregate(input, groups, aggs, &mut |row| {
+                    for (i, (best, agg)) in out.iter_mut().zip(aggs).enumerate() {
+                        let new = row.get(i);
+                        if !new.is_null() && (best.is_null() || crate::exec::is_better(agg.func, &new, best)) {
+                            *best = new.owned();
+                        }
+                    }
+                    Ok(true)
+                })?;
+            }
+            return Ok(Some(out));
+        }
+        let Some(orders) = ends_of(self.given, input, groups, aggs) else { return Ok(None) };
+        let mut out = Vec::new();
+        for order in orders {
+            let Some(walk) = self.walk_by(input, &vec![order.clone()], 1) else { return Ok(None) };
+            let mut end = None;
+            let is_all = self.run_share(input, Some(Share::walk(&walk)), &mut |row| {
+                end = Some(eval(&order.0, row, self.constants)?.owned());
+                Ok(false)
+            })?;
+            match end {
+                Some(v) => out.push(v),
+                None if is_all => out.push(Val::Null),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+}

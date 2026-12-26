@@ -13,7 +13,7 @@ use crate::heap::{Check, Column, Foreign, Heap, Index, IndexKey, NotNull, Right,
 use crate::plan::Binder;
 use crate::policy::{Policy, Rule};
 use crate::rules::Rewrite;
-use crate::safe::{at, len32, low32, part};
+use crate::safe::{at, len32, low8, low32, part};
 use crate::settings;
 use crate::things::{Sort, Thing};
 use crate::stats::Tended;
@@ -21,7 +21,7 @@ use crate::store::Frame;
 use crate::tally;
 use crate::tree::{Key, Tree};
 use crate::twophase::{Promise, Record};
-use crate::txn::{FIRST, FROZEN, Own, Txns};
+use crate::txn::{FIRST, NOBODY, Own, Txns};
 use crate::types::{Res, Ty, Val, err, err_hint};
 use crate::wal::{self, Wal, u32_at, u64_at};
 use std::collections::{HashMap, HashSet};
@@ -135,9 +135,10 @@ pub struct Sequence {
     pub state: Arc<SeqState>,
 }
 
-/// The last value, whether it was given out, and how many more the log already covers.
+/// The last value, whether it was given out, and how many more the log already covers. Then the last transaction that
+/// was to put another state in this one's place, or 0.
 #[derive(Debug, Drop)]
-pub struct SeqState(pub Mutex<(i64, bool, i64)>);
+pub struct SeqState(pub Mutex<(i64, bool, i64)>, pub AtomicU64);
 
 /// How far apart the values of an enum's labels are, so that others fit in between.
 pub const LABEL_STEP: i32 = 1 << 20;
@@ -224,6 +225,27 @@ pub struct Database {
     pub encoding: i64,
     /// What sessions start with: the role that it is for, or 0, a setting and its value.
     pub settings: Vec<(u32, String, String)>,
+    /// Where its relations are if nothing else is said, or 0.
+    pub space: u32,
+    /// Whether it had an event trigger for logins when someone last looked.
+    pub has_login: bool,
+}
+
+/// The role that notes of a database are kept for, beside the settings of roles.
+const ITSELF: u32 = u32::MAX;
+
+impl Database {
+    /// Takes its notes from the settings.
+    fn finish(mut self) -> Database {
+        for (role, name, value) in std::mem::take(&mut self.settings) {
+            match name.as_str() {
+                "tablespace" if role == ITSELF => self.space = value.parse().unwrap_or(0),
+                "login" if role == ITSELF => self.has_login = true,
+                _ => self.settings.push((role, name, value)),
+            }
+        }
+        self
+    }
 }
 
 /// A role's membership in another.
@@ -947,6 +969,9 @@ impl<'a> From<&'a Arc<Table>> for Of<'a> {
     }
 }
 
+/// What comes before the kind of a partition's bound if it is about to leave its parent.
+const LEAVES: u32 = 9;
+
 impl Db {
     #[inline]
     fn seen(&self) -> Seen<'_> {
@@ -970,6 +995,11 @@ impl Db {
         out.extend(self.seen_shared().objects.values().cloned());
         out.sort_by_key(|o| o.id());
         out
+    }
+
+    /// Whether not everybody may call some function.
+    pub fn has_closed_functions(&self) -> bool {
+        self.seen().objects.values().any(|o| matches!(o, Object::Function(f) if f.rights.is_some()))
     }
 
     /// What only this database has, with the system's tables that aren't made up.
@@ -1128,6 +1158,15 @@ impl Db {
     }
 
     pub fn children(&self, table: u32) -> Vec<Arc<Table>> {
+        let mut out = self.all_children(table);
+        if out.iter().any(|t| t.kin.leaving != 0) {
+            out.retain(|t| !t.has_left(self));
+        }
+        out
+    }
+
+    /// A table's children, with partitions that are about to leave it.
+    pub fn all_children(&self, table: u32) -> Vec<Arc<Table>> {
         self.seen().children.get(&table).cloned().unwrap_or_default()
     }
 
@@ -1290,6 +1329,18 @@ impl Db {
     /// The first of some oids that belong together.
     pub fn new_oids(&self, count: u32) -> u32 {
         self.next_oid.fetch_add(count, Ordering::Relaxed)
+    }
+
+    /// Takes one oid that was asked for.
+    pub fn claim_oid(&self, id: u32) -> Res<u32> {
+        if let Some(Object::Database(d)) = self.object(id) {
+            return err("22023", format!("database OID {id} is already used by database \"{}\"", d.name));
+        }
+        if self.databases().iter().any(|d| d.object(id).is_some()) {
+            return err("22023", format!("OID {id} is already used by another object"));
+        }
+        self.next_oid.fetch_max(id.saturating_add(1), Ordering::Relaxed);
+        Ok(id)
     }
 
     pub fn new_heap(&self, is_logged: bool) -> Arc<Heap> {
@@ -1808,21 +1859,23 @@ impl Db {
         txns.load(head.floor, head.next, &head.committed);
         let mut running: std::collections::BTreeSet<u64> = head.running.iter().copied().collect();
         // Those before are there for slots, and each ends where the next one begins.
-        let (mut starts, mut start) = (Vec::new(), head.start);
+        let (mut starts, mut start, mut last) = (Vec::new(), head.start, newest);
         for n in older.into_iter().rev() {
             let len = fs::metadata(format!("{folder}/wal.{n}"))?.len();
-            if len == 0 || len > start {
+            if n + 1 != last || len > start {
                 break;
             }
-            start -= len;
+            (start, last) = (start - len, n);
             starts.insert(0, (start, n));
         }
+        crate::times::load(folder)?;
         // The first pass finds which transactions committed.
-        let (mut end, mut next, mut promises) = (head.start, head.next, head.promises);
+        let (mut end, mut next, mut promises, mut reads) = (head.start, head.next, head.promises, 0);
         for (i, n) in logs.iter().enumerate() {
             let path = format!("{folder}/wal.{n}");
             let before = end;
             starts.push((end, *n));
+            reads += 1;
             let read = wal::replay(&path, end, &mut |r, _| {
                 if r.xid >= next {
                     if is_standby {
@@ -1830,6 +1883,7 @@ impl Db {
                     }
                     next = r.xid + 1;
                 }
+                crate::times::redo(&r);
                 match r.kind {
                     wal::COMMIT | wal::ABORT => {
                         let others = r.ended().1;
@@ -1890,7 +1944,7 @@ impl Db {
             promises: Mutex::new(Vec::new()),
             checked: AtomicU64::new(end),
             started: crate::session::now(),
-            system_id: head.system_id,
+            system_id: if newest == 0 { None } else { crate::control::system_id(folder) }.unwrap_or(head.system_id),
             timeline: AtomicU32::new(head.timeline),
             past: Mutex::new(head.past),
             replay: Mutex::new(None),
@@ -1909,11 +1963,17 @@ impl Db {
         crate::origin::load(&head.origins);
         // The second pass brings the pages up to date, whoever changed them, and the catalog.
         let mut at = head.start;
+        if end > at {
+            crate::journal::log(format!("redo starts at {}", crate::sender::show_place(at)));
+        }
         for n in &logs {
             match wal::replay(&format!("{folder}/wal.{n}"), at, &mut |r, lsn| all.redo(r, lsn, &mut files))? {
                 Ok(end) => at = end,
                 Err(e) => return Ok(Err(e)),
             }
+        }
+        if end > head.start {
+            crate::journal::log(format!("redo done at {}", crate::sender::show_place(end)));
         }
         if !is_standby {
             cluster.storage.txns.end_recovery(next);
@@ -1934,13 +1994,27 @@ impl Db {
         }
         if is_standby {
             *cluster.replay.lock() = Some(crate::standby::Replay::new(cluster, files, promises, next, stop));
-            crate::standby::begin();
+            crate::standby::HAS_CHANGES.store(crate::control::has_changes(folder), Ordering::Release);
+            crate::standby::begin(if least > 0 { least } else { crate::control::least(folder) });
         } else if let Err(e) = cluster.resume_all(promises, &mut files) {
             return Ok(Err(e));
         }
         CURRENT.with(|c| c.set(None));
         crate::peers::adopt(Arc::new(crate::peers::Peer::new(0, 0, "postgres", "postgres", "", false, None)));
-        cluster.checkpoint(true)?;
+        if !is_standby {
+            if let Err(e) = crate::standby::log_running(cluster, match crate::config::get("wal_level").as_str() { "minimal" => wal::MINIMAL, "logical" => wal::LOGICAL, _ => wal::STARTED }) {
+                return Ok(Err(e));
+            }
+        }
+        crate::changes::note_xmins();
+        // After an orderly stop nothing is new.
+        if newest == 0 || is_standby || least > 0 || end > head.start {
+            cluster.checkpoint(true)?;
+        }
+        // The first start does what initdb does for PostgreSQL.
+        tally::count_file(Some(tally::WAL), tally::READS, reads);
+        crate::tally::flush();
+        crate::tally::retire(0, if newest == 0 { "standalone backend" } else { "startup" }, &crate::peers::me().numbers);
         if least > 0 {
             crate::backup::restored(folder, recovers)?;
         }
@@ -2066,6 +2140,8 @@ impl Db {
                 version: Some("1".to_string()).filter(|_| id != 4),
                 encoding: 6,
                 settings: Vec::new(),
+                space: 0,
+                has_login: false,
             };
             self.put(id, Some(Object::Database(Arc::new(database))), 0);
             let db = self.content(id);
@@ -2158,7 +2234,7 @@ impl Db {
                 }
             }
             // One that was set may go back, but a commit doesn't.
-            What::Origin(remote, _) if late.xid == FROZEN => crate::origin::set(late.id, remote),
+            What::Origin(remote, _) if late.xid == NOBODY => crate::origin::set(late.id, remote),
             What::Origin(remote, lsn) => crate::origin::note(late.id, remote, lsn),
         }
         Ok(())
@@ -2192,7 +2268,7 @@ impl Db {
 
     pub fn redo(&self, r: &wal::Record, lsn: u64, files: &mut Found) -> Res<()> {
         match r.kind {
-            wal::COMMIT | wal::PREPARE | wal::ABORT | wal::CHANGES | wal::RUNNING | wal::SWITCH | wal::POINT => Ok(()),
+            wal::COMMIT | wal::PREPARE | wal::ABORT | wal::CHANGES | wal::PIECE | wal::RUNNING | wal::SWITCH | wal::POINT => Ok(()),
             wal::ORIGIN => self.redo_late(Late { xid: r.xid, db: 0, id: r.table, what: What::Origin(u64_at(r.body, 0), lsn) }, files),
             wal::SEQUENCE => {
                 // Numbers that were given out stay so, whatever became of who took them.
@@ -2249,7 +2325,7 @@ impl Db {
             // Whoever had it alone may have changed it.
             if let Some(now) = self.table_by_id(table.id) {
                 if let Err(e) = now.vacuum(&self.storage, None, &|| now.is_wanted()) {
-                    eprintln!("ERROR: could not vacuum \"{}\": {}", now.name, e.msg);
+                    crate::journal::report("ERROR", &crate::types::PgErr::new("XX000", format!("could not vacuum \"{}\": {}", now.name, e.msg)));
                 }
                 Tended::vacuumed(self, &now, true);
             }
@@ -2309,6 +2385,12 @@ impl Cluster {
         let Some(store) = crate::store::get() else { return Ok(()) };
         let mut files = self.files.lock();
         let began = Instant::now();
+        let tells = crate::config::get("log_checkpoints") == "on";
+        let kind = if crate::standby::is_on() { "restartpoint" } else { "checkpoint" };
+        if tells {
+            crate::journal::alone(format!("{kind} starting:{}", if is_urgent { " immediate force wait" } else { " time" }), None);
+        }
+        let before = self.checked();
         let (storage, next) = (&self.storage, files.log + 1);
         let fail = |e: Box<crate::types::PgErr>| io::Error::other(e.msg);
         let file = File::create(format!("{}/wal.{next}", self.folder))?;
@@ -2471,16 +2553,30 @@ impl Cluster {
             all.sync_time += (synced - written).as_micros() as i64;
         }
         crate::changes::save()?;
-        let first = crate::changes::trim_logs(next);
+        crate::times::save(&self.folder)?;
+        let first = crate::changes::trim_logs(next, start, storage.wal.flushed());
+        let mut removed = 0;
         for entry in fs::read_dir(&self.folder)? {
             let name = entry?.file_name().to_string_lossy().to_string();
             let is_older = |kind: &str, than: u64| name.strip_prefix(kind).and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n < than);
-            if is_older("base.", next) || is_older("wal.", first) {
+            if is_older("base.", next) && !name.strip_prefix("base.").and_then(|n| n.parse().ok()).is_some_and(crate::backup::is_held) || is_older("wal.", first) {
+                removed += name.starts_with("wal.") as u32;
                 let _ = fs::remove_file(format!("{}/{name}", self.folder));
             }
         }
+        crate::control::keep(self);
+        crate::archive::forget(&self.folder, start);
         if crate::standby::is_on() {
             crate::archive::clean(self, start);
+        }
+        if tells {
+            let s = |d: Duration| d.as_secs_f64();
+            let (share, far) = (count as f64 * 100.0 / crate::store::buffers().max(1) as f64, start.saturating_sub(before) / 1024);
+            let place = crate::sender::show_place;
+            crate::journal::alone(format!(
+                "{kind} complete: wrote {count} buffers ({share:.1}%), wrote 0 SLRU buffers; 1 WAL file(s) added, {removed} removed, 0 recycled; write={:.3} s, sync={:.3} s, total={:.3} s; sync files=1, longest={2:.3} s, average={2:.3} s; distance={far} kB, estimate={far} kB; lsn={}, redo lsn={}",
+                s(written), s(synced - written), s(began.elapsed()), place(storage.wal.end()), place(start),
+            ), None);
         }
         Ok(())
     }
@@ -2511,6 +2607,12 @@ impl Cluster {
     pub fn join(&self, timeline: u32, past: Vec<(u32, u64)>) {
         *self.past.lock() = past;
         self.timeline.store(timeline, Ordering::Relaxed);
+    }
+
+    /// The next transaction's id and the next oid, the oldest id that is still open, and the first database.
+    pub fn numbers(&self) -> ((u64, u32), u64, u32) {
+        let first = self.databases().iter().map(|d| d.id).min().unwrap_or(1);
+        ((self.storage.txns.next(), self.next_oid.load(Ordering::Relaxed)), self.storage.txns.oldest(), first)
     }
 
     pub fn system_id(&self) -> u64 {
@@ -2546,6 +2648,7 @@ impl Cluster {
     /// Vacuums each database's tables now and then, for as long as the server runs.
     #[unconfined]
     pub fn tidy(&self) {
+        crate::peers::serve_as("autovacuum launcher");
         loop {
             // PostgreSQL looks every minute.
             let pause = crate::config::given("autovacuum_naptime").and_then(|n| crate::settings::read_amount(&n, "s"));
@@ -2563,10 +2666,9 @@ impl Cluster {
     /// Makes checkpoints and keeps memory free, for as long as the server runs.
     #[unconfined]
     pub fn keep(&self) {
-        let me = Arc::new(crate::peers::Peer::new(crate::subscriber::next_number(), 0, "", "", "", false, None));
-        *me.kind.lock() = "checkpointer";
-        let _ = crate::peers::join(me, None, true);
+        crate::peers::serve_as("checkpointer");
         let (mut last, mut noted, mut noted_at) = (Instant::now(), self.checked(), Instant::now());
+        let mut seen = 0;
         loop {
             thread::sleep(Duration::from_millis(100));
             tally::flush();
@@ -2579,13 +2681,18 @@ impl Cluster {
             crate::syncrep::wake();
             // What `synchronous_commit = off` has left.
             let _ = self.storage.wal.sync(self.storage.wal.owed.load(Ordering::Acquire));
+            // What was written without a commit gets to standby servers and subscribers once the server has nothing else to do.
+            let end = self.storage.wal.end();
+            if std::mem::replace(&mut seen, end) == end {
+                let _ = self.storage.wal.sync(end);
+            }
             let grown = self.storage.wal.end() - self.checked.load(Ordering::Relaxed);
             if grown > MOST_LOG || (grown > 0 && last.elapsed() > Duration::from_secs(300)) {
                 let mut all = tally::CHECKPOINTS.lock();
                 if grown > MOST_LOG { all.asked += 1 } else { all.timed += 1 }
                 drop(all);
                 if let Err(e) = self.checkpoint(false) {
-                    eprintln!("ERROR: could not write a checkpoint: {e}");
+                    crate::journal::report("ERROR", &crate::types::PgErr::new("XX000", format!("could not write a checkpoint: {e}")));
                 }
                 last = Instant::now();
             }
@@ -2602,6 +2709,7 @@ impl Db {
             b't' => {
                 let (schema, name, owner, rights) = (r.num(), r.text(), r.num(), r.rights());
                 let heap = files.heap(self, r.num()).clone();
+                let how = Cell::new(0);
                 let columns = r.list(|r| Column {
                     name: r.text(),
                     ty: r.ty(),
@@ -2610,7 +2718,12 @@ impl Db {
                     default: r.option(),
                     is_generated: r.flag(),
                     is_virtual: r.flag(),
-                    storage: if r.flag() { Some(r.num() as u8) } else { None },
+                    storage: {
+                        how.set(if r.flag() { r.num() } else { 0 });
+                        Some(low8(how.get() as u64)).filter(|s| *s != 0)
+                    },
+                    // It shares a number with the storage, as older versions don't have it.
+                    compression: Some(low8((how.get() >> 8) as u64)).filter(|c| *c != 0),
                     stats: if r.flag() { Some(r.num().cast_signed()) } else { None },
                     collation: r.collation(),
                     identity: match r.num() {
@@ -2719,7 +2832,12 @@ impl Db {
                         table.kin.split = Some(Arc::new(split));
                     }
                 }
-                table.kin.bound = match r.num() {
+                let mut kind = r.num();
+                if kind == LEAVES {
+                    table.kin.leaving = r.long().cast_unsigned();
+                    kind = r.num();
+                }
+                table.kin.bound = match kind {
                     0 => None,
                     1 => Some(Bound::Default),
                     2 => Some(Bound::List(r.vals())),
@@ -2855,7 +2973,7 @@ impl Db {
                 part_of: if r.flag() { Some((r.num(), r.num() as usize, r.flag())) } else { None },
                 is_temporary: false,
                 is_unlogged: r.flag(),
-                state: Arc::new(SeqState(Mutex::new((r.long(), r.flag(), 0)))),
+                state: Arc::new(SeqState(Mutex::new((r.long(), r.flag(), 0)), AtomicU64::new(0))),
             })),
             b'y' => {
                 let Some(sort) = Sort::of_letter(r.num() as u8) else { return err("XX001", "an object of an unknown kind is stored".to_string()) };
@@ -2924,7 +3042,10 @@ impl Db {
                 version: r.option(),
                 encoding: r.long(),
                 settings: r.list(|r| (r.num(), r.text(), r.text())),
-            })),
+                space: 0,
+                has_login: false,
+            }
+            .finish())),
             b'n' => Object::Schema(Arc::new(Schema { id, name: r.text(), owner: r.num(), rights: r.rights() })),
             b'r' => Object::Role(Arc::new(Role {
                 id,
@@ -3213,8 +3334,11 @@ pub fn encode(object: &Object) -> Vec<u8> {
                 o.option(c.default.as_deref());
                 o.flag(c.is_generated);
                 o.flag(c.is_virtual);
-                o.flag(c.storage.is_some());
-                c.storage.iter().for_each(|s| o.num(*s as u32));
+                let how = c.storage.unwrap_or(0) as u32 | (c.compression.unwrap_or(0) as u32) << 8;
+                o.flag(how != 0);
+                if how != 0 {
+                    o.num(how);
+                }
                 o.flag(c.stats.is_some());
                 c.stats.iter().for_each(|s| o.num(s.cast_unsigned()));
                 o.collation(c.collation);
@@ -3305,6 +3429,10 @@ pub fn encode(object: &Object) -> Vec<u8> {
                     o.num(k.class);
                     o.num(k.hasher);
                 });
+            }
+            if t.kin.leaving != 0 {
+                o.num(LEAVES);
+                o.long(t.kin.leaving.cast_signed());
             }
             match t.kin.bound.as_deref() {
                 None => o.num(0),
@@ -3477,7 +3605,14 @@ pub fn encode(object: &Object) -> Vec<u8> {
             o.text(&s.rules);
             o.option(s.version.as_deref());
             o.long(s.encoding);
-            o.list(&s.settings, |o, (role, name, value)| {
+            let mut all = s.settings.clone();
+            if s.space != 0 {
+                all.push((ITSELF, "tablespace".to_string(), s.space.to_string()));
+            }
+            if s.has_login {
+                all.push((ITSELF, "login".to_string(), "t".to_string()));
+            }
+            o.list(&all, |o, (role, name, value)| {
                 o.num(*role);
                 o.text(name);
                 o.text(value);
@@ -3640,7 +3775,8 @@ fn read_head(base: &[u8]) -> Res<Head> {
     // As PostgreSQL makes it: from the time, and something that differs between two that start at once.
     let new_id = || (((crate::session::now() / 1_000_000 + 946_684_800) as u64) << 32) | (crate::session::now().cast_unsigned() % 1_000_000) << 12 | std::process::id() as u64 & 0xfff;
     if base.is_empty() {
-        return Ok(Head { system_id: new_id(), timeline: 1, past: Vec::new(), running: Vec::new(), next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), origins: Vec::new(), end: 0 });
+        // As PostgreSQL does, since 0 stands for no place.
+        return Ok(Head { system_id: new_id(), timeline: 1, past: Vec::new(), running: Vec::new(), next_oid: FIRST_OID, next_heap: 1, start: crate::backup::segment_size(), floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), origins: Vec::new(), end: 0 });
     }
     let end = base.len().saturating_sub(8);
     if !(base.starts_with(MAGIC) || base.starts_with(MAGIC_BEFORE)) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {

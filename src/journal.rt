@@ -1,0 +1,687 @@
+//! The server's log, with what the settings under "Reporting and Logging" ask for and as PostgreSQL writes it: as text, as
+//! CSV or as JSON. With `logging_collector` it goes to files of its own, and else to the standard error output.
+//! shortcut: syslog isn't there, nor what `log_parser_stats` and its like ask for, until someone needs them.
+
+use crate::ast::Stmt;
+use crate::config;
+use crate::datetime::{DAY, DAYS, MONTHS, civil, day_of, show_clock};
+use crate::peers::{self, Peer};
+use crate::safe::{at, text_part};
+use crate::settings::{self, Zone};
+use crate::types::PgErr;
+use std::cell::{Cell, RefCell};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// What a session's settings say of statements.
+#[derive(Clone, Copy, Debug)]
+pub struct Wants {
+    /// Those that `log_statement` wants: 0 none, 1 what defines something, 2 also what changes rows, and 3 all.
+    pub statements: u8,
+    /// Whether it wants to know how long statements take, for some or all.
+    pub is_timed: bool,
+    /// Whether it wants to know who waits long for a lock.
+    pub has_waits: bool,
+    /// How severe something has to be, and how severe to come with its statement.
+    least: u8,
+    least_error: u8,
+}
+
+const LEVELS: [&str; 12] = ["DEBUG5", "DEBUG4", "DEBUG3", "DEBUG2", "DEBUG1", "INFO", "NOTICE", "WARNING", "ERROR", "LOG", "FATAL", "PANIC"];
+
+/// How severe a level is for the log, where `LOG` comes after `ERROR`.
+fn rank(level: &str) -> u8 {
+    let level = match level {
+        "DEBUG" => "DEBUG1",
+        "debug" => "debug2",
+        level => level,
+    };
+    LEVELS.iter().position(|l| l.eq_ignore_ascii_case(level)).unwrap_or(9) as u8
+}
+
+impl Wants {
+    /// Reads them from the settings that aren't as usual.
+    pub fn read(value: &dyn Fn(&str) -> Option<String>) -> Wants {
+        let is_given = |name: &str, usual: &str| value(name).is_some_and(|v| v != usual && !v.starts_with('-'));
+        Wants {
+            statements: value("log_statement").map_or(0, |v| ["none", "ddl", "mod", "all"].iter().position(|w| *w == v).unwrap_or(0) as u8),
+            is_timed: is_given("log_duration", "off") || is_given("log_transaction_sample_rate", "0") || ["log_min_duration_statement", "log_min_duration_sample"].iter().any(|n| is_given(n, "")),
+            has_waits: value("log_lock_waits").is_some_and(|v| v == "on"),
+            least: value("log_min_messages").map_or(7, |v| rank(&v)),
+            least_error: value("log_min_error_statement").map_or(8, |v| rank(&v)),
+        }
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        self.statements == 0 && !self.is_timed
+    }
+}
+
+/// What `log_statement` counts a statement as. `inner` finds what `EXECUTE` runs.
+pub fn kind(stmt: &Stmt, inner: &dyn Fn(&str) -> Option<Arc<Stmt>>) -> u8 {
+    match stmt {
+        Stmt::Insert(_) | Stmt::Merge(_) | Stmt::Change(_) | Stmt::Truncate { .. } | Stmt::CopyIn { .. } => 2,
+        Stmt::Explain(stmt, options) => if options.analyze { kind(stmt, inner) } else { 3 },
+        Stmt::Prepare { stmt, .. } | Stmt::Alone(_, stmt) => kind(stmt, inner),
+        Stmt::Execute { name, .. } => inner(name).map_or(3, |s| kind(&s, inner)),
+        Stmt::Select(_) | Stmt::Do(..) | Stmt::CallProcedure(_) | Stmt::PrepareTransaction(_) | Stmt::FinishPrepared { .. } | Stmt::CopyOut { .. } | Stmt::Vacuum(..) => 3,
+        Stmt::Reindex(..) | Stmt::Checkpoint | Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Savepoint(_) | Stmt::Release(_) | Stmt::RollbackTo(_) => 3,
+        Stmt::SetTransaction(..) | Stmt::SetSnapshot(_) | Stmt::Set(..) | Stmt::ResetAll | Stmt::Discard | Stmt::Show(_) | Stmt::LockTable(..) | Stmt::Deallocate(_) => 3,
+        Stmt::Declare { .. } | Stmt::Fetch { .. } | Stmt::Close(_) | Stmt::Constraints(..) | Stmt::Listen(_) | Stmt::Unlisten(_) | Stmt::Notify(..) | Stmt::Nothing(_) => 3,
+        Stmt::Rare(rare) if matches!(**rare, crate::rare::Rare::Load(_)) => 3,
+        _ => 1,
+    }
+}
+
+// Who writes.
+
+/// A client that has no session yet.
+#[derive(Clone, Default, Drop)]
+struct Guest {
+    pid: u32,
+    address: String,
+    since: i64,
+}
+
+thread_local! {
+    static GUEST: RefCell<Guest> = RefCell::new(Guest::default());
+    static LINES: Cell<u64> = const { Cell::new(0) };
+    /// When the transaction began that was last asked about, and whether all of its statements are wanted.
+    static SAMPLED: Cell<(i64, bool)> = const { Cell::new((0, false)) };
+}
+
+/// Has this thread's lines be about a new connection.
+pub fn meet(pid: u32, address: &str) {
+    GUEST.with(|g| *g.borrow_mut() = Guest { pid, address: address.to_string(), since: crate::session::now() });
+}
+
+/// A setting for the session that runs here, or for the server as a whole.
+fn value(name: &str) -> String {
+    match peers::known() {
+        Some(p) if p.pid != 0 && !p.database.is_empty() => settings::current().get(name).unwrap_or_default(),
+        _ => config::get(name),
+    }
+}
+
+/// A client's address and its port, which one on this machine doesn't have.
+pub fn split_address(address: &str) -> (String, String) {
+    match address.parse::<std::net::SocketAddr>() {
+        Ok(a) => (a.ip().to_canonical().to_string(), a.port().to_string()),
+        Err(_) => ("[local]".to_string(), String::new()),
+    }
+}
+
+/// One entry, before it gets its form.
+#[derive(Drop)]
+struct Entry<'a> {
+    level: &'a str,
+    e: &'a PgErr,
+    now: i64,
+    line: u64,
+    pid: u32,
+    /// The session, if a client's.
+    peer: Option<Arc<Peer>>,
+    guest: Guest,
+    app: String,
+    /// The text that the client has sent, and what it does.
+    query: String,
+    has_query: bool,
+    number: i64,
+}
+
+impl Entry<'_> {
+    fn since(&self) -> i64 {
+        self.peer.as_ref().map_or(self.guest.since, |p| p.started)
+    }
+
+    fn kind(&self) -> &'static str {
+        match &self.peer {
+            Some(p) => *p.kind.lock(),
+            None if self.guest.pid != 0 => "client backend",
+            None => "postmaster",
+        }
+    }
+
+    fn address(&self) -> &str {
+        self.peer.as_ref().map_or(self.guest.address.as_str(), |p| p.address.as_str())
+    }
+
+    fn user(&self) -> &str {
+        self.peer.as_ref().map_or("", |p| p.user.as_str())
+    }
+
+    fn database(&self) -> &str {
+        self.peer.as_ref().map_or("", |p| p.database.as_str())
+    }
+
+    fn session(&self) -> String {
+        format!("{:x}.{:x}", unix(self.since()) / 1_000_000, self.pid)
+    }
+
+    fn xid(&self) -> u32 {
+        self.peer.as_ref().map_or(0, |p| p.xid.load(Ordering::Relaxed)) as u32
+    }
+
+    fn virtual_xid(&self) -> String {
+        if self.peer.is_some() { format!("{}/0", self.pid) } else { String::new() }
+    }
+
+    /// What `ps` would show: the statement's first word, or the first two.
+    fn tag(&self) -> String {
+        if !self.has_query {
+            return if self.peer.is_some() { "idle".to_string() } else { String::new() };
+        }
+        let mut words = self.query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(|w| w.to_ascii_uppercase());
+        let first = words.next().unwrap_or_default();
+        match first.as_str() {
+            "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "REFRESH" => format!("{first} {}", words.next().unwrap_or_default()),
+            _ => first,
+        }
+    }
+
+    fn sqlstate(&self) -> &str {
+        self.e.code
+    }
+
+    /// Where in the text the mistake is, counted in characters.
+    fn place(&self) -> usize {
+        let count = |text: &str, at: usize| if at == 0 { 0 } else { text.char_indices().take_while(|c| c.0 + 1 < at).count() + 1 };
+        match &self.e.inner {
+            Some(inner) if self.e.at == 0 => count(&inner.query, inner.at),
+            _ => count(&self.query, self.e.at),
+        }
+    }
+
+    fn prefix(&self, out: &mut String, picture: &str, zone: &Zone) {
+        let mut chars = picture.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            let mut width = String::new();
+            while let Some(d) = chars.next_if(|c| c.is_ascii_digit() || *c == '-' && width.is_empty()) {
+                width.push(d);
+            }
+            let is_client = self.peer.as_ref().is_some_and(|p| !p.database.is_empty() || !p.user.is_empty());
+            let unknown = |text: &str| if text.is_empty() { "[unknown]".to_string() } else { text.to_string() };
+            let (host, port) = split_address(self.address());
+            let has_client = is_client || self.guest.pid != 0;
+            let text = match chars.next() {
+                Some('%') => "%".to_string(),
+                Some('q') if !has_client => return,
+                Some('q') => String::new(),
+                Some('a') if has_client => unknown(&self.app),
+                Some('u') if has_client => unknown(self.user()),
+                Some('d') if has_client => unknown(self.database()),
+                Some('r') if has_client => if port.is_empty() { host } else { format!("{host}({port})") },
+                Some('h') if has_client => host,
+                Some('L') if has_client => host,
+                Some('L') => "[none]".to_string(),
+                Some('b') => self.kind().to_string(),
+                Some('p') => self.pid.to_string(),
+                Some('t') => stamp(self.now, zone, false),
+                Some('m') => stamp(self.now, zone, true),
+                Some('n') => format!("{}.{:03}", unix(self.now) / 1_000_000, unix(self.now) / 1000 % 1000),
+                Some('s') => stamp(self.since(), zone, false),
+                Some('c') => self.session(),
+                Some('l') => self.line.to_string(),
+                Some('i') => self.tag(),
+                Some('v') => self.virtual_xid(),
+                Some('x') => self.xid().to_string(),
+                Some('e') => self.sqlstate().to_string(),
+                Some('Q') => self.number.to_string(),
+                Some(_) => String::new(),
+                None => return,
+            };
+            let wide = width.trim_start_matches('-').parse::<usize>();
+            match wide {
+                Ok(n) if width.starts_with('-') => out.push_str(&format!("{text:<n$}")),
+                Ok(n) => out.push_str(&format!("{text:>n$}")),
+                Err(_) => out.push_str(&text),
+            }
+        }
+    }
+
+    /// Whether the client's statement goes with it.
+    fn shows_query(&self, least: u8, hides: bool) -> bool {
+        self.has_query && !hides && rank(self.level) >= least
+    }
+
+    fn context(&self) -> String {
+        self.e.inner.as_ref().map_or(String::new(), |i| i.context.join("\n"))
+    }
+
+    fn inner_query(&self) -> &str {
+        self.e.inner.as_ref().map_or("", |i| i.query.as_str())
+    }
+
+    fn as_text(&self, shows_query: bool, zone: &Zone) -> String {
+        let picture = value("log_line_prefix");
+        let verbosity = value("log_error_verbosity");
+        let mut out = String::new();
+        let mut line = |name: &str, text: &str| {
+            self.prefix(&mut out, &picture, zone);
+            out.push_str(name);
+            out.push_str(":  ");
+            out.push_str(&text.replace('\n', "\n\t"));
+            out.push('\n');
+        };
+        let place = match self.place() {
+            0 => String::new(),
+            n => format!(" at character {n}"),
+        };
+        let code = if verbosity == "verbose" { format!("{}: ", self.e.code) } else { String::new() };
+        line(self.level, &format!("{code}{}{place}", self.e.msg));
+        if verbosity != "terse" {
+            let parts = [("DETAIL", self.e.detail.as_deref().unwrap_or("")), ("HINT", self.e.hint.as_deref().unwrap_or("")), ("QUERY", self.inner_query()), ("CONTEXT", &self.context())];
+            for (name, text) in parts {
+                if !text.is_empty() {
+                    line(name, text);
+                }
+            }
+        }
+        if shows_query {
+            line("STATEMENT", &self.query);
+        }
+        out
+    }
+
+    fn as_csv(&self, shows_query: bool, zone: &Zone) -> String {
+        let quoted = |text: &str| if text.is_empty() { String::new() } else { format!("\"{}\"", text.replace('"', "\"\"")) };
+        let (host, port) = split_address(self.address());
+        let from = if self.peer.is_none() && self.guest.pid == 0 || self.kind() != "client backend" && self.kind() != "walsender" { String::new() } else if port.is_empty() { host } else { format!("{host}:{port}") };
+        let number = |n: usize| if n == 0 { String::new() } else { n.to_string() };
+        let has_inner = !self.inner_query().is_empty() && self.e.at == 0;
+        let fields = [
+            stamp(self.now, zone, true), quoted(self.user()), quoted(self.database()), self.pid.to_string(), quoted(&from), self.session(), self.line.to_string(), quoted(&self.tag()),
+            stamp(self.since(), zone, false), self.virtual_xid(), self.xid().to_string(), self.level.to_string(), self.sqlstate().to_string(), quoted(&self.e.msg),
+            quoted(self.e.detail.as_deref().unwrap_or("")), quoted(self.e.hint.as_deref().unwrap_or("")), quoted(self.inner_query()), if has_inner { number(self.place()) } else { String::new() },
+            quoted(&self.context()), if shows_query { quoted(&self.query) } else { String::new() }, if shows_query && !has_inner { number(self.place()) } else { String::new() },
+            String::new(), quoted(&self.app), quoted(self.kind()), String::new(), self.number.to_string(),
+        ];
+        fields.join(",") + "\n"
+    }
+
+    fn as_json(&self, shows_query: bool, zone: &Zone) -> String {
+        let mut out = "{".to_string();
+        let mut put = |name: &str, text: &str, is_text: bool| {
+            if text.is_empty() {
+                return;
+            }
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"{name}\":{}", if is_text { crate::json::quote(text) } else { text.to_string() }));
+        };
+        let (host, port) = split_address(self.address());
+        let is_client = matches!(self.kind(), "client backend" | "walsender");
+        let has_inner = !self.inner_query().is_empty() && self.e.at == 0;
+        let place = if self.place() == 0 { String::new() } else { self.place().to_string() };
+        put("timestamp", &stamp(self.now, zone, true), true);
+        put("user", self.user(), true);
+        put("dbname", self.database(), true);
+        put("pid", &self.pid.to_string(), false);
+        if is_client {
+            put("remote_host", &host, true);
+            put("remote_port", &port, false);
+        }
+        put("session_id", &self.session(), true);
+        put("line_num", &self.line.to_string(), false);
+        put("ps", &self.tag(), true);
+        put("session_start", &stamp(self.since(), zone, false), true);
+        put("vxid", &self.virtual_xid(), true);
+        put("txid", &self.xid().to_string(), false);
+        put("error_severity", self.level, true);
+        if self.e.code != "00000" {
+            put("state_code", self.e.code, true);
+        }
+        put("message", &self.e.msg, true);
+        put("detail", self.e.detail.as_deref().unwrap_or(""), true);
+        put("hint", self.e.hint.as_deref().unwrap_or(""), true);
+        put("internal_query", self.inner_query(), true);
+        put("internal_position", if has_inner { &place } else { "" }, false);
+        put("context", &self.context(), true);
+        if shows_query {
+            put("statement", &self.query, true);
+            put("cursor_position", if has_inner { "" } else { &place }, false);
+        }
+        put("application_name", &self.app, true);
+        put("backend_type", self.kind(), true);
+        put("query_id", &self.number.to_string(), false);
+        out + "}\n"
+    }
+}
+
+/// Microseconds since 1970.
+fn unix(t: i64) -> i64 {
+    t + 946_684_800_000_000
+}
+
+/// The zone of `log_timezone`, which is read again only if that changes.
+fn zone() -> Arc<Zone> {
+    static ZONE: Mutex<Option<(String, Arc<Zone>)>> = Mutex::new(None);
+    let name = config::get("log_timezone");
+    let mut known = ZONE.lock();
+    if let Some((_, zone)) = known.as_ref().filter(|z| z.0 == name) {
+        return zone.clone();
+    }
+    let zone = settings::zone_named(&name).unwrap_or_else(|| Arc::new(Zone::fixed(0, "UTC")));
+    *known = Some((name, zone.clone()));
+    zone
+}
+
+/// A moment as the log has it.
+pub fn show_time(t: i64) -> String {
+    stamp(t, &zone(), false)
+}
+
+fn stamp(t: i64, zone: &Zone, has_parts: bool) -> String {
+    let (offset, name) = zone.at(t);
+    let local = t + offset * 1_000_000;
+    let (y, m, d) = civil(local.div_euclid(DAY));
+    let clock = local.rem_euclid(DAY).unsigned_abs();
+    let parts = if has_parts { format!(".{:03}", clock / 1000 % 1000) } else { String::new() };
+    format!("{y:04}-{m:02}-{d:02} {}{parts} {name}", show_clock(clock - clock % 1_000_000))
+}
+
+// What there is to write.
+
+/// Writes something that is no error.
+pub fn log(text: String) {
+    report("LOG", &PgErr::new("00000", text));
+}
+
+/// Writes how large a temporary file was, if that is wanted. The files have no names, so it gets one that tells whose it was.
+pub fn note_file(size: u64) {
+    let least = settings::in_unit(&value("log_temp_files"), "kB").parse::<i64>().unwrap_or(-1);
+    if least >= 0 && size >= least.unsigned_abs() * 1024 {
+        log(format!("temporary file: path \"base/pgsql_tmp/pgsql_tmp{}\", size {size}", peers::known().map_or(0, |p| p.pid)));
+    }
+}
+
+/// Writes what another thread has found out about a session.
+pub fn log_for(peer: &Arc<Peer>, text: String, detail: String) {
+    peers::adopt(peer.clone());
+    report("LOG", &PgErr { detail: Some(detail), ..PgErr::new("00000", text) });
+    peers::forget();
+}
+
+/// Writes an error, a warning or the like, with the client's statement if it is severe enough.
+pub fn report(level: &str, e: &PgErr) {
+    write(level, e, false);
+}
+
+pub fn write(level: &str, e: &PgErr, hides: bool) {
+    let wants = match peers::known() {
+        Some(p) if p.pid != 0 && !p.database.is_empty() => settings::ask(|s| s.logs),
+        _ => config::base().map_or(Wants::read(&|_| None), |b| b.logs),
+    };
+    if rank(level) < wants.least {
+        return;
+    }
+    let level = if level.starts_with("DEBUG") { "DEBUG" } else { level };
+    let peer = peers::known().filter(|p| p.pid != 0);
+    let guest = GUEST.with(|g| g.borrow().clone());
+    let line = LINES.with(|l| l.replace(l.get() + 1)) + 1;
+    let doing = peer.as_ref().map(|p| p.doing.lock().clone()).unwrap_or_default();
+    let pid = peer.as_ref().map_or(if guest.pid != 0 { guest.pid } else { std::process::id() }, |p| p.pid);
+    let has_query = doing.state == "active" && !doing.query.is_empty();
+    let entry = Entry { level, e, now: crate::session::now(), line, pid, peer, guest, app: doing.app.clone(), query: doing.query.clone(), has_query, number: doing.number };
+    let shows_query = entry.shows_query(wants.least_error, hides);
+    let zone = zone();
+    let kinds = config::list("log_destination");
+    let wants_kind = |kind: &str| kinds.iter().any(|k| k.eq_ignore_ascii_case(kind));
+    let mut files = FILES.lock();
+    let Some(files) = files.as_mut() else {
+        eprint!("{}", entry.as_text(shows_query, &zone));
+        return;
+    };
+    files.turn(&kinds, &zone);
+    for (i, kind) in KINDS.iter().enumerate() {
+        if wants_kind(kind.0) {
+            let text = match i {
+                0 => entry.as_text(shows_query, &zone),
+                1 => entry.as_csv(shows_query, &zone),
+                _ => entry.as_json(shows_query, &zone),
+            };
+            files.put(i, &text);
+        }
+    }
+}
+
+/// Writes something without the client's statement, as that is part of it or has nothing to do with it.
+pub fn alone(what: String, detail: Option<String>) {
+    write("LOG", &PgErr { detail, ..PgErr::new("00000", what) }, true);
+}
+
+/// Writes how long a statement took since `began`, if that is wanted. It comes with the text unless that is there already.
+pub fn ends(began: i64, was_logged: bool, what: impl FnOnce() -> (String, Option<String>) + Drop) {
+    if !settings::ask(|s| s.logs.is_timed) {
+        return;
+    }
+    let now = settings::current();
+    let ms = (crate::session::now() - began).max(0) as f64 / 1000.0;
+    let number = |name: &str| now.get(name).and_then(|v| settings::in_unit(&v, "ms").parse::<f64>().ok()).unwrap_or(-1.0);
+    let is_over = |name: &str| (0.0..=ms).contains(&number(name));
+    let is_picked = |rate: f64| rate > 0.0 && (rate >= 1.0 || crate::math::random() <= rate);
+    let shows = is_over("log_min_duration_statement") || is_over("log_min_duration_sample") && is_picked(number("log_statement_sample_rate")) || {
+        let rate = number("log_transaction_sample_rate");
+        let start = peers::me().doing.lock().xact_start;
+        rate > 0.0 && SAMPLED.with(|s| {
+            if s.get().0 != start || start == 0 {
+                s.set((start, is_picked(rate)));
+            }
+            s.get().1
+        })
+    };
+    if shows && !was_logged {
+        let (what, detail) = what();
+        alone(format!("duration: {ms:.3} ms  {what}"), detail);
+    } else if shows || now.get("log_duration").as_deref() == Some("on") {
+        alone(format!("duration: {ms:.3} ms"), None);
+    }
+}
+
+/// Whether `log_connections` wants to know of a step.
+pub fn wants_step(step: &str) -> bool {
+    let asked = config::get("log_connections").to_ascii_lowercase();
+    match asked.trim() {
+        "" | "off" | "false" | "no" | "0" => false,
+        "on" | "true" | "yes" | "1" => step != "setup_durations",
+        asked => asked.split(',').map(|w| w.trim()).any(|w| w == step || w == "all"),
+    }
+}
+
+// Files.
+
+/// What log files there are, and how each one's name ends.
+const KINDS: [(&str, &str); 3] = [("stderr", ""), ("csvlog", ".csv"), ("jsonlog", ".json")];
+
+/// An open file, and what is in it.
+#[derive(Drop)]
+struct Open {
+    path: String,
+    file: File,
+    size: u64,
+}
+
+#[derive(Default, Drop)]
+struct Files {
+    folder: String,
+    open: [Option<Open>; 3],
+    /// When the next ones are due, or 0.
+    next: i64,
+    is_asked: bool,
+}
+
+static FILES: Mutex<Option<Files>> = Mutex::new(None);
+/// Whether the log goes to files.
+static COLLECTS: AtomicBool = AtomicBool::new(false);
+
+/// Has the log go to files from now on, if the settings say so.
+pub fn collect(folder: &str) {
+    if config::get("logging_collector") != "on" {
+        return;
+    }
+    let hint = format!("Future log output will appear in directory \"{}\".", config::get("log_directory"));
+    report("LOG", &PgErr { hint: Some(hint), ..PgErr::new("00000", "redirecting log output to logging collector process".to_string()) });
+    *FILES.lock() = Some(Files { folder: folder.to_string(), ..Files::default() });
+    COLLECTS.store(true, Ordering::Relaxed);
+}
+
+/// Has the next line go to new files. False if there are none.
+pub fn rotate() -> bool {
+    if let Some(files) = FILES.lock().as_mut() {
+        files.is_asked = true;
+    }
+    COLLECTS.load(Ordering::Relaxed)
+}
+
+/// The file that the log goes to now, in a form or in the first that there is.
+pub fn current(kind: Option<&str>) -> Option<String> {
+    let files = FILES.lock();
+    let files = files.as_ref()?;
+    KINDS.iter().zip(&files.open).filter(|(k, _)| kind.is_none_or(|kind| k.0 == kind)).find_map(|(_, f)| Some(f.as_ref()?.path.clone()))
+}
+
+fn amount(name: &str, unit: &str) -> i64 {
+    config::base().and_then(|b| b.get(name)).and_then(|v| settings::in_unit(&v, unit).parse().ok()).unwrap_or(0)
+}
+
+impl Files {
+    /// Opens what is wanted and not open, or everything anew when it is time for that.
+    #[unconfined]
+    fn turn(&mut self, kinds: &[String], zone: &Zone) {
+        let now = crate::session::now();
+        let age = amount("log_rotation_age", "min") * 60_000_000;
+        let most = amount("log_rotation_size", "kB") * 1024;
+        let is_due = self.next != 0 && now >= self.next;
+        let is_full = most > 0 && self.open.iter().flatten().any(|f| f.size >= most.unsigned_abs());
+        let is_new = is_due || is_full || std::mem::take(&mut self.is_asked);
+        if is_new || self.next == 0 && age > 0 {
+            // They turn when the local clock does, such as at midnight.
+            let local = now + zone.at(now).0 * 1_000_000;
+            self.next = if age > 0 { now + age - local.rem_euclid(age) } else { 0 };
+        }
+        let wants = |kind: &str| kind == "stderr" || kinds.iter().any(|k| k.eq_ignore_ascii_case(kind));
+        let mut has_changed = false;
+        for ((kind, end), open) in KINDS.iter().zip(&mut self.open) {
+            if !wants(kind) {
+                has_changed |= open.take().is_some();
+                continue;
+            }
+            if open.is_some() && !is_new {
+                continue;
+            }
+            let folder = config::get("log_directory");
+            let inside = if folder.starts_with('/') { folder.clone() } else { format!("{}/{folder}", self.folder) };
+            let name = name_at(&config::get("log_filename"), now, zone);
+            let path = if end.is_empty() { name } else { format!("{}{end}", name.strip_suffix(".log").unwrap_or(&name)) };
+            let is_same = open.as_ref().is_some_and(|o| o.path == format!("{folder}/{path}"));
+            let empties = is_due && !is_same && config::get("log_truncate_on_rotation") == "on";
+            let mode = u32::from_str_radix(&config::get("log_file_mode"), 8).unwrap_or(0o600);
+            if !std::path::Path::new(&inside).exists() {
+                let _ = std::fs::create_dir_all(&inside);
+                let _ = std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o700));
+            }
+            match OpenOptions::new().create(true).write(true).append(!empties).truncate(empties).mode(mode).open(format!("{inside}/{path}")) {
+                Ok(file) => {
+                    let size = file.metadata().map_or(0, |m| m.len());
+                    *open = Some(Open { path: format!("{folder}/{path}"), file, size });
+                    has_changed = true;
+                }
+                Err(e) => eprintln!("LOG:  could not open log file \"{folder}/{path}\": {}", crate::system::os_error(&e)),
+            }
+        }
+        if has_changed {
+            let all: String = KINDS.iter().zip(&self.open).filter_map(|(k, f)| Some(format!("{} {}\n", k.0, f.as_ref()?.path))).collect();
+            let new = format!("{}/current_logfiles.tmp", self.folder);
+            let _ = std::fs::write(&new, all).and_then(|()| std::fs::rename(&new, format!("{}/current_logfiles", self.folder)));
+        }
+    }
+
+    #[unconfined]
+    fn put(&mut self, i: usize, text: &str) {
+        match self.open.get_mut(i).and_then(|o| o.as_mut()) {
+            Some(open) => {
+                open.size += text.len() as u64;
+                if open.file.write_all(text.as_bytes()).is_err() {
+                    eprint!("{text}");
+                }
+            }
+            None => eprint!("{text}"),
+        }
+    }
+}
+
+/// A file's name from a picture as `strftime` has it.
+fn name_at(picture: &str, t: i64, zone: &Zone) -> String {
+    let (offset, name) = zone.at(t);
+    let local = t + offset * 1_000_000;
+    let day = local.div_euclid(DAY);
+    let (y, m, d) = civil(day);
+    let s = local.rem_euclid(DAY) / 1_000_000;
+    let week = (day + 6).rem_euclid(7);
+    let (weekday, month) = (*at(&DAYS, week as usize), *at(&MONTHS, m as usize - 1));
+    let mut out = String::new();
+    let mut chars = picture.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        out.push_str(&match chars.next() {
+            Some('Y') => y.to_string(),
+            Some('y') => format!("{:02}", y.rem_euclid(100)),
+            Some('m') => format!("{m:02}"),
+            Some('d') => format!("{d:02}"),
+            Some('e') => format!("{d:2}"),
+            Some('H') => format!("{:02}", s / 3600),
+            Some('I') => format!("{:02}", (s / 3600 + 11) % 12 + 1),
+            Some('M') => format!("{:02}", s / 60 % 60),
+            Some('S') => format!("{:02}", s % 60),
+            Some('p') => if s < 43_200 { "AM" } else { "PM" }.to_string(),
+            Some('j') => format!("{:03}", day - day_of(y, 1, 1) + 1),
+            Some('F') => format!("{y}-{m:02}-{d:02}"),
+            Some('T') => format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+            Some('s') => (unix(t) / 1_000_000).to_string(),
+            Some('w') => week.to_string(),
+            Some('u') => ((week + 6) % 7 + 1).to_string(),
+            Some('a') => text_part(weekday, 0, 3).to_string(),
+            Some('A') => weekday.to_string(),
+            Some('b' | 'h') => text_part(month, 0, 3).to_string(),
+            Some('B') => month.to_string(),
+            Some('Z') => name.clone(),
+            Some('%') => "%".to_string(),
+            Some(other) => format!("%{other}"),
+            None => "%".to_string(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forms() {
+        let zone = Zone::fixed(19_800, "IST");
+        // 2026-12-27 00:13:05.25 there.
+        let t = (day_of(2026, 12, 26) * DAY) + (18 * 3600 + 43 * 60 + 5) * 1_000_000 + 250_000;
+        assert_eq!(stamp(t, &zone, true), "2026-12-27 00:13:05.250 IST");
+        assert_eq!(name_at("p-%Y-%m-%d_%H%M%S-%a-%B-%j-%I%p-%u.log", t, &zone), "p-2026-12-27_001305-Sun-December-361-12AM-7.log");
+        let e = PgErr { detail: Some("a\nb".to_string()), at: 8, ..PgErr::new("42703", "say \"x\"".to_string()) };
+        let guest = Guest { pid: 7, address: "127.0.0.1:99".to_string(), since: t };
+        let entry = Entry { level: "ERROR", e: &e, now: t, line: 3, pid: 7, peer: None, guest, app: "app".to_string(), query: "select x".to_string(), has_query: true, number: 0 };
+        let mut out = String::new();
+        entry.prefix(&mut out, "%p|%5l|%-4l|%r|%a|%u|%e|%i|%q%%", &zone);
+        assert_eq!(out, "7|    3|3   |127.0.0.1(99)|app|[unknown]|42703|SELECT|%");
+        assert!(entry.as_csv(true, &zone).contains(",ERROR,42703,\"say \"\"x\"\"\",\"a\nb\",,,,,\"select x\",8,,\"app\",\"client backend\",,0\n"));
+        assert!(entry.as_json(true, &zone).contains("\"message\":\"say \\\"x\\\"\",\"detail\":\"a\\nb\",\"statement\":\"select x\",\"cursor_position\":8,"));
+    }
+}

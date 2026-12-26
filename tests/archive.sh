@@ -17,7 +17,7 @@ copy() { "$bin/pg_basebackup" -h "$d" -p "$1" -U postgres -D "$d/$2" -c fast "${
 archiving=(-c archive_mode=on -c "archive_command=test ! -f $d/arch/%f && cp %p $d/arch/%f")
 restore=(-c "restore_command=cp $d/arch/%f \"%p\"")
 
-is "a command that takes a shell" "$("$binary" -D "$d/x" -p $c -c 'archive_command=gzip < %p > /x/%f' 2>&1 | tail -1 | cut -c1-90)" 'FATAL: the command in "archive_command" is not supported, as this server can'\''t start progr'
+is "a command that takes a shell" "$("$binary" -D "$d/x" -p $c -c 'archive_command=gzip < %p > /x/%f' 2>&1 | tail -1 | sed 's/.*FATAL/FATAL/' | cut -c1-90)" 'FATAL:  the command in "archive_command" is not supported, as this server can'\''t start prog'
 start $a "${archiving[@]}"
 at $a -c "create table t(n int primary key, x text); insert into t select g, repeat('a', 200) from generate_series(1, 1000) g"
 is "a backup" "$(copy $a base -X none)" "NOTICE:  all required WAL segments have been archived"
@@ -42,9 +42,9 @@ want='1003|2002 1004 2 ' recover "to a time" -c "recovery_target_time=$time" "${
 want='1004|2003 1005 2 ' recover "to a place" -c "recovery_target_lsn=$place" -c recovery_target_inclusive=off "${promote[@]}"
 want='1000|1000 1001 2 ' recover "to where all is consistent" -c recovery_target=immediate "${promote[@]}"
 rm -rf "${d:?}/$b"; cp -r "$d/base" "$d/$b"; touch "$d/$b/recovery.signal"
-run $b "${restore[@]}" -c recovery_target_name=nowhere; for _ in $(seq 100); do kill -0 "$(cat "$d/$b.pid")" 2> /dev/null || break; sleep 0.1; done; is "to nowhere" "$(tail -1 "$d/$b.log")" "FATAL: recovery ended before configured recovery target was reached"
+run $b "${restore[@]}" -c recovery_target_name=nowhere; for _ in $(seq 100); do kill -0 "$(cat "$d/$b.pid")" 2> /dev/null || break; sleep 0.1; done; is "to nowhere" "$(tail -1 "$d/$b.log" | sed 's/.*FATAL/FATAL/')" "FATAL:  recovery ended before configured recovery target was reached"
 rm -rf "${d:?}/$b"; cp -r "$d/base" "$d/$b"; touch "$d/$b/recovery.signal"
-is "without a command" "$(timeout 5 "$binary" -D "$d/$b" -p $b 2>&1 | tail -1)" 'FATAL: must specify "restore_command" when standby mode is not enabled'
+is "without a command" "$(timeout 5 "$binary" -D "$d/$b" -p $b 2>&1 | tail -1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  must specify "restore_command" when standby mode is not enabled'
 is "two targets" "$(timeout 5 "$binary" -D "$d/$b" -p $b "${restore[@]}" -c recovery_target_name=a -c recovery_target_xid=5 2>&1 | grep -c 'multiple recovery targets')" 1
 # It stops for a look, and goes on as a primary, which archives its own history.
 start $b "${restore[@]}" "${archiving[@]}" -c recovery_target_name=here; until_is "a pause" $b "select pg_get_wal_replay_pause_state()" paused

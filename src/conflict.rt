@@ -1,0 +1,175 @@
+//! What a subscription says of changes that don't fit what is here, as PostgreSQL does.
+
+use crate::ast::Stmt;
+use crate::catalog::{quote_name, quote_text};
+use crate::db;
+use crate::eval::Ctx;
+use crate::family::Family;
+use crate::heap::{Index, Table};
+use crate::modify::shown_row;
+use crate::safe::at;
+use crate::session::Session;
+use crate::subscribe;
+use crate::times;
+use crate::types::{PgErr, Res, Ty, Val, show_string};
+use std::sync::Arc;
+
+/// A row here that is in the way, and the transaction that made it.
+#[derive(Drop)]
+struct Found {
+    xid: u64,
+    row: Vec<Val<'static>>,
+}
+
+/// A change that has come: the table that it is for, the new row and what was to find the old one, where columns that didn't
+/// come are null.
+#[derive(Drop)]
+pub struct Change {
+    pub table: Arc<Table>,
+    pub new: Option<Vec<Val<'static>>>,
+    pub key: Option<Vec<Val<'static>>>,
+}
+
+/// The columns by which a row is known here.
+fn identity(t: &Table) -> Option<Vec<usize>> {
+    let index = t.indexes.iter().find(|i| if t.replica.0 == b'i' { i.id == t.replica.1 } else { i.is_primary && !i.is_deferrable })?;
+    Some(index.columns().into_iter().take(index.keys.len()).collect())
+}
+
+pub fn whole_name(table: &Table) -> String {
+    format!("{}.{}", quote_name(&crate::catalog::schema_name(table.schema).unwrap_or_default()), quote_name(&table.name))
+}
+
+fn literal(v: &Val, ty: Ty) -> String {
+    if v.is_null() { format!("NULL::{}", ty.name()) } else { format!("{}::{}", quote_text(&show_string(v, ty)), ty.name()) }
+}
+
+/// `modified locally in transaction 7 at …`, as far as that is known. `other` is what comes before an origin's name.
+fn made(xid: u64, other: &str) -> String {
+    let xid32 = crate::safe::low32(xid);
+    let Some((time, origin)) = times::of(xid) else { return format!("modified in transaction {xid32}") };
+    let time = show_string(&Val::Time(time), Ty::from_oid(1184));
+    match (origin, crate::origin::name(origin)) {
+        (0, _) => format!("modified locally in transaction {xid32} at {time}"),
+        (_, Some(name)) => format!("modified by {other}origin \"{name}\" in transaction {xid32} at {time}"),
+        _ => format!("modified by a non-existent origin in transaction {xid32} at {time}"),
+    }
+}
+
+/// The rows of a table itself, but not of its partitions, that have some values.
+fn find(s: &mut Session, table: &Table, tests: &[(usize, &Val)], is_only: bool, nulls_equal: bool) -> Res<Option<(u32, Found)>> {
+    let tests: Vec<String> = tests.iter().map(|(i, v)| {
+        let c = at(&table.columns, *i);
+        format!("t.{} {} {}", quote_name(&c.name), if nulls_equal { "IS NOT DISTINCT FROM" } else { "=" }, literal(v, c.ty))
+    }).collect();
+    let text = format!("SELECT t.tableoid, t.xmin, t.* FROM {}{} t WHERE {} LIMIT 1", if is_only { "ONLY " } else { "" }, whole_name(table), tests.join(" AND "));
+    let Some(Stmt::Select(query)) = crate::sql::parse(&text)?.pop() else { return Ok(None) };
+    let Some(mut row) = s.query(&query)?.2.pop() else { return Ok(None) };
+    let rest = row.split_off(2);
+    let number = |i: usize| if let Some(Val::Int(n)) = row.get(i) { n.cast_unsigned() } else { 0 };
+    Ok(Some((number(0) as u32, Found { xid: number(1), row: rest })))
+}
+
+impl Change {
+    /// The partition that it is for, if the table has any.
+    pub fn leaf(self) -> Change {
+        if self.table.kin.split.is_none() {
+            return self;
+        }
+        let found = Family::of(db::the(), &self.table, false).ok().flatten().and_then(|family| {
+            let member = family.route(self.key.as_ref().or(self.new.as_ref())?, &Ctx::plain()).ok()?;
+            let of = |row: &Option<Vec<Val<'static>>>| row.as_ref().map(|r| member.of_root(r));
+            Some(Change { table: member.table.clone(), new: of(&self.new), key: of(&self.key) })
+        });
+        found.unwrap_or(self)
+    }
+
+    /// `Existing local row (…); remote row (…); replica identity (a)=(1).`
+    fn values(&self, first: Option<String>, local: Option<&[Val]>, has_key: bool) -> String {
+        let mut parts: Vec<String> = first.into_iter().collect();
+        let show = |row: &[Val]| shown_row(&self.table, row, &[]);
+        parts.extend(local.and_then(show).map(|r| format!("existing local row {r}")));
+        parts.extend(self.new.as_deref().and_then(show).map(|r| format!("remote row {r}")));
+        if let Some(key) = self.key.as_ref().filter(|_| has_key) {
+            parts.extend(match identity(&self.table) {
+                Some(columns) => {
+                    let names: Vec<&str> = columns.iter().map(|i| at(&self.table.columns, *i).name.as_str()).collect();
+                    let values: Vec<String> = columns.iter().map(|i| if at(key, *i).is_null() { "null".to_string() } else { show_string(at(key, *i), at(&self.table.columns, *i).ty) }).collect();
+                    Some(format!("replica identity ({})=({})", names.join(", "), values.join(", ")))
+                }
+                None => show(key).map(|r| format!("replica identity full {r}")),
+            });
+        }
+        let text = parts.join("; ");
+        let mut rest = text.chars();
+        let head = rest.next().map_or(String::new(), |c| c.to_uppercase().to_string());
+        format!("{head}{}.", rest.as_str())
+    }
+
+    fn message(&self, kind: &str) -> String {
+        let schema = crate::catalog::schema_name(self.table.schema).unwrap_or_default();
+        format!("conflict detected on relation \"{schema}.{}\": conflict={kind}", self.table.name)
+    }
+
+    /// Notes a row that isn't here. The change is left out.
+    pub fn missing(self, sub: u32) {
+        let c = self.leaf();
+        let (kind, what) = if c.new.is_some() { ("update_missing", "updated") } else { ("delete_missing", "deleted") };
+        subscribe::count(sub, &format!("confl_{kind}"));
+        let detail = format!("Could not find the row to be {what}.\n{}", c.values(None, None, true));
+        crate::journal::write("LOG", &PgErr { detail: Some(detail), ..PgErr::new("40001", c.message(kind)) }, true);
+    }
+
+    /// Notes a row that someone else has changed since this publisher did. That one is changed anyway.
+    pub fn differs(self, s: &mut Session, sub: u32) -> Res<()> {
+        let Some(key) = &self.key else { return Ok(()) };
+        let columns = identity(&self.table).unwrap_or_else(|| (0..self.table.columns.len()).collect());
+        let tests: Vec<(usize, &Val)> = columns.iter().map(|i| (*i, at(key, *i))).collect();
+        let Some((id, found)) = find(s, &self.table, &tests, false, true)? else { return Ok(()) };
+        if times::of(found.xid).is_none_or(|t| t.1 == sub) {
+            return Ok(());
+        }
+        // Partitions may have their columns in another order.
+        let (c, local) = if id == self.table.id {
+            (self, Some(found.row))
+        } else {
+            let local = Change { table: self.table.clone(), new: Some(found.row), key: None }.leaf().new;
+            (self.leaf(), local)
+        };
+        let (kind, what) = if c.new.is_some() { ("update_origin_differs", "Updating") } else { ("delete_origin_differs", "Deleting") };
+        subscribe::count(sub, &format!("confl_{kind}"));
+        let detail = format!("{what} the row that was {}.\n{}", made(found.xid, "a different "), c.values(None, local.as_deref(), true));
+        crate::journal::write("LOG", &PgErr { detail: Some(detail), ..PgErr::new("40001", c.message(kind)) }, true);
+        Ok(())
+    }
+
+    /// The error for a row that has a key which others have. It is looked for after the transaction has been taken back.
+    pub fn exists(self, s: &mut Session, sub: u32, e: Box<PgErr>) -> Box<PgErr> {
+        let is_update = self.key.is_some();
+        let c = self.leaf();
+        let Some(new) = &c.new else { return e };
+        let mut details = Vec::new();
+        for i in c.table.indexes.iter().filter(|i| i.is_unique && !i.is_deferrable && i.filter.is_none() && i.is_btree) {
+            if let Ok(Some(found)) = in_the_way(s, &c.table, i, new) {
+                let made = format!("Key already exists in unique index \"{}\", {}.", i.name, made(found.xid, ""));
+                let key = format!("Key {}", i.describe_row(new, &c.table));
+                details.push(format!("{made}\n{}", c.values(Some(key), Some(&found.row), is_update)));
+            }
+        }
+        if details.is_empty() {
+            return e;
+        }
+        let kind = if details.len() > 1 { "multiple_unique_conflicts" } else if is_update { "update_exists" } else { "insert_exists" };
+        subscribe::count(sub, &format!("confl_{kind}"));
+        Box::new(PgErr { detail: Some(details.join("\n")), ..PgErr::new("23505", c.message(kind)) })
+    }
+}
+
+/// The row that has the same key.
+/// shortcut: indexes over expressions aren't looked at. The error then says what it does without a subscription.
+fn in_the_way(s: &mut Session, table: &Table, index: &Index, new: &[Val<'static>]) -> Res<Option<Found>> {
+    let columns: Option<Vec<usize>> = index.keys.iter().map(|x| if let crate::expr::X::Col(i) = crate::derive::unkeyed(x) { Some(*i) } else { None }).collect();
+    let Some(columns) = columns else { return Ok(None) };
+    let tests: Vec<(usize, &Val)> = columns.iter().map(|i| (*i, at(new, *i))).collect();
+    Ok(find(s, table, &tests, true, index.nulls_equal)?.map(|f| f.1))
+}

@@ -1,24 +1,38 @@
 //! Finds the first rows of an order by going along an index that has it, in place of sorting all rows.
 
-use crate::derive::{as_key, column_of, is_on, unkeyed};
-use crate::exec::{Exec, Share, is_shareable};
-use crate::expr::{Agg, AggFunc, X, is_same, split};
-use crate::heap::{self, Reading, Table, Tid, page_of, slot_of, tid};
-use crate::plan::{Bounds, IndexJoin, Join, Path, Plan, SortKey, bounds, compared, covers, is_tiny};
+use crate::cells::{Area, Near};
+use crate::derive::{as_key, is_on, unkeyed};
+use crate::early::{Order, order_of, through};
+use crate::eval::{NO_ROW, eval};
+use crate::exec::{Exec, Given, Share, is_shareable};
+use crate::expr::{Agg, AggFunc, X, is_constant, is_same, split};
+use crate::only::Only;
+use crate::funcs;
+use crate::geo;
+use crate::ast::Op;
+use crate::heap::{self, Index, Reading, Table, Tid, page_of, slot_of, tid};
+use crate::invert::{Kind, column_of as byte_of};
+use crate::plan::{Bounds, IndexJoin, Join, Path, Plan, SortKey, bounds, compared, covers, guess, is_tiny};
 use crate::safe::{at, part};
 use crate::tally;
 use crate::tree::Key;
-use crate::types::{Res, Val};
-use std::sync::atomic::{AtomicUsize, Ordering as Memory};
+use crate::types::{Res, Ty, Val};
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as Memory};
 
 /// How many entries it may take in any table. In a big one it's a part of its rows.
 const LEAST: usize = 1000;
 const SHARE: usize = 32;
+/// Of tables with more rows, only as many as of one with these are read in the order of an index.
+const FEW: f64 = 50_000.0;
 
 /// A scan that goes along an index.
 #[derive(Drop)]
 pub struct Walk {
     pub path: Path,
+    /// How it does without the table.
+    pub only: Option<Arc<Only>>,
     pub is_back: bool,
     /// Whether nulls come first, if that is not where they are on the way.
     nulls: Option<bool>,
@@ -26,31 +40,81 @@ pub struct Walk {
     pub known: usize,
     /// Whether those are all.
     pub is_whole: bool,
+    /// Whether only rows with a value matter.
+    pub skips_nulls: bool,
+    /// The point from which it goes to what is farther and farther away, if that is the order.
+    pub near: Option<Nearest>,
     /// How many entries it may still look at. Rows that its conditions keep out may be too many, and then it was the
     /// wrong way.
     left: AtomicUsize,
 }
 
-/// The scan that a plan's rows come from, and what some of the plan's columns are there. Those that can't be said and
-/// all after them are left out.
-fn source(mut plan: &Plan, mut keys: Vec<X>) -> Option<(&Plan, Vec<X>)> {
+/// A distance that an index of areas has the order of.
+#[derive(Drop)]
+pub struct Nearest {
+    /// The whole expression.
+    pub x: X,
+    /// What the distance is from.
+    from: X,
+    /// Which of the index's keys it is of.
+    key: usize,
+    is_plain: bool,
+    /// The bits of the distance that all rows from here on have at least.
+    far: AtomicU64,
+}
+
+/// An index of areas that has them in the order of an expression.
+fn nearest(table: &Table, x: &X, conditions: &[X]) -> Option<Walk> {
+    let X::Call(info, args) = x else { return None };
+    let ([a, b], [first, second]) = (args.as_slice(), info.args.as_slice()) else { return None };
+    let is_plain = match funcs::symbol(info.proc)? {
+        "point_distance" => true,
+        "dist_bp" | "dist_pb" | "dist_cpoint" | "dist_pc" | "dist_polyp" | "dist_ppoly" => false,
+        _ => return None,
+    };
+    let kind = if is_plain { Kind::Points } else { Kind::Shapes };
+    for index in table.indexes.iter().filter(|i| !i.is_btree && i.is_ready() && covers(i, conditions)) {
+        for (key, (of, shown)) in index.keys.iter().zip(&index.shown).enumerate() {
+            let is_from = |x: &X, ty: Ty| is_constant(x) && ty.base() == Ty::Other(geo::POINT);
+            let from = if shown.kind != kind {
+                continue;
+            } else if is_same(a, of) && is_from(b, *second) {
+                b
+            } else if is_same(b, of) && is_from(a, *first) {
+                a
+            } else {
+                continue;
+            };
+            let near = Nearest { x: x.clone(), from: from.clone(), key, is_plain, far: AtomicU64::new(0) };
+            let path = Path::Index { index: index.clone(), equal: Vec::new(), low: None, high: None };
+            let left = AtomicUsize::new(LEAST + table.heap.row_count() / SHARE);
+            return Some(Walk { path, only: None, is_back: false, nulls: None, known: 1, is_whole: false, skips_nulls: false, near: Some(near), left });
+        }
+    }
+    None
+}
+
+/// The scan that a plan's rows come from, and what some values made of the plan's columns are there. Those that can't be
+/// said and all after them are left out.
+fn source<'p>(given: Given, mut plan: &'p Plan, mut keys: Order) -> Option<(&'p Plan, Order)> {
     loop {
-        let known = |keys: &[X], of: &dyn Fn(usize) -> Option<X>| -> Vec<X> { keys.iter().map_while(|k| if let X::Col(c) = k { of(*c) } else { None }).collect() };
+        let outer = |columns: &[usize]| columns.iter().map(|c| X::Col(*c)).collect::<Vec<X>>();
         match plan {
             Plan::Scan { .. } => return Some((plan, keys)),
-            Plan::Gate(input, x) | Plan::Filter(input, x) if is_shareable(x) => plan = input,
+            Plan::Gate(input, x) | Plan::Filter(input, x, _) if is_shareable(x) => plan = input,
             Plan::Project(input, list) if list.iter().all(is_shareable) => {
-                keys = known(&keys, &|c| list.get(c).cloned());
+                keys = through(keys, list);
                 plan = input;
             }
             Plan::Join(join) if !join.is_full => {
-                keys = known(&keys, &|c| join.outer_columns.get(c).map(|c| X::Col(*c)));
+                keys = through(keys, &outer(&join.outer_columns));
                 plan = &join.outer;
             }
             Plan::IndexJoin(join) => {
-                keys = known(&keys, &|c| join.outer_columns.get(c).map(|c| X::Col(*c)));
+                keys = through(keys, &outer(&join.outer_columns));
                 plan = &join.outer;
             }
+            Plan::Append(list) => plan = given.branch(plan).and_then(|i| list.get(i))?,
             _ => return None,
         }
         if keys.is_empty() {
@@ -60,39 +124,68 @@ fn source(mut plan: &Plan, mut keys: Vec<X>) -> Option<(&Plan, Vec<X>)> {
 }
 
 /// How to get the first `most` rows of an order along an index, if that may be less work than to sort all.
-pub fn walk_for(input: &Plan, order: &[SortKey], most: usize) -> Option<Walk> {
-    let (scan, keys) = source(input, order.iter().map(|k| X::Col(k.column)).collect())?;
-    let Plan::Scan { table, path, filter, .. } = scan else { return None };
-    let left = LEAST + table.heap.row_count() / SHARE;
-    if most > left || is_tiny(table) || !table.indexes.iter().any(|i| i.is_btree) {
+pub fn walk_for(given: Given, input: &Plan, order: &[SortKey], most: usize) -> Option<Walk> {
+    walk_in(given, input, order_of(order), Some(most))
+}
+
+/// How to get all rows in an order along an index, if that is better than to sort them.
+pub fn walk_all(given: Given, input: &Plan, order: &[SortKey]) -> Option<Walk> {
+    walk_in(given, input, order_of(order), None)
+}
+
+/// The same for an order by any values, and for the first `most` rows of it or for all.
+pub fn walk_in(given: Given, input: &Plan, order: Order, most: Option<usize>) -> Option<Walk> {
+    if given.is_rows() {
+        return None;
+    }
+    let count = order.len();
+    let (scan, order) = source(given, input, order)?;
+    let keys: Vec<X> = order.iter().map(|o| o.0.clone()).collect();
+    let order: Vec<SortKey> = order.iter().map(|o| SortKey { column: 0, desc: o.1, nulls_first: o.2 }).collect();
+    let Plan::Scan { table, path, filter, reads, only, .. } = scan else { return None };
+    let left = if most.is_some() { LEAST + table.heap.row_count() / SHARE } else { usize::MAX };
+    if most.is_some_and(|m| m > left) || is_tiny(table) || table.indexes.is_empty() {
         return None;
     }
     let mut conditions = Vec::new();
     if let Some(x) = filter {
         split(x.clone(), &mut conditions);
     }
+    if let (Path::Seq | Path::Keyed { .. }, Some(SortKey { desc: false, nulls_first: false, .. }), Some(x), Some(_)) = (path, order.first(), keys.first(), most) {
+        if let Some(walk) = nearest(table, x, &conditions) {
+            return Some(walk);
+        }
+    }
     let usable = compared(&conditions);
     let least = match path {
         Path::Seq | Path::Keyed { .. } => 0,
         Path::Index { equal, .. } => equal.len(),
-        _ => return None,
+        _ => usize::MAX,
     };
     let mut best: Option<(Walk, usize)> = None;
     for index in &table.indexes {
         if !index.is_btree || !index.is_ready() || !index.operators.is_empty() || !covers(index, &conditions) {
             continue;
         }
-        let Bounds { equal, low, high } = bounds(index, &usable);
-        if equal.len() < least {
+        let Bounds { mut equal, mut low, mut high } = bounds(index, &usable, &conditions);
+        // One value of a list after the other gives an order too.
+        let each = match path {
+            Path::Each { index: own, equal, .. } if Arc::ptr_eq(own, index) => Some(equal),
+            _ => None,
+        };
+        if let Some(own) = each {
+            (equal, low, high) = (own.clone(), None, None);
+        }
+        if each.is_none() && equal.len() < least && !most.is_some_and(|most| is_shorter(table, index, &conditions, path, (&equal, &low, &high), most)) {
             continue;
         }
         // What is the same in all rows has no part in their order.
         let is_fixed = |x: &X| index.keys.iter().take(equal.len()).any(|k| is_same(k, x));
-        let is_mapped = keys.len() == order.len();
-        let count = keys.iter().filter(|x| !is_fixed(x)).count();
-        let mut wanted = keys.iter().zip(order).filter(|(x, _)| !is_fixed(x)).peekable();
+        let is_mapped = keys.len() == count;
+        let open = keys.iter().filter(|x| !is_fixed(x)).count();
+        let mut wanted = keys.iter().zip(&order).filter(|(x, _)| !is_fixed(x)).peekable();
         let Some((_, first)) = wanted.peek().copied() else { continue };
-        let is_bounded = low.is_some() || high.is_some();
+        let is_bounded = low.is_some() || high.is_some() || each.is_some();
         let mut known = 0;
         for ((x, k), key) in wanted.zip(index.keys.iter().skip(equal.len())) {
             let is_natural = k.nulls_first == k.desc || !can_be_null(table, x);
@@ -106,17 +199,56 @@ pub fn walk_for(input: &Plan, order: &[SortKey], most: usize) -> Option<Walk> {
             continue;
         }
         let is_natural = first.nulls_first == first.desc || is_bounded || index.keys.get(equal.len()).is_some_and(|x| !can_be_null(table, x));
-        let is_whole = is_mapped && known == count;
+        let is_whole = is_mapped && known == open;
         // The fixed ones count as known too.
         known += keys.iter().take_while(|x| is_fixed(x)).count();
         let nulls = if is_natural { None } else { Some(first.nulls_first) };
-        let path = Path::Index { index: index.clone(), equal, low, high };
-        best = Some((Walk { path, is_back: first.desc, nulls, known, is_whole, left: AtomicUsize::new(left) }, score));
+        let path = if each.is_some() { path.clone() } else { Path::Index { index: index.clone(), equal, low, high } };
+        best = Some((Walk { path, only: None, skips_nulls: false, near: None, is_back: first.desc, nulls, known, is_whole, left: AtomicUsize::new(left) }, score));
     }
-    best.map(|b| b.0)
+    let mut walk = best?.0;
+    walk.only = match (path, &walk.path) {
+        // An index has the same part in both.
+        (Path::Index { index: a, .. }, Path::Index { index: b, .. }) if Arc::ptr_eq(a, b) => only.clone(),
+        _ => reads.as_ref().and_then(|r| Only::new(table, &walk.path, r, filter)),
+    };
+    walk.only = walk.only.filter(|o| o.has_all);
+    if most.is_none() {
+        let is_off = |name: &str| crate::settings::current().get(name).is_some_and(|v| v == "off");
+        // Rows that it reads anyway may as well come in order, if they aren't many.
+        let is_near = || matches!((path.index(), walk.path.index()), (Some(a), Some(b)) if a.id == b.id) && guess(table, &conditions) * 5.0 <= (table.heap.row_count() as f64).min(FEW);
+        let is_better = walk.only.as_ref().is_some_and(|o| o.rest.is_none()) || is_off("enable_seqscan") || is_off("enable_sort") || is_near();
+        if !walk.is_whole || !is_better {
+            return None;
+        }
+    }
+    Some(walk)
 }
 
-fn can_be_null(table: &Table, x: &X) -> bool {
+/// Whether to go along one index until there are enough rows is less work than to read all that another one finds.
+fn is_shorter(table: &Table, index: &Index, conditions: &[X], path: &Path, (equal, low, high): (&[X], &Option<(X, bool)>, &Option<(X, bool)>), most: usize) -> bool {
+    let read = |index: &Index, equal: &[X], low: &Option<(X, bool)>, high: &Option<(X, bool)>| {
+        let cmp = |op, key: &X, v: &X| {
+            let v = if let X::Row(_, list) = v { at(list, 0) } else { v };
+            X::Cmp(op, Box::new(unkeyed(key).clone()), Box::new(v.clone()))
+        };
+        let mut list: Vec<X> = index.keys.iter().zip(equal).map(|(k, v)| cmp(Op::Eq, k, v)).collect();
+        if let Some(key) = index.keys.get(equal.len()) {
+            list.extend(low.iter().map(|v| cmp(Op::Ge, key, &v.0)));
+            list.extend(high.iter().map(|v| cmp(Op::Le, key, &v.0)));
+        }
+        guess(table, &list)
+    };
+    let all = guess(table, conditions).max(1.0);
+    let along = read(index, equal, low, high) * (most as f64 / all).min(1.0);
+    let found = match path {
+        Path::Index { index, equal, low, high } => read(index, equal, low, high),
+        _ => all,
+    };
+    along * 4.0 < found
+}
+
+pub fn can_be_null(table: &Table, x: &X) -> bool {
     match unkeyed(x) {
         X::Col(c) => table.columns.get(*c).is_none_or(|c| !c.not_null || c.rule.is_invalid),
         _ => true,
@@ -125,7 +257,7 @@ fn can_be_null(table: &Table, x: &X) -> bool {
 
 /// The index that a join can look up its inner rows in, with the values for its keys.
 pub fn inner_index(join: &Join) -> Option<IndexJoin> {
-    let Plan::Scan { table, name, filter, path: Path::Seq | Path::Keyed { .. }, is_whole: false } = &join.inner else { return None };
+    let Plan::Scan { table, name, filter, path: Path::Seq | Path::Keyed { .. }, is_whole, .. } = &join.inner else { return None };
     let index = table.indexes.iter().find(|i| {
         i.is_btree && i.is_ready() && i.operators.is_empty() && i.filter.is_none() && i.keys.len() == join.inner_keys.len() && i.keys.iter().all(|k| join.inner_keys.iter().any(|x| is_on(k, x)))
     })?;
@@ -139,11 +271,14 @@ pub fn inner_index(join: &Join) -> Option<IndexJoin> {
         table: table.clone(),
         name: name.clone(),
         index: index.clone(),
+        is_whole: *is_whole,
+        only: if *is_whole { None } else { Only::for_join(table, index, &join.inner_columns, filter) },
         keys,
         filter: filter.clone(),
         outer_columns: join.outer_columns.clone(),
         inner_columns: join.inner_columns.clone(),
         is_left: join.is_left,
+        is_anti: join.is_anti,
         on: join.on.clone(),
     })
 }
@@ -157,17 +292,41 @@ impl Walk {
     }
 }
 
+/// The orders whose first rows have what some aggregates give, if indexes have those.
+pub fn ends_of(given: Given, input: &Plan, groups: &[X], aggs: &[Agg]) -> Option<Order> {
+    if !groups.is_empty() || aggs.is_empty() || aggs.len() > 8 {
+        return None;
+    }
+    let mut orders = Vec::new();
+    for agg in aggs {
+        let (AggFunc::Min | AggFunc::Max, Some(x), None) = (agg.func, &agg.arg, &agg.filter) else { return None };
+        let order = (x.clone(), matches!(agg.func, AggFunc::Max), false);
+        walk_in(given, input, vec![order.clone()], Some(1))?;
+        orders.push(order);
+    }
+    Some(orders)
+}
+
+/// Where a stretch of an index's entries begins and ends.
+type Stretch = ((Key, Tid), (Key, Tid));
+
 impl Exec<'_> {
-    /// The rows of a scan along its index, each with its place. The walk may end it early.
-    pub fn walk_scan(&self, table: &Table, walk: &Walk, sink: &mut dyn FnMut(Tid, &[u8], u64, u64) -> Res<bool>) -> Res<bool> {
-        let Path::Index { index, equal, low, high } = &walk.path else { return Ok(true) };
-        let Some(range) = self.range(&walk.path)? else { return Ok(true) };
+    /// Where a walk goes along its index.
+    pub fn stretches(&self, walk: &Walk) -> Res<Vec<Stretch>> {
+        let Path::Index { equal, low, high, .. } = &walk.path else {
+            let mut all: Vec<Stretch> = self.ranges(&walk.path)?.into_iter().map(|r| r.ends()).collect();
+            if walk.is_back {
+                all.reverse();
+            }
+            return Ok(all);
+        };
+        let Some(range) = self.range(&walk.path)? else { return Ok(Vec::new()) };
         let (from, mut to) = range.ends();
         if let (true, None, None, (Key::Bytes(_), _)) = (equal.is_empty(), low, high, &to) {
             // Past nulls in all its keys, of which there are 32 at most.
             to = (Key::Bytes(vec![0xff; 33]), 0);
         }
-        let parts = match (walk.nulls, &from, &to) {
+        Ok(match (walk.nulls, &from, &to) {
             (Some(is_first), (Key::Bytes(low), _), (Key::Bytes(_), _)) => {
                 let mut null = low.clone();
                 Val::Null.sort_key(&mut null);
@@ -179,11 +338,42 @@ impl Exec<'_> {
                 parts
             }
             _ => vec![(from, to)],
-        };
+        })
+    }
+
+    /// The rows of a scan along its index, each with its place. The walk may end it early.
+    pub fn walk_scan(&self, table: &Table, walk: &Walk, sink: &mut dyn FnMut(Tid, &[u8], u64, u64) -> Res<bool>) -> Res<bool> {
+        let Some(index) = walk.path.index() else { return Ok(true) };
         let me = crate::peers::me();
         let mut found = Vec::new();
         let reading = Reading::by(&table.heap, Some(&index.tree.heap));
-        for (mut from, mut to) in parts {
+        let mut give = |t: Tid| -> Res<bool> {
+            if !walk.may_go_on() {
+                return Ok(false);
+            }
+            let number = page_of(t);
+            let page = table.heap.page(number);
+            let page = page.read();
+            let slot = page.find(number, slot_of(t), &self.db.storage.txns, self.snap);
+            reading.page(slot.is_some() as usize);
+            let Some(slot) = slot else { return Ok(true) };
+            let (bytes, s) = (page.row(slot).to_vec(), *at(&page.slots, slot));
+            drop(page);
+            sink(tid(number, slot), &bytes, s.xmin, s.xmax)
+        };
+        if let Some(near) = &walk.near {
+            // Without a place there is no order.
+            let Some(point) = geo::place_of(&eval(&near.from, &NO_ROW, self.constants)?) else { return Ok(false) };
+            let area = Area { column: byte_of(index, near.key), is_plain: near.is_plain, frames: Vec::new(), has_lost: true };
+            return Near { area, point }.each(&index.tree, &mut |far, t| {
+                me.check()?;
+                near.far.store(far.to_bits(), Memory::Relaxed);
+                index.tree.heap.count(heap::RETURNED, 1);
+                tally::count(tally::RETURNED, 1);
+                give(t)
+            });
+        }
+        for (mut from, mut to) in self.stretches(walk)? {
             loop {
                 me.check()?;
                 found.clear();
@@ -191,18 +381,7 @@ impl Exec<'_> {
                 index.tree.heap.count(heap::RETURNED, found.len() as u64);
                 tally::count(tally::RETURNED, found.len() as u64);
                 for t in &found {
-                    if !walk.may_go_on() {
-                        return Ok(false);
-                    }
-                    let number = page_of(*t);
-                    let page = table.heap.page(number);
-                    let page = page.read();
-                    let slot = page.find(number, slot_of(*t), &self.db.storage.txns, self.snap);
-                    reading.page(slot.is_some() as usize);
-                    let Some(slot) = slot else { continue };
-                    let (bytes, s) = (page.row(slot).to_vec(), *at(&page.slots, slot));
-                    drop(page);
-                    if !sink(tid(number, slot), &bytes, s.xmin, s.xmax)? {
+                    if !give(*t)? {
                         return Ok(false);
                     }
                 }
@@ -218,7 +397,10 @@ impl Exec<'_> {
 
     /// The first rows in an order, if an index leads to them soon. They may be more than `most`, and not yet sorted.
     pub fn walk_first(&self, input: &Plan, order: &[SortKey], most: usize) -> Res<Option<Vec<Vec<Val<'static>>>>> {
-        let Some(walk) = walk_for(input, order, most) else { return Ok(None) };
+        let Some(walk) = walk_for(self.given, input, order, most) else { return Ok(None) };
+        if let Some(near) = &walk.near {
+            return self.nearest_first(input, order, most, &walk, near);
+        }
         let mut rows: Vec<Vec<Val<'static>>> = Vec::new();
         let known = part(order, 0, walk.known.min(order.len()));
         let (mut is_done, mut last) = (false, Vec::new());
@@ -242,37 +424,29 @@ impl Exec<'_> {
         Ok(if is_all || is_done { Some(rows) } else { None })
     }
 
-    /// The least or greatest values of columns that indexes have in order.
-    pub fn walk_ends(&self, input: &Plan, groups: &[X], aggs: &[Agg]) -> Res<Option<Vec<Val<'static>>>> {
-        if !groups.is_empty() || aggs.is_empty() || aggs.len() > 8 {
-            return Ok(None);
-        }
-        // Texts are compared by what their collation makes of them, which an index may have.
-        let keys: Vec<X> = aggs.iter().filter_map(|a| a.arg.clone()).collect();
-        if keys.len() < aggs.len() {
-            return Ok(None);
-        }
-        let whole;
-        let (input, places) = if keys.iter().any(|x| !matches!(x, X::Col(_)) && column_of(x).is_some()) {
-            whole = Plan::Project(Box::new(input.clone()), keys);
-            (&whole, (0..aggs.len()).map(X::Col).collect())
-        } else {
-            (input, keys)
-        };
-        let mut orders = Vec::new();
-        for (agg, place) in aggs.iter().zip(&places) {
-            let (AggFunc::Min | AggFunc::Max, X::Col(column), None) = (agg.func, place, &agg.filter) else { return Ok(None) };
-            let order = SortKey { column: *column, desc: matches!(agg.func, AggFunc::Max), nulls_first: false };
-            if walk_for(input, &[order], 1).is_none() {
-                return Ok(None);
+    /// The rows that are nearest to a point, and maybe some that are farther away.
+    fn nearest_first(&self, input: &Plan, order: &[SortKey], most: usize, walk: &Walk, near: &Nearest) -> Res<Option<Vec<Vec<Val<'static>>>>> {
+        let Some(first) = order.first().filter(|_| most > 0) else { return Ok(None) };
+        let mut rows: Vec<Vec<Val<'static>>> = Vec::new();
+        // The bits of the least distances so far, the greatest of them first.
+        let mut least = BinaryHeap::new();
+        let mut is_done = false;
+        let is_all = self.run_share(input, Some(Share::walk(walk)), &mut |row| {
+            if let Some(last) = least.peek().filter(|_| least.len() == most) {
+                let far = near.far.load(Memory::Relaxed);
+                is_done = far > *last || far == *last && order.len() == 1;
+                if is_done {
+                    return Ok(false);
+                }
             }
-            orders.push(order);
-        }
-        let mut out = Vec::new();
-        for order in orders {
-            let Some(rows) = self.walk_first(input, &[order], 1)? else { return Ok(None) };
-            out.push(rows.into_iter().next().map_or(Val::Null, |mut row| row.swap_remove(order.column)));
-        }
-        Ok(Some(out))
+            least.push(if let Val::Float(f) = row.get(first.column) { f.abs().to_bits() } else { u64::MAX });
+            if least.len() > most {
+                least.pop();
+            }
+            rows.push(row.owned());
+            Ok(true)
+        })?;
+        // The index doesn't have nulls.
+        Ok(if is_done || is_all && rows.len() >= most { Some(rows) } else { None })
     }
 }

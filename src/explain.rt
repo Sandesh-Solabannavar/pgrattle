@@ -8,13 +8,17 @@ use crate::derive::unkeyed;
 use crate::catalog::{quote_name, schema_name};
 use crate::deparse::{show_as, type_of};
 use crate::estimate::{Rel, Rels, whole};
-use crate::expr::{Agg, AggFunc, Edge, Over, SetCall, SubKind, WinFunc, X, is_same, rewrite, split};
+use crate::expr::{Agg, AggFunc, Edge, Over, SetCall, Stage, SubKind, WinFunc, X, from_rows, is_same, rewrite, split};
 use crate::heap::{Column, Index, Table};
 use crate::modify::Modify;
-use crate::plan::{FromCall, IndexJoin, Label, Path, Plan, Search, best_path};
+use crate::only::Only;
+use crate::family::Bound;
+use crate::plan::{SortKey, row_bound, FromCall, IndexJoin, Label, Path, Plan, Search, best_path};
 use crate::safe::{at, at_mut, part};
 use crate::types::{Res, Ty, Val};
-use crate::walk::{Walk, inner_index, walk_for};
+use crate::early::{Order, branches, counted, grouped, merged, merged_by, order_of};
+use crate::exec::Given;
+use crate::walk::{Walk, can_be_null, ends_of, inner_index, walk_all, walk_for, walk_in};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -25,11 +29,17 @@ pub struct Count {
     pub loops: u64,
     pub rows: u64,
     pub removed: u64,
+    /// How many rows a scan of just an index had to look at.
+    pub fetched: u64,
+    /// How often it looked into an index.
+    pub searches: u64,
     /// Nanoseconds until its first row, and until its last.
     pub first: u64,
     pub total: u64,
     /// Whether what is below it ran as a part of it.
     pub is_whole: bool,
+    /// How many rows a `MERGE` has inserted, updated, deleted and skipped.
+    pub acts: [u64; 4],
 }
 
 /// Counts by where the nodes are in memory, for `EXPLAIN ANALYZE`.
@@ -43,9 +53,12 @@ impl Probe {
         count.loops += new.loops;
         count.rows += new.rows;
         count.removed += new.removed;
+        count.fetched += new.fetched;
+        count.searches += new.searches;
         count.first += new.first;
         count.total += new.total;
         count.is_whole |= new.is_whole;
+        count.acts.iter_mut().zip(new.acts).for_each(|(n, more)| *n += more);
     }
 
     fn get(&self, node: usize) -> Option<Count> {
@@ -77,6 +90,20 @@ enum Data {
     Group(Vec<(String, Data)>),
     /// Groups, and what each is called in XML.
     Groups(&'static str, Vec<Data>),
+}
+
+impl Data {
+    /// A table that a statement changes, as the text form has it.
+    fn target(&self) -> String {
+        let Data::Group(facts) = self else { return String::new() };
+        let fact = |key: &str| facts.iter().find(|f| f.0 == key).map_or("", |f| if let Data::Text(t) = &f.1 { t.as_str() } else { "" });
+        let (name, schema, alias) = (fact("Relation Name"), fact("Schema"), fact("Alias"));
+        let mut out = if schema.is_empty() { quote_name(name) } else { format!("{}.{}", quote_name(schema), quote_name(name)) };
+        if alias != name {
+            out.push_str(&format!(" {}", quote_name(alias)));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Drop)]
@@ -129,6 +156,14 @@ pub struct Explainer {
     probe: Option<Arc<Probe>>,
     /// The way along an index that the scan below takes.
     walk: Option<Walk>,
+    /// How many rows are wanted of what is below, if that is known.
+    most: Option<usize>,
+    /// The order in which several plans below give their rows together, and how many rows are wanted.
+    merges: Option<(Order, usize)>,
+    /// Whether the rows below come in the order of the groups that are next.
+    is_grouped: bool,
+    /// Whether only rows with a value matter to that order.
+    skips_nulls: bool,
     /// All columns there are, by themselves, as nodes above the scan show them, and always with the table's name.
     plain: Vec<Column>,
     upper: Vec<Column>,
@@ -165,21 +200,47 @@ fn bounds_of(path: &Path) -> Vec<X> {
                 // A condition is about the text even if the index has another key for it.
                 let is_wrapped = matches!((key, value), (X::Call(a, _), X::Call(b, _)) if Arc::ptr_eq(a, b));
                 let (key, value) = if is_wrapped { (unkeyed(key), unkeyed(value)) } else { (key, value) };
-                used.push(X::Cmp(Op::Eq, Box::new(key.clone()), Box::new(value.clone())));
+                used.push(if let X::IsNull(..) = value { value.clone() } else { X::Cmp(Op::Eq, Box::new(key.clone()), Box::new(value.clone())) });
             }
             let bounds = [(low, Op::Gt, Op::Ge), (high, Op::Lt, Op::Le)];
             if let Some(key) = index.keys.get(equal.len()) {
                 for (bound, open, shut) in bounds {
                     if let Some((value, is_in)) = bound {
+                        let value = if let X::Row(_, list) = value { at(list, 0) } else { value };
                         used.push(X::Cmp(if *is_in { shut } else { open }, Box::new(key.clone()), Box::new(value.clone())));
                     }
                 }
+            }
+        }
+        Path::Each { index, equal, values, is_array } => {
+            used = bounds_of(&Path::Index { index: index.clone(), equal: equal.clone(), low: None, high: None });
+            if let Some(key) = index.keys.get(equal.len()) {
+                let is_wrapped = |v: &X| matches!((key, v), (X::Call(a, _), X::Call(b, _)) if Arc::ptr_eq(a, b));
+                let of = |v: &X| if is_wrapped(v) { unkeyed(v).clone() } else { v.clone() };
+                let on = Box::new(if values.iter().any(is_wrapped) { unkeyed(key).clone() } else { key.clone() });
+                used.push(match values.as_slice() {
+                    [list] if *is_array => X::AnyOf(on, Box::new(of(list)), Box::new(X::Cmp(Op::Eq, Box::new(X::Col(0)), Box::new(X::Col(1)))), false),
+                    values => X::In(on, values.iter().map(of).collect(), false),
+                });
             }
         }
         Path::Found { used: all, .. } => used.extend(all.iter().cloned()),
         _ => {}
     }
     used
+}
+
+/// Whether an index was made as one that has to have a value for its key.
+fn is_hash(index: Option<&Arc<Index>>) -> bool {
+    index.is_some_and(|i| i.method == "hash")
+}
+
+/// Takes those conditions out that all rows of an index's range fulfil.
+pub fn leave_out(path: &Path, conditions: &mut Vec<X>) {
+    if let Path::Index { .. } | Path::Each { .. } = path {
+        let used = bounds_of(path);
+        conditions.retain(|x| !used.iter().any(|u| crate::only::is_turned(x, u)));
+    }
 }
 
 /// The range of an index in which texts start with something.
@@ -218,7 +279,33 @@ fn node(title: &str) -> Node {
     }
 }
 
+/// Whether a condition says that one of the columns from some place on is null.
+fn tests_null(x: &X, first: usize) -> bool {
+    match x {
+        X::And(list) => list.iter().any(|x| tests_null(x, first)),
+        X::IsNull(x, false) => matches!(&**x, X::Col(c) if *c >= first),
+        _ => false,
+    }
+}
+
 impl Node {
+    /// Says what kind of join it is after all.
+    fn is_now(&mut self, title: &str, kind: &str) {
+        self.title = title.to_string();
+        self.facts.iter_mut().filter(|f| f.0 == "Join Type").for_each(|f| f.1 = kind.to_string());
+    }
+
+    /// The scans of a family's tables that a statement changes, which it calls `alias`.
+    fn targets(&self, alias: &str, family: &crate::family::Family, out: &mut Vec<Data>) {
+        let fact = |key: &str| self.facts.iter().find(|f| f.0 == key).map_or("", |f| f.1.as_str());
+        let is_own = || fact("Alias").strip_prefix(alias).and_then(|a| a.strip_prefix('_')).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        if self.is_scan && is_own() && family.members.iter().any(|m| m.table.name == fact("Relation Name")) {
+            let facts = self.facts.iter().filter(|f| matches!(f.0, "Relation Name" | "Schema" | "Alias"));
+            out.push(Data::Group(facts.map(|(key, value)| (key.to_string(), Data::Text(value.clone()))).collect()));
+        }
+        self.kids.iter().for_each(|k| k.2.targets(alias, family, out));
+    }
+
     fn over(title: &str, below: Vec<Node>) -> Node {
         let mut n = node(title);
         n.rows = below.first().map_or(1.0, |b| b.rows);
@@ -280,6 +367,24 @@ fn root_of(list: Vec<Arc<Table>>) -> Option<Arc<Table>> {
     None
 }
 
+/// Whether a plan reads children of a table for it.
+fn has_children(plan: &Plan) -> bool {
+    let mut found = matches!(plan, Plan::Scan { name, .. } if name.ends_with('\u{1}'));
+    plan.each_input(&mut |p| found |= has_children(p));
+    found
+}
+
+/// The table that the rows of one of several plans are from, and its name there.
+fn first_table(mut p: &Plan) -> Option<(Arc<str>, Arc<Table>)> {
+    loop {
+        match p {
+            Plan::Project(input, _) | Plan::Gate(input, _) => p = input,
+            Plan::Scan { name, table, .. } => return Some((name.clone(), table.clone())),
+            _ => return None,
+        }
+    }
+}
+
 /// The bytes that PostgreSQL takes a value of a type for.
 fn width_of(ty: Ty) -> usize {
     match ty.base() {
@@ -334,6 +439,10 @@ impl Explainer {
             is_long: ranges > 1 || options.verbose,
             probe,
             walk: None,
+            most: None,
+            merges: None,
+            is_grouped: false,
+            skips_nulls: false,
             plain: Vec::new(),
             upper: Vec::new(),
             full: Vec::new(),
@@ -406,7 +515,7 @@ impl Explainer {
             rel.rows = s.rows;
             rel
         });
-        Rels { rels: rels.collect(), columns: &self.origins }
+        Rels { rels: rels.collect(), columns: &self.origins, probes: Vec::new() }
     }
 
     /// How many rows some conditions leave.
@@ -546,8 +655,8 @@ impl Explainer {
         }
         let name = if args.is_empty() { format!("hashed SubPlan {n}") } else { format!("SubPlan {n}") };
         let other = |i: usize| plan.query.tys.get(i).copied();
-        let compare = |op: &str, word: &str| {
-            let side = |i: usize, x: &X, columns: &[Column]| {
+        let compare = |ops: &[&str], word: &str| {
+            let side = |op: &str, i: usize, x: &X, columns: &[Column]| {
                 let is_varchar = matches!(type_of(x, columns), Some(Ty::Varchar(_)));
                 let text = show_as(x, None, columns);
                 let is_cast = is_varchar || !matches!(x, X::Const(_)) && other(i).is_some_and(|t| t == Ty::Text) && !type_of(x, columns).is_none_or(|t| t.is_text());
@@ -555,8 +664,8 @@ impl Explainer {
             };
             [&self.plain, &self.upper, &self.full, &self.bare].map(|columns| {
                 let sides: Vec<String> = match &left {
-                    Some(X::Row(_, list)) => list.iter().enumerate().map(|(i, x)| side(i, x, columns)).collect(),
-                    Some(x) => vec![side(0, x, columns)],
+                    Some(X::Row(_, list)) => list.iter().enumerate().map(|(i, x)| side(at(ops, 0), i, x, columns)).collect(),
+                    Some(x) => ops.iter().map(|op| side(op, 0, x, columns)).collect(),
                     None => Vec::new(),
                 };
                 format!("({word} {})", all_of(&sides))
@@ -568,19 +677,19 @@ impl Explainer {
             SubKind::Scalar | SubKind::Row(_) => same(format!("(SubPlan {n})")),
             SubKind::Exists => same(format!("EXISTS(SubPlan {n})")),
             SubKind::Array(_) => same(format!("ARRAY(SubPlan {n})")),
-            SubKind::Set(false) => compare("=", "ANY"),
-            SubKind::Set(true) => compare("=", "ANY").map(|t| format!("(NOT {t})")),
+            SubKind::Set(false) => compare(&["="], "ANY"),
+            SubKind::Set(true) => compare(&["="], "ANY").map(|t| format!("(NOT {t})")),
             SubKind::Any(test, is_all) => {
-                let op = match test {
-                    X::Cmp(Op::Eq, _, _) => "=",
+                let word = |test: &X| match test {
                     X::Cmp(Op::Ne, _, _) => "<>",
                     X::Cmp(Op::Lt, _, _) => "<",
                     X::Cmp(Op::Le, _, _) => "<=",
                     X::Cmp(Op::Gt, _, _) => ">",
                     X::Cmp(Op::Ge, _, _) => ">=",
-                    _ => "?",
+                    _ => "=",
                 };
-                compare(op, if *is_all { "ALL" } else { "ANY" })
+                let ops = if let X::And(list) = test { list.iter().map(word).collect() } else { vec![word(test)] };
+                compare(&ops, if *is_all { "ALL" } else { "ANY" })
             }
         };
         self.seen.insert(plan.id, at(&texts, 1).clone());
@@ -603,6 +712,17 @@ impl Explainer {
         let mut n = self.visit(plan);
         self.close(&mut n);
         n
+    }
+
+    /// What a scan of an index did, and how many rows it had to look at if it only reads that.
+    fn looks(&self, n: &mut Node, place: usize, is_only: bool) {
+        if let Some(probe) = &self.probe {
+            let count = probe.get(place).unwrap_or_default();
+            if is_only {
+                n.last.push(("Heap Fetches", Data::Bare(count.fetched.to_string())));
+            }
+            n.last.push(("Index Searches", Data::Bare(count.searches.to_string())));
+        }
     }
 
     fn close(&mut self, n: &mut Node) {
@@ -706,8 +826,10 @@ impl Explainer {
     fn index_join(&mut self, j: &IndexJoin, outer: &Plan) -> Node {
         let outer = self.closed(outer);
         let keys = self.as_vars(&j.keys, &outer.outs);
-        let mut inner = self.table(&j.table, &j.name, false, &format!("Index Scan using {}", quote_name(&j.index.name)));
-        *at_mut(&mut inner.facts, 0) = ("Node Type", "Index Scan".to_string());
+        let kind = if j.only.is_some() { "Index Only Scan" } else { "Index Scan" };
+        let mut inner = self.table(&j.table, &j.name, j.is_whole, &format!("{kind} using {}", quote_name(&j.index.name)));
+        *at_mut(&mut inner.facts, 0) = ("Node Type", kind.to_string());
+        self.looks(&mut inner, place(&j.index), j.only.is_some());
         inner.fact("Scan Direction", "Forward");
         inner.fact("Index Name", &j.index.name);
         let own = inner.outs.clone();
@@ -737,10 +859,21 @@ impl Explainer {
         self.close(&mut inner);
         let mut outs: Vec<X> = j.outer_columns.iter().filter_map(|c| outer.outs.get(*c).cloned()).collect();
         outs.extend(j.inner_columns.iter().filter_map(|c| inner.outs.get(*c).cloned()));
-        let rows = self.joined(outer.rows, all, &on, &j.on, &outs, (j.is_left, false));
+        let rows = if j.is_anti { self.alone(outer.rows, all, &on) } else { self.joined(outer.rows, all, &on, &j.on, &outs, (j.is_left, false)) };
         let mut n = self.loop_over(outer, inner, j.is_left, outs, &j.on);
+        if j.is_anti {
+            n.is_now("Nested Loop Anti Join", "Anti");
+        }
         n.rows = rows;
         n
+    }
+
+    /// How many of some rows have no partner.
+    fn alone(&mut self, outer: f64, inner: f64, on: &[X]) -> f64 {
+        let list: Vec<X> = on.iter().filter_map(|x| if let X::Cmp(_, _, b) = x { Some(X::clone(b)) } else { None }).collect();
+        let count = self.groups_of(&list, inner);
+        let found = self.joined(outer, count, on, &None, &[], (false, false));
+        whole((outer - found).max(1.0))
     }
 
     /// How many rows a join gives, by the equal keys and the other conditions.
@@ -753,9 +886,14 @@ impl Explainer {
         whole(rows.max(if is_left || is_full { outer } else { 0.0 }).max(if is_full { inner } else { 0.0 }))
     }
 
-    fn scan(&mut self, table: &Arc<Table>, alias: &str, path: &Path, filter: &Option<X>, is_whole: bool) -> Node {
+    fn scan(&mut self, table: &Arc<Table>, alias: &str, path: &Path, filter: &Option<X>, is_whole: bool, only: &Option<Arc<Only>>) -> Node {
+        let known = place(path);
         let walk = self.walk.take();
         let path = walk.as_ref().map_or(path, |w| &w.path);
+        let key = walk.as_ref().filter(|w| w.skips_nulls).and_then(|w| if let Path::Index { index, equal, .. } = &w.path { index.keys.get(equal.len()) } else { None });
+        let has_value = key.filter(|k| can_be_null(table, k)).map(|k| X::IsNull(Box::new(unkeyed(k).clone()), true));
+        let only = walk.as_ref().map_or(only, |w| &w.only).as_ref().filter(|o| o.has_all);
+        let kind = if only.is_some() { "Index Only Scan" } else { "Index Scan" };
         let is_back = walk.as_ref().is_some_and(|w| w.is_back);
         if let (Path::Found { search, used, .. }, false) = (path, crate::plan::is_tiny(table)) {
             return self.found(table, alias, search, used, filter, is_whole);
@@ -766,8 +904,9 @@ impl Explainer {
         };
         let mut n = match index {
             Some(i) => {
-                let mut n = self.table(table, alias, is_whole, &format!("Index Scan {}using {}", if is_back { "Backward " } else { "" }, quote_name(&i.name)));
-                *at_mut(&mut n.facts, 0) = ("Node Type", "Index Scan".to_string());
+                let mut n = self.table(table, alias, is_whole, &format!("{kind} {}using {}", if is_back { "Backward " } else { "" }, quote_name(&i.name)));
+                *at_mut(&mut n.facts, 0) = ("Node Type", kind.to_string());
+                self.looks(&mut n, known, only.is_some());
                 n.fact("Scan Direction", if is_back { "Backward" } else { "Forward" });
                 n.fact("Index Name", &i.name);
                 n
@@ -819,40 +958,36 @@ impl Explainer {
             }
         }
         let (_, rows) = best_path(table, &conditions);
-        let is_on = |x: &X, on: &X, op: Op, value: &X| matches!(x, X::Cmp(o, a, b) if *o == op && (is_same(a, on) && is_same(b, value) || op == Op::Eq && is_same(b, on) && is_same(a, value)));
-        let mut used = bounds_of(path);
-        if let Path::Index { .. } = path {
-            conditions.retain(|x| !used.iter().any(|u| match u {
-                X::Cmp(op, key, value) => {
-                    let flipped = match op {
-                        Op::Gt => Op::Lt,
-                        Op::Ge => Op::Le,
-                        Op::Lt => Op::Gt,
-                        Op::Le => Op::Ge,
-                        op => *op,
-                    };
-                    is_on(x, key, *op, value) || is_on(x, value, flipped, key)
-                }
-                _ => false,
-            }));
+        if let Some(x) = index.and_then(|i| i.filter.as_ref()) {
+            // All that it leads to fulfils these.
+            let mut known = Vec::new();
+            split(x.clone(), &mut known);
+            conditions.retain(|x| is_whole || is_hash(index) || !crate::plan::are_implied(std::slice::from_ref(x), &known));
         }
-        if let Path::Each { index, .. } = path {
-            if let Some(key) = index.keys.first() {
-                let is_it = |x: &X| match x {
-                    X::In(a, _, false) | X::AnyOf(a, _, _, false) => crate::derive::is_on(key, a),
-                    X::Or(list) => list.iter().all(|x| matches!(x, X::Cmp(Op::Eq, a, b) if crate::derive::is_on(key, a) || crate::derive::is_on(key, b))),
-                    _ => false,
+        conditions.splice(0..0, has_value);
+        let mut used = index.map_or(Vec::new(), |i| crate::plan::on_keys(i, &mut conditions));
+        if let Path::Index { index, equal, .. } = path {
+            conditions.retain(|x| {
+                let Some((count, left, op, right)) = row_bound(index, equal.len(), x) else { return true };
+                let is_part = count < left.len();
+                let op = match op {
+                    Op::Lt if is_part => Op::Le,
+                    Op::Gt if is_part => Op::Ge,
+                    op => op,
                 };
-                if let Some(i) = conditions.iter().position(is_it) {
-                    used.push(conditions.remove(i));
-                }
-            }
+                used.push(if count == 1 { X::Cmp(op, Box::new(X::clone(*at(&left, 0))), Box::new(X::clone(*at(&right, 0)))) } else { from_rows(part(&left, 0, count), op, part(&right, 0, count)) });
+                is_part
+            });
         }
         let outs = n.outs.clone();
         let fixed = self.fix_all(&used, &outs);
         if !fixed.is_empty() {
             let texts: Vec<String> = fixed.iter().map(|x| show_as(x, None, &self.plain)).collect();
             n.line("Index Cond", all_of(&texts));
+        }
+        if let Some(near) = walk.as_ref().and_then(|w| w.near.as_ref()) {
+            let x = self.fix(&near.x, &outs);
+            n.line("Order By", show_as(&x, None, &self.plain));
         }
         n.filters = self.fix_all(&conditions, &outs);
         let all = table.heap.row_count() as f64;
@@ -883,6 +1018,7 @@ impl Explainer {
             if index.is_btree {
                 let mut n = self.table(table, alias, is_whole, &format!("Index Scan using {}", quote_name(&index.name)));
                 *at_mut(&mut n.facts, 0) = ("Node Type", "Index Scan".to_string());
+                self.looks(&mut n, place(search), false);
                 n.fact("Scan Direction", "Forward");
                 n.fact("Index Name", &index.name);
                 let outs = n.outs.clone();
@@ -932,7 +1068,11 @@ impl Explainer {
         *at_mut(&mut n.facts, 0) = ("Node Type", "Bitmap Index Scan".to_string());
         n.fact("Index Name", &index.name);
         let texts: Vec<String> = self.fix_all(&conditions, outs).iter().map(|x| show_as(x, None, &self.plain)).collect();
-        n.line("Index Cond", all_of(&texts));
+        if !texts.is_empty() {
+            n.line("Index Cond", all_of(&texts));
+        }
+        self.looks(&mut n, if let Search::Path(path) = search { place(path) } else { place(search) }, false);
+        n.lines.append(&mut n.last);
         (n.rows, n.cost) = (rows.round(), 4.0 + rows * OPERATOR);
         n
     }
@@ -974,31 +1114,30 @@ impl Explainer {
             (_, AggFunc::Max) => "max".to_string(),
             _ => "?".to_string(),
         };
-        let mut args = Vec::new();
-        if let Some(x) = &agg.arg {
-            let x = self.fix(x, outs);
-            args.push(show_as(&x, Some(agg.arg_ty), &self.upper));
-        }
-        for x in &agg.more {
-            let x = self.fix(x, outs);
-            args.push(self.show(&x));
-        }
-        let mut text = format!("{name}({}{}", if agg.distinct { "DISTINCT " } else { "" }, if args.is_empty() { "*".to_string() } else { args.join(", ") });
-        if !agg.order.is_empty() {
-            let keys = self.sorted(&agg.order, outs);
-            text.push_str(&format!(" ORDER BY {}", keys.join(", ")));
-        }
-        text.push(')');
-        if let Some(x) = &agg.filter {
-            let x = self.fix(x, outs);
-            text.push_str(&format!(" FILTER (WHERE {})", self.show(&x)));
-        }
+        let arg = agg.arg.as_ref().map(|x| self.fix(x, outs));
+        let more = self.fix_all(&agg.more, outs);
+        let order: Vec<(X, &'static str)> = agg.order.iter().map(|(x, desc, nulls_first)| (self.fix(x, outs), order_word(*desc, *nulls_first))).collect();
+        let filter = agg.filter.as_ref().map(|x| self.fix(x, outs));
+        let texts = [&self.plain, &self.upper, &self.full, &self.bare].map(|names| {
+            let mut args: Vec<String> = arg.iter().map(|x| show_as(x, Some(agg.arg_ty), names)).collect();
+            args.extend(more.iter().map(|x| show_as(x, None, names)));
+            let mut text = format!("{name}({}{}", if agg.distinct { "DISTINCT " } else { "" }, if args.is_empty() { "*".to_string() } else { args.join(", ") });
+            if !order.is_empty() {
+                let keys: Vec<String> = order.iter().map(|(x, word)| format!("{}{word}", show_as(x, None, names))).collect();
+                text.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+            }
+            text.push(')');
+            if let Some(x) = &filter {
+                text.push_str(&format!(" FILTER (WHERE {})", show_as(x, None, names)));
+            }
+            text
+        });
         let ty = agg.info.as_ref().map(|i| i.ret).or(match agg.func {
             AggFunc::Count => Some(Ty::Int8),
             AggFunc::Min | AggFunc::Max => Some(agg.arg_ty),
             _ => None,
         });
-        self.made(text, ty, 1)
+        self.add(texts, ty, 1)
     }
 
     fn sorted(&mut self, order: &[(X, bool, bool)], outs: &[X]) -> Vec<String> {
@@ -1012,9 +1151,23 @@ impl Explainer {
 
     /// What a window is, and the order that its rows have to come in.
     fn window(&mut self, over: &Over, outs: &[X]) -> (String, Vec<String>) {
-        let parts = self.fix_all(&over.partition, outs);
-        let mut keys = self.show_all(&parts);
-        let order = self.sorted(&over.order, outs);
+        // What it is sorted by was worked out below.
+        let mut keys = Vec::new();
+        for x in &over.partition {
+            let x = self.fix(x, outs);
+            let x = self.lifted(x);
+            keys.push(self.show(&x));
+        }
+        let (mut order, mut sorted) = (Vec::new(), Vec::new());
+        for (x, desc, nulls_first) in &over.order {
+            let x = self.fix(x, outs);
+            let x = self.lifted(x);
+            let shown = self.show(&x);
+            if !keys.contains(&shown) {
+                sorted.push(format!("{shown}{}", order_word(*desc, *nulls_first)));
+            }
+            order.push(shown);
+        }
         let mut text = Vec::new();
         if !keys.is_empty() {
             text.push(format!("PARTITION BY {}", keys.join(", ")));
@@ -1023,6 +1176,9 @@ impl Explainer {
             text.push(format!("ORDER BY {}", order.join(", ")));
         }
         let mut edge = |e: &Edge| match e {
+            Edge::Before(X::Const(Val::Int(n))) | Edge::After(X::Const(Val::Int(n))) => {
+                format!("'{n}'::bigint {}", if matches!(e, Edge::Before(_)) { "PRECEDING" } else { "FOLLOWING" })
+            }
             Edge::First => "UNBOUNDED PRECEDING".to_string(),
             Edge::Current => "CURRENT ROW".to_string(),
             Edge::Last => "UNBOUNDED FOLLOWING".to_string(),
@@ -1031,7 +1187,7 @@ impl Explainer {
                 format!("{} {}", self.show(&x), if matches!(e, Edge::Before(_)) { "PRECEDING" } else { "FOLLOWING" })
             }
         };
-        let is_usual = matches!((&over.mode, &over.start, &over.end), (FrameMode::Range, Edge::First, Edge::Current));
+        let is_usual = matches!((&over.mode, &over.start, &over.end, over.exclude), (FrameMode::Range, Edge::First, Edge::Current, crate::ast::Exclude::Nothing));
         if !is_usual {
             let word = match over.mode {
                 FrameMode::Range => "RANGE",
@@ -1039,7 +1195,7 @@ impl Explainer {
                 FrameMode::Groups => "GROUPS",
             };
             let from = edge(&over.start);
-            text.push(if matches!(over.end, Edge::Current) { format!("{word} {from}") } else { format!("{word} BETWEEN {from} AND {}", edge(&over.end)) });
+            text.push(if over.is_short { format!("{word} {from}") } else { format!("{word} BETWEEN {from} AND {}", edge(&over.end)) });
         }
         match over.exclude {
             crate::ast::Exclude::Nothing => {}
@@ -1047,42 +1203,56 @@ impl Explainer {
             crate::ast::Exclude::Group => text.push("EXCLUDE GROUP".to_string()),
             crate::ast::Exclude::Ties => text.push("EXCLUDE TIES".to_string()),
         }
-        keys.extend(order);
+        keys.extend(sorted);
         (format!("({})", text.join(" ")), keys)
     }
 
-    fn windows(&mut self, input: Node, overs: &[Over]) -> Node {
-        let outs = input.outs.clone();
-        let (inside, mut below) = (input.place, input);
-        // The windows that are alike share a node, and each node adds its functions' values.
-        let mut specs: Vec<(String, Vec<String>, Vec<usize>)> = Vec::new();
-        for (i, over) in overs.iter().enumerate() {
-            let (text, keys) = self.window(over, &outs);
-            match specs.iter_mut().find(|s| s.0 == text) {
-                Some(s) => s.2.push(i),
-                None => specs.push((text, keys, vec![i])),
-            }
-        }
-        let mut values: Vec<X> = overs.iter().map(|_| X::Const(Val::Null)).collect();
+    fn windows(&mut self, input: Node, overs: &[Over], stages: &[Stage], is_sorted: bool) -> Node {
+        let mut below = input;
+        let mut is_closed = true;
         let mut sorted: Vec<String> = Vec::new();
-        for (n, (text, keys, members)) in specs.into_iter().enumerate() {
+        let names: Vec<&String> = overs.iter().filter_map(|o| o.name.as_ref()).collect();
+        let (mut start, mut number) = (0, 0);
+        for stage in stages {
+            let members = start..start + stage.count;
+            start = members.end;
+            let inside = below.place;
+            if !is_closed {
+                self.close(&mut below);
+            }
+            let outs = below.outs.clone();
+            let Some(first) = overs.get(members.start) else { break };
+            let (text, keys) = self.window(first, &outs);
+            if is_sorted && sorted.is_empty() {
+                sorted = keys.clone();
+            }
             if !sorted.starts_with(&keys) {
-                let kept = below.outs.clone();
                 below = sort_node(below, keys.clone());
-                (below.outs, below.place, below.inside) = (kept, inside, inside);
+                (below.outs, below.place, below.inside) = (outs.clone(), inside, inside);
+                self.close(&mut below);
                 sorted = keys;
             }
+            let own_name = part(overs, members.start, members.end).iter().find_map(|o| o.name.clone());
+            let name = own_name.unwrap_or_else(|| loop {
+                number += 1;
+                let name = format!("w{number}");
+                if !names.contains(&&name) {
+                    break name;
+                }
+            });
+            let name = quote_name(&name);
             let mut own = Node::over("WindowAgg", vec![below]);
+            (own.place, own.inside) = (inside, inside);
             own.cost += own.rows * TUPLE;
-            own.lines.push(("Window", Data::Text(format!("w{} AS {text}", n + 1))));
+            own.lines.push(("Window", Data::Text(format!("{name} AS {text}"))));
+            own.outs = outs.clone();
             for i in members {
                 let over = at(overs, i);
                 let args = self.fix_all(&over.args, &outs);
-                let args = self.show_all(&args).join(", ");
-                let call = match (&over.agg, over.func) {
+                let calls = match (&over.agg, over.func) {
                     (Some(agg), _) => {
                         let x = self.agg(agg, &outs);
-                        self.show(&x)
+                        [&self.plain, &self.upper, &self.full, &self.bare].map(|names| show_as(&x, None, names))
                     }
                     (_, f) => {
                         let name = match f {
@@ -1099,16 +1269,24 @@ impl Explainer {
                             WinFunc::NthValue => "nth_value",
                             WinFunc::Agg => "?",
                         };
-                        format!("{name}({args})")
+                        [&self.plain, &self.upper, &self.full, &self.bare].map(|names| {
+                            let args: Vec<String> = args.iter().map(|x| show_as(x, None, names)).collect();
+                            format!("{name}({})", args.join(", "))
+                        })
                     }
                 };
-                *at_mut(&mut values, i) = self.made(format!("{call} OVER w{}", n + 1), None, 1);
+                let value = self.add(calls.map(|call| format!("{call} OVER {name}")), None, 1);
+                own.outs.push(value);
             }
+            if !stage.runs.is_empty() {
+                let outs = own.outs.clone();
+                let runs = self.fix_all(&stage.runs, &outs);
+                let texts = self.show_all(&runs);
+                own.line("Run Condition", all_of(&texts));
+            }
+            is_closed = false;
             below = own;
         }
-        below.outs = outs;
-        below.outs.extend(values);
-        below.can_filter = false;
         below
     }
 
@@ -1184,6 +1362,40 @@ impl Explainer {
         n
     }
 
+    /// A plan's first rows in an order, if those don't take all of its rows.
+    fn in_order(&mut self, plan: &Plan, keys: &[SortKey], most: usize) -> Option<Node> {
+        if let Some((append, order, count)) = merged(plan, keys) {
+            let known: Vec<(bool, usize)> = (0..count).map(|i| walk_in(Given::Branch(append, i), append, order.clone(), Some(most)).map_or((false, 0), |w| (w.is_whole, w.known))).collect();
+            let least = known.iter().map(|k| k.1).min().unwrap_or(0);
+            if known.iter().all(|k| k.1 == 0) {
+                return None;
+            }
+            if least == 0 || known.iter().any(|k| k.0) {
+                self.merges = Some((order, most));
+                return Some(self.visit(plan));
+            }
+            // What all indexes know comes first.
+            self.merges = Some((part(&order, 0, least).to_vec(), most));
+            let below = self.closed(plan);
+            let (outs, texts) = (below.outs.clone(), self.order_texts(&order_of(keys), &below.outs));
+            let mut n = presorted(sort_node(below, texts), Some(least));
+            n.outs = outs;
+            return Some(n);
+        }
+        let (from, order) = grouped(plan, keys).filter(|g| g.1.len() == keys.len())?;
+        match merged_by(from, order.clone()) {
+            Some((append, order, count)) => {
+                if !(0..count).all(|i| walk_in(Given::Branch(append, i), append, order.clone(), Some(most)).is_some_and(|w| w.is_whole)) {
+                    return None;
+                }
+                self.merges = Some((order, most));
+            }
+            None => self.walk = Some(walk_in(Given::Nothing, from, order, Some(most)).filter(|w| w.is_whole)?),
+        }
+        self.is_grouped = true;
+        Some(self.visit(plan))
+    }
+
     fn result(&mut self, condition: Option<&X>, below: Vec<Node>) -> Node {
         let outs = below.first().map_or(Vec::new(), |b| b.outs.clone());
         let mut n = Node::over("Result", below);
@@ -1199,6 +1411,10 @@ impl Explainer {
     }
 
     fn visit_one(&mut self, plan: &Plan) -> Node {
+        let most = self.most.take();
+        if matches!(plan, Plan::Project(..) | Plan::Lock { .. } | Plan::Distinct(_, Some(_))) {
+            self.most = most;
+        }
         match plan {
             Plan::Once => self.result(None, Vec::new()),
             Plan::Values(rows) => match rows.as_slice() {
@@ -1223,8 +1439,8 @@ impl Explainer {
                     n
                 }
             },
-            Plan::Scan { table, name, path, filter, is_whole } => self.scan(table, name, path, filter, *is_whole),
-            Plan::Family { root, name, filter } => self.scan(root, name, &Path::Seq, filter, true),
+            Plan::Scan { table, name, path, filter, is_whole, only, .. } => self.scan(table, name, path, filter, *is_whole, only),
+            Plan::Family { root, name, filter } => self.scan(root, name, &Path::Seq, filter, true, &None),
             Plan::Gate(input, x) => {
                 let below = self.closed(input);
                 self.result(Some(x), vec![below])
@@ -1283,12 +1499,26 @@ impl Explainer {
                 n.outs = outs;
                 n
             }
-            Plan::Filter(input, x) => {
+            Plan::Filter(input, x, label) => {
                 if matches!(**input, Plan::Once) {
                     return self.result(Some(x), Vec::new());
                 }
                 let mut n = self.visit(input);
-                if !n.can_filter {
+                // PostgreSQL doesn't see that only rows without a partner fulfil the condition.
+                match &**input {
+                    Plan::Join(j) if j.is_anti && tests_null(x, j.outer_columns.len()) => if j.is_turned { n.is_now("Hash Right Join", "Right") } else { n.is_now("Hash Left Join", "Left") },
+                    Plan::IndexJoin(j) if j.is_anti && tests_null(x, j.outer_columns.len()) => n.is_now("Nested Loop Left Join", "Left"),
+                    _ => {}
+                }
+                if let Some(label) = label {
+                    self.close(&mut n);
+                    let (inside, below) = (n.place, n);
+                    let tys: Vec<Ty> = below.outs.iter().map(|x| type_of(x, &self.upper).unwrap_or(Ty::Text)).collect();
+                    n = self.labelled("Subquery Scan on", label, &tys);
+                    *at_mut(&mut n.facts, 0) = ("Node Type", "Subquery Scan".to_string());
+                    (n.rows, n.start, n.cost, n.inside, n.is_scan) = (below.rows, below.start, below.cost, inside, false);
+                    n.kids.push(("Subquery", None, below));
+                } else if !n.can_filter {
                     self.close(&mut n);
                     let (outs, inside) = (n.outs.clone(), n.place);
                     n = Node::over("Filter", vec![n]);
@@ -1314,22 +1544,43 @@ impl Explainer {
                 if let (Some(_), Some(inner)) = (&self.walk, inner_index(j)) {
                     return self.index_join(&inner, &j.outer);
                 }
-                let (outer, inner) = (self.closed(&j.outer), self.closed(&j.inner));
                 let is_hash = !j.outer_keys.is_empty();
+                // Whether an outer row only has to find that there is an inner one.
+                let once = match &j.inner {
+                    Plan::Distinct(input, None) if is_hash && !j.is_left && !j.is_full && j.inner_columns.is_empty() => Some(input),
+                    _ => None,
+                };
+                let (mut outer, mut inner) = (self.closed(&j.outer), self.closed(once.map_or(&j.inner, |i| i)));
                 let title = match (is_hash, j.is_left, j.is_full) {
+                    _ if once.is_some() => "Hash Semi Join",
                     (false, _, true) => "Nested Loop Full Join",
                     (false, true, _) => "Nested Loop Left Join",
                     (false, _, _) => "Nested Loop",
                     (_, _, true) => "Hash Full Join",
+                    _ if j.is_anti => if j.is_turned { "Hash Right Anti Join" } else { "Hash Anti Join" },
+                    (_, true, _) if j.is_turned => "Hash Right Join",
                     (_, true, _) => "Hash Left Join",
                     _ => "Hash Join",
                 };
                 let mut outs: Vec<X> = j.outer_columns.iter().filter_map(|c| outer.outs.get(*c).cloned()).collect();
                 outs.extend(j.inner_columns.iter().filter_map(|c| inner.outs.get(*c).cloned()));
                 let (left, right) = (self.fix_all(&j.outer_keys, &outer.outs), self.fix_all(&j.inner_keys, &inner.outs));
-                let on: Vec<X> = left.into_iter().zip(right).map(|(a, b)| X::Cmp(Op::Eq, Box::new(a), Box::new(b))).collect();
+                let on: Vec<X> = left.into_iter().zip(right).map(|(a, b)| if j.is_turned { (b, a) } else { (a, b) }).map(|(a, b)| X::Cmp(Op::Eq, Box::new(a), Box::new(b))).collect();
                 let keys = self.show_all(&on);
-                let given = self.joined(outer.rows, inner.rows, &on, &j.on, &outs, (j.is_left, j.is_full));
+                let count = if once.is_some() { let list = inner.outs.clone(); self.groups_of(&list, inner.rows) } else { inner.rows };
+                let mut given = self.joined(outer.rows, count, &on, &j.on, &outs, (j.is_left, j.is_full));
+                let is_once = || crate::size::is_unique(&j.inner, &j.inner_keys.iter().filter_map(|x| if let X::Col(c) = x { Some(*c) } else { None }).collect::<Vec<usize>>());
+                if !j.is_left && !j.is_full && given > outer.rows && is_once() {
+                    // Nothing is known of the values, and PostgreSQL takes half of the rows then.
+                    given = whole(outer.rows / 2.0);
+                }
+                if j.is_anti {
+                    given = self.alone(outer.rows, inner.rows, &on);
+                }
+                if j.is_turned {
+                    // What is read first is hashed.
+                    std::mem::swap(&mut outer, &mut inner);
+                }
                 let (few, many) = (inner.rows, outer.rows);
                 let (at_inner, rows) = (inner.place, inner.rows);
                 let below = if is_hash || rows > 1.0 {
@@ -1343,7 +1594,7 @@ impl Explainer {
                 };
                 let mut n = Node::over(title, vec![outer, below]);
                 *at_mut(&mut n.facts, 0) = ("Node Type", if is_hash { "Hash Join" } else { "Nested Loop" }.to_string());
-                n.fact("Join Type", if j.is_full { "Full" } else if j.is_left { "Left" } else { "Inner" });
+                n.fact("Join Type", if once.is_some() { "Semi" } else if j.is_anti { if j.is_turned { "Right Anti" } else { "Anti" } } else if j.is_full { "Full" } else if j.is_turned { "Right" } else if j.is_left { "Left" } else { "Inner" });
                 n.rows = given;
                 n.start = if is_hash { n.kids.last().map_or(0.0, |k| k.2.cost) } else { 0.0 };
                 n.cost += (if is_hash { many + few } else { many * few }) * OPERATOR + n.rows * TUPLE;
@@ -1379,6 +1630,52 @@ impl Explainer {
                 self.loop_over(outer, inner, a.is_left, outs, &a.on)
             }
             Plan::Agg { input, groups, aggs, sets } => {
+                let is_grouped = std::mem::take(&mut self.is_grouped);
+                let several = branches(input).map(|(append, count)| (0..count).map(|i| ends_of(Given::Branch(append, i), input, groups, aggs)).collect::<Option<Vec<_>>>());
+                if let Some(Some(orders)) = several.map(|s| s.and_then(|s| s.into_iter().next())) {
+                    let mut outs = Vec::new();
+                    for (order, agg) in orders.into_iter().zip(aggs) {
+                        let Some((_, below, _)) = merged_by(input, vec![order.clone()]) else { continue };
+                        self.merges = Some((below, 1));
+                        self.skips_nulls = true;
+                        let below = self.closed(input);
+                        self.skips_nulls = false;
+                        let mut n = Node::over("Limit", vec![below]);
+                        n.can_filter = false;
+                        let own = n.kids.first().map_or(Vec::new(), |k| k.2.outs.clone());
+                        n.outs = vec![self.fix(&order.0, &own)];
+                        n.rows = 1.0;
+                        self.count += 1;
+                        let name = format!("InitPlan {}", self.count);
+                        outs.push(self.made(format!("({name}).col1"), Some(agg.arg_ty), 0));
+                        self.inits.push(("InitPlan", Some(name), n));
+                    }
+                    let mut n = self.result(None, Vec::new());
+                    n.outs = outs;
+                    return n;
+                }
+                if let Some(orders) = ends_of(Given::Nothing, input, groups, aggs) {
+                    let mut outs = Vec::new();
+                    for (order, agg) in orders.iter().zip(aggs) {
+                        self.walk = walk_in(Given::Nothing, input, vec![order.clone()], Some(1));
+                        if let Some(walk) = &mut self.walk {
+                            walk.skips_nulls = true;
+                        }
+                        let below = self.closed(input);
+                        let mut n = Node::over("Limit", vec![below]);
+                        n.can_filter = false;
+                        let own = n.kids.first().map_or(Vec::new(), |k| k.2.outs.clone());
+                        n.outs = vec![self.fix(&order.0, &own)];
+                        n.rows = 1.0;
+                        self.count += 1;
+                        let name = format!("InitPlan {}", self.count);
+                        outs.push(self.made(format!("({name}).col1"), Some(agg.arg_ty), 0));
+                        self.inits.push(("InitPlan", Some(name), n));
+                    }
+                    let mut n = self.result(None, Vec::new());
+                    n.outs = outs;
+                    return n;
+                }
                 let mut below = self.visit(input);
                 let computed = below.outs.clone();
                 self.close(&mut below);
@@ -1388,12 +1685,14 @@ impl Explainer {
                 let texts = self.show_all(&keys);
                 let is_mixed = sets.iter().any(|s| s.is_empty());
                 let is_plain = groups.is_empty() && sets.is_empty();
-                let mut n = Node::over(if is_plain { "Aggregate" } else if is_mixed { "MixedAggregate" } else { "HashAggregate" }, vec![below]);
+                let mut n = Node::over(if is_plain { "Aggregate" } else if is_mixed { "MixedAggregate" } else if is_grouped { "GroupAggregate" } else { "HashAggregate" }, vec![below]);
                 *at_mut(&mut n.facts, 0) = ("Node Type", "Aggregate".to_string());
-                n.fact("Strategy", if is_plain { "Plain" } else if is_mixed { "Mixed" } else { "Hashed" });
+                n.fact("Strategy", if is_plain { "Plain" } else if is_mixed { "Mixed" } else if is_grouped { "Sorted" } else { "Hashed" });
                 n.fact("Partial Mode", "Simple");
                 n.cost += n.rows * OPERATOR * (aggs.len() + groups.len()) as f64;
-                n.start = n.cost;
+                if !is_grouped {
+                    n.start = n.cost;
+                }
                 n.rows = if sets.is_empty() {
                     self.groups_of(&keys, n.rows)
                 } else {
@@ -1425,9 +1724,21 @@ impl Explainer {
                 }
                 n
             }
-            Plan::Window { input, overs } => {
-                let below = self.closed(input);
-                self.windows(below, overs)
+            Plan::Window { input, overs, stages, .. } => {
+                let has_runs = stages.last().is_some_and(|s| !s.runs.is_empty());
+                let known = counted(overs).filter(|(_, is_quick, is_one)| if has_runs { *is_quick && *is_one } else { most.is_some() }).map(|c| c.0);
+                let merged = known.as_ref().and_then(|keys| self.in_order(input, keys, most.unwrap_or(1)));
+                if merged.is_none() {
+                    self.walk = known.and_then(|keys| walk_for(Given::Nothing, input, &keys, most.unwrap_or(1))).filter(|w| w.is_whole);
+                }
+                let is_sorted = merged.is_some() || self.walk.is_some();
+                let below = if let Some(mut n) = merged {
+                    self.close(&mut n);
+                    n
+                } else {
+                    self.closed(input)
+                };
+                self.windows(below, overs, stages, is_sorted)
             }
             Plan::Expand { input, sets } => {
                 let below = self.closed(input);
@@ -1445,6 +1756,17 @@ impl Explainer {
                 n
             }
             Plan::Sort { input, keys, width } => {
+                if let Some(most) = most {
+                    if let Some(n) = self.in_order(input, keys, most) {
+                        let mut n = n;
+                        n.outs.truncate(*width);
+                        return n;
+                    }
+                    self.walk = walk_for(Given::Nothing, input, keys, most);
+                }
+                if self.walk.is_none() {
+                    self.walk = walk_all(Given::Nothing, input, keys);
+                }
                 let known = self.walk.as_ref().map(|w| (w.is_whole, w.known));
                 if keys.is_empty() || known.is_some_and(|k| k.0) {
                     let mut n = self.visit(input);
@@ -1452,42 +1774,18 @@ impl Explainer {
                     return n;
                 }
                 let below = self.closed(input);
-                let mut texts = Vec::new();
-                for k in keys {
-                    let x = below.outs.get(k.column).cloned().unwrap_or(X::Const(Val::Null));
-                    // A collation that isn't the usual one of the type is a part of the order.
-                    let x = match x {
-                        X::Call(info, mut list) if info.name == "collation_key" && list.len() == 1 => {
-                            let inner = list.pop().unwrap_or(X::Const(Val::Null));
-                            let ty = type_of(&inner, &self.full);
-                            let text = self.show(&inner);
-                            let is_usual = ty.is_some_and(|ty| crate::derive::way(crate::system::collation(ty), ty) == info.coll);
-                            let coll = if is_usual { String::new() } else { format!(" COLLATE {}", crate::collation::shown(info.coll)) };
-                            texts.push(format!("{}{coll}{}", if matches!(inner, X::Col(_)) { text } else { format!("({text})") }, order_word(k.desc, k.nulls_first)));
-                            continue;
-                        }
-                        x => x,
-                    };
-                    texts.push(format!("{}{}", self.show(&x), order_word(k.desc, k.nulls_first)));
-                }
+                let texts = self.order_texts(&order_of(keys), &below.outs);
                 let mut outs = below.outs.clone();
                 outs.truncate(*width);
-                let presorted = known.map(|k| part(&texts, 0, k.1).to_vec());
-                let mut n = sort_node(below, texts);
-                if let Some(list) = presorted {
-                    n.title = "Incremental Sort".to_string();
-                    *at_mut(&mut n.facts, 0) = ("Node Type", "Incremental Sort".to_string());
-                    n.lines.push(("Presorted Key", Data::List(list)));
-                }
+                let mut n = presorted(sort_node(below, texts), known.map(|k| k.1));
                 n.outs = outs;
                 n
             }
             Plan::Limit { input, limit: None, offset: None, .. } => self.visit(input),
             Plan::Limit { input, limit, offset, .. } => {
-                let sorted = if let Plan::Lock { input, .. } = &**input { input } else { input };
-                if let (Plan::Sort { input, keys, .. }, true) = (&**sorted, limit.is_some()) {
+                if limit.is_some() {
                     let count = |x: &Option<X>| if let Some(X::Const(Val::Int(n))) = x { usize::try_from(*n).unwrap_or(0) } else { 0 };
-                    self.walk = walk_for(input, keys, count(limit).saturating_add(count(offset)));
+                    self.most = Some(count(limit).saturating_add(count(offset)));
                 }
                 let below = self.closed(input);
                 let outs = below.outs.clone();
@@ -1504,12 +1802,13 @@ impl Explainer {
                 n
             }
             Plan::Distinct(input, columns) => {
+                let is_grouped = std::mem::take(&mut self.is_grouped);
                 let mut below = self.visit(input);
                 let computed = below.outs.clone();
                 self.close(&mut below);
                 let outs = below.outs.clone();
-                let is_sorted = matches!(**input, Plan::Sort { .. });
-                let mut n = Node::over(if is_sorted && columns.is_some() { "Unique" } else { "HashAggregate" }, vec![below]);
+                let is_sorted = is_grouped || matches!(**input, Plan::Sort { .. });
+                let mut n = Node::over(if is_sorted && (is_grouped || columns.is_some()) { "Unique" } else { "HashAggregate" }, vec![below]);
                 n.can_filter = false;
                 let keys: Vec<X> = match columns {
                     Some(list) => list.iter().filter_map(|c| outs.get(*c).cloned()).collect(),
@@ -1519,7 +1818,7 @@ impl Explainer {
                 if !matches!(**input, Plan::Append(_)) {
                     n.rows = self.groups_of(&keys, n.rows);
                 }
-                if columns.is_none() || !is_sorted {
+                if !is_grouped && (columns.is_none() || !is_sorted) {
                     let mut once: Vec<String> = Vec::new();
                     self.show_all(if columns.is_some() { &keys } else if matches!(**input, Plan::Project(_, _)) { &computed } else { &outs }).into_iter().for_each(|t| if !once.contains(&t) { once.push(t) });
                     n.lines.push(("Group Key", Data::List(once)));
@@ -1532,7 +1831,7 @@ impl Explainer {
                 n.outs = outs;
                 n
             }
-            Plan::Append(list) => self.append(list),
+            Plan::Append(list) => self.append(plan, list),
             Plan::SetOp(op, is_all, _, a, b) => {
                 let (a, b) = (self.closed(a), self.closed(b));
                 let outs = a.outs.clone();
@@ -1560,6 +1859,39 @@ impl Explainer {
                 Node::over("Result", below)
             }
         }
+    }
+
+    /// What rows are sorted by.
+    fn order_texts(&mut self, order: &Order, outs: &[X]) -> Vec<String> {
+        let mut texts = Vec::new();
+        for (x, desc, nulls_first) in order {
+            let x = if let X::Col(c) = x { outs.get(*c).cloned().unwrap_or(X::Const(Val::Null)) } else { self.fix(x, outs) };
+            // A collation that isn't the usual one of the type is a part of the order.
+            let x = match x {
+                X::Call(info, mut list) if info.name == "collation_key" && list.len() == 1 => {
+                    let inner = list.pop().unwrap_or(X::Const(Val::Null));
+                    let ty = type_of(&inner, &self.full);
+                    let text = self.show(&inner);
+                    let is_usual = ty.is_some_and(|ty| crate::derive::way(crate::system::collation(ty), ty) == info.coll);
+                    let coll = if is_usual { String::new() } else { format!(" COLLATE {}", crate::collation::shown(info.coll)) };
+                    texts.push(format!("{}{coll}{}", if matches!(inner, X::Col(_)) { text } else { format!("({text})") }, order_word(*desc, *nulls_first)));
+                    continue;
+                }
+                x => x,
+            };
+            texts.push(format!("{}{}", self.show(&x), order_word(*desc, *nulls_first)));
+        }
+        texts
+    }
+
+    /// Whether the partitions of a table follow each other in an order, or the other way round.
+    fn follows(root: &Option<Arc<Table>>, list: &[Plan], order: &Order, skips_nulls: bool) -> Option<bool> {
+        let root = root.as_ref()?;
+        let split = root.kin.split.as_ref().filter(|s| s.strategy == b'r')?;
+        let is_part = |p: &Plan| matches!(first_table(p), Some((_, t)) if t.kin.parents.first() == Some(&root.id) && matches!(t.kin.bound.as_deref(), Some(Bound::Range(..))));
+        let desc = order.first()?.1;
+        let is_same_order = order.iter().zip(&split.keys).all(|(o, k)| is_same(&o.0, k) && o.1 == desc && (skips_nulls || o.2 == desc));
+        if list.iter().all(is_part) && is_same_order { Some(desc) } else { None }
     }
 
     /// Tells a `WITH` query's scan apart from the name that it has here.
@@ -1593,25 +1925,33 @@ impl Explainer {
         n
     }
 
-    fn append(&mut self, list: &[Plan]) -> Node {
+    fn append(&mut self, plan: &Plan, list: &[Plan]) -> Node {
+        let merges = self.merges.take();
         // The rows of a table's children count as the table's own.
-        let first = |p: &Plan| -> Option<(Arc<str>, Arc<Table>)> {
-            let mut p = p;
-            loop {
-                match p {
-                    Plan::Project(input, _) | Plan::Gate(input, _) => p = input,
-                    Plan::Scan { name, table, .. } => return Some((name.clone(), table.clone())),
-                    _ => return None,
-                }
-            }
-        };
-        let root = root_of(list.iter().filter_map(|p| first(p).map(|f| f.1)).collect());
-        let family = list.first().and_then(first).and_then(|n| n.0.strip_suffix('\u{1}').map(|n| n.to_string()));
+        let root = root_of(list.iter().filter_map(|p| first_table(p).map(|f| f.1)).collect());
+        let family = list.first().and_then(first_table).and_then(|n| n.0.strip_suffix('\u{1}').map(|n| n.to_string()));
         let alias = family.map(|name| if self.names.contains_key(&name) { let taken = self.name(&name); (taken, name) } else { (name.clone(), name) });
         let mut below = Vec::new();
-        for p in list {
+        for (i, p) in list.iter().enumerate() {
+            if let Some((order, most)) = &merges {
+                self.walk = walk_in(Given::Branch(plan, i), plan, order.clone(), Some(*most));
+                if let Some(walk) = &mut self.walk {
+                    walk.skips_nulls = self.skips_nulls;
+                }
+                let known = self.walk.as_ref().map(|w| (w.is_whole, w.known));
+                let mut n = self.closed(p);
+                if !known.is_some_and(|k| k.0) {
+                    let (outs, texts) = (n.outs.clone(), self.order_texts(order, &n.outs));
+                    n = presorted(sort_node(n, texts), known.map(|k| k.1));
+                    n.outs = outs;
+                    self.close(&mut n);
+                }
+                below.push(n);
+                continue;
+            }
             below.push(self.closed(p));
         }
+        let follows = merges.as_ref().and_then(|m| Self::follows(&root, list, &m.0, self.skips_nulls));
         let mut outs = below.first().map_or(Vec::new(), |b| b.outs.clone());
         let mut rel = None;
         if let Some((alias, _)) = alias {
@@ -1640,7 +1980,14 @@ impl Explainer {
                 self.sources.push(Source { table: Some((root, true)), tuples: 0.0, rows: 0.0 });
             }
         }
-        let mut n = Node::over("Append", below);
+        if follows == Some(true) {
+            below.reverse();
+        }
+        let mut n = Node::over(if merges.is_some() && follows.is_none() { "Merge Append" } else { "Append" }, below);
+        if let (Some((order, _)), None) = (&merges, follows) {
+            let texts = self.order_texts(order, &outs);
+            n.lines.push(("Sort Key", Data::List(texts)));
+        }
         n.rel = rel;
         let rows = n.kids.iter().map(|k| k.2.rows).sum();
         self.count_rows(&mut n, rows);
@@ -1661,10 +2008,18 @@ impl Explainer {
                 // Another scan of the table reads the rows to change, and that one has the name.
                 let names = self.names.clone();
                 self.relation(&mut n, m.table.schema, &shown, &alias);
-                if m.verb() != "Insert" {
+                if m.verb() != "Insert" && !m.is_of_one() {
                     self.names = names;
                 }
-                self.closed(source)
+                let below = self.closed(source);
+                if let (Some(family), true) = (&m.family, m.verb() != "Insert") {
+                    let mut targets = Vec::new();
+                    below.targets(&alias, family, &mut targets);
+                    if !targets.is_empty() {
+                        n.lines.push(("Target Tables", Data::Groups("Target Table", targets)));
+                    }
+                }
+                below
             }
             None => {
                 let mut scan = self.scanned(m);
@@ -1679,6 +2034,15 @@ impl Explainer {
         };
         (n.start, n.cost, n.rows) = (below.start, below.cost, 0.0);
         n.kids.push(("Outer", None, below));
+        if let Some(count) = m.merging().and_then(|place| self.probe.as_ref()?.get(place)) {
+            let [inserted, updated, deleted, skipped] = count.acts;
+            let all = [("inserted", "Tuples Inserted", inserted), ("updated", "Tuples Updated", updated), ("deleted", "Tuples Deleted", deleted), ("skipped", "Tuples Skipped", skipped)];
+            if !self.options.format.is_empty() {
+                n.lines.extend(all.map(|(_, key, count)| (key, Data::Bare(count.to_string()))));
+            } else if all.iter().any(|a| a.2 > 0) {
+                n.line("Tuples", all.iter().filter(|a| a.2 > 0).map(|a| format!("{}={}", a.0, a.2)).collect::<Vec<_>>().join(" "));
+            }
+        }
         if let Some((is_update, indexes, filter)) = m.clash() {
             n.line("Conflict Resolution", if is_update { "UPDATE" } else { "NOTHING" }.to_string());
             if !indexes.is_empty() {
@@ -1706,7 +2070,7 @@ impl Explainer {
     fn scanned(&mut self, m: &Modify) -> Node {
         match m.scan() {
             Some((path, filter)) => {
-                let mut n = self.scan(&m.table, &m.alias(), path, filter, true);
+                let mut n = self.scan(&m.table, &m.alias(), path, filter, true, &None);
                 n.place = place(path);
                 if n.inside == 0 {
                     n.inside = n.place;
@@ -1751,6 +2115,11 @@ impl Explainer {
         out.push(line);
         let under = "  ".repeat(inner);
         for (key, value) in &n.lines {
+            if let ("Target Tables", Data::Groups(_, tables)) = (*key, value) {
+                let verb = n.title.split(' ').next().unwrap_or_default();
+                out.extend(tables.iter().map(|t| format!("{under}{verb} on {}", t.target())));
+                continue;
+            }
             let text = match value {
                 Data::Text(t) | Data::Bare(t) => t.clone(),
                 Data::List(l) => l.join(", "),
@@ -1772,9 +2141,11 @@ impl Explainer {
 
     fn data(&self, n: &Node, relation: Option<(&str, &Option<String>)>, is_part: bool) -> Data {
         let mut out: Vec<(String, Data)> = Vec::new();
+        // What kind it is comes first, and then what it is to the one above.
+        let first = 1 + n.facts.iter().skip(1).take_while(|f| matches!(f.0, "Strategy" | "Partial Mode" | "Operation" | "Command")).count();
         for (i, (key, value)) in n.facts.iter().enumerate() {
             out.push((key.to_string(), Data::Text(value.clone())));
-            if i == 0 {
+            if i + 1 == first {
                 if let Some((relation, name)) = relation {
                     out.push(("Parent Relationship".to_string(), Data::Text(relation.to_string())));
                     if let Some(name) = name {
@@ -1822,6 +2193,9 @@ impl Explainer {
             Plan::Ruled(r) => plans = r.inputs(),
             plan => plans.push(plan),
         }
+        // The children of a table are named besides it.
+        let is_family = plans.iter().any(|p| has_children(p));
+        self.is_long |= is_family;
         let mut roots = Vec::new();
         for plan in plans {
             for (id, query, name) in effects {
@@ -1891,6 +2265,16 @@ impl Explainer {
         }
         vec![text.trim_end_matches('\n').to_string()]
     }
+}
+
+/// The same for rows that are sorted by the first so many keys already.
+fn presorted(mut n: Node, known: Option<usize>) -> Node {
+    let Some(known) = known else { return n };
+    n.title = "Incremental Sort".to_string();
+    *at_mut(&mut n.facts, 0) = ("Node Type", "Incremental Sort".to_string());
+    let list = n.lines.iter().find_map(|l| if let ("Sort Key", Data::List(list)) = l { Some(part(list, 0, known.min(list.len())).to_vec()) } else { None });
+    n.lines.push(("Presorted Key", Data::List(list.unwrap_or_default())));
+    n
 }
 
 fn sort_node(below: Node, keys: Vec<String>) -> Node {

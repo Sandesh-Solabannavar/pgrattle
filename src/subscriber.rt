@@ -1,7 +1,8 @@
-//! What keeps this server's subscriptions up to date: a thread for each, which copies the tables and then does whatever
-//! their publisher did to them.
-// shortcut: tables are copied one after another, before the first change is applied, and each transaction is applied by one
-// thread once it has committed there. Use more threads if a subscriber can't keep up.
+//! What keeps this server's subscriptions up to date: a thread for each, which does whatever their publisher did to the
+//! tables, and threads that copy a table each. One of those applies the changes that the other thread has already passed
+//! before the table is handed over.
+// shortcut: each transaction is applied by one thread once it has ended there, also if it comes in pieces before, which
+// wait in a file. Use more threads if a subscriber can't keep up.
 
 use crate::ast::{Name, Stmt};
 use crate::binary::read_binary;
@@ -13,15 +14,19 @@ use crate::heap::Table;
 use crate::link::{Link, Parts};
 use crate::peers::{self, Peer};
 use crate::roles;
-use crate::safe::at;
+use crate::conflict::Change;
+use crate::safe::{at, at_mut};
 use crate::sender::{read_place, show_place};
 use crate::session::{Compiled, Kept, Session, now};
 use crate::settings::{self, Settings};
 use crate::subscribe::{self, read_connection};
 use crate::things::{Sort, Thing};
-use crate::types::{Res, Ty, Val, err, parse};
+use crate::types::{PgErr, Res, Ty, Val, err, parse};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,19 +43,28 @@ pub static HAS_ANY: AtomicBool = AtomicBool::new(false);
 /// In place of a client's number.
 static NEXT: AtomicU32 = AtomicU32::new(1 << 30);
 
-/// How long to wait after an error, as `wal_retrieve_retry_interval` says.
-const PAUSE: Duration = Duration::from_secs(5);
+/// How long to wait after an error.
+fn pause() -> Duration {
+    Duration::from_secs_f64(settings::read_amount(&crate::config::get("wal_retrieve_retry_interval"), "ms").unwrap_or(5000.0).max(1.0) / 1000.0)
+}
 
 /// The thread of a subscription.
 #[derive(Drop)]
 pub struct Worker {
     pub id: u32,
+    /// The table that it copies, or 0.
+    pub table: u32,
     pub peer: Arc<Peer>,
+    /// Whether the table is copied, and up to where in the publisher's log its changes are to be applied then, or 0.
+    is_copied: AtomicBool,
+    until: AtomicU64,
     /// What it has got of the publisher's log, when that was sent and when it came.
     pub received: AtomicU64,
     pub sent: AtomicI64,
     pub heard: AtomicI64,
     has_ended: AtomicBool,
+    /// Whether it is to start again without a pause.
+    is_renewed: AtomicBool,
 }
 
 static WORKERS: Mutex<Vec<Arc<Worker>>> = Mutex::new(Vec::new());
@@ -58,10 +72,15 @@ static WORKERS: Mutex<Vec<Arc<Worker>>> = Mutex::new(Vec::new());
 static BARRED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 pub fn worker(id: u32) -> Option<Arc<Worker>> {
-    WORKERS.lock().iter().find(|w| w.id == id && !w.has_ended.load(Ordering::Acquire)).cloned()
+    all(id).into_iter().find(|w| w.table == 0)
 }
 
-/// Ends a subscription's thread for good, or lets it start again.
+/// A subscription's threads.
+pub fn all(id: u32) -> Vec<Arc<Worker>> {
+    WORKERS.lock().iter().filter(|w| w.id == id && !w.has_ended.load(Ordering::Acquire)).cloned().collect()
+}
+
+/// Ends a subscription's threads for good, or lets it start again.
 #[unconfined]
 pub fn bar(id: u32, is_over: bool) {
     let mut barred = BARRED.lock();
@@ -71,8 +90,11 @@ pub fn bar(id: u32, is_over: bool) {
     }
     drop(barred);
     while is_over {
-        let Some(w) = worker(id) else { return };
-        w.peer.stop.store(2, Ordering::Relaxed);
+        let left = all(id);
+        if left.is_empty() {
+            return;
+        }
+        left.iter().for_each(|w| w.peer.stop.store(2, Ordering::Relaxed));
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -80,23 +102,54 @@ pub fn bar(id: u32, is_over: bool) {
 /// Starts the threads that subscriptions need, for as long as the server runs.
 #[unconfined]
 pub fn launch(cluster: &'static Cluster) {
-    let mut failed: HashMap<u32, Instant> = HashMap::new();
+    // When threads were started, by the subscription and the table.
+    let mut begun: HashMap<(u32, u32), Instant> = HashMap::new();
+    let mut is_copying = false;
     loop {
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(if is_copying { 10 } else { 100 }));
         if !HAS_ANY.load(Ordering::Relaxed) || crate::standby::is_on() {
             continue;
         }
-        WORKERS.lock().retain(|w| !w.has_ended.load(Ordering::Acquire));
-        failed.retain(|_, since| since.elapsed() < PAUSE);
+        WORKERS.lock().retain(|w| {
+            let has_ended = w.has_ended.load(Ordering::Acquire);
+            if has_ended && w.is_renewed.load(Ordering::Acquire) {
+                begun.remove(&(w.id, w.table));
+            }
+            !has_ended
+        });
+        // They are only counted as failed if they run for less than the pause.
+        begun.retain(|_, since| since.elapsed() < pause());
+        is_copying = false;
+        let most = settings::read_amount(&crate::config::get("max_sync_workers_per_subscription"), "").unwrap_or(2.0) as usize;
         for db in cluster.databases() {
             db::enter(db);
             for sub in subscriptions(db) {
-                if sub.part("subenabled") != "t" || failed.contains_key(&sub.id) || worker(sub.id).is_some() || BARRED.lock().contains(&sub.id) {
+                let is_on = sub.part("subenabled") == "t" && !BARRED.lock().contains(&sub.id);
+                let mut left: Vec<u32> = if is_on { tables(db, sub.id).iter().filter(|t| is_uncopied(t)).filter_map(|t| t.part("srrelid").parse().ok()).collect() } else { Vec::new() };
+                let mut running = 0;
+                for w in all(sub.id).iter().filter(|w| w.table != 0) {
+                    running += 1;
+                    match left.iter().position(|t| *t == w.table) {
+                        Some(i) => drop(left.remove(i)),
+                        // It may just have been done.
+                        None if w.is_copied.load(Ordering::Acquire) && is_on => {}
+                        None => w.peer.stop.store(2, Ordering::Relaxed),
+                    }
+                }
+                is_copying |= running > 0;
+                if !is_on {
                     continue;
                 }
-                // It is only counted as failed if it runs for less than the pause.
-                failed.insert(sub.id, Instant::now());
-                start(db, sub);
+                if worker(sub.id).is_none() && !begun.contains_key(&(sub.id, 0)) {
+                    begun.insert((sub.id, 0), Instant::now());
+                    start(db, sub.clone(), 0);
+                }
+                left.retain(|t| !begun.contains_key(&(sub.id, *t)));
+                for table in left.into_iter().take(most.saturating_sub(running)) {
+                    is_copying = true;
+                    begun.insert((sub.id, table), Instant::now());
+                    start(db, sub.clone(), table);
+                }
             }
         }
     }
@@ -110,13 +163,18 @@ pub fn subscriptions(db: &Db) -> Vec<Arc<Thing>> {
     db.own().into_iter().filter_map(is_one).collect()
 }
 
+/// Those of all databases.
+pub fn every() -> Vec<Arc<Thing>> {
+    db::the().databases().into_iter().flat_map(subscriptions).collect()
+}
+
 /// The number of another session that no client has.
 pub fn next_number() -> u32 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[unconfined]
-fn start(db: &'static Db, sub: Arc<Thing>) {
+fn start(db: &'static Db, sub: Arc<Thing>, table: u32) {
     let Some(owner) = db.role(sub.owner) else { return };
     let number = next_number();
     let name = match db.object(db.id) {
@@ -124,8 +182,8 @@ fn start(db: &'static Db, sub: Arc<Thing>) {
         _ => return,
     };
     let peer = Arc::new(Peer::new(number, 0, &owner.name, &name, "", false, None));
-    *peer.kind.lock() = "logical replication apply worker";
-    let new = Arc::new(Worker { id: sub.id, peer: peer.clone(), received: AtomicU64::new(0), sent: AtomicI64::new(0), heard: AtomicI64::new(0), has_ended: AtomicBool::new(false) });
+    *peer.kind.lock() = if table == 0 { "logical replication apply worker" } else { "logical replication tablesync worker" };
+    let new = Arc::new(Worker { id: sub.id, table, peer: peer.clone(), is_copied: AtomicBool::new(false), until: AtomicU64::new(0), received: AtomicU64::new(0), sent: AtomicI64::new(0), heard: AtomicI64::new(0), has_ended: AtomicBool::new(false), is_renewed: AtomicBool::new(false) });
     WORKERS.lock().push(new.clone());
     let me = new.clone();
     let started = thread::Builder::new().stack_size(64 << 20).spawn(move || {
@@ -148,16 +206,35 @@ fn start(db: &'static Db, sub: Arc<Thing>) {
 }
 
 fn work(s: &mut Session, me: &Worker, sub: &Arc<Thing>) {
-    let result = copy_tables(s, me, sub).map_err(|e| (true, e)).and_then(|_| follow(s, me, sub).map_err(|e| (false, e)));
-    let Err((in_copy, e)) = result else { return };
+    let mut what = format!("logical replication apply worker for subscription \"{}\"", sub.name);
+    if me.table != 0 {
+        let Some(table) = s.db.table_by_id(me.table) else { return };
+        what = format!("logical replication table synchronization worker for subscription \"{}\", table \"{}\"", sub.name, table.name);
+    }
+    crate::journal::log(format!("{what} has started"));
+    let result = if me.table == 0 { follow(s, me, sub) } else { copy_table(s, me, sub) };
+    me.is_renewed.store(me.table == 0 && result.is_ok(), Ordering::Release);
+    let e = match result {
+        // It has said why.
+        Ok(true) if me.table == 0 => return s.fail(),
+        Ok(true) => return crate::journal::log(format!("{what} has finished")),
+        Ok(false) => {
+            s.fail();
+            if s.db.thing(sub.id).is_some_and(|t| t.part("subenabled") == "t") {
+                crate::journal::log(format!("logical replication worker for subscription \"{}\" will restart because of a parameter change", sub.name));
+            }
+            return;
+        }
+        Err(e) => e,
+    };
     s.fail();
     if me.peer.stop.load(Ordering::Relaxed) == 2 {
         return;
     }
-    eprintln!("ERROR: subscription \"{}\": {}{}", sub.name, e.msg, e.detail.as_ref().map_or(String::new(), |d| format!(" ({d})")));
-    subscribe::count(sub.id, if in_copy { "sync_error_count" } else { "apply_error_count" });
+    crate::journal::report("ERROR", &e);
+    subscribe::count(sub.id, if me.table != 0 { "sync_error_count" } else { "apply_error_count" });
     if sub.part("subdisableonerr") == "t" && s.db.thing(sub.id).is_some() {
-        eprintln!("LOG: subscription \"{}\" has been disabled because of an error", sub.name);
+        crate::journal::log(format!("subscription \"{}\" has been disabled because of an error", sub.name));
         let _ = change(s, sub.id, "subenabled", "f");
     }
 }
@@ -171,10 +248,20 @@ fn change(s: &mut Session, id: u32, part: &str, value: &str) -> Res<()> {
     s.end(true)
 }
 
-/// Whether a subscription is as it was when its thread began, with no table that has to be copied.
+/// Whether a subscription is as it was when its thread began.
 fn is_same(db: &Db, sub: &Arc<Thing>) -> bool {
-    let is_kept = |t: Arc<Thing>| t.owner == sub.owner && t.parts.iter().filter(|p| p.0 != "subskiplsn").eq(sub.parts.iter().filter(|p| p.0 != "subskiplsn"));
-    db.thing(sub.id).is_some_and(is_kept) && !tables(db, sub.id).iter().any(|t| t.part("srsubstate") == "i")
+    let is_kept = |t: Arc<Thing>| t.owner == sub.owner && t.name == sub.name && t.parts.iter().filter(|p| p.0 != "subskiplsn").eq(sub.parts.iter().filter(|p| p.0 != "subskiplsn"));
+    db.thing(sub.id).is_some_and(is_kept)
+}
+
+/// The entry of a table that still has to be copied.
+fn uncopied(db: &Db, sub: &Thing, table: u32) -> Option<Arc<Thing>> {
+    tables(db, sub.id).into_iter().find(|t| is_uncopied(t) && t.part("srrelid").parse() == Ok(table))
+}
+
+/// Whether a table's rows still have to be copied. `d` says that this has begun.
+fn is_uncopied(t: &Thing) -> bool {
+    matches!(t.part("srsubstate"), "i" | "d")
 }
 
 /// The entries of a subscription's tables.
@@ -188,6 +275,7 @@ pub fn tables(db: &Db, id: u32) -> Vec<Arc<Thing>> {
 }
 
 fn connect(sub: &Thing, app: &str) -> Res<Link> {
+    subscribe::check_connection(sub)?;
     Link::open(&read_connection(sub.part("subconninfo"))?, app)
 }
 
@@ -202,28 +290,27 @@ fn whole_name(schema: &str, name: &str) -> String {
 
 // The first copy.
 
-fn copy_tables(s: &mut Session, me: &Worker, sub: &Thing) -> Res<()> {
-    let db = s.db;
-    let left: Vec<Arc<Thing>> = tables(db, sub.id).into_iter().filter(|t| t.part("srsubstate") == "i").collect();
-    for entry in left {
-        me.peer.check()?;
-        let Some(table) = entry.part("srrelid").parse().ok().and_then(|id| db.table_by_id(id)) else { continue };
-        copy_table(s, sub, &entry, &table)?;
-    }
-    Ok(())
-}
-
-fn copy_table(s: &mut Session, sub: &Thing, entry: &Thing, table: &Arc<Table>) -> Res<()> {
+/// Copies a table, applies what has been done to it until the subscription's other thread has caught up with that, and
+/// hands it over, all in one transaction. Gives false if that isn't wanted any more.
+#[unconfined]
+fn copy_table(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<bool> {
+    let (Some(entry), Some(table)) = (uncopied(s.db, sub, me.table), s.db.table_by_id(me.table)) else { return Ok(false) };
+    let table = &table;
     let schema = s.db.schema_name(table.schema).unwrap_or_default();
     let whole = whole_name(&schema, &table.name);
     let name = format!("pg_{}_sync_{}_{}", sub.id, table.id, crate::db::the().system_id());
+    if entry.part("srsubstate") == "i" {
+        change(s, entry.id, "srsubstate", "d")?;
+    }
+    // These rows aren't this server's own.
+    s.origin = crate::origin::From { id: sub.id, ..Default::default() };
     let mut link = connect(sub, &name)?;
     let what = "could not start the initial table synchronization";
     link.query("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ", what)?;
     let how = if link.version >= 15 { "(SNAPSHOT 'use')" } else { "USE_SNAPSHOT" };
     let slot = link.query(&format!("CREATE_REPLICATION_SLOT \"{name}\" TEMPORARY LOGICAL pgoutput {how}"), "could not create a replication slot")?;
     let first = |rows: &[Vec<Option<String>>], i: usize| rows.first().and_then(|r| r.get(i).cloned().flatten()).unwrap_or_default();
-    let place = first(&slot, 1);
+    let place = read_place(&first(&slot, 1))?;
     let what = "could not fetch table info from the publisher";
     let of = format!("n.nspname = {} AND c.relname = {}", quote_text(&schema), quote_text(&table.name));
     let found = link.query(&format!("SELECT c.oid, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE {of}"), what)?;
@@ -231,15 +318,26 @@ fn copy_table(s: &mut Session, sub: &Thing, entry: &Thing, table: &Arc<Table>) -
         return err("55000", format!("table \"{schema}.{}\" not found on publisher", table.name));
     }
     let id = first(&found, 0);
-    let published = format!("t.schemaname = {} AND t.tablename = {} AND t.pubname IN ({})", quote_text(&schema), quote_text(&table.name), listed(&items(sub.part("subpublications"))));
-    let (columns, filters) = if link.version >= 15 {
-        let columns = format!("SELECT DISTINCT a.attname, a.attnum FROM pg_catalog.pg_publication_tables t, pg_catalog.pg_attribute a WHERE {published} AND a.attrelid = {id} AND a.attname = ANY(t.attnames) ORDER BY a.attnum");
-        let filters = format!("SELECT DISTINCT t.rowfilter FROM pg_catalog.pg_publication_tables t WHERE {published}");
-        (link.query(&columns, what)?, link.query(&filters, what)?)
-    } else {
-        let is_plain = if link.version >= 12 { " AND attgenerated = ''" } else { "" };
-        (link.query(&format!("SELECT attname, attnum FROM pg_catalog.pg_attribute WHERE attrelid = {id} AND attnum > 0 AND NOT attisdropped{is_plain} ORDER BY attnum"), what)?, Vec::new())
+    let published = format!("pg_catalog.pg_publication p, LATERAL pg_catalog.pg_get_publication_tables(p.pubname) gpt, pg_catalog.pg_class c WHERE gpt.relid = {id} AND c.oid = gpt.relid AND p.pubname IN ({})", listed(&items(sub.part("subpublications"))));
+    let (mut lists, mut filters) = (Vec::new(), Vec::new());
+    if link.version >= 15 {
+        lists = link.query(&format!("SELECT DISTINCT CASE WHEN array_length(gpt.attrs, 1) = c.relnatts THEN NULL ELSE gpt.attrs END FROM {published}"), what)?;
+        if lists.len() > 1 {
+            return err("0A000", format!("cannot use different column lists for table \"{schema}.{}\" in different publications", table.name));
+        }
+        filters = link.query(&format!("SELECT DISTINCT pg_catalog.pg_get_expr(gpt.qual, gpt.relid) FROM {published}"), what)?;
+    }
+    let (is_plain, is_generated) = match link.version {
+        18.. => ("", "attgenerated <> ''"),
+        12.. => (" AND attgenerated = ''", "false"),
+        _ => ("", "false"),
     };
+    let mut columns = link.query(&format!("SELECT attname, attnum, {is_generated} FROM pg_catalog.pg_attribute WHERE attrelid = {id} AND attnum > 0 AND NOT attisdropped{is_plain} ORDER BY attnum"), what)?;
+    if let Some(Some(list)) = lists.first().and_then(|l| l.first()) {
+        let list: Vec<&str> = list.split(' ').collect();
+        columns.retain(|c| c.get(1).and_then(|n| n.as_deref()).is_some_and(|n| list.contains(&n)));
+    }
+    let has_generated = columns.iter().any(|c| c.get(2).and_then(|g| g.as_deref()) == Some("t"));
     let names: Vec<String> = columns.into_iter().filter_map(|c| c.into_iter().next().flatten()).collect();
     let places = places(table, &names)?;
     let quoted: Vec<String> = names.iter().zip(&places).filter(|(_, p)| p.is_some()).map(|(n, _)| quote_name(n)).collect();
@@ -248,37 +346,153 @@ fn copy_table(s: &mut Session, sub: &Thing, entry: &Thing, table: &Arc<Table>) -
     // A publication without a condition has all rows.
     let filter = if filters.iter().any(|f| f.is_none()) { String::new() } else { filters.into_iter().flatten().map(|f| format!("({f})")).collect::<Vec<_>>().join(" OR ") };
     let filter = if filter.is_empty() { filter } else { format!(" WHERE {filter}") };
-    let only = if first(&found, 1) == "p" { "" } else { "ONLY " };
-    link.start(&format!("COPY (SELECT {quoted} FROM {only}{whole}{filter}) TO STDOUT"), &format!("could not start initial contents copy for table \"{schema}.{}\"", table.name))?;
+    let is_binary = sub.part("subbinary") == "t" && link.version >= 16;
+    let how = if is_binary { " WITH (FORMAT binary)" } else { "" };
+    let from = if first(&found, 1) == "r" && filter.is_empty() && !quoted.is_empty() && !has_generated { format!("{whole} ({quoted})") } else { format!("(SELECT {quoted} FROM {}{whole}{filter})", if first(&found, 1) == "p" { "" } else { "ONLY " }) };
+    link.start(&format!("COPY {from} TO STDOUT{how}"), &format!("could not start initial contents copy for table \"{schema}.{}\"", table.name))?;
     s.began = now();
     let into = if quoted.is_empty() { String::new() } else { format!(" ({quoted})") };
-    let copy = crate::sql::parse(&format!("COPY {whole}{into} FROM STDIN"))?;
+    let copy = crate::sql::parse(&format!("COPY {whole}{into} FROM STDIN{how}"))?;
     if let Some(Stmt::CopyIn { table: into, columns, options, filter }) = copy.first() {
-        as_role(s, sub, table.owner, |s| s.copy_in(into, columns, options, filter.as_ref(), &mut link))?;
+        as_role(s, sub, table.owner, |s| {
+            check_rights(table, b'I')?;
+            s.copy_in(into, columns, options, filter.as_ref(), &mut link)
+        })?;
     }
-    let mut new = Thing::clone(entry);
+    link.query("COMMIT", "could not end the initial table synchronization")?;
+    me.is_copied.store(true, Ordering::Release);
+    let until = loop {
+        me.peer.check()?;
+        match me.until.load(Ordering::Acquire) {
+            0 if !is_same(s.db, sub) || uncopied(s.db, sub, me.table).is_none() => return Ok(false),
+            0 => thread::sleep(Duration::from_millis(5)),
+            until => break until,
+        }
+    };
+    if until > place {
+        link.start(&format!("START_REPLICATION SLOT \"{name}\" LOGICAL {} ({})", show_place(place), options(sub, &link, false, false)), "could not start WAL streaming")?;
+        catch_up(s, me, sub, &mut link, until)?;
+    }
+    let Some(entry) = uncopied(s.db, sub, me.table) else { return Ok(false) };
+    let mut new = Thing::clone(&entry);
     new.set_part("srsubstate", "s");
-    new.set_part("srsublsn", &place);
+    new.set_part("srsublsn", &show_place(until.max(place)));
     s.store(Object::Thing(Arc::new(new)))?;
-    s.end(true)?;
-    link.query("COMMIT", "could not end the initial table synchronization").map(|_| ())
+    s.end(true).map(|_| true)
 }
 
-/// Where a table has some columns. None for one that it computes itself.
-fn places(table: &Table, names: &[String]) -> Res<Vec<Option<usize>>> {
-    let find = |name: &String| table.columns.iter().position(|c| c.name == *name).map(|i| Some(i).filter(|i| !at(&table.columns, *i).is_generated));
-    let missing: Vec<String> = names.iter().filter(|n| find(n).is_none()).map(|n| format!("\"{n}\"")).collect();
-    if !missing.is_empty() {
-        let schema = db::the().schema_name(table.schema).unwrap_or_default();
-        let word = if missing.len() == 1 { "column" } else { "columns" };
-        return err("55000", format!("logical replication target relation \"{schema}.{}\" is missing replicated {word}: {}", table.name, missing.join(", ")));
+/// Applies what was done to a table that has just been copied, up to a place, without a commit.
+fn catch_up(s: &mut Session, me: &Worker, sub: &Arc<Thing>, link: &mut Link, until: u64) -> Res<()> {
+    let mut a = Applier::new(s, sub, Some(me.table));
+    link.patience(Some(Duration::from_millis(100)))?;
+    let mut seen = 0;
+    while seen < until {
+        a.s.peer.check()?;
+        if !link.has_more()? {
+            continue;
+        }
+        let Some(body) = link.piece()? else { return err("08006", "the publisher has ended the replication".to_string()) };
+        me.heard.store(now(), Ordering::Relaxed);
+        let mut p = Parts(&body);
+        match p.number(1)? as u8 {
+            b'w' => {
+                p.bytes(24)?;
+                // The rest is for the other thread.
+                if p.0.first() == Some(&b'B') && Parts(p.0).bytes(9).is_ok_and(|b| b.iter().skip(1).fold(0, |n, b| n << 8 | u64::from(*b)) >= until) {
+                    break;
+                }
+                if let Some((there, _)) = a.apply(p).map_err(|e| a.explained(e))? {
+                    seen = there;
+                }
+            }
+            b'k' => {
+                seen = seen.max(p.number(8)?);
+                p.bytes(8)?;
+                if p.number(1)? != 0 {
+                    link.send(&position(seen, seen, seen))?;
+                }
+            }
+            _ => {}
+        }
+        me.received.fetch_max(seen, Ordering::Relaxed);
     }
-    Ok(names.iter().filter_map(find).collect())
+    Ok(())
+}
+
+/// What a subscription asks of its publisher: with `is_main`, maybe long transactions in pieces before their end, and with
+/// `prepares`, transactions when they are prepared.
+fn options(sub: &Thing, link: &Link, is_main: bool, prepares: bool) -> String {
+    let names: Vec<String> = items(sub.part("subpublications")).iter().map(|n| format!("\"{}\"", n.replace('"', "\"\""))).collect();
+    let version = match link.version { 16.. => 4, 15 => 3, 14 => 2, _ => 1 };
+    let mut options = format!("proto_version '{version}', publication_names {}", quote_text(&names.join(",")));
+    match sub.part("substream") {
+        "p" if is_main && version == 4 => options.push_str(", streaming 'parallel'"),
+        "p" | "t" if is_main && version > 1 => options.push_str(", streaming 'on'"),
+        _ => {}
+    }
+    if prepares {
+        options.push_str(", two_phase 'on'");
+    }
+    if sub.part("subbinary") == "t" {
+        options.push_str(", binary 'true'");
+    }
+    if link.version >= 16 {
+        options.push_str(&format!(", origin {}", quote_text(sub.part("suborigin"))));
+    }
+    options
+}
+
+/// The message that says how far this server is.
+fn position(received: u64, flushed: u64, applied: u64) -> Vec<u8> {
+    let mut body = vec![b'r'];
+    [received, flushed, applied, now().cast_unsigned()].iter().for_each(|n| body.extend_from_slice(&n.to_be_bytes()));
+    body.push(0);
+    body
+}
+
+/// Where a table has some columns, none of which it may compute itself.
+fn places(table: &Table, names: &[String]) -> Res<Vec<Option<usize>>> {
+    let find = |name: &String| table.columns.iter().position(|c| c.name == *name);
+    let refuse = |what: &str, bad: Vec<&String>| {
+        let schema = db::the().schema_name(table.schema).unwrap_or_default();
+        let names: Vec<String> = bad.iter().map(|n| format!("\"{n}\"")).collect();
+        err("55000", format!("logical replication target relation \"{schema}.{}\" {what} column{}: {}", table.name, if bad.len() == 1 { "" } else { "s" }, names.join(", ")))
+    };
+    let missing: Vec<&String> = names.iter().filter(|n| find(n).is_none()).collect();
+    if !missing.is_empty() {
+        return refuse("is missing replicated", missing);
+    }
+    let computed: Vec<&String> = names.iter().filter(|n| find(n).is_some_and(|i| at(&table.columns, i).is_generated)).collect();
+    if !computed.is_empty() {
+        return refuse("has incompatible generated", computed);
+    }
+    Ok(names.iter().map(find).collect())
+}
+
+/// Fails if the current role may not do such a change to a table.
+fn check_rights(table: &Table, kind: u8) -> Res<()> {
+    let me = roles::current();
+    let needed: &[u8] = match kind { b'I' => b"a", b'U' => b"wr", b'T' => b"D", _ => b"dr" };
+    if needed.iter().any(|r| !roles::may(me, table.owner, &table.rights, *r)) {
+        return err("42501", format!("permission denied for table {}", table.name));
+    }
+    if crate::policy::is_active(table) {
+        return err("0A000", format!("user \"{}\" cannot replicate into relation with row-level security enabled: \"{}\"", roles::name_of(me).unwrap_or_default(), table.name));
+    }
+    Ok(())
 }
 
 /// Does something as a table's owner, unless the subscription's owner is to do it.
 fn as_role<T: Drop>(s: &mut Session, sub: &Thing, owner: u32, f: impl FnOnce(&mut Session) -> Res<T> + Drop) -> Res<T> {
-    if sub.part("subrunasowner") == "t" || roles::current() == owner { f(s) } else { s.as_owner(owner, f) }
+    let me = roles::current();
+    if sub.part("subrunasowner") == "t" || me == owner {
+        return f(s);
+    }
+    if !roles::can_be(me, owner) {
+        let name = |id: u32| roles::name_of(id).unwrap_or_default();
+        return err("42501", format!("role \"{}\" cannot SET ROLE to \"{}\"", name(me), name(owner)));
+    }
+    s.as_owner(owner, f)
 }
 
 // Changes.
@@ -323,40 +537,144 @@ struct Applier<'a> {
     /// Where the current transaction's commit is in the publisher's log, and whether it is left out.
     commit: u64,
     skips: bool,
+    /// Its id there, and what is being applied: the message's name and the publisher's table.
+    xid: u64,
+    doing: (&'static str, u32),
+    /// The table that has just been copied, if only its changes are wanted, without commits.
+    only: Option<u32>,
+    /// The transactions that come in pieces, and which of them does now.
+    spools: HashMap<u64, Spool>,
+    streamed: Option<u64>,
 }
 
-/// Follows the publisher until something about the subscription changes.
+/// The messages of a transaction that hasn't ended yet, each after its length.
+#[derive(Default, Drop)]
+struct Spool {
+    /// What came first, if it is much, and how long that is.
+    file: Option<File>,
+    kept: u64,
+    rest: Vec<u8>,
+    /// How much stays in memory.
+    room: usize,
+    /// Where the changes of each part between savepoints begin.
+    parts: Vec<(u64, u64)>,
+}
+
+impl Spool {
+    /// Adds a message. Gives whether the first ones go to a file now.
+    fn add(&mut self, part: u64, kind: u8, body: &[u8]) -> Res<bool> {
+        if self.parts.iter().all(|p| p.0 != part) {
+            self.parts.push((part, self.kept + self.rest.len() as u64));
+        }
+        self.rest.extend_from_slice(&crate::safe::len32(body.len() + 1).to_le_bytes());
+        self.rest.push(kind);
+        self.rest.extend_from_slice(body);
+        if self.rest.len() < self.room {
+            return Ok(false);
+        }
+        let is_new = self.file.is_none();
+        if is_new {
+            self.file = Some(crate::spill::temporary()?);
+        }
+        if let Some(file) = &self.file {
+            stored(file.write_all_at(&self.rest, self.kept))?;
+        }
+        self.kept += self.rest.len() as u64;
+        self.rest.clear();
+        Ok(is_new)
+    }
+
+    /// Forgets all since a part began.
+    fn cut(&mut self, part: u64) {
+        let Some(i) = self.parts.iter().position(|p| p.0 == part) else { return };
+        let to = at(&self.parts, i).1;
+        self.parts.truncate(i);
+        self.rest.truncate(to.saturating_sub(self.kept) as usize);
+        self.kept = self.kept.min(to);
+    }
+
+    /// Shows each message.
+    fn each(mut self, f: &mut dyn FnMut(&[u8]) -> Res<()>) -> Res<()> {
+        let mut file = None;
+        if let Some(mut from) = self.file.take() {
+            stored(from.seek(SeekFrom::Start(0)))?;
+            file = Some(BufReader::with_capacity(1 << 20, from));
+        }
+        let mut rest = self.rest.as_slice();
+        loop {
+            let from: &mut dyn Read = match &mut file { Some(file) if self.kept > 0 => file, _ => &mut rest };
+            let mut size = [0; 4];
+            if from.read_exact(&mut size).is_err() {
+                return Ok(());
+            }
+            let mut body = vec![0; u32::from_le_bytes(size) as usize];
+            stored(from.read_exact(&mut body))?;
+            self.kept = self.kept.saturating_sub(4 + body.len() as u64);
+            f(&body)?;
+        }
+    }
+}
+
+fn stored<T>(result: std::io::Result<T>) -> Res<T> {
+    result.or_else(|e| err("58030", format!("could not keep a transaction of the publisher in a file: {e}")))
+}
+
+/// The name under which a transaction that is prepared there is prepared here.
+fn name_of(sub: u32, xid: u64) -> String {
+    format!("pg_gid_{sub}_{xid}")
+}
+
+/// Follows the publisher until something about the subscription changes. Gives whether it has said what.
 #[unconfined]
-fn follow(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<()> {
+fn follow(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<bool> {
     let db = s.db;
     let mut link = connect(sub, &sub.name)?;
     let from = crate::origin::progress(sub.id).remote;
-    let names: Vec<String> = items(sub.part("subpublications")).iter().map(|n| format!("\"{}\"", n.replace('"', "\"\""))).collect();
-    let mut options = format!("proto_version '1', publication_names {}", quote_text(&names.join(",")));
-    if sub.part("subbinary") == "t" {
-        options.push_str(", binary 'true'");
-    }
-    if link.version >= 16 {
-        options.push_str(&format!(", origin {}", quote_text(sub.part("suborigin"))));
-    }
     let slot = sub.part("subslotname");
-    link.start(&format!("START_REPLICATION SLOT \"{slot}\" LOGICAL {} ({options})", show_place(from)), "could not start WAL streaming")?;
-    let mut a = Applier { s, sub, relations: HashMap::new(), ready: HashMap::new(), commit: 0, skips: false };
+    // Transactions are only sent when they are prepared once all tables have been copied, as their first half could be in
+    // the copy otherwise, and the second on its own.
+    let may_prepare = |sub: &Thing| {
+        let all = tables(db, sub.id);
+        sub.part("subtwophasestate") == "p" && !all.is_empty() && all.iter().all(|t| t.part("srsubstate") == "r")
+    };
+    let is_new = may_prepare(sub) && link.version >= 15;
+    let prepares = is_new || sub.part("subtwophasestate") == "e";
+    link.start(&format!("START_REPLICATION SLOT \"{slot}\" LOGICAL {} ({})", show_place(from), options(sub, &link, true, prepares)), "could not start WAL streaming")?;
+    let mut sub = sub.clone();
+    if is_new {
+        change(s, sub.id, "subtwophasestate", "e")?;
+        let Some(new) = db.thing(sub.id) else { return Ok(false) };
+        sub = new;
+    }
+    let sub = &sub;
+    let state = match sub.part("subtwophasestate") { "d" => "DISABLED", "p" => "PENDING", _ => "ENABLED" };
+    crate::journal::write("DEBUG1", &PgErr::new("00000", format!("logical replication apply worker for subscription \"{}\" two_phase is {state}", sub.name)), true);
+    let is_super = || db.role(sub.owner).is_some_and(|r| r.is_super);
+    let was_super = is_super();
+    let mut a = Applier::new(s, sub, None);
+    // One that got its place from the thread before this one may not be passed.
+    a.take_over(None)?;
     // Each transaction's end there and here, until it is on disk here.
     let mut waiting: VecDeque<(u64, u64)> = VecDeque::new();
     let (mut applied, mut flushed, mut told, mut told_at) = (from, from, (0, 0), Instant::now());
     let (mut version, mut in_transaction) = (0, false);
     let mut patience = Duration::ZERO;
-    let mut has_syncing = tables(db, sub.id).iter().any(|t| t.part("srsubstate") == "s");
+    let mut has_syncing = true;
     loop {
         me.peer.check()?;
+        settings::catch_up();
         if !in_transaction && version != db.version.load(Ordering::Acquire) {
             version = db.version.load(Ordering::Acquire);
             if !is_same(db, sub) {
-                return Ok(());
+                return Ok(false);
             }
+            if was_super && !is_super() {
+                crate::journal::log(format!("logical replication worker for subscription \"{}\" will restart because the subscription owner's superuser privileges have been revoked", sub.name));
+                return Ok(true);
+            }
+            has_syncing = true;
         }
-        let wanted = Duration::from_millis(if waiting.is_empty() { 500 } else { 20 });
+        let wanted = Duration::from_millis(if waiting.is_empty() && !has_syncing { 500 } else { 20 });
         if patience != wanted {
             patience = wanted;
             link.patience(Some(wanted))?;
@@ -373,11 +691,11 @@ fn follow(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<()> {
                     me.received.fetch_max(end, Ordering::Relaxed);
                     me.sent.store(sent.cast_signed(), Ordering::Relaxed);
                     match p.0.first() {
-                        Some(b'B') => in_transaction = true,
-                        Some(b'C') => in_transaction = false,
+                        Some(b'B' | b'b' | b'S') => in_transaction = true,
+                        Some(b'C' | b'P' | b'E') => in_transaction = false,
                         _ => {}
                     }
-                    if let Some((there, here)) = a.apply(p)? {
+                    if let Some((there, here)) = a.apply(p).map_err(|e| a.explained(e))? {
                         applied = there;
                         waiting.push_back((there, here));
                     }
@@ -404,50 +722,187 @@ fn follow(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<()> {
         }
         if has_syncing && !in_transaction {
             has_syncing = a.finish_syncing(applied)?;
+            a.take_over(Some(applied))?;
+            if !has_syncing && may_prepare(sub) && link.version >= 15 {
+                crate::journal::log(format!("logical replication apply worker for subscription \"{}\" will restart so that two_phase can be enabled", sub.name));
+                return Ok(true);
+            }
         }
         if is_asked || told != (received, flushed) || told_at.elapsed() > Duration::from_secs(10) {
-            let mut body = vec![b'r'];
-            [received, flushed, applied, now().cast_unsigned()].iter().for_each(|n| body.extend_from_slice(&n.to_be_bytes()));
-            body.push(0);
-            link.send(&body)?;
+            link.send(&position(received, flushed, applied))?;
             (told, told_at) = ((received, flushed), Instant::now());
         }
     }
 }
 
-impl Applier<'_> {
+impl<'a> Applier<'a> {
+    fn new(s: &'a mut Session, sub: &'a Thing, only: Option<u32>) -> Self {
+        Applier { s, sub, relations: HashMap::new(), ready: HashMap::new(), commit: 0, skips: false, xid: 0, doing: ("", 0), only, spools: HashMap::new(), streamed: None }
+    }
+
+    fn begin(&mut self, commit: u64, xid: u64) {
+        (self.commit, self.xid) = (commit, xid);
+        let skipped = self.s.db.thing(self.sub.id).filter(|_| self.only.is_none()).map_or(0, |t| read_place(t.part("subskiplsn")).unwrap_or(0));
+        self.skips = skipped != 0 && skipped == commit;
+        if self.skips {
+            crate::journal::log(format!("logical replication starts skipping transaction at LSN {}", show_place(commit)));
+        }
+        self.s.origin = crate::origin::From { id: self.sub.id, ..Default::default() };
+        self.s.begin_statement("");
+    }
+
+    /// Ends a transaction, or its first half if that has a name. Gives where that is there and here.
+    fn finish(&mut self, end: u64, time: i64, gid: Option<&str>) -> Res<Option<(u64, u64)>> {
+        if self.only.is_some() {
+            self.s.end_statement();
+            return Ok(Some((end, 0)));
+        }
+        if self.skips && gid.is_none() {
+            if let Some(old) = self.s.db.thing(self.sub.id) {
+                let mut new = Thing::clone(&old);
+                new.set_part("subskiplsn", "0/0");
+                self.s.store(Object::Thing(Arc::new(new)))?;
+            }
+        }
+        self.s.origin = if gid.is_some() || self.s.has_written() { crate::origin::From { id: self.sub.id, place: end, time } } else { Default::default() };
+        let result = match gid {
+            Some(gid) => self.s.promise(gid),
+            None => self.s.end(true),
+        };
+        self.s.origin = Default::default();
+        result?;
+        if self.skips {
+            if gid.is_some() {
+                change(self.s, self.sub.id, "subskiplsn", "0/0")?;
+            }
+            crate::journal::log(format!("logical replication completed skipping transaction at LSN {}", show_place(self.commit)));
+        }
+        self.s.end_statement();
+        Ok(Some((end, self.owed())))
+    }
+
+    /// Where the log is here. Others may have added to it, and nobody else might have it written soon.
+    fn owed(&self) -> u64 {
+        let here = self.s.db.storage.wal.end();
+        self.s.db.storage.wal.owed.fetch_max(here, Ordering::AcqRel);
+        here
+    }
+
+    /// Commits a transaction that is prepared, or rolls it back if it is here.
+    fn resolve(&mut self, gid: &str, is_commit: bool, end: u64, time: i64) -> Res<Option<(u64, u64)>> {
+        self.s.begin_statement("");
+        self.s.origin = crate::origin::From { id: self.sub.id, place: end, time };
+        let result = if is_commit || crate::twophase::is_known(gid) { self.s.keep_promise(gid, is_commit) } else { Ok(()) };
+        self.s.origin = Default::default();
+        result?;
+        self.s.end_statement();
+        Ok(Some((end, self.owed())))
+    }
+
+    /// Does all that has come of a transaction in pieces.
+    fn play(&mut self, commit: u64, xid: u64) -> Res<()> {
+        self.begin(commit, xid);
+        self.spools.remove(&xid).unwrap_or_default().each(&mut |body| self.apply(Parts(body)).map(|_| ()))
+    }
+
     /// Does what a message says. Gives where a transaction ended, there and here.
     fn apply(&mut self, mut p: Parts) -> Res<Option<(u64, u64)>> {
         let kind = p.number(1)? as u8;
-        match kind {
-            b'B' => {
-                self.commit = p.number(8)?;
-                let skipped = self.s.db.thing(self.sub.id).map_or(0, |t| read_place(t.part("subskiplsn")).unwrap_or(0));
-                self.skips = skipped != 0 && skipped == self.commit;
-                if self.skips {
-                    eprintln!("LOG: subscription \"{}\" skips the transaction that finished at {}", self.sub.name, show_place(self.commit));
+        if let Some(spool) = self.streamed.filter(|_| kind != b'E').and_then(|xid| self.spools.get_mut(&xid)) {
+            if kind != b'O' {
+                let part = p.number(4)?;
+                if spool.add(part, kind, p.0)? && self.sub.part("substream") == "p" {
+                    crate::journal::log(format!("logical replication apply worker will serialize the remaining changes of remote transaction {} to a file", self.streamed.unwrap_or(0)));
                 }
-                self.s.begin_statement("");
+            }
+            return Ok(None);
+        }
+        let name = match kind {
+            b'b' => "BEGIN PREPARE",
+            b'P' => "PREPARE",
+            b'K' => "COMMIT PREPARED",
+            b'r' => "ROLLBACK PREPARED",
+            b'S' => "STREAM START",
+            b'E' => "STREAM STOP",
+            b'A' => "STREAM ABORT",
+            b'c' => "STREAM COMMIT",
+            b'p' => "STREAM PREPARE",
+            b'B' => "BEGIN",
+            b'C' => "COMMIT",
+            b'O' => "ORIGIN",
+            b'I' => "INSERT",
+            b'U' => "UPDATE",
+            b'D' => "DELETE",
+            b'T' => "TRUNCATE",
+            b'R' => "RELATION",
+            b'Y' => "TYPE",
+            _ => "MESSAGE",
+        };
+        self.doing = (name, 0);
+        match kind {
+            b'B' | b'b' => {
+                let commit = p.number(8)?;
+                p.bytes(if kind == b'b' { 16 } else { 8 })?;
+                let xid = p.number(4)?;
+                self.begin(commit, xid);
             }
             b'C' => {
                 p.bytes(9)?;
                 let end = p.number(8)?;
+                return self.finish(end, p.number(8)?.cast_signed(), None);
+            }
+            b'P' | b'K' | b'p' | b'r' => {
+                p.bytes(1)?;
+                let commit = p.number(8)?;
+                let end = p.number(8)?;
+                if kind == b'r' {
+                    p.bytes(8)?;
+                }
                 let time = p.number(8)?.cast_signed();
-                if self.skips {
-                    if let Some(old) = self.s.db.thing(self.sub.id) {
-                        let mut new = Thing::clone(&old);
-                        new.set_part("subskiplsn", "0/0");
-                        self.s.store(Object::Thing(Arc::new(new)))?;
-                    }
+                let xid = p.number(4)?;
+                let gid = name_of(self.sub.id, xid);
+                if matches!(kind, b'K' | b'r') {
+                    return self.resolve(&gid, kind == b'K', end, time);
                 }
-                if self.s.has_written() {
-                    self.s.origin = crate::origin::From { id: self.sub.id, place: end, time };
+                if kind == b'p' {
+                    self.play(commit, xid)?;
+                    self.doing = (name, 0);
                 }
-                let result = self.s.end(true);
-                self.s.origin = Default::default();
-                result?;
-                self.s.end_statement();
-                return Ok(Some((end, self.s.db.storage.wal.end())));
+                let done = self.finish(end, time, Some(&gid))?;
+                if kind == b'p' {
+                    tell("PREPARE");
+                }
+                return Ok(done);
+            }
+            b'S' => {
+                let xid = p.number(4)?;
+                if p.number(1)? == 1 {
+                    self.spools.insert(xid, Spool::default());
+                }
+                let is_kept = crate::config::get("debug_logical_replication_streaming") != "immediate";
+                self.spools.entry(xid).or_default().room = if is_kept { 1 << 20 } else { 0 };
+                self.streamed = Some(xid);
+            }
+            b'E' => self.streamed = None,
+            b'A' => {
+                let (xid, part) = (p.number(4)?, p.number(4)?);
+                if xid == part {
+                    self.spools.remove(&xid);
+                } else if let Some(spool) = self.spools.get_mut(&xid) {
+                    spool.cut(part);
+                }
+                tell("ABORT");
+            }
+            b'c' => {
+                let xid = p.number(4)?;
+                p.bytes(1)?;
+                let commit = p.number(8)?;
+                let end = p.number(8)?;
+                self.play(commit, xid)?;
+                self.doing = (name, 0);
+                let done = self.finish(end, p.number(8)?.cast_signed(), None)?;
+                tell("COMMIT");
+                return Ok(done);
             }
             b'R' => {
                 let id = p.number(4)? as u32;
@@ -475,20 +930,24 @@ impl Applier<'_> {
             b'T' if !self.skips => {
                 let count = p.number(4)?;
                 let flags = p.number(1)?;
-                let (mut names, mut owner) = (Vec::new(), 0);
+                let (mut names, mut tables, mut owner) = (Vec::new(), Vec::new(), 0);
                 for _ in 0..count {
                     let id = p.number(4)? as u32;
                     let here = self.here(id)?;
                     if here.from.is_some_and(|from| from <= self.commit) {
                         names.push(whole_name(&self.s.db.schema_name(here.table.schema).unwrap_or_default(), &here.table.name));
                         owner = here.table.owner;
+                        tables.push(here.table.clone());
                     }
                 }
                 if !names.is_empty() {
                     let restart = if flags & 2 != 0 { " RESTART IDENTITY" } else { "" };
                     let stmts = crate::sql::parse(&format!("TRUNCATE {}{restart}", names.join(", ")))?;
                     for stmt in &stmts {
-                        as_role(self.s, self.sub, owner, |s| s.utility(stmt).map(|_| ()))?;
+                        as_role(self.s, self.sub, owner, |s| {
+                            tables.iter().try_for_each(|t| check_rights(t, b'T'))?;
+                            s.utility(stmt).map(|_| ())
+                        })?;
                     }
                 }
             }
@@ -497,11 +956,54 @@ impl Applier<'_> {
         Ok(None)
     }
 
-    /// Notes that tables are past their copies. Gives whether some aren't.
+    /// Has an error say what was being applied.
+    fn explained(&self, mut e: Box<PgErr>) -> Box<PgErr> {
+        let (what, id) = self.doing;
+        let mut text = format!("processing remote data for replication origin \"pg_{}\" during message type \"{what}\"", self.sub.id);
+        if let Some(r) = self.relations.get(&id) {
+            text.push_str(&format!(" for replication target relation \"{}.{}\"", r.schema, r.name));
+        }
+        if self.commit != 0 && !matches!(what, "RELATION" | "TYPE") {
+            text.push_str(&format!(" in transaction {}, finished at {}", self.xid, show_place(self.commit)));
+        }
+        e.inner().context.push(text);
+        e
+    }
+
+    /// Has the threads that have copied a table apply its changes up to here, and waits for those that know up to where.
+    #[unconfined]
+    fn take_over(&mut self, applied: Option<u64>) -> Res<()> {
+        for w in all(self.sub.id).iter().filter(|w| w.is_copied.load(Ordering::Acquire)) {
+            // 0 says that it isn't known yet.
+            if let Some(applied) = applied {
+                let _ = w.until.compare_exchange(0, applied.max(1), Ordering::AcqRel, Ordering::Acquire);
+            }
+            if w.until.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            while !w.has_ended.load(Ordering::Acquire) {
+                self.s.peer.check()?;
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes that tables are past their copies. Gives whether some aren't, or have yet to be copied.
     fn finish_syncing(&mut self, applied: u64) -> Res<bool> {
         let mut is_left = false;
-        for t in tables(self.s.db, self.sub.id).iter().filter(|t| t.part("srsubstate") == "s") {
-            if read_place(t.part("srsublsn"))? <= applied { change(self.s, t.id, "srsubstate", "r")? } else { is_left = true }
+        for t in tables(self.s.db, self.sub.id).iter() {
+            if t.part("srsubstate") != "s" {
+                is_left |= is_uncopied(t);
+            } else if read_place(t.part("srsublsn"))? <= applied {
+                // Its changes before that must not come again, as nothing tells any more that they are in the copy.
+                self.s.origin = crate::origin::From { id: self.sub.id, place: applied, time: 0 };
+                let result = change(self.s, t.id, "srsubstate", "r");
+                self.s.origin = Default::default();
+                result?
+            } else {
+                is_left = true
+            }
         }
         Ok(is_left)
     }
@@ -520,9 +1022,10 @@ impl Applier<'_> {
         };
         let entry = db.thing_named(Sort::SubscribedTable, 0, &format!("{}/{}", table.id, self.sub.id)).and_then(|t| db.thing(t));
         let from = match &entry {
+            _ if self.only.is_some() => (self.only == Some(table.id)).then_some(0),
             Some(t) if t.part("srsubstate") == "s" => Some(read_place(t.part("srsublsn"))?),
             // One that was added while this transaction was on its way will be copied, with this change.
-            Some(t) if t.part("srsubstate") == "i" => None,
+            Some(t) if is_uncopied(t) => None,
             Some(_) => Some(0),
             None => None,
         };
@@ -535,6 +1038,7 @@ impl Applier<'_> {
     }
 
     fn change(&mut self, kind: u8, id: u32, old: Option<Vec<Field>>, new: Option<Vec<Field>>) -> Res<()> {
+        self.doing.1 = id;
         let here = self.here(id)?;
         if here.from.is_none_or(|from| from > self.commit) {
             return Ok(());
@@ -568,20 +1072,27 @@ impl Applier<'_> {
         let mut shape: Vec<u8> = Vec::new();
         for list in [&values, &key] {
             shape.extend_from_slice(&crate::safe::len16(list.len()).to_le_bytes());
-            list.iter().for_each(|v| shape.extend_from_slice(&crate::safe::len16(v.0).to_le_bytes()));
+            list.iter().for_each(|v| {
+                shape.extend_from_slice(&crate::safe::len16(v.0).to_le_bytes());
+                shape.push(v.1.is_none() as u8);
+            });
         }
         let shape = (kind, id, shape);
         let known = match self.ready.remove(&shape) {
             Some(known) => known,
             None => {
-                let text = statement(self.s.db, kind, &here.table, &values.iter().map(|v| v.0).collect::<Vec<_>>(), &key.iter().map(|k| k.0).collect::<Vec<_>>(), is_full);
+                let text = statement(self.s.db, kind, &here.table, &values.iter().map(|v| v.0).collect::<Vec<_>>(), &key.iter().map(|k| (k.0, k.1.is_none())).collect::<Vec<_>>(), is_full);
                 let Some(stmt) = crate::sql::parse(&text)?.pop() else { return Ok(()) };
                 let plan = as_role(self.s, self.sub, here.table.owner, |s| s.fresh_plan(&stmt, &[], None))?;
                 Ready { stmt, plan }
             }
         };
-        let count = as_role(self.s, self.sub, here.table.owner, |s| {
-            let plan = s.fresh_plan(&known.stmt, &[], Some(known.plan.clone()))?;
+        let plan = as_role(self.s, self.sub, here.table.owner, |s| {
+            check_rights(&here.table, kind)?;
+            s.fresh_plan(&known.stmt, &[], Some(known.plan.clone()))
+        })?;
+        // A domain's checks may call functions.
+        let params = as_role(self.s, self.sub, here.table.owner, |s| s.lend(|| {
             let mut params = Vec::new();
             for ((_, value), ty) in values.iter().chain(&key).zip(&plan.params) {
                 params.push(match value {
@@ -590,18 +1101,43 @@ impl Applier<'_> {
                     Some((bytes, false)) => read(bytes, *ty)?,
                 });
             }
-            let tag = s.run(&plan, params, &mut Kept::default())?;
-            Ok(tag.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0))
-        })?;
+            Ok(params)
+        }))?;
+        // The rows as the table here has them, for what is said of conflicts.
+        let given = params.clone();
+        let whole = |from: usize, places: &mut dyn Iterator<Item = usize>| {
+            let mut row = vec![Val::Null; here.table.columns.len()];
+            places.zip(given.iter().skip(from)).for_each(|(i, v)| *at_mut(&mut row, i) = v.clone());
+            row
+        };
+        let conflict = || Change {
+            table: here.table.clone(),
+            new: (kind != b'D').then(|| whole(0, &mut values.iter().map(|v| v.0))),
+            key: (kind != b'I').then(|| whole(values.len(), &mut key.iter().map(|k| k.0))),
+        };
+        let sub = self.sub.id;
+        if kind != b'I' && crate::times::is_on() {
+            conflict().differs(self.s, sub)?;
+        }
+        let ran = as_role(self.s, self.sub, here.table.owner, |s| s.run(&plan, params, &mut Kept::default()));
+        let tag = match ran {
+            Err(e) if e.code == "23505" => {
+                self.s.fail();
+                return Err(conflict().exists(self.s, sub, e));
+            }
+            ran => ran?,
+        };
         self.ready.insert(shape, known);
-        if count == 0 && kind != b'I' {
-            // As PostgreSQL does, it goes on without a row that isn't there.
-            let what = if kind == b'U' { "update_missing" } else { "delete_missing" };
-            subscribe::count(self.sub.id, &format!("confl_{what}"));
-            eprintln!("LOG: conflict detected on relation \"{}\" in subscription \"{}\": conflict={what}", here.table.name, self.sub.name);
+        // As PostgreSQL does, it goes on without a row that isn't there.
+        if kind != b'I' && tag.rsplit(' ').next() == Some("0") {
+            conflict().missing(sub);
         }
         Ok(())
     }
+}
+
+fn tell(what: &str) {
+    crate::journal::write("DEBUG1", &PgErr::new("00000", format!("finished processing the STREAM {what} command")), true);
 }
 
 fn read(bytes: &[u8], ty: Ty) -> Res<Val<'static>> {
@@ -626,8 +1162,8 @@ fn read_fields(p: &mut Parts) -> Res<Vec<Field>> {
     Ok(out)
 }
 
-/// The statement that does a change. Its parameters are the values, and then the key.
-fn statement(db: &Db, kind: u8, t: &Table, values: &[usize], key: &[usize], is_full: bool) -> String {
+/// The statement that does a change. Its parameters are the values, and then the key, of which some may be null.
+fn statement(db: &Db, kind: u8, t: &Table, values: &[usize], key: &[(usize, bool)], is_full: bool) -> String {
     let whole = whole_name(&db.schema_name(t.schema).unwrap_or_default(), &t.name);
     let only = if t.kin.split.is_some() { "" } else { "ONLY " };
     let name = |i: &usize| quote_name(&at(&t.columns, *i).name);
@@ -640,8 +1176,8 @@ fn statement(db: &Db, kind: u8, t: &Table, values: &[usize], key: &[usize], is_f
         return format!("INSERT INTO {whole} ({}) OVERRIDING SYSTEM VALUE VALUES ({})", names.join(", "), holes.join(", "));
     }
     // Without a key, any of several rows that are the same will do.
-    let same = if is_full { "IS NOT DISTINCT FROM" } else { "=" };
-    let tests: Vec<String> = key.iter().enumerate().map(|(n, i)| format!("{} {same} ${}", name(i), values.len() + n + 1)).collect();
+    let hole = |i: usize, n: usize| format!("${}::{}", values.len() + n + 1, at(&t.columns, i).ty.name());
+    let tests: Vec<String> = key.iter().enumerate().map(|(n, (i, is_null))| format!("{} {} {}", name(i), if *is_null { "IS NOT DISTINCT FROM" } else { "=" }, hole(*i, n))).collect();
     let mut filter = tests.join(" AND ");
     if is_full {
         filter = format!("(tableoid, ctid) = (SELECT tableoid, ctid FROM {only}{whole} WHERE {filter} LIMIT 1)");

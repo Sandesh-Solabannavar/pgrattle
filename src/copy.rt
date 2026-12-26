@@ -15,7 +15,7 @@ use crate::encoding;
 use crate::safe::{at, at_mut, len16, len32, part};
 use crate::session::{Compiled, Output, Session};
 use crate::types::{err_detail, PgErr, Res, Ty, Val, err, parse, placed, show};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -243,6 +243,38 @@ pub trait Feed {
     fn start(&mut self, width: usize, is_binary: bool) -> Res<()>;
     /// The next piece, or None after the last one.
     fn next(&mut self) -> Res<Option<Vec<u8>>>;
+    /// How long all of it is, if it is a file.
+    fn size(&self) -> Option<i64> {
+        None
+    }
+}
+
+/// Notes the start of a `COPY TO`. `kind` is 1 for a file and 3 for the client.
+pub fn note_output(db: &crate::db::Db, table: Option<&Name>, kind: i64) {
+    let id = table.and_then(|t| db.table(t).ok()).map_or(0, |t| t.id);
+    crate::peers::begin_progress("COPY", id, &[(4, 2), (5, kind)]);
+}
+
+/// What others may know of how far a `COPY FROM` is: its bytes, its rows, and those that its condition has left out.
+#[derive(Drop)]
+struct Counted<'a> {
+    feed: &'a mut dyn Feed,
+    bytes: i64,
+    counts: &'a [Cell<i64>; 2],
+}
+
+impl Feed for Counted<'_> {
+    fn start(&mut self, width: usize, is_binary: bool) -> Res<()> {
+        self.feed.start(width, is_binary)
+    }
+
+    fn next(&mut self) -> Res<Option<Vec<u8>>> {
+        let piece = self.feed.next()?;
+        self.bytes += piece.as_ref().map_or(0, |p| p.len() as i64);
+        let [added, left] = self.counts;
+        crate::peers::progress(&[(0, self.bytes), (2, added.get()), (3, left.get())]);
+        Ok(piece)
+    }
 }
 
 /// A file on the server. Few roles may name one.
@@ -287,6 +319,10 @@ impl Feed for FileFeed {
     }
 
     #[unconfined]
+    fn size(&self) -> Option<i64> {
+        self.0.metadata().ok().map(|m| m.len() as i64)
+    }
+
     fn next(&mut self) -> Res<Option<Vec<u8>>> {
         let mut piece = vec![0; 1 << 16];
         match self.0.read(&mut piece) {
@@ -307,6 +343,8 @@ pub struct FileRows<'a> {
     out: Vec<u8>,
     tys: &'a [Ty],
     options: &'a CopyOptions,
+    /// The lines and their bytes that others may know of.
+    told: (i64, i64),
 }
 
 impl<'a> FileRows<'a> {
@@ -320,11 +358,12 @@ impl<'a> FileRows<'a> {
             Ok(file) => {
                 let mut out = Vec::new();
                 if options.is_binary {
+                    crate::bases::check_binary(tys, false)?;
                     out.extend_from_slice(BINARY_HEAD);
                 } else if options.header {
                     put_header(&mut out, names, options)?;
                 }
-                Ok(FileRows { file, out, tys, options })
+                Ok(FileRows { file, out, tys, options, told: (0, 0) })
             }
             Err(e) => crate::types::err_hint(
                 "58P01",
@@ -358,7 +397,10 @@ impl Output for FileRows<'_> {
         } else {
             put_line(&mut self.out, row, self.tys, self.options)?;
         }
+        self.told.0 += 1;
         if self.out.len() > 1 << 16 {
+            self.told.1 += self.out.len() as i64;
+            crate::peers::progress(&[(0, self.told.1), (2, self.told.0)]);
             self.flush()?;
         }
         Ok(true)
@@ -389,6 +431,8 @@ struct Reader<'a> {
     /// The column of the line whose value couldn't be read, and that value, if such lines are passed over.
     bad: RefCell<Option<(usize, String)>>,
     skipped: i64,
+    /// Counts the rows that the filter leaves out.
+    left: Option<&'a Cell<i64>>,
     /// What to tell of the lines that were passed over.
     told: Vec<Box<PgErr>>,
 }
@@ -518,7 +562,13 @@ impl Reader<'_> {
     /// Whether a row is wanted.
     fn wants(&self, row: &[Val<'static>]) -> Res<bool> {
         match &self.filter {
-            Some(x) => crate::eval::is_true(x, &Row::Vals(row), &self.c),
+            Some(x) => {
+                let is_wanted = crate::eval::is_true(x, &Row::Vals(row), &self.c)?;
+                if let (false, Some(left)) = (is_wanted, self.left) {
+                    left.set(left.get() + 1);
+                }
+                Ok(is_wanted)
+            }
             None => Ok(true),
         }
     }
@@ -748,7 +798,7 @@ pub fn scan_file(table: &Table, file: &str, options: &CopyOptions, c: &Ctx, give
         }
     }
     let c = Ctx { env: c.env, vars: &[] };
-    let mut reader = Reader { table, targets, defaults: Vec::new(), marked, options, not_null, null, filter: None, is_view: false, c, line: 0, bad: RefCell::new(None), skipped: 0, told: Vec::new() };
+    let mut reader = Reader { table, targets, defaults: Vec::new(), marked, options, not_null, null, filter: None, is_view: false, c, line: 0, bad: RefCell::new(None), skipped: 0, left: None, told: Vec::new() };
     let mut is_open = true;
     let mut take = |row| {
         is_open = give(row)?;
@@ -971,18 +1021,32 @@ impl Session {
         let modify = Modify::copy_to(self.db, &table, Rules { written, ..Rules::of(self.db, &table)? })?;
         let writer = self.writer();
         let mut env = self.env();
+        let size = feed.size();
+        crate::peers::begin_progress("COPY", table.id, &[(1, size.unwrap_or(0)), (4, 1), (5, if size.is_some() { 1 } else { 3 })]);
+        let counts = [const { Cell::new(0) }; 2];
+        let [added, left] = &counts;
+        let feed = &mut Counted { feed, bytes: 0, counts: &counts };
         feed.start(targets.len(), options.is_binary)?;
+        if options.is_binary {
+            let tys: Vec<Ty> = targets.iter().map(|t| at(&table.columns, *t).ty).collect();
+            crate::bases::check_binary(&tys, true)?;
+        }
         let mut told = Vec::new();
         crate::tally::go(crate::tally::Way::BulkWrite);
         let count = self.lend(|| -> Res<usize> {
             let c = Ctx { env: &env, vars: &[] };
-            let mut reader = Reader { table: &table, targets, defaults, marked, options, not_null, null, filter, is_view, c, line: 0, bad: RefCell::new(None), skipped: 0, told: Vec::new() };
+            let mut reader = Reader { table: &table, targets, defaults, marked, options, not_null, null, filter, is_view, c, line: 0, bad: RefCell::new(None), skipped: 0, left: Some(left), told: Vec::new() };
             let store = Store::of(&modify, &c);
             store.begin(INSERT, &[])?;
-            let mut take = |row| Ok(Some(if is_view { store.instead(INSERT, None, Some(row))?.is_some() } else { store.add(&modify, row, &writer)? }));
+            let mut take = |row| {
+                let is_added = if is_view { store.instead(INSERT, None, Some(row))?.is_some() } else { store.add(&modify, row, &writer)? };
+                added.set(added.get() + is_added as i64);
+                Ok(Some(is_added))
+            };
             let count = if options.is_binary { read_tuples(&mut reader, &mut take, feed) } else { read_lines(&mut reader, &mut take, store.has_before(INSERT), feed) };
             told = std::mem::take(&mut reader.told);
             let count = count?;
+            crate::peers::progress(&[(2, added.get()), (3, left.get()), (6, reader.skipped)]);
             store.finish(INSERT, &[])?;
             if reader.skipped > 0 && options.talk >= 0 {
                 let what = if reader.skipped == 1 { "1 row was".to_string() } else { format!("{} rows were", reader.skipped) };
@@ -1016,6 +1080,7 @@ impl Session {
                 let Some(name) = &options.file else { return Ok(None) };
                 let plan = self.copy_plan(table.as_ref(), columns, query.as_deref())?;
                 let options = options.for_columns(&plan.names)?;
+                note_output(self.db, table.as_ref(), 1);
                 let mut rows = FileRows::create(name, &plan.names, &plan.tys, &options)?;
                 let tag = self.run(&plan, Vec::new(), &mut rows)?;
                 rows.end()?;

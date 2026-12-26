@@ -1,0 +1,324 @@
+//! What `pg_ctl` does: stopping a server, having it read its settings again, making a standby a primary, and telling whether
+//! one runs. Rattle's library can't send or get signals, so the request is a file in the data folder that the server sees.
+
+use crate::config;
+use crate::db::Cluster;
+use crate::journal;
+use crate::peers;
+use crate::standby;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The file that a request is in.
+const REQUEST: &str = "request";
+/// The file by which PostgreSQL's tools find the server's process.
+const PROCESS: &str = "postmaster.pid";
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// Whether the server lets nobody in any more.
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
+static WHERE: OnceLock<(String, String, i64)> = OnceLock::new();
+
+pub fn is_ending() -> bool {
+    IS_ENDING.load(Ordering::Relaxed)
+}
+
+/// Leaves the file about this process. `port` is where it listens.
+pub fn note(folder: &str, port: &str) {
+    let _ = WHERE.set((folder.to_string(), port.to_string(), crate::session::now()));
+    furnish(folder);
+    note_again();
+}
+
+/// The same when a standby has become a primary.
+#[unconfined]
+pub fn note_again() {
+    let Some((folder, port, since)) = WHERE.get() else { return };
+    if let Some(cluster) = crate::db::cluster() {
+        keep(cluster);
+    }
+    let whole = fs::canonicalize(folder).map_or(folder.clone(), |p| p.to_string_lossy().into_owned());
+    let since = (since + 946_684_800_000_000) / 1_000_000;
+    let first = |name: &str| config::list(name).into_iter().next().unwrap_or_default();
+    let state = match standby::refusal() {
+        None => "ready   ",
+        Some(_) if config::get("hot_standby") == "off" => "standby ",
+        Some(_) => "starting",
+    };
+    let text = format!("{}\n{whole}\n{since}\n{port}\n{}\n{}\n0\n{state}\n", std::process::id(), first("unix_socket_directories"), first("listen_addresses"));
+    let new = format!("{folder}/{PROCESS}.new");
+    let result = fs::write(&new, text).and_then(|()| fs::set_permissions(&new, fs::Permissions::from_mode(0o600))).and_then(|()| fs::rename(&new, format!("{folder}/{PROCESS}")));
+    if let Err(e) = result {
+        journal::log(format!("could not write lock file \"{PROCESS}\": {}", crate::system::os_error(&e)));
+    }
+}
+
+// The file that PostgreSQL's programs read, such as `pg_controldata`. Nothing here depends on it.
+
+/// How the server is, as they number that.
+const STOPPED: u32 = 1;
+const STOPPED_STANDBY: u32 = 2;
+const RECOVERS: u32 = 5;
+pub const RUNS: u32 = 6;
+
+/// What it says, as PostgreSQL 18 has it.
+pub fn content(cluster: &Cluster, state: u32) -> Vec<u8> {
+    let mut out = vec![0u8; 8192];
+    let mut put = |place: usize, bytes: &[u8]| bytes.iter().zip(place..).for_each(|(b, i)| *crate::safe::at_mut(&mut out, i) = *b);
+    let (checked, now) = (cluster.checked(), crate::backup::unix_now());
+    let level = match config::get("wal_level").as_str() {
+        _ if standby::is_on() => 1 + standby::HAS_CHANGES.load(Ordering::Acquire) as u32,
+        "minimal" => 0,
+        "logical" => 2,
+        _ => 1,
+    };
+    let count = |name: &str| u32::try_from(config::number(name)).unwrap_or(0);
+    let (next, oldest, database) = cluster.numbers();
+    let sizes = [8192, 131_072, 8192, crate::safe::low32(crate::backup::segment_size()), 64, 32, 1996, 2048];
+    let least = if standby::is_on() { standby::LEAST.load(Ordering::Acquire) } else { 0 };
+    [(136, least), (0, cluster.system_id()), (24, now.cast_unsigned()), (32, checked), (40, checked), (64, next.0), (104, now.cast_unsigned()), (128, 1000)].iter().for_each(|(at, n)| put(*at, &n.to_le_bytes()));
+    let timeline = cluster.timeline();
+    let small = [
+        (8, 1800), (144, if least > 0 { timeline } else { 0 }), (12, 202_506_291), (16, state), (48, timeline), (52, timeline), (56, 1), (60, level), (72, next.1), (76, 1), (84, crate::safe::low32(oldest)), (88, database), (92, 1), (96, database),
+        (120, crate::safe::low32(oldest)), (172, level), (180, count("max_connections")), (184, count("max_worker_processes")), (188, count("max_wal_senders")), (192, count("max_prepared_transactions")),
+        (196, count("max_locks_per_transaction")), (200, crate::times::is_on() as u32), (204, 8), (248, 1), (252, (config::get("data_checksums") == "on") as u32), (256, 1),
+    ];
+    small.iter().for_each(|(at, n)| put(*at, &n.to_le_bytes()));
+    put(208, &1_234_567f64.to_le_bytes());
+    sizes.iter().enumerate().for_each(|(i, n)| put(216 + i * 4, &n.to_le_bytes()));
+    let mut crc = crate::backup::Crc(u32::MAX);
+    crc.add(crate::safe::part(&out, 0, 292));
+    let sum = crc.end();
+    sum.iter().zip(292..).for_each(|(b, i)| *crate::safe::at_mut(&mut out, i) = *b);
+    out
+}
+
+/// What the last server here has written of its state, and up to where it needed the log.
+#[unconfined]
+fn read(folder: &str) -> (u32, u64) {
+    let bytes = fs::read(format!("{folder}/global/pg_control")).unwrap_or_default();
+    let u32_at = |i: usize| crate::safe::part(&bytes, i, i + 4).try_into().map_or(0, u32::from_le_bytes);
+    let mut crc = crate::backup::Crc(u32::MAX);
+    crc.add(crate::safe::part(&bytes, 0, 292.min(bytes.len())));
+    if bytes.len() < 296 || u32::from_le_bytes(crc.end()) != u32_at(292) {
+        return (0, 0);
+    }
+    (u32_at(16), u32_at(136) as u64 | (u32_at(140) as u64) << 32)
+}
+
+/// The identifier that a folder's control file has, which `pg_resetwal` and `pg_createsubscriber` may have changed.
+#[unconfined]
+pub fn system_id(folder: &str) -> Option<u64> {
+    if read(folder).0 == 0 {
+        return None;
+    }
+    let bytes = fs::read(format!("{folder}/global/pg_control")).unwrap_or_default();
+    crate::safe::part(&bytes, 0, 8.min(bytes.len())).try_into().ok().map(u64::from_le_bytes)
+}
+
+/// How long the segments of the log are in a folder, or 0 if it is new.
+#[unconfined]
+pub fn segment_size(folder: &str) -> u64 {
+    let bytes = fs::read(format!("{folder}/global/pg_control")).unwrap_or_default();
+    let size = crate::safe::part(&bytes, 228.min(bytes.len()), 232.min(bytes.len())).try_into().map_or(0, u32::from_le_bytes) as u64;
+    let is_new = || !fs::read_dir(folder).is_ok_and(|mut all| all.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("base."))));
+    if size.is_power_of_two() && read(folder).0 != 0 { size } else if is_new() { 0 } else { 16 << 20 }
+}
+
+/// Whether the primary logs what logical slots need, when a standby last knew.
+#[unconfined]
+pub fn has_changes(folder: &str) -> bool {
+    let bytes = fs::read(format!("{folder}/global/pg_control")).unwrap_or_default();
+    read(folder).0 != 0 && bytes.get(172) == Some(&2)
+}
+
+/// Up to where a standby has to do the log before anyone may see its pages.
+pub fn least(folder: &str) -> u64 {
+    match read(folder) {
+        (RECOVERS | STOPPED_STANDBY, least) => least,
+        _ => 0,
+    }
+}
+
+#[unconfined]
+fn write(cluster: &Cluster, state: u32) {
+    let path = format!("{}/global/pg_control", cluster.folder);
+    let result = fs::create_dir_all(format!("{}/global", cluster.folder)).and_then(|()| fs::write(format!("{path}.new"), content(cluster, state))).and_then(|()| fs::rename(format!("{path}.new"), &path));
+    if let Err(e) = result {
+        journal::log(format!("could not write file \"global/pg_control\": {}", crate::system::os_error(&e)));
+    }
+}
+
+/// Writes it after a checkpoint.
+pub fn keep(cluster: &Cluster) {
+    write(cluster, if standby::is_on() { RECOVERS } else { RUNS });
+}
+
+/// Makes the folders and files that tools look for.
+#[unconfined]
+pub fn furnish(folder: &str) {
+    for name in ["pg_wal/archive_status", "pg_wal/summaries", "pg_subtrans", "global"] {
+        let _ = fs::create_dir_all(format!("{folder}/{name}"));
+    }
+    let command: Vec<String> = std::env::args().enumerate().map(|(i, a)| if i == 0 { a } else { format!("\"{a}\"") }).collect();
+    for (name, text) in [("PG_VERSION", "18\n".to_string()), ("postmaster.opts", command.join(" ") + "\n")] {
+        let _ = fs::write(format!("{folder}/{name}"), text);
+    }
+}
+
+/// Says how the last server in a folder ended, before this one looks at what it left. Gives whether that was a crash.
+#[unconfined]
+pub fn look_back(folder: &str) -> bool {
+    let at = |entry: fs::DirEntry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("base.") || name.starts_with("wal.") { entry.metadata().and_then(|m| m.modified()).ok() } else { None }
+    };
+    let last: Option<SystemTime> = fs::read_dir(folder).ok().and_then(|all| all.filter_map(|e| at(e.ok()?)).max());
+    let Some(last) = last else { return false };
+    let last = last.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64) - 946_684_800_000_000;
+    // One that has run in this folder and ended as it should has taken its file along.
+    let is_there = |name: &str| fs::exists(format!("{folder}/{name}")).unwrap_or(false);
+    let state = read(folder).0;
+    let was_cut = is_there(PROCESS) || state >= RECOVERS;
+    let what = match state {
+        RECOVERS => "interrupted while in recovery at log time",
+        _ if was_cut => "interrupted; last known up at",
+        STOPPED_STANDBY => "shut down in recovery at",
+        _ => "shut down at",
+    };
+    journal::log(format!("database system was {what} {}", journal::show_time(last)));
+    if was_cut && state != RECOVERS && !is_there("backup_label") {
+        journal::log("database system was not properly shut down; automatic recovery in progress".to_string());
+    }
+    let _ = fs::remove_file(format!("{folder}/{REQUEST}"));
+    was_cut
+}
+
+/// Waits for requests, for as long as the server runs.
+#[unconfined]
+pub fn watch(cluster: &'static Cluster) {
+    let path = format!("{}/{REQUEST}", cluster.folder);
+    loop {
+        thread::sleep(PAUSE);
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let _ = fs::remove_file(&path);
+        match text.trim() {
+            "reload" => crate::info::reload(),
+            "logrotate" => _ = journal::rotate(),
+            "promote" => {
+                journal::log("received promote request".to_string());
+                let _ = standby::promote(false, 1);
+            }
+            "stop smart" => stop(cluster, "smart"),
+            "stop immediate" => stop(cluster, "immediate"),
+            "stop fast" => stop(cluster, "fast"),
+            _ => {}
+        }
+    }
+}
+
+/// How many sessions of a kind there still are.
+fn count(kind: &str) -> usize {
+    peers::all().iter().filter(|p| *p.kind.lock() == kind).count()
+}
+
+#[unconfined]
+fn stop(cluster: &'static Cluster, how: &str) {
+    journal::log(format!("received {how} shutdown request"));
+    if how != "immediate" {
+        IS_ENDING.store(true, Ordering::Release);
+        if how == "fast" {
+            journal::log("aborting any active transactions".to_string());
+        }
+        while count("client backend") > 0 {
+            // One may have come in meanwhile. A smart end can still become a fast one.
+            let is_fast = how == "fast" || fs::read_to_string(format!("{}/{REQUEST}", cluster.folder)).is_ok_and(|t| !t.contains("smart"));
+            peers::all().iter().filter(|p| is_fast && *p.kind.lock() == "client backend").for_each(|p| _ = peers::stop(p.pid, 2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        journal::log("shutting down".to_string());
+        crate::tally::CHECKPOINTS.lock().asked += 1;
+        if let Err(e) = cluster.checkpoint(true) {
+            journal::report("ERROR", &crate::types::PgErr::new("58030", format!("could not write a checkpoint: {e}")));
+        }
+        if crate::archive::is_wanted() && !standby::is_on() {
+            // The archive is to have all there is, too.
+            let _ = cluster.storage.wal.end_segment(crate::backup::segment_size());
+        }
+        // Standbys are to have all there is before this one goes.
+        let end = cluster.storage.wal.end();
+        let _ = cluster.storage.wal.sync(end);
+        let until = Instant::now() + Duration::from_secs(60);
+        let is_behind = |s: &crate::changes::Slot| s.pid.load(Ordering::Relaxed) != 0 && s.written.load(Ordering::Relaxed) < end;
+        while Instant::now() < until && crate::changes::senders().iter().any(|s| is_behind(s)) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        peers::all().iter().filter(|p| *p.kind.lock() == "walsender").for_each(|p| _ = peers::stop(p.pid, 2));
+        crate::archive::finish(cluster);
+        let _ = crate::changes::save();
+        crate::statfile::save(cluster);
+        write(cluster, if standby::is_on() { STOPPED_STANDBY } else { STOPPED });
+        if config::get("archive_mode") != "off" {
+            journal::write("DEBUG1", &crate::types::PgErr::new("00000", "archiver process shutting down".to_string()), true);
+        }
+    }
+    journal::log("database system is shut down".to_string());
+    for folder in config::list("unix_socket_directories") {
+        let _ = fs::remove_file(format!("{folder}/.s.PGSQL.{}", WHERE.get().map_or("", |w| w.1.as_str())));
+    }
+    let _ = fs::remove_file(format!("{}/{PROCESS}", cluster.folder));
+    std::process::exit(0)
+}
+
+// The other side: a process that asks.
+
+/// The process of the server that runs in a folder, and whether that is a standby.
+#[unconfined]
+fn found(folder: &str) -> Option<(u32, bool)> {
+    let text = fs::read_to_string(format!("{folder}/{PROCESS}")).ok()?;
+    let pid = text.lines().next()?.parse::<u32>().ok()?;
+    let is_there = fs::exists(format!("/proc/{pid}")).unwrap_or(false);
+    Some((pid, read(folder).0 == RECOVERS)).filter(|_| is_there)
+}
+
+/// Asks the server in a folder for something, and waits until that is done. Gives what to say, and the process's result.
+#[unconfined]
+pub fn ask(folder: &str, what: &str, how: &str) -> (String, i32) {
+    let Some((pid, is_standby)) = found(folder) else {
+        return if what == "status" { ("no server running".to_string(), 3) } else { ("PID file \"postmaster.pid\" does not exist, or its server is gone\nIs server running?".to_string(), 1) };
+    };
+    if what == "status" {
+        return (format!("server is running (PID: {pid})"), 0);
+    }
+    if what == "promote" && !is_standby {
+        return ("cannot promote server; server is not in standby mode".to_string(), 1);
+    }
+    let new = format!("{folder}/{REQUEST}.new");
+    let text = if what == "stop" { format!("stop {how}") } else { what.to_string() };
+    if let Err(e) = fs::write(&new, text).and_then(|()| fs::rename(&new, format!("{folder}/{REQUEST}"))) {
+        return (format!("could not write \"{folder}/{REQUEST}\": {e}"), 1);
+    }
+    let is_done = || match what {
+        "stop" => found(folder).is_none(),
+        "promote" => !found(folder).is_some_and(|f| f.1),
+        _ => !fs::exists(format!("{folder}/{REQUEST}")).unwrap_or(false),
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    while !is_done() {
+        if Instant::now() > until {
+            return (format!("server did not {what} in time"), 1);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let done = match what {
+        "stop" => "server stopped",
+        "promote" => "server promoted",
+        "reload" => "server signaled",
+        _ => "server signaled to rotate log file",
+    };
+    (done.to_string(), 0)
+}

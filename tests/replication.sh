@@ -82,6 +82,22 @@ pair() {
   for _ in $(seq 100); do [[ $(at $b -c 'select subenabled from pg_subscription') == f ]] && break; sleep 0.1; done
   is "a clash" "$(at $b -c 'select subenabled, (select apply_error_count > 0 from pg_stat_subscription_stats), (select count(*) from other where id > 9) from pg_subscription')" 'f|t|1'
   at $b -c "delete from other where id = 10; alter subscription sub enable"; same "after a clash" 'select * from other order by 1'
+  # Or the subscriber is told to leave that transaction out.
+  at $b -c "insert into other values (20)"; at $a -c "insert into other values (20), (22)"
+  for _ in $(seq 100); do [[ $(at $b -c 'select subenabled from pg_subscription') == f ]] && break; sleep 0.1; done
+  at $b -c "alter subscription sub skip (lsn = '$(grep -ao 'finished at [0-9A-F/]*' "$d/$b.log" | tail -1 | cut -d ' ' -f 3)'); alter subscription sub enable" | grep ERROR
+  at $a -c "insert into other values (23)"; same "a transaction left out" 'select * from other where id <> 22 order by 1'
+  is "it was left out" "$(at $b -c "select count(*) from other where id = 22; select subskiplsn from pg_subscription")" $'0\n0/0'
+  # Transactions that are sent when they are prepared, and large ones that are sent before their end.
+  at $b -c "alter subscription sub disable"; for _ in $(seq 100); do [[ $(at $a -c 'select active from pg_replication_slots') == f ]] && break; sleep 0.1; done
+  at $b -c "alter subscription sub set (two_phase = true, streaming = parallel)" -c "alter subscription sub enable" | grep ERROR
+  at $a -c "alter system set logical_decoding_work_mem = '64kB'" -c "select pg_reload_conf()" > /dev/null
+  at $a -c "begin; insert into load(v) values (90); prepare transaction 'one'" -c "begin; insert into load(v) values (91); prepare transaction 'two'"
+  is "prepared on both" "$(for _ in $(seq 100); do got=$(at $b -c "select count(*) from pg_prepared_xacts"); [[ $got == 2 ]] && break; sleep 0.1; done; echo "$got")" 2
+  at $a -c "commit prepared 'one'" -c "rollback prepared 'two'"; same "ended on both" "$load"; is "none is left" "$(for _ in $(seq 100); do got=$(at $b -c "select count(*) from pg_prepared_xacts"); [[ $got == 0 ]] && break; sleep 0.1; done; echo "$got")" 0
+  at $a -c "begin; insert into load(v, t) select g, 'large' from generate_series(1, 3000) g; savepoint a; insert into load(v, t) select g, 'gone' from generate_series(1, 3000) g; savepoint b; update load set v = v + 1 where t = 'large'; rollback to a;
+    insert into load(v, t) select g, 'more' from generate_series(1, 3000) g; release a; delete from load where t = 'large' and v < 9; commit; begin; insert into load(v, t) select g, 'never' from generate_series(1, 5000) g; rollback"
+  same "large ones" "$load"; is "they were streamed" "$(for _ in $(seq 100); do got=$(at $a -c "select stream_txns > 0 from pg_stat_replication_slots"); [[ $got == t ]] && break; sleep 0.1; done; echo "$got"; [[ $got == t ]] || at $a -c "select * from pg_stat_replication_slots" -c "show logical_decoding_work_mem")" t
   is "states" "$(at $b -c 'select srsubstate, count(*) from pg_subscription_rel group by 1')" 'r|8'
   is "the slot" "$(at $a -c "select slot_name, plugin, slot_type, database, temporary, active from pg_replication_slots; select application_name, state from pg_stat_replication")" $'sub|pgoutput|logical|postgres|f|t\nsub|streaming'
   is "dropping it" "$(at $b -c 'drop subscription sub'; at $a -c 'select count(*) from pg_replication_slots')" $'NOTICE:  dropped replication slot "sub" on publisher\n0'

@@ -7,15 +7,36 @@ use crate::changes::{Log, Pin};
 use crate::crypto::{sha256, to_hex};
 use crate::safe::{at, at_mut, part, text_part};
 use crate::sender::{read_place, show_place};
-use crate::types::{Res, err};
+use crate::types::{Res, err, err_detail, err_hint};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
-use std::sync::OnceLock;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How large the files are that the log is in for PostgreSQL's programs.
-pub const SEGMENT: u64 = 16 << 20;
+pub fn segment_size() -> u64 {
+    SIZE.load(Ordering::Relaxed)
+}
+
+static SIZE: AtomicU64 = AtomicU64::new(16 << 20);
+
+/// Notes how long the segments of a folder's log are. A new folder may have others than usual, in megabytes.
+pub fn choose_segments(folder: &str, wanted: Option<&str>) -> Result<(), String> {
+    let old = crate::control::segment_size(folder);
+    let size = match wanted {
+        Some(text) if old == 0 => match text.parse::<u64>() {
+            Ok(n) if n.is_power_of_two() && n <= 1024 => n << 20,
+            _ => return Err("argument of --wal-segsize must be a power of two between 1 and 1024".to_string()),
+        },
+        Some(_) => return Err("--wal-segsize is only for a new data folder".to_string()),
+        None if old == 0 => return Ok(()),
+        None => old,
+    };
+    SIZE.store(size, Ordering::Relaxed);
+    Ok(())
+}
 const LABEL: &str = "backup_label";
 const BLOCK: usize = 512;
 /// How much is read at once.
@@ -28,12 +49,21 @@ pub struct How {
     /// Whether the log goes with it. Otherwise the reader gets that by itself.
     pub has_log: bool,
     pub has_manifest: bool,
-    pub has_checksums: bool,
+    /// What checks the files, or nothing.
+    pub checksums: &'static str,
     /// Kilobytes a second, or 0.
     pub rate: u64,
     pub is_fast: bool,
     /// Whether to wait until the archive has the log that the backup needs.
     pub waits: bool,
+    /// Whether the manifest has all names as hexadecimal numbers.
+    pub encodes: bool,
+    /// Whether a file says where the tablespaces are, in place of links.
+    pub has_map: bool,
+    /// What makes the archive smaller: `gzip`, `lz4` or nothing.
+    pub packs: &'static str,
+    /// The folder on this server that it goes to in place of the client, or an empty name if nobody is to have it.
+    pub folder: Option<String>,
 }
 
 #[derive(Drop)]
@@ -54,13 +84,15 @@ struct Entry {
 #[derive(Drop)]
 pub struct Backup {
     pub start: u64,
+    /// The tablespaces that users made. There are no files in them.
+    pub spaces: Vec<(u32, String)>,
     files: Vec<Entry>,
     pin: Pin,
 }
 
 /// Counts up a CRC-32C, eight bytes at a time.
 #[derive(Clone, Copy)]
-struct Crc(u32);
+pub struct Crc(pub u32);
 
 impl Crc {
     fn tables() -> &'static [[u32; 256]; 8] {
@@ -84,7 +116,7 @@ impl Crc {
         })
     }
 
-    fn add(&mut self, bytes: &[u8]) {
+    pub fn add(&mut self, bytes: &[u8]) {
         let t = Crc::tables();
         let of = |table: usize, n: u32| *at(at(t, table), (n & 0xff) as usize);
         let mut chunks = bytes.chunks_exact(8);
@@ -98,13 +130,23 @@ impl Crc {
         }
     }
 
-    fn end(self) -> [u8; 4] {
+    pub fn end(self) -> [u8; 4] {
         (!self.0).to_le_bytes()
     }
 }
 
 /// The header of a file in a tar archive, or of a folder if it ends so.
 fn header(name: &str, size: u64, changed: i64) -> [u8; BLOCK] {
+    entry(name, size, changed, "")
+}
+
+/// What a tablespace has in PostgreSQL's backups, but for the files.
+pub fn empty_space() -> Vec<u8> {
+    [header("PG_18_202506291/", 0, unix_now()).as_slice(), &[0; 2 * BLOCK]].concat()
+}
+
+/// The same for a link too, if it has a target.
+fn entry(name: &str, size: u64, changed: i64, target: &str) -> [u8; BLOCK] {
     let mut out = [0u8; BLOCK];
     let mut put = |place: usize, bytes: &[u8]| bytes.iter().zip(place..).for_each(|(b, i)| *at_mut(&mut out, i) = *b);
     put(0, name.as_bytes());
@@ -121,7 +163,8 @@ fn header(name: &str, size: u64, changed: i64) -> [u8; BLOCK] {
     }
     put(136, format!("{:011o} ", changed.max(0)).as_bytes());
     put(148, b"        ");
-    put(156, if is_folder { b"5" } else { b"0" });
+    put(156, if is_folder { b"5" } else if target.is_empty() { b"0" } else { b"2" });
+    put(157, part(target.as_bytes(), 0, target.len().min(100)));
     put(257, b"ustar\x0000");
     put(265, b"postgres");
     put(297, b"postgres");
@@ -132,7 +175,8 @@ fn header(name: &str, size: u64, changed: i64) -> [u8; BLOCK] {
 
 /// What PostgreSQL calls the file that a place of the log is in.
 pub fn segment(timeline: u32, number: u64) -> String {
-    format!("{timeline:08X}{:08X}{:08X}", number / 256, number % 256)
+    let each = (1 << 32) / segment_size();
+    format!("{timeline:08X}{:08X}{:08X}", number / each, number % each)
 }
 
 /// Seconds since 1970.
@@ -149,16 +193,121 @@ fn failed<T>(e: io::Error) -> Res<T> {
     err("58030", format!("could not make a backup: {e}"))
 }
 
+/// The text of the file that tells a start what a folder is a copy of.
+fn label_of(cluster: &crate::db::Cluster, name: &str, start: u64, number: u64) -> String {
+    let timeline = cluster.timeline();
+    format!(
+        "START WAL LOCATION: {} (file {})\nCHECKPOINT LOCATION: {}\nBACKUP METHOD: streamed\nBACKUP FROM: {}\nSTART TIME: {}\nLABEL: {name}\nSTART TIMELINE: {timeline}\nLOG FILE: {number}\n",
+        show_place(start), segment(timeline, start / segment_size()), show_place(start), if crate::standby::is_on() { "standby" } else { "primary" }, show_utc(unix_now()),
+    )
+}
+
+/// A backup whose files someone else copies: the session that has begun it, the checkpoint's number, its label and what
+/// keeps the log and the pages.
+#[derive(Drop)]
+struct Manual {
+    pid: u32,
+    number: u64,
+    label: String,
+    pin: Pin,
+}
+
+static MANUAL: Mutex<Vec<Manual>> = Mutex::new(Vec::new());
+
+/// Whether someone may still copy a checkpoint's file.
+pub fn is_held(number: u64) -> bool {
+    MANUAL.lock().iter().any(|m| m.number == number)
+}
+
+/// `pg_backup_start`. Gives where the log is needed from.
+pub fn start(name: &str, is_fast: bool) -> Res<u64> {
+    let me = crate::peers::me().pid;
+    if MANUAL.lock().iter().any(|m| m.pid == me) {
+        return err("55000", "a backup is already in progress in this session".to_string());
+    }
+    if crate::config::get("wal_level") == "minimal" {
+        return err_hint("55000", "WAL level not sufficient for making an online backup".to_string(), "\"wal_level\" must be set to \"replica\" or \"logical\" at server start.");
+    }
+    if name.len() > 1024 {
+        return err("22023", "backup label too long (max 1024 bytes)".to_string());
+    }
+    let Some(cluster) = crate::db::cluster() else { return err("XX000", "no folder is open".to_string()) };
+    let pin = Pin::new();
+    // No other checkpoint can come between, so that nobody removes its file before it is noted.
+    let begun = cluster.checkpoint(is_fast).and_then(|()| cluster.last_checkpoint(|start| pin.keep_from(start)));
+    match begun {
+        Ok((start, number, ..)) if fs::exists(format!("{}/base.{number}", cluster.folder)).unwrap_or(false) => {
+            pin.keep_from(start);
+            let label = label_of(cluster, &name.replace(['\n', '\r'], " "), start, number);
+            MANUAL.lock().push(Manual { pid: me, number, label, pin });
+            Ok(start)
+        }
+        begun => {
+            pin.release();
+            match begun {
+                Err(e) => failed(e),
+                Ok(_) => err("55006", "a checkpoint came too soon after the backup's".to_string()),
+            }
+        }
+    }
+}
+
+/// `pg_backup_stop`. Gives where the log is needed to, and the label.
+pub fn stop(waits: bool) -> Res<(u64, String)> {
+    let me = crate::peers::me().pid;
+    let found = {
+        let mut all = MANUAL.lock();
+        all.iter().position(|m| m.pid == me).map(|i| all.remove(i))
+    };
+    let Some(manual) = found else {
+        return err_hint("55000", "backup is not in progress".to_string(), "Did you call pg_backup_start()?");
+    };
+    let Some(cluster) = crate::db::cluster() else { return err("XX000", "no folder is open".to_string()) };
+    // So that the backup ends in a segment that has something.
+    let end = if crate::standby::is_on() { cluster.storage.wal.end() } else {
+        let end = crate::standby::log_running(cluster, 0)?;
+        cluster.storage.wal.is_worth_ending();
+        end
+    };
+    // The archive gets the log that the backup needs as soon as its last segment is over.
+    let result = if waits && crate::archive::is_wanted() {
+        crate::archive::wait(cluster, end).map(|_| "all required WAL segments have been archived")
+    } else {
+        let synced = if crate::standby::is_on() { cluster.storage.wal.sync(end) } else { cluster.storage.wal.end_segment(segment_size()).and_then(|e| cluster.storage.wal.sync(e)) };
+        synced.map(|_| "WAL archiving is not enabled; you must ensure that all required WAL segments are copied through other means to complete the backup")
+    };
+    let (label, pin) = (manual.label, manual.pin);
+    pin.release();
+    let told = result?;
+    if waits {
+        crate::session::tell("NOTICE", "00000", told.to_string());
+    }
+    Ok((end, format!("{label}NEEDS WAL TO: {}\nCOPY: files\n", show_place(end))))
+}
+
+/// Forgets a backup that a session has begun and not ended.
+pub fn leave(pid: u32) {
+    let mut all = MANUAL.lock();
+    if let Some(i) = all.iter().position(|m| m.pid == pid) {
+        all.remove(i).pin.release();
+        crate::journal::report("WARNING", &crate::types::PgErr::new("01000", "aborting backup due to backend exiting before pg_backup_stop was called".to_string()));
+    }
+}
+
 impl Backup {
     /// Makes a checkpoint and takes hold of its files.
     #[unconfined]
     pub fn begin(how: &How) -> Res<Backup> {
         let Some(cluster) = crate::db::cluster() else { return err("XX000", "no folder is open".to_string()) };
+        if MANUAL.lock().iter().any(|m| m.pid == crate::peers::me().pid) {
+            return err("55000", "a backup is already in progress in this session".to_string());
+        }
+        crate::peers::begin_progress("BASEBACKUP", 0, &[(0, 1), (1, -1)]);
         let pin = Pin::new();
         match Backup::collect(cluster, how, &pin) {
             Ok((start, files)) => {
                 pin.keep_from(start);
-                Ok(Backup { start, files, pin })
+                Ok(Backup { start, spaces: crate::space::every(), files, pin })
             }
             Err(e) => {
                 pin.release();
@@ -173,11 +322,7 @@ impl Backup {
         let (start, number, base, pages) = cluster.last_checkpoint(|start| pin.keep_from(start))?;
         let end = cluster.storage.wal.end();
         let now = unix_now();
-        let timeline = cluster.timeline();
-        let label = format!(
-            "START WAL LOCATION: {} (file {})\nCHECKPOINT LOCATION: {}\nBACKUP METHOD: streamed\nBACKUP FROM: {}\nSTART TIME: {}\nLABEL: {}\nSTART TIMELINE: {timeline}\nLOG FILE: {number}\nNEEDS WAL TO: {}\n",
-            show_place(start), segment(timeline, start / SEGMENT), show_place(start), if crate::standby::is_on() { "standby" } else { "primary" }, show_utc(now), how.label, show_place(end),
-        );
+        let label = label_of(cluster, &how.label, start, number) + &format!("NEEDS WAL TO: {}\n", show_place(end));
         let unix = |file: &File| -> io::Result<(u64, i64)> {
             let about = file.metadata()?;
             Ok((about.len(), about.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)))
@@ -197,6 +342,8 @@ impl Backup {
             let (size, changed) = unix(&file)?;
             files.push(Entry { name, size, changed, source: Source::File(file) });
         }
+        let control = crate::control::content(cluster, crate::control::RUNS);
+        files.push(Entry { name: "global/pg_control".to_string(), size: control.len() as u64, changed: now, source: Source::Bytes(control) });
         Ok((start, files))
     }
 
@@ -216,6 +363,7 @@ impl Backup {
         let mut send = |bytes: &[u8]| -> Res<()> {
             send(bytes)?;
             sent.set(sent.get() + bytes.len() as u64);
+            crate::peers::progress(&[(2, sent.get().cast_signed())]);
             if how.rate > 0 {
                 let due = Duration::from_micros((sent.get() as f64 / how.rate as f64 / 1024.0 * 1e6) as u64);
                 while began.elapsed() < due {
@@ -226,10 +374,15 @@ impl Backup {
             Ok(())
         };
         let mut manifest = format!("{{ \"PostgreSQL-Backup-Manifest-Version\": 2,\n\"System-Identifier\": {},\n\"Files\": [", cluster.system_id());
-        for (i, file) in self.files.iter().enumerate() {
+        crate::peers::progress(&[(0, 3), (1, if how.shows_size { self.size().cast_signed() } else { -1 }), (3, 1)]);
+        send(&header("global/", 0, unix_now()))?;
+        let links: Vec<&(u32, String)> = self.spaces.iter().filter(|s| s.1.starts_with('/')).collect();
+        let map: String = links.iter().filter(|_| how.has_map).map(|(id, target)| format!("{id} {target}\n")).collect();
+        let map = Entry { name: "tablespace_map".to_string(), size: map.len() as u64, changed: unix_now(), source: Source::Bytes(map.into_bytes()) };
+        for (i, file) in self.files.iter().chain(Some(&map).filter(|m| m.size > 0)).enumerate() {
             crate::peers::me().check()?;
             send(&header(&file.name, file.size, file.changed))?;
-            let (mut crc, mut done) = (Crc(u32::MAX), 0);
+            let (mut crc, mut sha, mut done) = (Crc(u32::MAX), crate::crypto::Sha::new(how.checksums), 0);
             let mut piece = vec![0u8; PIECE];
             while done < file.size {
                 let len = (file.size - done).min(PIECE as u64) as usize;
@@ -242,30 +395,38 @@ impl Backup {
                         part(&piece, 0, len)
                     }
                 };
-                if how.has_checksums {
-                    crc.add(bytes);
+                match &mut sha {
+                    Some(sha) => sha.add(bytes),
+                    None if !how.checksums.is_empty() => crc.add(bytes),
+                    None => {}
                 }
                 send(bytes)?;
                 done += len as u64;
             }
             send(&vec![0; padding(file.size)])?;
-            manifest += &format!("{}\n{{ \"Path\": \"{}\", \"Size\": {}, \"Last-Modified\": \"{}\"", if i > 0 { "," } else { "" }, file.name, file.size, show_utc(file.changed));
-            if how.has_checksums {
-                manifest += &format!(", \"Checksum-Algorithm\": \"CRC32C\", \"Checksum\": \"{}\"", to_hex(&crc.end()));
+            let name = if how.encodes { format!("\"Encoded-Path\": \"{}\"", to_hex(file.name.as_bytes())) } else { format!("\"Path\": \"{}\"", file.name) };
+            manifest += &format!("{}\n{{ {name}, \"Size\": {}, \"Last-Modified\": \"{}\"", if i > 0 { "," } else { "" }, file.size, show_utc(file.changed));
+            if !how.checksums.is_empty() {
+                let sum = sha.map_or(crc.end().to_vec(), |s| s.end());
+                manifest += &format!(", \"Checksum-Algorithm\": \"{}\", \"Checksum\": \"{}\"", how.checksums, to_hex(&sum));
             }
             manifest += " }";
         }
         for folder in ["pg_wal/", "pg_wal/archive_status/", "pg_tblspc/"] {
             send(&header(folder, 0, unix_now()))?;
         }
+        for (id, target) in links.into_iter().filter(|_| !how.has_map) {
+            send(&entry(&format!("pg_tblspc/{id}"), 0, unix_now(), target))?;
+        }
         let wal = &cluster.storage.wal;
         let end = wal.end();
         wal.sync(end)?;
+        crate::peers::progress(&[(0, 5), (4, 1)]);
         if how.has_log {
-            for number in self.start / SEGMENT..=end / SEGMENT {
-                send(&header(&format!("pg_wal/{}", segment(cluster.timeline(), number)), SEGMENT, unix_now()))?;
-                let mut log = Log::new(number * SEGMENT, 0);
-                let last = (number + 1) * SEGMENT;
+            for number in self.start / segment_size()..=end / segment_size() {
+                send(&header(&format!("pg_wal/{}", segment(cluster.timeline(), number)), segment_size(), unix_now()))?;
+                let mut log = Log::new(number * segment_size(), 0);
+                let last = (number + 1) * segment_size();
                 while log.at < last.min(end) {
                     let bytes = log.raw(last.min(end), PIECE)?;
                     send(&bytes)?;
@@ -288,6 +449,62 @@ impl Backup {
             }
         }
         Ok(end)
+    }
+}
+
+/// The files of a backup that stays on this server.
+#[derive(Drop)]
+pub struct Shelf {
+    folder: String,
+    file: Option<File>,
+}
+
+impl Shelf {
+    #[unconfined]
+    pub fn open(folder: &str) -> Res<Shelf> {
+        if !crate::roles::has_rights_of(crate::roles::current(), 4570) {
+            let detail = "Only roles with privileges of the \"pg_write_server_files\" role may create a backup stored on the server.";
+            return err_detail("42501", "permission denied to create backup stored on server".to_string(), detail.to_string());
+        }
+        if !folder.starts_with('/') {
+            return err("42602", "relative path not allowed for backup stored on server".to_string());
+        }
+        match fs::read_dir(folder).map(|mut f| f.next().is_some()) {
+            Ok(true) => return err("58P02", format!("directory \"{folder}\" exists but is not empty")),
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(e) = fs::DirBuilder::new().mode(0o700).create(folder) {
+                    return err("58030", format!("could not create directory \"{folder}\": {}", e));
+                }
+            }
+            Err(e) => return err("58030", format!("could not access directory \"{folder}\": {}", e)),
+        }
+        Ok(Shelf { folder: folder.to_string(), file: None })
+    }
+
+    fn done<T: Drop>(&self, result: io::Result<T>) -> Res<T> {
+        result.or_else(|e| err("58030", format!("could not write a file in \"{}\": {}", self.folder, e)))
+    }
+
+    /// Goes on with another file, or with none.
+    #[unconfined]
+    pub fn begin(&mut self, name: Option<&str>) -> Res<()> {
+        if let Some(file) = self.file.take() {
+            self.done(file.sync_all().and_then(|()| File::open(&self.folder)?.sync_all()))?;
+        }
+        if let Some(name) = name {
+            self.file = Some(self.done(fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(format!("{}/{name}", self.folder)))?);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn write(&mut self, bytes: &[u8]) -> Res<()> {
+        let result = match &mut self.file {
+            Some(file) => file.write_all(bytes),
+            None => Ok(()),
+        };
+        self.done(result)
     }
 }
 
@@ -317,6 +534,11 @@ pub fn restore(folder: &str, recovers: bool) -> io::Result<u64> {
     let (Some(start), Some(least), Some(number)) = (place("START WAL LOCATION"), place("NEEDS WAL TO"), find("LOG FILE")) else {
         return Err(io::Error::other(format!("\"{LABEL}\" is not one of pgrattle's")));
     };
+    let shown = show_place(start);
+    crate::journal::log(format!("starting backup recovery with redo LSN {shown}, checkpoint LSN {shown}, on timeline ID {}", find("START TIMELINE").unwrap_or("1")));
+    if find("COPY").is_some() {
+        tidy_copy(folder, number.parse().unwrap_or(0), least - start.min(least))?;
+    }
     let log = format!("{folder}/wal.{number}");
     if !fs::exists(&log)? {
         let mut names = Vec::new();
@@ -326,7 +548,7 @@ pub fn restore(folder: &str, recovers: bool) -> io::Result<u64> {
             }
         }
         let mut out = File::create(format!("{folder}/new"))?;
-        for n in start / SEGMENT.. {
+        for n in start / segment_size().. {
             // The last one may not be whole. Of two timelines, the later one counts.
             let wanted = |name: &&String| {
                 let name = name.strip_suffix(".partial").unwrap_or(name);
@@ -334,7 +556,7 @@ pub fn restore(folder: &str, recovers: bool) -> io::Result<u64> {
             };
             let Some(name) = names.iter().filter(wanted).max_by_key(|n| (text_part(n, 0, 8), !n.ends_with(".partial"))) else { break };
             let bytes = fs::read(format!("{folder}/pg_wal/{name}"))?;
-            let from = start.saturating_sub(n * SEGMENT).min(bytes.len() as u64) as usize;
+            let from = start.saturating_sub(n * segment_size()).min(bytes.len() as u64) as usize;
             out.write_all(part(&bytes, from, bytes.len()))?;
         }
         out.sync_all()?;
@@ -344,9 +566,33 @@ pub fn restore(folder: &str, recovers: bool) -> io::Result<u64> {
     Ok(least)
 }
 
+/// Takes away what someone has copied that isn't the backup's checkpoint, and the log if it was copied too soon to have
+/// the `len` bytes that are needed.
+#[unconfined]
+fn tidy_copy(folder: &str, number: u64, len: u64) -> io::Result<()> {
+    if !fs::exists(format!("{folder}/base.{number}"))? {
+        return Err(io::Error::other(format!("the backup lacks the file \"base.{number}\"")));
+    }
+    let (mut had, mut n) = (0, number);
+    while let Ok(about) = fs::metadata(format!("{folder}/wal.{n}")) {
+        (had, n) = (had + about.len(), n + 1);
+    }
+    for entry in fs::read_dir(folder)? {
+        let name = entry?.file_name().to_string_lossy().to_string();
+        let is_other = name.strip_prefix("base.").is_some_and(|n| n.parse() != Ok(number));
+        if is_other || had < len && name.starts_with("wal.") {
+            fs::remove_file(format!("{folder}/{name}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The folder is whole, and like any other from now on.
 #[unconfined]
 pub fn restored(folder: &str, recovers: bool) -> io::Result<()> {
+    let label = fs::read_to_string(format!("{folder}/{LABEL}"))?;
+    let place = |name: &str| label.lines().find_map(|l| l.strip_prefix(name)).and_then(|l| l.split(' ').next()).unwrap_or("0/0").to_string();
+    crate::journal::log(format!("completed backup recovery with redo LSN {} and end LSN {}", place("START WAL LOCATION: "), place("NEEDS WAL TO: ")));
     fs::rename(format!("{folder}/{LABEL}"), format!("{folder}/{LABEL}.old"))?;
     if !recovers {
         let _ = fs::remove_dir_all(format!("{folder}/pg_wal"));

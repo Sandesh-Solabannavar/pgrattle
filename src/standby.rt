@@ -14,7 +14,7 @@ use crate::sender::{read_place, show_place};
 use crate::session::now;
 use crate::twophase::Record;
 use crate::txn::Own;
-use crate::types::{Res, err, err_detail, err_hint};
+use crate::types::{PgErr, Res, err, err_detail, err_hint};
 use crate::wal;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -40,6 +40,8 @@ pub static IS_PAUSED: AtomicBool = AtomicBool::new(false);
 pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
 /// Up to where all that it says is done, and when the last commit was that this has, or 0.
 pub static REPLAYED: AtomicU64 = AtomicU64::new(0);
+/// Whether the primary logs what logical slots need.
+pub static HAS_CHANGES: AtomicBool = AtomicBool::new(false);
 pub static REPLAYED_AT: AtomicI64 = AtomicI64::new(0);
 
 /// The connection to the primary, for `pg_stat_wal_receiver`.
@@ -67,8 +69,39 @@ pub fn is_on() -> bool {
     IS_ON.load(Ordering::Relaxed)
 }
 
-pub fn begin() {
+/// `least` is where the log has to be done to before the pages of a backup fit together.
+pub fn begin(least: u64) {
+    LEAST.store(least, Ordering::Release);
     IS_ON.store(true, Ordering::Release);
+}
+
+/// Up to where a backup's log goes, and whether all of that is done.
+pub static LEAST: AtomicU64 = AtomicU64::new(0);
+static IS_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Lets clients in as soon as the log is done far enough.
+fn open_at(place: u64) {
+    REPLAYED.store(place, Ordering::Release);
+    if place >= LEAST.load(Ordering::Acquire) && !IS_OPEN.swap(true, Ordering::AcqRel) {
+        crate::journal::log(format!("consistent recovery state reached at {}", show_place(place)));
+        if refusal().is_none() {
+            crate::journal::log("database system is ready to accept read-only connections".to_string());
+        }
+        crate::control::note_again();
+    }
+}
+
+/// Why a standby lets nobody in yet.
+pub fn refusal() -> Option<(&'static str, &'static str)> {
+    if !is_on() {
+        None
+    } else if config::get("hot_standby") == "off" {
+        Some(("the database system is not accepting connections", "Hot standby mode is disabled."))
+    } else if !IS_OPEN.load(Ordering::Acquire) {
+        Some(("the database system is not yet accepting connections", "Consistent recovery state has not been yet reached."))
+    } else {
+        None
+    }
 }
 
 /// Fails on a standby, for what PostgreSQL doesn't do there either.
@@ -89,13 +122,15 @@ pub fn read_running(r: &wal::Record) -> (u64, Vec<u64>) {
 
 /// Lets standbys know which transactions run, if the log has grown since. Gives where the log is then.
 pub fn note_running(cluster: &Cluster, last: u64) -> u64 {
+    if is_on() || cluster.storage.wal.end() == last { last } else { log_running(cluster, 0).unwrap_or(last) }
+}
+
+/// The same when this server begins to write, with `STARTED`.
+pub fn log_running(cluster: &Cluster, which: u32) -> Res<u64> {
     let storage = &cluster.storage;
-    if is_on() || storage.wal.end() == last {
-        return last;
-    }
     let (next, mut running) = storage.txns.now();
     running.insert(0, next);
-    storage.wal.append(wal::RUNNING, 0, 0, &running, &[]).unwrap_or(last)
+    storage.wal.append(wal::RUNNING, 0, which, &running, &[])
 }
 
 /// What a standby knows beside its tables.
@@ -111,6 +146,9 @@ pub struct Replay {
     /// Tables whose rows are elsewhere from now on, which nobody may read until the commit is shown.
     locked: Vec<Arc<Table>>,
     stop: Stop,
+    /// Whether the next commit has to wait, as `recovery_min_apply_delay` says.
+    /// shortcut: what comes from there on isn't on disk here before that is over.
+    pub is_delayed: bool,
 }
 
 impl Replay {
@@ -118,7 +156,7 @@ impl Replay {
     pub fn new(cluster: &'static Cluster, mut files: Found, promises: Vec<Record>, next: u64, stop: Stop) -> Replay {
         files.added.clear();
         files.freed.clear();
-        let mut new = Replay { files, promises, next, homes: (0, HashMap::new()), locked: Vec::new(), stop };
+        let mut new = Replay { files, promises, next, homes: (0, HashMap::new()), locked: Vec::new(), stop, is_delayed: false };
         new.find_homes(cluster);
         // Those that an open transaction makes get their entries when it commits.
         let known: Vec<u32> = new.homes.1.values().flat_map(|(t, _)| t.indexes.iter().map(|i| i.tree.heap.id)).collect();
@@ -154,14 +192,21 @@ impl Replay {
         let mut records = Vec::new();
         let start = cluster.storage.wal.end();
         let is_inclusive = self.stop != Stop::Never && config::get("recovery_target_inclusive") == "on";
+        let delay = if WANTS_END.load(Ordering::Acquire) { 0.0 } else { crate::settings::read_amount(&config::get("recovery_min_apply_delay"), "ms").unwrap_or(0.0) };
+        let latest = now() - (delay * 1000.0) as i64;
+        self.is_delayed = false;
         while let Some((record, len)) = wal::first(part(bytes, used, bytes.len()))? {
+            if delay > 0.0 && record.kind == wal::COMMIT && record.ended().0.is_some_and(|at| at > latest) {
+                self.is_delayed = true;
+                break;
+            }
             let stops = self.stop.at(&record, start + used as u64, is_inclusive);
             if stops != Some(false) {
                 used += len;
                 records.push((record, used as u64));
             }
             if let Some(counts) = stops {
-                eprintln!("LOG: recovery stopping {} WAL location (LSN) \"{}\"", if counts { "after" } else { "before" }, show_place(start + used as u64));
+                crate::journal::log(format!("recovery stopping {} WAL location (LSN) \"{}\"", if counts { "after" } else { "before" }, show_place(start + used as u64)));
                 archive::IS_REACHED.store(true, Ordering::Release);
                 break;
             }
@@ -177,10 +222,10 @@ impl Replay {
         });
         if let Err(e) = done {
             // It is in the log, so nothing that comes later may be done without it.
-            eprintln!("FATAL: could not do what the write-ahead log says: {}", e.msg);
+            crate::journal::report("FATAL", &crate::types::PgErr::new("XX000", format!("could not do what the write-ahead log says: {}", e.msg)));
             std::process::exit(1);
         }
-        REPLAYED.store(start + used as u64, Ordering::Release);
+        open_at(start + used as u64);
         drop(records);
         bytes.drain(..used);
         Ok(())
@@ -192,6 +237,7 @@ impl Replay {
             txns.begun(r.xid);
             self.next = r.xid + 1;
         }
+        crate::times::redo(r);
         match r.kind {
             wal::COMMIT | wal::ABORT => {
                 let (at, mut ids) = r.ended();
@@ -217,6 +263,16 @@ impl Replay {
             }
             wal::RUNNING => {
                 self.flush(cluster)?;
+                if r.table == wal::MINIMAL {
+                    let hint = "This happens if you temporarily set \"wal_level=minimal\" on the server.";
+                    return err_hint("55000", "WAL was generated with \"wal_level=minimal\", cannot continue recovering".to_string(), hint);
+                }
+                if r.table >= wal::STARTED {
+                    HAS_CHANGES.store(r.table == wal::LOGICAL, Ordering::Release);
+                    if r.table != wal::LOGICAL {
+                        crate::changes::end_logical();
+                    }
+                }
                 let (next, running) = read_running(r);
                 txns.ended_before(next, &running);
                 self.files.later.retain(|l| !txns.is_aborted(l.xid));
@@ -280,6 +336,7 @@ impl Replay {
                 wait_for(peers::DATABASE, &mut || {}, &mut || peers::all().iter().filter(|p| p.is_in(late.id)).map(|p| p.pid).collect());
                 db.put(late.id, None, 0);
                 cluster.forget(late.id);
+                crate::changes::drop_of_database(late.id);
                 continue;
             }
             db.put(late.id, new, 0);
@@ -362,11 +419,11 @@ pub fn follow(cluster: &'static Cluster) {
     let is_there = |name: &str| fs::exists(format!("{}/{name}", cluster.folder)).unwrap_or(false);
     let recovers = !is_there(SIGNAL);
     let has_goal = cluster.replay.lock().as_ref().is_some_and(|r| r.stop != Stop::Never);
-    eprintln!("LOG: {}", if recovers { "starting archive recovery" } else { "entering standby mode" });
+    crate::journal::log(if recovers { "starting archive recovery" } else { "entering standby mode" }.to_string());
     if cluster.replay.lock().as_ref().is_some_and(|r| r.stop == Stop::Now) {
         archive::IS_REACHED.store(true, Ordering::Release);
     }
-    REPLAYED.store(cluster.storage.wal.end(), Ordering::Relaxed);
+    open_at(cluster.storage.wal.end());
     let me = Arc::new(Peer::new(crate::subscriber::next_number(), 0, "", "", "", false, None));
     *me.kind.lock() = "walreceiver";
     *ME.lock() = Some(me.clone());
@@ -376,7 +433,7 @@ pub fn follow(cluster: &'static Cluster) {
         if !archive::IS_REACHED.load(Ordering::Acquire) && !config::get("restore_command").is_empty() {
             let result = archive::feed(cluster, &WANTS_END);
             if let Err(e) = result {
-                eprintln!("{}: {}", if recovers { "FATAL" } else { "LOG" }, e.msg);
+                crate::journal::report(if recovers { "FATAL" } else { "LOG" }, &e);
                 if recovers {
                     std::process::exit(1);
                 }
@@ -385,11 +442,12 @@ pub fn follow(cluster: &'static Cluster) {
         if archive::IS_REACHED.load(Ordering::Acquire) {
             match config::get("recovery_target_action").as_str() {
                 "shutdown" => {
-                    eprintln!("LOG: shutting down at recovery target");
+                    crate::journal::log("shutting down at recovery target".to_string());
                     std::process::exit(3);
                 }
                 "pause" => {
-                    eprintln!("LOG: pausing at the end of recovery\nHINT: Execute pg_wal_replay_resume() to promote.");
+                    let hint = Some("Execute pg_wal_replay_resume() to promote.".to_string());
+                    crate::journal::report("LOG", &PgErr { hint, ..PgErr::new("00000", "pausing at the end of recovery".to_string()) });
                     IS_PAUSED.store(true, Ordering::Release);
                     while IS_PAUSED.load(Ordering::Acquire) && !WANTS_END.load(Ordering::Acquire) {
                         thread::sleep(PAUSE);
@@ -401,7 +459,7 @@ pub fn follow(cluster: &'static Cluster) {
         }
         if recovers {
             if has_goal && !WANTS_END.load(Ordering::Acquire) {
-                eprintln!("FATAL: recovery ended before configured recovery target was reached");
+                crate::journal::report("FATAL", &crate::types::PgErr::new("XX000", "recovery ended before configured recovery target was reached".to_string()));
                 std::process::exit(1);
             }
             break;
@@ -411,15 +469,19 @@ pub fn follow(cluster: &'static Cluster) {
             *STREAM.lock() = None;
             match result {
                 Ok(true) => {
-                    eprintln!("LOG: replication terminated by primary server");
+                    crate::journal::log("replication terminated by primary server".to_string());
                     continue;
                 }
-                Ok(false) => told.clear(),
+                // Someone may have changed where it comes from.
+                Ok(false) => {
+                    told.clear();
+                    continue;
+                }
                 Err(e) => {
                     let what = format!("{}{}", e.msg, e.detail.as_ref().map_or(String::new(), |d| format!(" ({d})")));
                     // One that stays away is worth one line.
                     if what != told {
-                        eprintln!("LOG: {what}");
+                        crate::journal::log(what.to_string());
                     }
                     told = what;
                 }
@@ -432,7 +494,7 @@ pub fn follow(cluster: &'static Cluster) {
         }
     }
     if let Err(e) = end(cluster) {
-        eprintln!("FATAL: could not become a primary: {e}");
+        crate::journal::report("FATAL", &crate::types::PgErr::new("XX000", format!("could not become a primary: {e}")));
         std::process::exit(1);
     }
     peers::leave(&me);
@@ -443,7 +505,14 @@ pub fn follow(cluster: &'static Cluster) {
 fn end(cluster: &'static Cluster) -> io::Result<()> {
     WANTS_END.store(true, Ordering::Release);
     IS_PAUSED.store(false, Ordering::Release);
+    if !IS_OPEN.load(Ordering::Acquire) {
+        let hint = Some("All WAL generated while online backup was taken must be available at recovery.".to_string());
+        crate::journal::report("FATAL", &PgErr { hint, ..PgErr::new("55000", "WAL ends before end of online backup".to_string()) });
+        std::process::exit(1);
+    }
+    crate::failover::end();
     // No archive may get two histories of one name.
+    archive::end(cluster);
     cluster.promote(archive::newest(cluster) + 1).map_err(|e| io::Error::other(e.msg))?;
     // A start after this finds the new history. Only then may anyone write.
     cluster.checkpoint(true)?;
@@ -451,10 +520,14 @@ fn end(cluster: &'static Cluster) -> io::Result<()> {
         let _ = fs::remove_file(format!("{}/{name}", cluster.folder));
     }
     let _ = fs::remove_dir_all(format!("{}/pg_wal", cluster.folder));
+    crate::control::furnish(&cluster.folder);
     File::open(&cluster.folder)?.sync_all()?;
     archive::begin(cluster);
     IS_ON.store(false, Ordering::Release);
-    eprintln!("LOG: selected new timeline ID: {}", cluster.timeline());
+    crate::control::note_again();
+    crate::journal::log(format!("selected new timeline ID: {}", cluster.timeline()));
+    crate::journal::log("archive recovery complete".to_string());
+    crate::journal::log("database system is ready to accept connections".to_string());
     Ok(())
 }
 
@@ -479,8 +552,8 @@ pub fn promote(waits: bool, seconds: i64) -> Res<bool> {
     Ok(true)
 }
 
-/// Sees to it that the primary's log goes on from this one's.
-fn compare(cluster: &'static Cluster, link: &mut Link) -> Res<()> {
+/// Sees to it that the primary's log goes on from this one's. Gives where that is.
+fn compare(cluster: &'static Cluster, link: &mut Link) -> Res<u64> {
     let rows = link.query("IDENTIFY_SYSTEM", "could not receive database system identifier and timeline ID from the primary server")?;
     let of = |i: usize| rows.first().and_then(|r| r.get(i).cloned().flatten()).unwrap_or_default();
     if of(0) != cluster.system_id().to_string() {
@@ -503,9 +576,9 @@ fn compare(cluster: &'static Cluster, link: &mut Link) -> Res<()> {
         }
         cluster.join(theirs, past);
         cluster.checkpoint(true).or_else(|e| err("58030", format!("could not write a checkpoint: {e}")))?;
-        eprintln!("LOG: new target timeline is {theirs}");
+        crate::journal::log(format!("new target timeline is {theirs}"));
     }
-    Ok(())
+    Ok(read_place(&of(2)).unwrap_or(0))
 }
 
 /// A file of PostgreSQL's that says which histories came before one, and where they ended.
@@ -520,6 +593,14 @@ pub fn read_history(text: &str) -> Vec<(u32, u64)> {
     }).collect()
 }
 
+/// Whether this is to be a primary soon.
+pub fn is_ending() -> bool {
+    WANTS_END.load(Ordering::Acquire)
+}
+
+/// Whether the primary may still keep rows for this standby.
+static IS_FED: AtomicBool = AtomicBool::new(true);
+
 fn tell(link: &mut Link, cluster: &Cluster, is_question: bool) -> Res<()> {
     let flushed = cluster.storage.wal.flushed();
     let mut body = vec![b'r'];
@@ -528,8 +609,10 @@ fn tell(link: &mut Link, cluster: &Cluster, is_question: bool) -> Res<()> {
     }
     body.push(is_question as u8);
     link.send(&body)?;
-    if config::get("hot_standby_feedback") == "on" {
-        let oldest = cluster.storage.txns.oldest();
+    let feeds = config::get("hot_standby_feedback") == "on";
+    if IS_FED.swap(feeds, Ordering::Relaxed) || feeds {
+        // Without it, the primary need not keep any.
+        let oldest = if feeds { cluster.storage.txns.oldest() } else { 0 };
         let mut body = vec![b'h'];
         body.extend_from_slice(&now().to_be_bytes());
         body.extend_from_slice(&(oldest as u32).to_be_bytes());
@@ -550,15 +633,24 @@ fn receive(cluster: &'static Cluster, me: &Arc<Peer>) -> Res<bool> {
     let (host, port) = (of("host"), of("port").parse().unwrap_or(5432));
     asked.push(("replication".to_string(), "true".to_string()));
     let mut link = Link::open(&asked, Some(config::get("cluster_name").as_str()).filter(|n| !n.is_empty()).unwrap_or("walreceiver"))?;
-    compare(cluster, &mut link)?;
+    // Another standby may not have all yet that the archive had.
+    let mut theirs = compare(cluster, &mut link)?;
+    while (theirs + 1..=theirs + crate::backup::segment_size()).contains(&cluster.storage.wal.end()) {
+        if me.stop.swap(0, Ordering::Relaxed) != 0 || WANTS_END.load(Ordering::Acquire) || config::get("primary_conninfo") != connection {
+            return Ok(false);
+        }
+        peers::while_waiting("Activity", "WalReceiverUpstreamCatchup", || thread::sleep(Duration::from_millis(200)));
+        theirs = compare(cluster, &mut link)?;
+    }
+    IS_FED.store(true, Ordering::Relaxed);
     let slot = config::get("primary_slot_name");
     let start = cluster.storage.wal.end();
     let place = if slot.is_empty() { String::new() } else { format!("SLOT \"{slot}\" ") };
     link.start(&format!("START_REPLICATION {place}{} TIMELINE {}", show_place(start), cluster.timeline()), "could not start WAL streaming")?;
-    eprintln!("LOG: started streaming WAL from primary at {} on timeline {}", show_place(start), cluster.timeline());
+    crate::journal::log(format!("started streaming WAL from primary at {} on timeline {}", show_place(start), cluster.timeline()));
     // The password stays here.
     let shown: Vec<String> = asked.iter().filter(|p| p.0 != "replication").map(|(n, v)| format!("{n}={}", if n.contains("password") { "********" } else { v })).collect();
-    let new = Stream { pid: me.pid, start, timeline: cluster.timeline(), first_timeline: cluster.timeline(), slot, host, port, connection: shown.join(" "), heard_at: now(), end: start, end_at: now(), ..Stream::default() };
+    let new = Stream { pid: me.pid, start, timeline: cluster.timeline(), first_timeline: cluster.timeline(), slot: slot.clone(), host, port, connection: shown.join(" "), heard_at: now(), end: start, end_at: now(), ..Stream::default() };
     *STREAM.lock() = Some(new);
     link.patience(Some(Duration::from_millis(100)))?;
     let interval = |name: &str, usual: f64, unit: &str| crate::settings::read_amount(&config::get(name), unit).unwrap_or(usual);
@@ -571,7 +663,10 @@ fn receive(cluster: &'static Cluster, me: &Arc<Peer>) -> Res<bool> {
         if IS_PAUSED.load(Ordering::Relaxed) && bytes.len() > MOST {
             thread::sleep(PAUSE);
         }
-        if WANTS_END.load(Ordering::Acquire) || archive::IS_REACHED.load(Ordering::Acquire) || config::get("primary_conninfo") != connection {
+        if WANTS_END.load(Ordering::Acquire) || archive::IS_REACHED.load(Ordering::Acquire) || config::get("primary_conninfo") != connection || config::get("primary_slot_name") != slot {
+            if let Some(replay) = cluster.replay.lock().as_mut().filter(|_| !archive::IS_REACHED.load(Ordering::Acquire)) {
+                replay.take(cluster, &mut bytes, &mut || {})?;
+            }
             return Ok(false);
         }
         while !(IS_PAUSED.load(Ordering::Relaxed) && bytes.len() > MOST) && link.has_more()? {

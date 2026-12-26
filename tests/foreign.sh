@@ -49,7 +49,8 @@ is "two cursors at once" "1 1 2 1 2" "$(q $b <<< "begin; declare c cursor for se
 # Changes.
 is "insert" "1|x 2|two INSERT 0 2" "$(q $b -c "insert into other values (1, 'x'), (2, 'two') returning *" | tr '\n' ' ' | sed 's/ $//')"
 is "update" "2|two! UPDATE 1" "$(q $b -c "update other set v = v || '!' where k = 2 returning *" | tr '\n' ' ' | sed 's/ $//')"
-is "seen there" "1|x 2|two! " "$(q $a -c "select * from s.other order by k" | tr '\n' ' ')"
+is "the old row too" "2|two!|2|two!! UPDATE 1" "$(q $b -c "update other set v = v || '!' where k = 2 returning old.*, new.*" | tr '\n' ' ' | sed 's/ $//')"
+is "seen there" "1|x 2|two!! " "$(q $a -c "select * from s.other order by k" | tr '\n' ' ')"
 is "update from a join" "UPDATE 10" "$(q $b -c "update t set name = v.name || 'v' from v where v.id = t.id")"
 is "seen there" "10" "$(q $a -c "select count(*) from s.t where name like '%v'")"
 is "delete" "DELETE 3" "$(q $b -c "delete from t where id > 997")"

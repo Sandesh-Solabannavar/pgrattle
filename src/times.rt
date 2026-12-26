@@ -1,0 +1,180 @@
+//! When each transaction committed and where it came from, if `track_commit_timestamp` is on.
+//!
+//! shortcut: all of them stay in memory, at 16 bytes each. Read them from the file where needed if servers get to billions.
+
+use crate::kinds::short_xid;
+use crate::config;
+use crate::safe::{at_mut, low32};
+use crate::types::{List, Res, Ty, Val, err, err_hint};
+use crate::wal::{self, Record, u32_at, u64_at};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Drop)]
+struct Times {
+    /// The transaction of the first entry.
+    first: u64,
+    /// A time and an origin, or a time of 0 if it isn't known to have committed.
+    all: Vec<(i64, u32)>,
+    /// The entries from here on aren't in the file yet as they are.
+    changed: usize,
+    last: u64,
+    /// The last that recovery has read of the origins, and its transaction.
+    origin: (u64, u32),
+}
+
+static TIMES: Mutex<Times> = Mutex::new(Times { first: 0, all: Vec::new(), changed: 0, last: 0, origin: (0, 0) });
+static IS_ON: AtomicBool = AtomicBool::new(false);
+
+const MAGIC: u64 = 0x3130_7374_6372_6770;
+const HEADER: usize = 16;
+const ENTRY: usize = 12;
+
+pub fn is_on() -> bool {
+    IS_ON.load(Ordering::Relaxed)
+}
+
+/// Reads what the last checkpoint wrote, before recovery adds the rest.
+#[unconfined]
+pub fn load(folder: &str) -> io::Result<()> {
+    let path = format!("{folder}/commit_ts");
+    if config::get("track_commit_timestamp") != "on" {
+        // Those that commit meanwhile will be missing, so the older ones can't be trusted to be all.
+        return if fs::exists(&path)? { fs::remove_file(&path) } else { Ok(()) };
+    }
+    IS_ON.store(true, Ordering::Relaxed);
+    if !fs::exists(&path)? {
+        return Ok(());
+    }
+    let bytes = fs::read(&path)?;
+    if bytes.len() < HEADER || u64_at(&bytes, 0) != MAGIC {
+        return Err(io::Error::other("the file \"commit_ts\" is damaged"));
+    }
+    let mut times = TIMES.lock();
+    times.first = u64_at(&bytes, 8);
+    times.all = (0..(bytes.len() - HEADER) / ENTRY).map(|i| (u64_at(&bytes, HEADER + i * ENTRY).cast_signed(), u32_at(&bytes, HEADER + i * ENTRY + 8))).collect();
+    times.changed = times.all.len();
+    times.last = times.all.iter().rposition(|t| t.0 != 0).map_or(0, |i| times.first + i as u64);
+    Ok(())
+}
+
+/// Writes what has come since the last time.
+#[unconfined]
+pub fn save(folder: &str) -> io::Result<()> {
+    if !is_on() {
+        return Ok(());
+    }
+    let mut times = TIMES.lock();
+    if times.changed >= times.all.len() {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    for (time, origin) in times.all.iter().skip(times.changed) {
+        out.extend_from_slice(&time.to_le_bytes());
+        out.extend_from_slice(&origin.to_le_bytes());
+    }
+    let mut file = OpenOptions::new().create(true).write(true).truncate(false).open(format!("{folder}/commit_ts"))?;
+    file.write_all(&[MAGIC.to_le_bytes(), times.first.to_le_bytes()].concat())?;
+    file.seek(SeekFrom::Start((HEADER + times.changed * ENTRY) as u64))?;
+    file.write_all(&out)?;
+    file.sync_all()?;
+    times.changed = times.all.len();
+    File::open(folder)?.sync_all()
+}
+
+/// Notes a transaction and those that are part of it.
+pub fn note(xid: u64, others: &[u64], time: i64, origin: u32) {
+    if !is_on() {
+        return;
+    }
+    let mut times = TIMES.lock();
+    if times.all.is_empty() {
+        times.first = others.iter().copied().fold(xid, u64::min);
+    }
+    for x in others.iter().copied().chain([xid]) {
+        let Some(i) = x.checked_sub(times.first) else { continue };
+        let i = i as usize;
+        if i >= times.all.len() {
+            times.all.resize(i + 1, (0, 0));
+        }
+        *at_mut(&mut times.all, i) = (time, origin);
+        times.changed = times.changed.min(i);
+    }
+    times.last = xid;
+}
+
+/// The same from the log.
+pub fn redo(r: &Record) {
+    if !is_on() {
+        return;
+    }
+    match r.kind {
+        wal::ORIGIN => TIMES.lock().origin = (r.xid, r.table),
+        wal::COMMIT => {
+            let (time, others) = r.ended();
+            let (xid, origin) = TIMES.lock().origin;
+            note(r.xid, &others, time.unwrap_or(0), if xid == r.xid { origin } else { 0 });
+        }
+        _ => {}
+    }
+}
+
+/// When a transaction committed, and its origin or 0.
+pub fn of(xid: u64) -> Option<(i64, u32)> {
+    let times = TIMES.lock();
+    let found = times.all.get(usize::try_from(xid.checked_sub(times.first)?).ok()?)?;
+    (found.0 != 0).then_some(*found)
+}
+
+fn check() -> Res<()> {
+    if is_on() {
+        return Ok(());
+    }
+    err_hint("55000", "could not get commit timestamp data".to_string(), "Make sure the configuration parameter \"track_commit_timestamp\" is set.")
+}
+
+/// Does `pg_xact_commit_timestamp` and the one that gives the origin, too.
+pub fn answer(name: &str, xid: u32) -> Res<Val<'static>> {
+    if xid == 0 {
+        return err("22023", "cannot retrieve commit timestamp for transaction 0".to_string());
+    }
+    let found = if xid < 3 { None } else { check()?; of(whole(xid)) };
+    let time = found.map_or(Val::Null, |f| Val::Time(f.0));
+    if name == "pg_xact_commit_timestamp" {
+        return Ok(time);
+    }
+    Ok(List::row(vec![Ty::from_oid(1184), Ty::Oid], vec![time, found.map_or(Val::Null, |f| Val::Int(f.1 as i64))]))
+}
+
+/// Does `pg_last_committed_xact`.
+pub fn last() -> Res<Val<'static>> {
+    check()?;
+    let last = TIMES.lock().last;
+    let found = of(last);
+    let xid = found.map_or(Val::Null, |_| short_xid(last));
+    Ok(List::row(vec![Ty::from_oid(28), Ty::from_oid(1184), Ty::Oid], vec![xid, found.map_or(Val::Null, |f| Val::Time(f.0)), found.map_or(Val::Null, |f| Val::Int(f.1 as i64))]))
+}
+
+/// The transaction that clients are told of by its lower half.
+fn whole(xid: u32) -> u64 {
+    let next = crate::db::the().storage.txns.now().0;
+    let near = next >> 32 << 32 | xid as u64;
+    if near > next && near > u32::MAX as u64 { near - (1 << 32) } else { near }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept() {
+        IS_ON.store(true, Ordering::Relaxed);
+        note(10, &[8], 5, 0);
+        note(12, &[], 7, 9);
+        assert_eq!((of(8), of(9), of(10), of(12), of(13), of(1)), (Some((5, 0)), None, Some((5, 0)), Some((7, 9)), None, None));
+        assert_eq!(low32(TIMES.lock().last), 12);
+        IS_ON.store(false, Ordering::Relaxed);
+    }
+}
