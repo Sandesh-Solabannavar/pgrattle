@@ -1,0 +1,546 @@
+//! The log in files elsewhere: copying each segment there once it is full, and recovering from those up to some point.
+//!
+//! shortcut: Rattle's library can't start a process, so of the commands that settings may have, only those of PostgreSQL's
+//! manual are understood, which are `cp` and `pg_archivecleanup`, and done here. The rest needs `std::process::Command`.
+
+use crate::backup::{SEGMENT, segment};
+use crate::changes::Log;
+use crate::config;
+use crate::db::Cluster;
+use crate::safe::{at, part, text_part};
+use crate::sender::{read_place, show_place};
+use crate::types::{PgErr, Res, err, err_detail, err_hint};
+use crate::wal;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Says what is still to be archived: the timeline whose history is there, and the next segment.
+const STATE: &str = "archived";
+const PIECE: usize = 1 << 17;
+const LIBRARY: &str = "basic_archive";
+
+/// The log has to stay from here on, for it isn't archived yet.
+pub static NEEDED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// What `pg_stat_archiver` says. A name and a time each for the last that went well and the last that didn't.
+#[derive(Clone, Default, Drop)]
+pub struct Stats {
+    pub archived: i64,
+    pub last: Option<(String, i64)>,
+    pub failed: i64,
+    pub last_failed: Option<(String, i64)>,
+    pub reset: i64,
+}
+
+pub static STATS: Mutex<Stats> = Mutex::new(Stats { archived: 0, last: None, failed: 0, last_failed: None, reset: 0 });
+
+// Commands.
+
+#[derive(PartialEq, Debug, Drop)]
+struct Copying {
+    /// It fails if this is there already.
+    unless: Option<String>,
+    from: String,
+    to: String,
+}
+
+/// Splits a command as a shell does, if it has nothing that takes one to understand.
+fn words(text: &str) -> Option<Vec<String>> {
+    let (mut out, mut word) = (Vec::new(), None::<String>);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => loop {
+                match chars.next()? {
+                    d if d == c => {
+                        word.get_or_insert_default();
+                        break;
+                    }
+                    '$' | '`' | '\\' if c == '"' => return None,
+                    d => word.get_or_insert_default().push(d),
+                }
+            },
+            c if c.is_ascii_whitespace() => out.extend(word.take()),
+            '$' | '`' | '\\' | '|' | ';' | '>' | '*' | '?' | '[' | '(' | ')' | '{' | '#' | '~' => return None,
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    Some(out)
+}
+
+/// `[test ! -f path &&] cp from to`.
+fn read_copying(text: &str) -> Option<Copying> {
+    let all = words(text)?;
+    let mut all: Vec<&str> = all.iter().map(|w| w.as_str()).collect();
+    if all.ends_with(&["<", "/dev/null"]) {
+        all.truncate(all.len() - 2);
+    }
+    let unless = if let ["test", "!", "-f", path, "&&", ..] = &all[..] { Some(path.to_string()) } else { None };
+    if unless.is_some() {
+        all.drain(..5);
+    }
+    match &all[..] {
+        ["cp" | "/bin/cp" | "/usr/bin/cp", from, to] if ![from, to].iter().any(|w| w.starts_with('-') || w.contains(['&', '<'])) => Some(Copying { unless, from: from.to_string(), to: to.to_string() }),
+        _ => None,
+    }
+}
+
+/// `pg_archivecleanup folder %r`. Gives the folder.
+fn read_cleaning(text: &str) -> Option<String> {
+    match &words(text)?[..] {
+        [program, folder, last] if program.rsplit('/').next() == Some("pg_archivecleanup") && last == "%r" && !folder.starts_with('-') => Some(folder.clone()),
+        _ => None,
+    }
+}
+
+/// Fails if a setting is a command that can't be done here.
+pub fn check(name: &str, value: &str) -> Res<()> {
+    let is_known = match name {
+        _ if value.is_empty() => true,
+        "archive_command" => value == "(disabled)" || read_copying(value).is_some(),
+        "restore_command" => read_copying(value).is_some_and(|c| c.unless.is_none()),
+        "archive_cleanup_command" => read_cleaning(value).is_some(),
+        "recovery_end_command" => false,
+        "archive_library" if value != LIBRARY => return err("58P01", format!("could not access file \"{value}\": No such file or directory")),
+        _ => true,
+    };
+    if is_known {
+        return Ok(());
+    }
+    let hint = match name {
+        "archive_command" => "It can be as 'test ! -f /folder/%f && cp %p /folder/%f'. For others, use pg_receivewal, or archive_library = 'basic_archive'.",
+        "restore_command" => "It can be as 'cp /folder/%f %p'.",
+        "archive_cleanup_command" => "It can be as 'pg_archivecleanup /folder %r'.",
+        _ => "",
+    };
+    let e = format!("the command in \"{name}\" is not supported, as this server can't start programs: {value}");
+    if hint.is_empty() { err("0A000", e) } else { err_hint("0A000", e, hint) }
+}
+
+/// Puts the path and the name of a segment where a command wants them. Paths start from the data folder.
+fn fill(text: &str, folder: &str, path: &str, name: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('%', Some('p')) => out.push_str(path),
+            ('%', Some('f')) => out.push_str(name),
+            ('%', Some('%')) => out.push('%'),
+            _ => {
+                out.push(c);
+                continue;
+            }
+        }
+        chars.next();
+    }
+    if out.starts_with('/') { out } else { format!("{folder}/{out}") }
+}
+
+// Archiving.
+
+fn is_same(a: &str, b: &str) -> bool {
+    matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Copies a file so that it is there whole or not at all.
+#[unconfined]
+fn copy(from: &str, to: &str) -> io::Result<()> {
+    let to = if fs::metadata(to).is_ok_and(|m| m.is_dir()) { format!("{to}/{}", from.rsplit('/').next().unwrap_or(from)) } else { to.to_string() };
+    let new = format!("{to}.new");
+    let mut file = File::create(&new)?;
+    file.write_all(&fs::read(from)?)?;
+    file.sync_all()?;
+    fs::rename(&new, &to)?;
+    match to.rsplit_once('/') {
+        Some((folder, _)) if !folder.is_empty() => File::open(folder)?.sync_all(),
+        _ => Ok(()),
+    }
+}
+
+/// Puts a file of `pg_wal` into the archive.
+fn store(folder: &str, name: &str) -> Result<(), String> {
+    let path = format!("{folder}/pg_wal/{name}");
+    let (to, unless) = if config::get("archive_library") == LIBRARY {
+        let to = config::get("basic_archive.archive_directory");
+        if to.is_empty() {
+            return Err("\"basic_archive.archive_directory\" is not set".to_string());
+        }
+        let to = format!("{to}/{name}");
+        // A crash may have come right after it was copied.
+        if is_same(&path, &to) {
+            return Ok(());
+        }
+        (to.clone(), Some(to))
+    } else {
+        let command = config::get("archive_command");
+        let Some(c) = read_copying(&command) else { return Err("\"archive_command\" is not set".to_string()) };
+        let of = |text: &str| fill(text, folder, &format!("pg_wal/{name}"), name);
+        (of(&c.to), c.unless.map(|u| of(&u)))
+    };
+    if unless.is_some_and(|u| fs::exists(&u).unwrap_or(false)) {
+        return Err(format!("\"{to}\" already exists"));
+    }
+    copy(&path, &to).map_err(|e| format!("could not copy to \"{to}\": {e}"))
+}
+
+/// Makes a file with a segment of the log, which has to be full.
+#[unconfined]
+fn write_segment(path: &str, number: u64) -> Res<()> {
+    let fail = |e: io::Error| Box::new(PgErr::new("58030", format!("could not write \"{path}\": {e}")));
+    let mut file = File::create(path).map_err(fail)?;
+    let mut log = Log::new(number * SEGMENT, 0);
+    while log.at < (number + 1) * SEGMENT {
+        let bytes = log.raw((number + 1) * SEGMENT, PIECE)?;
+        file.write_all(&bytes).map_err(fail)?;
+    }
+    file.sync_all().map_err(fail)
+}
+
+fn is_enabled() -> bool {
+    config::get("archive_mode") != "off"
+}
+
+/// Where the log has to stay from. A standby may become the one who archives the segment that it is in.
+pub fn needed() -> u64 {
+    let now = match crate::db::cluster() {
+        Some(cluster) if crate::standby::is_on() && is_enabled() => cluster.storage.wal.end() / SEGMENT * SEGMENT,
+        _ => u64::MAX,
+    };
+    NEEDED.load(Ordering::Acquire).min(now)
+}
+
+fn read_state(folder: &str) -> Option<(u32, u64)> {
+    let text = fs::read_to_string(format!("{folder}/{STATE}")).ok()?;
+    let (timeline, number) = text.trim().split_once(' ')?;
+    Some((timeline.parse().ok()?, number.parse().ok()?))
+}
+
+#[unconfined]
+fn write_state(folder: &str, state: (u32, u64)) -> io::Result<()> {
+    let new = format!("{folder}/{STATE}.new");
+    let mut file = File::create(&new)?;
+    file.write_all(format!("{} {}\n", state.0, state.1).as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&new, format!("{folder}/{STATE}"))?;
+    File::open(folder)?.sync_all()
+}
+
+/// Sees to it that the start keeps what isn't archived yet.
+#[unconfined]
+pub fn prepare(folder: &str) {
+    if !is_enabled() {
+        // Whatever comes until it is enabled again will be missing.
+        let _ = fs::remove_file(format!("{folder}/{STATE}"));
+    } else if let Some((_, number)) = read_state(folder) {
+        NEEDED.store(number * SEGMENT, Ordering::Release);
+    }
+}
+
+/// Notes where a server that is new to it begins, before anyone can add to the log.
+pub fn begin(cluster: &Cluster) {
+    if is_enabled() && read_state(&cluster.folder).is_none() {
+        let new = first(cluster);
+        NEEDED.store(new.1 * SEGMENT, Ordering::Release);
+        if let Err(e) = write_state(&cluster.folder, new) {
+            eprintln!("WARNING: could not write \"{STATE}\": {e}");
+        }
+    }
+}
+
+fn first(cluster: &Cluster) -> (u32, u64) {
+    let fork = cluster.past.lock().last().map(|p| p.1);
+    (1, fork.unwrap_or(cluster.storage.wal.flushed()) / SEGMENT)
+}
+
+/// Ends the segment that `end` is in, and waits until the archive has all up to there. False if there is no archive.
+#[unconfined]
+pub fn wait(cluster: &Cluster, end: u64) -> Res<bool> {
+    if !is_enabled() || crate::standby::is_on() {
+        return Ok(false);
+    }
+    let wal = &cluster.storage.wal;
+    if wal.end() < end.next_multiple_of(SEGMENT) {
+        let end = wal.end_segment(SEGMENT)?;
+        wal.sync(end)?;
+    }
+    let me = crate::peers::me();
+    while NEEDED.load(Ordering::Acquire) < end.next_multiple_of(SEGMENT) {
+        me.check()?;
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(true)
+}
+
+/// The timeline that a segment has in its name, which is the one where it became full.
+fn owner(cluster: &Cluster, number: u64) -> u32 {
+    let full = (number + 1) * SEGMENT;
+    cluster.past.lock().iter().find(|p| p.1 >= full).map_or(cluster.timeline(), |p| p.0)
+}
+
+/// Archives the log for as long as the server runs.
+#[unconfined]
+pub fn run(cluster: &'static Cluster) {
+    if !is_enabled() {
+        return;
+    }
+    let folder = cluster.folder.as_str();
+    let mut state = read_state(folder);
+    let mut switched = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(200));
+        if crate::standby::is_on() && config::get("archive_mode") != "always" {
+            continue;
+        }
+        let storage = &cluster.storage;
+        let (sent, number) = *state.get_or_insert_with(|| first(cluster));
+        NEEDED.store(number * SEGMENT, Ordering::Release);
+        let most = crate::settings::read_amount(&config::get("archive_timeout"), "s").unwrap_or(0.0);
+        if most > 0.0 && switched.elapsed().as_secs_f64() >= most && !crate::standby::is_on() {
+            switched = Instant::now();
+            if let Ok(end) = storage.wal.end_segment(SEGMENT) {
+                let _ = storage.wal.sync(end);
+            }
+        }
+        let timeline = cluster.timeline();
+        let (name, new) = if sent < timeline {
+            (format!("{timeline:08X}.history"), (timeline, number))
+        } else if storage.wal.flushed() >= (number + 1) * SEGMENT {
+            (segment(owner(cluster, number), number), (sent, number + 1))
+        } else {
+            continue;
+        };
+        if new.1 > number {
+            switched = Instant::now();
+        }
+        let path = format!("{folder}/pg_wal/{name}");
+        let _ = fs::create_dir(format!("{folder}/pg_wal"));
+        let made = if new.1 > number {
+            write_segment(&path, number).map_err(|e| e.msg.clone())
+        } else {
+            fs::write(&path, crate::standby::show_history(&cluster.past.lock())).map_err(|e| e.to_string())
+        };
+        let mut tries = 0;
+        let result = made.and_then(|()| loop {
+            tries += 1;
+            match store(folder, &name) {
+                Err(e) if tries < 3 => {
+                    eprintln!("LOG: archiving write-ahead log file \"{name}\" failed: {e}");
+                    thread::sleep(Duration::from_secs(1));
+                }
+                result => break result,
+            }
+        });
+        let _ = fs::remove_file(&path);
+        let result = result.and_then(|()| write_state(folder, new).map_err(|e| e.to_string()));
+        let now = crate::session::now();
+        if let Err(e) = result {
+            {
+                let mut stats = STATS.lock();
+                stats.failed += tries.max(1);
+                stats.last_failed = Some((name.clone(), now));
+            }
+            eprintln!("WARNING: archiving write-ahead log file \"{name}\" failed too many times, will try again later: {e}");
+            // Someone may mend the setting sooner.
+            let (round, since) = (config::ROUND.load(Ordering::Acquire), Instant::now());
+            while since.elapsed() < Duration::from_secs(60) && config::ROUND.load(Ordering::Acquire) == round {
+                thread::sleep(Duration::from_millis(200));
+            }
+            continue;
+        }
+        let mut stats = STATS.lock();
+        stats.archived += 1;
+        stats.last = Some((name, now));
+        state = Some(new);
+    }
+}
+
+/// Does what `archive_cleanup_command` says, after a standby's checkpoint: a restart needs nothing before `start`.
+#[unconfined]
+pub fn clean(cluster: &Cluster, start: u64) {
+    let Some(folder) = read_cleaning(&config::get("archive_cleanup_command")) else { return };
+    let last = segment(1, start / SEGMENT);
+    let Ok(entries) = fs::read_dir(fill(&folder, &cluster.folder, "", "")) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_segment = name.len() == 24 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_segment && text_part(&name, 8, 24) < text_part(&last, 8, 24) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+// Recovery.
+
+/// Where recovery stops.
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub enum Stop {
+    Never,
+    /// As soon as all is as it was at some time, which it is at once.
+    Now,
+    Place(u64),
+    Xid(u64),
+    Time(i64),
+    Name(String),
+}
+
+/// Whether the log was done up to where recovery was to stop.
+pub static IS_REACHED: AtomicBool = AtomicBool::new(false);
+
+/// What the settings say of that.
+pub fn stop() -> Res<Stop> {
+    let bad = |name: &str, value: &str| Box::new(PgErr::new("22023", format!("invalid value for parameter \"{name}\": \"{value}\"")));
+    let mut found = Stop::Never;
+    for name in ["recovery_target", "recovery_target_lsn", "recovery_target_xid", "recovery_target_time", "recovery_target_name"] {
+        let value = config::get(name);
+        if value.is_empty() {
+            continue;
+        }
+        if found != Stop::Never {
+            return err_detail("22023", "multiple recovery targets specified".to_string(), "At most one of \"recovery_target\", \"recovery_target_lsn\", \"recovery_target_name\", \"recovery_target_time\", \"recovery_target_xid\" may be set.".to_string());
+        }
+        found = match name {
+            "recovery_target" if value == "immediate" => Stop::Now,
+            "recovery_target" => return Err(bad(name, &value)),
+            "recovery_target_lsn" => Stop::Place(read_place(&value).map_err(|_| bad(name, &value))?),
+            "recovery_target_xid" => Stop::Xid(value.trim().parse().map_err(|_| bad(name, &value))?),
+            "recovery_target_time" => match crate::moment::read_moment(value.trim(), crate::session::now()) {
+                Ok(t) => Stop::Time(t.day * 86_400_000_000 + t.us - t.zone * 1_000_000),
+                Err(_) => return Err(bad(name, &value)),
+            },
+            _ => Stop::Name(value),
+        };
+    }
+    Ok(found)
+}
+
+impl Stop {
+    /// Whether to stop at a record, which begins at `from`, and if so, whether that one still counts.
+    pub fn at(&self, r: &wal::Record, from: u64, is_inclusive: bool) -> Option<bool> {
+        let is_end = matches!(r.kind, wal::COMMIT | wal::ABORT);
+        let is_there = match self {
+            Stop::Never => false,
+            Stop::Now => return Some(false),
+            Stop::Place(p) => from >= *p,
+            Stop::Xid(x) => is_end && r.xid == *x,
+            // The first that is later doesn't count, but others with the very time do.
+            Stop::Time(t) => return r.ended().0.filter(|at| is_end && if is_inclusive { at > t } else { at >= t }).map(|_| false),
+            Stop::Name(n) => return (r.kind == wal::POINT && part(r.body, 8, r.body.len()) == n.as_bytes()).then_some(true),
+        };
+        is_there.then_some(is_inclusive)
+    }
+}
+
+/// Gets a file from the archive, or else from what a backup brought.
+fn fetch(folder: &str, name: &str) -> Option<Vec<u8>> {
+    let archived = read_copying(&config::get("restore_command")).and_then(|c| fs::read(fill(&c.from, folder, "", name)).ok());
+    archived.or_else(|| fs::read(format!("{folder}/pg_wal/{name}")).ok())
+}
+
+fn fetch_history(folder: &str, timeline: u32) -> Option<Vec<(u32, u64)>> {
+    fetch(folder, &format!("{timeline:08X}.history")).map(|b| crate::standby::read_history(&String::from_utf8_lossy(&b)))
+}
+
+/// The newest timeline that the archive knows, from the present one on.
+pub fn newest(cluster: &Cluster) -> u32 {
+    let mut found = cluster.timeline();
+    while fetch_history(&cluster.folder, found + 1).is_some() {
+        found += 1;
+    }
+    found
+}
+
+/// The timeline to go to, and what came before it.
+fn aim(cluster: &Cluster) -> Res<(u32, Vec<(u32, u64)>)> {
+    let ours = cluster.timeline();
+    let wanted = config::get("recovery_target_timeline");
+    let aim = match wanted.as_str() {
+        "latest" => newest(cluster),
+        "current" => ours,
+        n => n.parse().or_else(|_| err("22023", "\"recovery_target_timeline\" is not a valid number".to_string()))?,
+    };
+    if aim == ours {
+        return Ok((ours, cluster.past.lock().clone()));
+    }
+    let Some(past) = fetch_history(&cluster.folder, aim) else { return err("55000", format!("recovery target timeline {aim} does not exist")) };
+    let end = cluster.storage.wal.end();
+    match past.iter().find(|p| p.0 == ours) {
+        Some(p) if p.1 >= end => Ok((aim, past)),
+        _ => err_detail("55000", format!("requested timeline {aim} is not a child of this server's history"), format!("Latest checkpoint is at {} on timeline {ours}, but in the history of the requested timeline, the server forked off from that timeline earlier.", show_place(end))),
+    }
+}
+
+/// Does what the archive has of the log. Returns once there is no more, or recovery is to stop.
+#[unconfined]
+pub fn feed(cluster: &'static Cluster, wants_end: &AtomicBool) -> Res<()> {
+    let (aim, past) = aim(cluster)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        while crate::standby::IS_PAUSED.load(Ordering::Relaxed) && !wants_end.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if wants_end.load(Ordering::Acquire) || IS_REACHED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let place = cluster.storage.wal.end() + bytes.len() as u64;
+        let number = place / SEGMENT;
+        // A timeline's first segment also has the end of the one before.
+        let ours = cluster.timeline();
+        let begun = |i: usize| i == 0 || at(&past, i - 1).1 / SEGMENT <= number;
+        let all = past.iter().map(|p| p.0).chain([aim]).enumerate();
+        let mut names: Vec<(usize, u32)> = all.filter(|(i, t)| *t >= ours && begun(*i)).collect();
+        names.reverse();
+        let Some((i, timeline, found)) = names.into_iter().find_map(|(i, t)| {
+            let found = fetch(&cluster.folder, &segment(t, number))?;
+            // A server that began in the middle of it leaves out what was before.
+            let is_there = !bytes.is_empty() || found.get((place % SEGMENT) as usize..).is_some_and(|b| !b.starts_with(&[0; 4]));
+            is_there.then_some((i, t, found))
+        }) else { return Ok(()) };
+        if timeline != ours {
+            cluster.join(timeline, past.iter().copied().take(i).collect());
+            cluster.checkpoint(true).or_else(|e| err("58030", format!("could not write a checkpoint: {e}")))?;
+        }
+        eprintln!("LOG: restored log file \"{}\" from archive", segment(timeline, number));
+        bytes.extend_from_slice(found.get((place % SEGMENT) as usize..).unwrap_or(&[]));
+        // One that isn't full ends with zeros.
+        let mut whole = 0;
+        let is_over = loop {
+            match wal::first(part(&bytes, whole, bytes.len())) {
+                Ok(Some((_, len))) => whole += len,
+                Ok(None) => break false,
+                Err(_) => break true,
+            }
+        };
+        if is_over {
+            bytes.truncate(whole);
+        }
+        if let Some(replay) = &mut *cluster.replay.lock() {
+            replay.take(cluster, &mut bytes, &mut || {})?;
+        }
+        if is_over || (found.len() as u64) < SEGMENT {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands() {
+        let c = |unless: Option<&str>, from: &str, to: &str| Some(Copying { unless: unless.map(|u| u.to_string()), from: from.to_string(), to: to.to_string() });
+        assert_eq!(read_copying("test ! -f /mnt/a/%f && cp %p /mnt/a/%f"), c(Some("/mnt/a/%f"), "%p", "/mnt/a/%f"));
+        assert_eq!(read_copying("cp '/a b/%f' \"%p\" < /dev/null"), c(None, "/a b/%f", "%p"));
+        for text in ["cp %p", "gzip < %p > /a/%f", "cp %p /a/%f; rm x", "cp $X %p", "cp -r a b", "cp a b & c", "scp %p h:%f", "cp \"a b"] {
+            assert_eq!(read_copying(text), None, "{text}");
+        }
+        assert_eq!(read_cleaning("pg_archivecleanup /mnt/a %r"), Some("/mnt/a".to_string()));
+        assert_eq!(fill("/a/%f%%%x", "/d", "p", "n"), "/a/n%%x");
+        assert_eq!(fill("%p", "/d", "pg_wal/n", "n"), "/d/pg_wal/n");
+    }
+}

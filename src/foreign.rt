@@ -1,11 +1,14 @@
 //! Data of other servers, as far as it is defined: wrappers, servers, user mappings and foreign tables.
 
-use crate::ast::Name;
+use crate::ast::{CopyOptions, Given, Name, Picked, Strength, Waiting};
 use crate::catalog;
 use crate::db::Object;
-use crate::heap::Table;
+use crate::heap::{Table, Tid};
+use crate::eval::{Ctx, F};
+use crate::expr::X;
 use crate::roles;
 use crate::session::Session;
+use crate::remote::{self, Wanted};
 use crate::settings;
 use crate::things::{self, Sort, Thing};
 use crate::types::{List, Res, Ty, Val, err, err_detail, err_hint};
@@ -31,12 +34,12 @@ pub enum Definition {
     Server { name: String, is_new: bool, if_not_exists: bool, kind: Option<String>, version: Option<String>, wrapper: String, options: Vec<Change> },
     /// `c` creates one, `a` changes it and `d` drops it. The flag is for `IF EXISTS` or `IF NOT EXISTS`.
     Mapping { how: u8, user: String, server: String, flag: bool, options: Vec<Change> },
-    Import { server: String, schema: String },
+    Import { server: String, schema: String, wanted: Wanted, into: String, options: Vec<Change> },
 }
 
 const WRAPPERS: u32 = 2328;
-const SERVERS: u32 = 1417;
-const MAPPINGS: u32 = 1418;
+pub const SERVERS: u32 = 1417;
+pub const MAPPINGS: u32 = 1418;
 pub const TABLES: u32 = 3118;
 pub const COLUMNS: u32 = 1249;
 
@@ -80,6 +83,9 @@ pub fn list(options: &Options) -> Val<'static> {
 fn change(old: &Options, changes: &[Change]) -> Res<Options> {
     let mut out = old.clone();
     for (how, name, value) in changes {
+        if name.contains('=') {
+            return err("22023", format!("invalid option name \"{name}\": must not contain \"=\""));
+        }
         let place = out.iter().position(|o| o.0 == *name);
         match (how, place) {
             (b'a', None) => out.push((name.clone(), value.clone())),
@@ -127,12 +133,165 @@ fn wrapper_of(server: u32) -> Option<Arc<Thing>> {
     db.thing(db.thing(server)?.part("srvfdw").parse().ok()?)
 }
 
-/// Fails if a table's rows can't be had, as there is no code for its wrapper.
-pub fn check_handler(table: &Table) -> Res<()> {
-    match table.remote.as_ref().and_then(|r| wrapper_of(r.server)) {
-        Some(w) => err("55000", format!("foreign-data wrapper \"{}\" has no handler", w.name)),
-        None => Ok(()),
+/// What a wrapper's handler is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Postgres,
+    File,
+}
+
+fn kind_of(server: u32) -> Res<Kind> {
+    let Some(w) = wrapper_of(server) else { return err("XX000", "a server has no wrapper".to_string()) };
+    match w.part("fdwhandler").parse().ok().and_then(crate::funcs::symbol) {
+        Some("postgres_fdw_handler") => Ok(Kind::Postgres),
+        Some("file_fdw_handler") => Ok(Kind::File),
+        _ => err("55000", format!("foreign-data wrapper \"{}\" has no handler", w.name)),
     }
+}
+
+pub fn kind(t: &Table) -> Res<Kind> {
+    kind_of(t.remote.as_ref().map_or(0, |r| r.server))
+}
+
+/// Fails if a table's rows can't be had, as there is no code for its wrapper, or as nobody may.
+pub fn check_handler(table: &Table) -> Res<()> {
+    if table.remote.is_none() {
+        return Ok(());
+    }
+    if crate::settings::current().get("restrict_nonsystem_relation_kind").is_some_and(|r| r.contains("foreign-table")) {
+        return err("55000", "access to non-system foreign table is restricted".to_string());
+    }
+    kind(table).map(|_| ())
+}
+
+/// Fails if a foreign table can't be changed in this way.
+pub fn check_change(t: &Table, verb: &str) -> Res<()> {
+    if t.remote.is_none() {
+        return Ok(());
+    }
+    let (what, option, plural) = match verb {
+        "INSERT" => ("insert into", "updatable", "inserts"),
+        "UPDATE" => ("update", "updatable", "updates"),
+        "DELETE" => ("delete from", "updatable", "deletes"),
+        "TRUNCATE" => ("truncate", "truncatable", "truncates"),
+        _ => {
+            kind(t)?;
+            return refuse_action(t, &format!("cannot execute {verb}"));
+        }
+    };
+    check_handler(t)?;
+    match kind(t)? {
+        Kind::File => err("0A000", format!("cannot {what} foreign table \"{}\"", t.name)),
+        Kind::Postgres if !remote::allows(t, option) => err("55000", format!("foreign table \"{}\" does not allow {plural}", t.name)),
+        Kind::Postgres => Ok(()),
+    }
+}
+
+/// Gives a foreign table's rows with their places, of which some that don't meet the filter may be missing.
+pub fn scan(t: &Table, filter: &Option<X>, c: &Ctx, with_place: bool, give: &mut dyn FnMut(Tid, Vec<Val<'static>>) -> Res<bool>) -> Res<bool> {
+    match kind(t)? {
+        Kind::Postgres => remote::scan(t, filter, c, with_place, give),
+        Kind::File => {
+            let (file, options) = file_of(t)?;
+            crate::copy::scan_file(t, &file, &options, c, &mut |row| give(0, row))
+        }
+    }
+}
+
+/// Locks a row of a foreign table. False if it isn't to be had.
+pub fn lock(t: &Table, place: Tid, strength: Strength, waiting: Waiting) -> Res<bool> {
+    match kind(t)? {
+        Kind::Postgres => remote::lock(t, place, strength, waiting),
+        // Nobody changes a file's rows.
+        Kind::File => Ok(true),
+    }
+}
+
+/// The options of `COPY` that a table or its columns say.
+fn copy_options(options: &Options, columns: Vec<(&str, Vec<String>)>) -> Res<CopyOptions> {
+    let own = options.iter().filter(|o| o.0 != "filename").map(|o| (o.0.clone(), Given::Text(o.1.clone()), 0));
+    let more = columns.into_iter().filter(|c| !c.1.is_empty()).map(|c| (c.0.to_string(), Given::Columns(Picked::Some(c.1)), 0));
+    crate::copy::options_of(own.chain(more).collect(), true)
+}
+
+/// A table's file, and how to read it.
+pub fn file_of(t: &Table) -> Res<(String, CopyOptions)> {
+    let empty = Vec::new();
+    let options = t.remote.as_ref().map_or(&empty, |r| &r.options);
+    let Some((_, file)) = options.iter().find(|o| o.0 == "filename") else { return crate::types::unsupported("reading what a program writes") };
+    let columns = ["force_not_null", "force_null"].map(|name| {
+        let is_on = |c: &&crate::heap::Column| c.remote.iter().any(|o| o.0 == name && matches!(o.1.to_ascii_lowercase().as_str(), "true" | "on" | "1"));
+        (name, t.columns.iter().filter(is_on).map(|c| c.name.clone()).collect())
+    });
+    Ok((file.clone(), copy_options(options, columns.into())?))
+}
+
+#[unconfined]
+pub fn file_size(file: &str) -> u64 {
+    std::fs::metadata(file).map_or(0, |m| m.len())
+}
+
+/// `file_fdw_validator`.
+fn validate_file(options: &Options, class: u32) -> Res<()> {
+    const OF_TABLE: [&str; 13] = ["filename", "program", "format", "header", "delimiter", "quote", "escape", "null", "default", "encoding", "on_error", "log_verbosity", "reject_limit"];
+    let known: &[&str] = match class {
+        TABLES => &OF_TABLE,
+        COLUMNS => &["force_not_null", "force_null"],
+        _ => &[],
+    };
+    let mut source = None;
+    for (name, value) in options {
+        if !known.contains(&name.as_str()) {
+            return refuse(name, known);
+        }
+        if class == COLUMNS && !matches!(value.to_ascii_lowercase().as_str(), "true" | "false" | "on" | "off" | "1" | "0") {
+            return err("42601", format!("{name} requires a Boolean value"));
+        }
+        if matches!(name.as_str(), "filename" | "program") {
+            let (role, needed) = if name == "program" { (4571, "pg_execute_server_program") } else { (4569, "pg_read_server_files") };
+            if !roles::has_rights_of(roles::current(), role) {
+                let detail = format!("Only roles with privileges of the \"{needed}\" role may set this option.");
+                return err_detail("42501", format!("permission denied to set the \"{name}\" option of a file_fdw foreign table"), detail);
+            }
+            if source.replace(name).is_some() {
+                return err("42601", "conflicting or redundant options".to_string());
+            }
+        }
+    }
+    if class != TABLES {
+        return Ok(());
+    }
+    copy_options(&options.iter().filter(|o| o.0 != "program").cloned().collect(), Vec::new())?;
+    if source.is_none() {
+        return err("HV00L", "either filename or program is required for file_fdw foreign tables".to_string());
+    }
+    Ok(())
+}
+
+/// What a validator is given: the options, and the system table that has them.
+pub fn given(v: &[Val]) -> (Options, u32) {
+    let list = match v.first() {
+        Some(Val::List(l)) => l.vals.iter().filter_map(|v| if let Val::Text(t) = v { t.split_once('=') } else { None }).map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+        _ => Vec::new(),
+    };
+    (list, if let Some(Val::Int(n)) = v.get(1) { crate::safe::low32(n.cast_unsigned()) } else { 0 })
+}
+
+/// The functions that the wrappers' scripts say are in C.
+pub fn find(symbol: &str) -> Option<F> {
+    Some(match symbol {
+        "postgres_fdw_validator" => |_, _, v| {
+            let (options, class) = given(v);
+            remote::validate(&options, class).map(|_| Val::Null)
+        },
+        "file_fdw_validator" => |_, _, v| {
+            let (options, class) = given(v);
+            validate_file(&options, class).map(|_| Val::Null)
+        },
+        "postgres_fdw_disconnect" => |_, _, v| Ok(Val::Bool(remote::disconnect(if let Some(Val::Text(t)) = v.first() { Some(t) } else { None })?)),
+        "postgres_fdw_disconnect_all" => |_, _, _| Ok(Val::Bool(remote::disconnect(None)?)),
+        _ => return None,
+    })
 }
 
 /// Fails for a foreign table, with which something can't be done.
@@ -170,10 +329,11 @@ impl Session {
                 self.check_writable("IMPORT FOREIGN SCHEMA")?;
                 let server = things::needed(Sort::Server, &Name::plain(server))?;
                 roles::check(server, b'U', 0)?;
-                match wrapper_of(server) {
-                    Some(w) => err("55000", format!("foreign-data wrapper \"{}\" has no handler", w.name)),
-                    None => err("XX000", "a server has no wrapper".to_string()),
+                match kind_of(server)? {
+                    Kind::Postgres => self.import_schema(server, d)?,
+                    Kind::File => return err("HV00P", "foreign-data wrapper \"file_fdw\" does not support IMPORT FOREIGN SCHEMA".to_string()),
                 }
+                Ok("IMPORT FOREIGN SCHEMA".to_string())
             }
         }
     }

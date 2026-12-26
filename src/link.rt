@@ -1,5 +1,5 @@
 //! A connection to another server, for subscriptions.
-// shortcut: it can't start TLS, and takes only the first of several hosts.
+// shortcut: it takes only the first of several hosts.
 
 use crate::auth;
 use crate::copy::Feed;
@@ -7,23 +7,53 @@ use crate::crypto::{md5, to_hex};
 use crate::safe::len32;
 use crate::types::{PgErr, Res, err};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use crate::server::Link as Way;
+use crate::socket::Socket;
+use crate::tls::Tls;
+use crate::trust::Trust;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 /// A row's fields as text.
 pub type Fields = Vec<Option<String>>;
 
+/// What a statement gave: its rows, how many columns they have if it has any, and what it says of itself.
+#[derive(Default, Drop)]
+pub struct Answer {
+    pub width: Option<usize>,
+    pub rows: Vec<Fields>,
+    pub tag: String,
+}
+
 #[derive(Drop)]
 pub struct Link {
-    input: BufReader<TcpStream>,
-    output: TcpStream,
+    input: BufReader<Way>,
+    output: Socket,
     out: Vec<u8>,
     /// The other server's version, such as 18.
     pub version: u32,
+    /// The process there that has the connection, what lets one cancel its statement, and where that has to go.
+    pub pid: u32,
+    secret: u32,
+    place: Result<SocketAddr, String>,
+    /// How far its transaction is, as the protocol has it.
+    pub state: u8,
+    /// The last error, and the notifications that nobody has read.
+    pub said: String,
+    heard: Vec<(u32, String, String)>,
+    /// How it writes dates and intervals.
+    pub styles: Vec<(String, String)>,
+    pub used_password: bool,
+    /// Whether the last question was answered to its end.
+    pub is_sound: bool,
 }
 
 fn lost<T>(e: io::Error) -> Res<T> {
-    err("08006", format!("could not receive data from the publisher: {e}"))
+    if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) {
+        return err("08006", "server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally\n\tbefore or while processing the request.".to_string());
+    }
+    err("08006", format!("could not receive data from server: {e}"))
 }
 
 fn cut<T>() -> Res<T> {
@@ -81,6 +111,7 @@ fn report(body: &[u8]) -> (String, String, String, String) {
 fn error(what: &str, body: &[u8]) -> Box<PgErr> {
     let (severity, code, msg, detail) = report(body);
     let code = match code.as_str() {
+        "28000" => "28000",
         "42704" => "42704",
         "42710" => "42710",
         "55006" => "55006",
@@ -90,51 +121,153 @@ fn error(what: &str, body: &[u8]) -> Box<PgErr> {
     Box::new(PgErr { detail, ..PgErr::new(code, format!("{what}: {severity}:  {msg}")) })
 }
 
+/// The other server's error as it is there.
+fn theirs(body: &[u8]) -> Box<PgErr> {
+    let (mut p, mut out) = (Parts(body), PgErr::new("XX000", String::new()));
+    let mut context = Vec::new();
+    while let Ok([kind]) = p.bytes(1) {
+        let Ok(text) = p.text() else { break };
+        let text = text.to_string();
+        match kind {
+            b'C' => out.code = crate::interp::known_code(&text).unwrap_or("XX000"),
+            b'M' => out.msg = text,
+            b'D' => out.detail = Some(text),
+            b'H' => out.hint = Some(text),
+            b'W' => context.push(text),
+            _ => {}
+        }
+    }
+    if !context.is_empty() {
+        out.inner().context = context;
+    }
+    Box::new(out)
+}
+
 impl Link {
-    /// Connects with the parts of a connection string.
-    #[unconfined]
+    /// Connects for statements only.
+    pub fn open_plain(asked: &[(String, String)], app: &str) -> Res<Link> {
+        let mut all = asked.to_vec();
+        all.push(("replication".to_string(), "false".to_string()));
+        Link::open(&all, app)
+    }
+
+    /// Connects with the parts of a connection string, to someone who can also be asked for changes.
     pub fn open(asked: &[(String, String)], app: &str) -> Res<Link> {
         let of = |name: &str| asked.iter().rev().find(|p| p.0 == name).map(|p| p.1.as_str()).filter(|v| !v.is_empty());
+        let host = of("host").or(of("hostaddr")).and_then(|h| h.split(',').next()).unwrap_or("127.0.0.1");
         let mode = of("sslmode").unwrap_or("prefer");
-        if !matches!(mode, "disable" | "allow" | "prefer") {
-            return err("0A000", format!("sslmode value \"{mode}\" is not supported for subscriptions"));
+        let root = of("sslrootcert");
+        for name in ["sslcert", "sslkey", "sslcrl", "sslcrldir"] {
+            if of(name).is_some() {
+                return err("0A000", format!("connection option \"{name}\" is not supported"));
+            }
         }
+        // A path starts from the data folder. With a file of certificates, "require" checks as "verify-ca" does.
+        let is_checked = matches!(mode, "verify-ca" | "verify-full") || mode == "require" && root.is_some();
+        let trust = match root {
+            _ if !is_checked => None,
+            None => return err("08001", "root certificate file is not known\nEither set sslrootcert, or change sslmode to disable server certificate verification.".to_string()),
+            Some("system") => return err("0A000", "sslrootcert value \"system\" is not supported".to_string()),
+            Some(path) => {
+                let folder = crate::db::cluster().map_or(String::new(), |c| c.folder.clone());
+                let text = std::fs::read_to_string(std::path::Path::new(&folder).join(path)).or_else(|e| err("08001", format!("could not read root certificate file \"{path}\": {e}")))?;
+                match Trust::new(&text, Some(host.to_string()).filter(|_| mode == "verify-full")) {
+                    Some(trust) => Some(trust),
+                    None => return err("08001", format!("root certificate file \"{path}\" has no certificate")),
+                }
+            }
+        };
+        let open = |wants_tls: bool, needs_tls: bool| Link::open_once(asked, app, wants_tls, needs_tls, trust.as_ref());
+        let is_refusal = |e: &PgErr| e.code == "28000" || e.msg.contains("SSL");
+        match mode {
+            _ if host.starts_with('/') => open(false, false),
+            _ if of("sslnegotiation") == Some("direct") && !matches!(mode, "require" | "verify-ca" | "verify-full") => {
+                err("08001", format!("weak sslmode \"{mode}\" may not be used with sslnegotiation=direct (use \"require\", \"verify-ca\", or \"verify-full\")"))
+            }
+            "disable" => open(false, false),
+            "allow" => open(false, false).or_else(|e| if is_refusal(&e) { open(true, true) } else { Err(e) }),
+            "prefer" => open(true, false).or_else(|e| if is_refusal(&e) { open(false, false) } else { Err(e) }),
+            "require" | "verify-ca" | "verify-full" => open(true, true),
+            _ => err("08001", format!("invalid sslmode value: \"{mode}\"")),
+        }
+    }
+
+    #[unconfined]
+    fn open_once(asked: &[(String, String)], app: &str, wants_tls: bool, needs_tls: bool, trust: Option<&Trust>) -> Res<Link> {
+        let of = |name: &str| asked.iter().rev().find(|p| p.0 == name).map(|p| p.1.as_str()).filter(|v| !v.is_empty());
         let first = |name: &str| of(name).and_then(|h| h.split(',').next());
         let host = first("hostaddr").or(first("host")).unwrap_or("127.0.0.1");
         let port = first("port").unwrap_or("5432");
         let Some(number) = port.trim().parse::<u16>().ok().filter(|p| *p > 0) else { return err("08001", format!("invalid port number: \"{port}\"")) };
-        if host.starts_with(['/', '@']) {
-            return err("0A000", "connections through Unix sockets are not supported".to_string());
-        }
-        let place = format!("connection to server at \"{host}\", port {number} failed");
+        let is_local = host.starts_with('/');
+        let place = if is_local { format!("connection to server on socket \"{host}/.s.PGSQL.{number}\" failed") } else { format!("connection to server at \"{host}\", port {number} failed") };
         let refuse = |e: String| err::<Link>("08001", format!("{place}: {e}"));
         let patience = Duration::from_secs(of("connect_timeout").and_then(|t| t.parse().ok()).filter(|t| *t > 0).unwrap_or(20));
-        let found = match (host, number).to_socket_addrs() {
-            Ok(found) => found,
-            Err(e) => return refuse(format!("could not translate host name: {e}")),
-        };
         let mut result = Err(io::Error::other("no address found"));
-        for address in found {
-            result = TcpStream::connect_timeout(&address, patience);
-            if result.is_ok() {
-                break;
+        if is_local {
+            result = UnixStream::connect(format!("{host}/.s.PGSQL.{number}")).map(Socket::Unix);
+        } else {
+            let found = match (host, number).to_socket_addrs() {
+                Ok(found) => found,
+                Err(e) => return refuse(format!("could not translate host name: {e}")),
+            };
+            for address in found {
+                result = TcpStream::connect_timeout(&address, patience).map(Socket::Tcp);
+                if result.is_ok() {
+                    break;
+                }
             }
         }
-        let output = match result {
+        let mut output = match result {
             Ok(stream) => stream,
             Err(e) => return refuse(e.to_string()),
         };
-        let made = output.set_nodelay(true).and_then(|_| output.set_read_timeout(Some(patience))).and_then(|_| output.try_clone());
-        let input = match made {
-            Ok(input) => BufReader::with_capacity(1 << 16, input),
+        let at_place = match output.begin() {
+            Ok(Some((ip, port))) => Ok(SocketAddr::new(ip, port)),
+            _ => Err(format!("{host}/.s.PGSQL.{number}")),
+        };
+        let made = output.set_read_timeout(Some(patience)).and_then(|_| output.try_clone());
+        let mut input = match made {
+            Ok(input) => input,
             Err(e) => return refuse(e.to_string()),
         };
-        let mut link = Link { input, output, out: Vec::new(), version: 0 };
+        let mut binding = None;
+        let mut way = None;
+        if wants_tls {
+            let mut said = *b"S";
+            if of("sslnegotiation") != Some("direct") {
+                let answer = output.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).and_then(|()| input.read_exact(&mut said));
+                if let Err(e) = answer {
+                    return refuse(e.to_string());
+                }
+            }
+            if said == *b"S" {
+                match output.try_clone().and_then(|s| Tls::connect(s, first("host").unwrap_or(host), trust)) {
+                    Ok(tls) => {
+                        binding = tls.binding.clone();
+                        way = Some(Way::Secure(Box::new(tls)));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return refuse(e.to_string()),
+                    Err(e) => return refuse(format!("SSL error: {e}")),
+                }
+            } else if needs_tls {
+                return refuse("server does not support SSL, but SSL was required".to_string());
+            }
+        }
+        let has_tls = way.is_some();
+        let input = BufReader::with_capacity(1 << 16, way.unwrap_or(Way::Plain(input)));
+        let binding = match of("channel_binding").unwrap_or("prefer") {
+            "disable" => None,
+            "require" if !has_tls => return refuse("channel binding required, but SSL not in use".to_string()),
+            "require" if binding.is_none() => return refuse("channel binding required, but the server's certificate has no digest for it".to_string()),
+            _ => binding,
+        };
+        let mut link = Link { input, output, out: Vec::new(), version: 0, pid: 0, secret: 0, place: at_place, state: b'I', said: String::new(), heard: Vec::new(), styles: Vec::new(), used_password: false, is_sound: true };
         let user = of("user").unwrap_or("postgres");
         let mut body = 196_608u32.to_be_bytes().to_vec();
         let options = format!("{} -c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3", of("options").unwrap_or(""));
         let settings = [
-            ("user", user), ("database", of("dbname").unwrap_or(user)), ("replication", "database"), ("client_encoding", "UTF8"),
+            ("user", user), ("database", of("dbname").unwrap_or(user)), ("replication", of("replication").unwrap_or("database")), ("client_encoding", "UTF8"),
             ("application_name", of("application_name").or(of("fallback_application_name")).unwrap_or(app)), ("options", options.trim()),
         ];
         for (name, value) in settings {
@@ -146,8 +279,9 @@ impl Link {
         body.push(0);
         let mut first = (len32(body.len()) + 4).to_be_bytes().to_vec();
         first.extend_from_slice(&body);
-        link.output.write_all(&first).or_else(lost)?;
-        if let Err(mut e) = link.log_in(user, of("password")) {
+        link.out = first;
+        link.flush()?;
+        if let Err(mut e) = link.log_in(user, of("password"), binding, of("channel_binding") == Some("require")) {
             e.msg = format!("{place}: {}", e.msg.trim_start_matches(": "));
             return Err(e);
         }
@@ -155,7 +289,8 @@ impl Link {
         Ok(link)
     }
 
-    fn log_in(&mut self, user: &str, password: Option<&str>) -> Res<()> {
+    fn log_in(&mut self, user: &str, password: Option<&str>, binding: Option<Vec<u8>>, needs_binding: bool) -> Res<()> {
+        let mut has_given = false;
         let given = || match password {
             Some(p) => Ok(p),
             None => err("08001", "fe_sendauth: no password supplied".to_string()),
@@ -168,32 +303,42 @@ impl Link {
             match kind {
                 b'E' => return Err(error("", &body)),
                 b'R' => match p.number(4)? {
+                    0 if needs_binding && proof.is_empty() => return err("08001", "channel binding required, but server authenticated client without channel binding".to_string()),
                     0 => {}
+                    3 | 5 if needs_binding => return err("08001", "channel binding required but not supported by server's authentication request".to_string()),
                     3 => {
+                        has_given = true;
                         self.put(b'p', &[given()?.as_bytes(), &[0]].concat());
                         self.flush()?;
                     }
                     5 => {
+                        has_given = true;
                         let inner = to_hex(&md5(format!("{}{user}", given()?).as_bytes()));
                         let answer = to_hex(&md5(&[inner.as_bytes(), p.bytes(4)?].concat()));
                         self.put(b'p', format!("md5{answer}\0").as_bytes());
                         self.flush()?;
                     }
                     10 => {
-                        let mut is_known = false;
+                        let (mut is_known, mut may_bind) = (false, false);
                         while let Ok(name @ [_, ..]) = p.text().map(|t| t.as_bytes()) {
                             is_known |= name == b"SCRAM-SHA-256";
+                            may_bind |= name == b"SCRAM-SHA-256-PLUS";
+                        }
+                        if needs_binding && !may_bind {
+                            return err("08001", "channel binding is required, but server did not offer an authentication method that supports channel binding".to_string());
                         }
                         if !is_known {
                             return err("0A000", "none of the server's SASL authentication mechanisms are supported".to_string());
                         }
-                        let new = auth::Answer::new();
-                        let first = format!("n,,{}", new.bare);
-                        self.put(b'p', &[b"SCRAM-SHA-256\0", len32(first.len()).to_be_bytes().as_slice(), first.as_bytes()].concat());
+                        let new = auth::Answer::new(binding.clone().filter(|_| may_bind));
+                        let first = format!("{}{}", new.header(), new.bare);
+                        let name: &[u8] = if new.binding.is_some() { b"SCRAM-SHA-256-PLUS\0" } else { b"SCRAM-SHA-256\0" };
+                        self.put(b'p', &[name, len32(first.len()).to_be_bytes().as_slice(), first.as_bytes()].concat());
                         self.flush()?;
                         exchange = Some(new);
                     }
                     11 => {
+                        has_given = true;
                         let found = exchange.as_ref().and_then(|x| x.prove(given().unwrap_or(""), std::str::from_utf8(p.0).ok()?));
                         let Some((answer, expected)) = found else { return cut() };
                         given()?;
@@ -207,15 +352,72 @@ impl Link {
                     n => return err("0A000", format!("authentication method {n} is not supported")),
                 },
                 b'S' => {
+                    self.note(kind, &body)?;
                     if let ("server_version", version) = (p.text()?, p.text()?) {
                         self.version = version.split(|c: char| !c.is_ascii_digit()).next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     }
                 }
                 b'Z' if exchange.is_some() => return err("08001", "the server ended the SCRAM exchange early".to_string()),
-                b'Z' => return Ok(()),
+                b'K' => (self.pid, self.secret) = (p.number(4)? as u32, p.number(4)? as u32),
+                b'Z' => {
+                    self.used_password = has_given;
+                    return Ok(());
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Whether the other server has ended the connection.
+    pub fn is_closed(&mut self) -> bool {
+        // While it has nothing to answer, an error is its last word.
+        self.has_more().is_err() || self.input.buffer().first() == Some(&b'E')
+    }
+
+    /// Runs one or more statements for a statement of this session, which may be cancelled meanwhile. Gives all their rows.
+    /// An error is the one of the other server.
+    pub fn ask(&mut self, text: &str) -> Res<Vec<Fields>> {
+        self.send_query(text)?;
+        let failed = |body: &[u8]| {
+            let mut e = theirs(body);
+            e.inner().context.push(format!("remote SQL command: {text}"));
+            e
+        };
+        self.rows(&failed, &mut |link| link.wait())
+    }
+
+    /// The same, but gives all of the last statement's answer.
+    pub fn last(&mut self, text: &str) -> Res<Answer> {
+        self.send_query(text)?;
+        let mut last = Answer::default();
+        for answer in self.answers()? {
+            last = answer?;
+        }
+        Ok(last)
+    }
+
+    pub fn send_query(&mut self, text: &str) -> Res<()> {
+        self.is_sound = false;
+        self.said.clear();
+        self.put(b'Q', &[text.as_bytes(), &[0]].concat());
+        self.flush()
+    }
+
+    /// The answer to each statement that was sent.
+    pub fn answers(&mut self) -> Res<Vec<Res<Answer>>> {
+        self.results(&theirs, &mut |link| link.wait())
+    }
+
+    /// Waits for the other server for as long as this session's statement may run.
+    fn wait(&mut self) -> Res<()> {
+        let me = crate::peers::me();
+        while !self.has_more()? {
+            if let Err(e) = me.check() {
+                self.cancel();
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// How long a read may take. None is forever.
@@ -231,7 +433,10 @@ impl Link {
 
     pub fn flush(&mut self) -> Res<()> {
         let out = std::mem::take(&mut self.out);
-        self.output.write_all(&out).or_else(lost)
+        match self.input.get_mut() {
+            Way::Secure(tls) => tls.send(&out),
+            Way::Plain(_) => self.output.write_all(&out),
+        }.or_else(lost)
     }
 
     /// Sends a piece of a copy.
@@ -290,15 +495,26 @@ impl Link {
     pub fn query(&mut self, text: &str, what: &str) -> Res<Vec<Fields>> {
         self.put(b'Q', &[text.as_bytes(), &[0]].concat());
         self.flush()?;
-        self.rows(what)
+        self.rows(&|body| error(what, body), &mut |_| Ok(()))
     }
 
-    fn rows(&mut self, what: &str) -> Res<Vec<Fields>> {
-        let (mut rows, mut failure) = (Vec::new(), None);
+    fn rows(&mut self, failed: &dyn Fn(&[u8]) -> Box<PgErr>, wait: &mut dyn FnMut(&mut Link) -> Res<()>) -> Res<Vec<Fields>> {
+        let mut out = Vec::new();
+        for answer in self.results(failed, wait)? {
+            out.append(&mut answer?.rows);
+        }
+        Ok(out)
+    }
+
+    /// Reads the answers to all that was asked.
+    fn results(&mut self, failed: &dyn Fn(&[u8]) -> Box<PgErr>, wait: &mut dyn FnMut(&mut Link) -> Res<()>) -> Res<Vec<Res<Answer>>> {
+        let (mut all, mut now) = (Vec::new(), Answer::default());
         loop {
+            wait(self)?;
             let (kind, body) = self.read()?;
             let mut p = Parts(&body);
             match kind {
+                b'T' => now.width = Some(p.number(2)? as usize),
                 b'D' => {
                     let count = p.number(2)?;
                     let mut row = Vec::new();
@@ -308,13 +524,68 @@ impl Link {
                             size => Some(String::from_utf8_lossy(p.bytes(size as usize)?).to_string()),
                         });
                     }
-                    rows.push(row);
+                    now.rows.push(row);
                 }
-                b'E' => failure = Some(error(what, &body)),
-                b'Z' => return failure.map_or(Ok(rows), Err),
-                _ => {}
+                b'C' => {
+                    now.tag = p.text()?.to_string();
+                    all.push(Ok(std::mem::take(&mut now)));
+                }
+                b'E' => {
+                    now = Answer::default();
+                    let (severity, _, msg, _) = report(&body);
+                    self.said = format!("{severity}:  {msg}\n");
+                    all.push(Err(failed(&body)));
+                }
+                b'Z' => {
+                    self.is_sound = true;
+                    self.state = p.number(1)? as u8;
+                    return Ok(all);
+                }
+                _ => self.note(kind, &body)?,
             }
         }
+    }
+
+    /// Notes what the other server says of itself.
+    fn note(&mut self, kind: u8, body: &[u8]) -> Res<()> {
+        let mut p = Parts(body);
+        match kind {
+            b'A' => self.heard.push((p.number(4)? as u32, p.text()?.to_string(), p.text()?.to_string())),
+            b'S' => {
+                let (name, value) = (p.text()?, p.text()?);
+                if matches!(name, "DateStyle" | "IntervalStyle") {
+                    self.styles.retain(|s| s.0 != name);
+                    self.styles.push((name.to_string(), value.to_string()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The notifications that have come.
+    pub fn notes(&mut self) -> Res<Vec<(u32, String, String)>> {
+        while self.has_more()? {
+            let (kind, body) = self.read()?;
+            self.note(kind, &body)?;
+        }
+        Ok(std::mem::take(&mut self.heard))
+    }
+
+    /// Asks the other server to end what it does for this connection.
+    #[unconfined]
+    pub fn cancel(&self) {
+        let made = match &self.place {
+            Ok(address) => TcpStream::connect_timeout(address, Duration::from_secs(5)).map(Socket::Tcp),
+            Err(path) => UnixStream::connect(path).map(Socket::Unix),
+        };
+        let Ok(mut s) = made else { return };
+        let mut text = vec![0, 0, 0, 16, 4, 210, 22, 46];
+        text.extend_from_slice(&self.pid.to_be_bytes());
+        text.extend_from_slice(&self.secret.to_be_bytes());
+        // It closes the connection once it is done with it.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = s.write_all(&text).and_then(|()| s.read(&mut [0]));
     }
 
     /// Starts to get what a `COPY TO` or a replication slot has.
@@ -353,7 +624,7 @@ impl Feed for Link {
     fn next(&mut self) -> Res<Option<Vec<u8>>> {
         let piece = self.piece()?;
         if piece.is_none() {
-            self.rows("could not copy a table from the publisher")?;
+            self.rows(&|body| error("could not copy a table from the publisher", body), &mut |_| Ok(()))?;
         }
         Ok(piece)
     }

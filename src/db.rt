@@ -21,7 +21,7 @@ use crate::store::Frame;
 use crate::tree::{Key, Tree};
 use crate::twophase::{Promise, Record};
 use crate::txn::{FIRST, FROZEN, Own, Txns};
-use crate::types::{Res, Ty, Val, err};
+use crate::types::{Res, Ty, Val, err, err_hint};
 use crate::wal::{self, Wal, u32_at, u64_at};
 use std::collections::{HashMap, HashSet};
 use std::cell::{Cell, RefCell};
@@ -460,6 +460,13 @@ pub struct Cluster {
     /// Where the log was at the last checkpoint.
     checked: AtomicU64,
     pub started: i64,
+    /// The number that the server and all copies of it have, and which of their histories this is.
+    system_id: u64,
+    timeline: AtomicU32,
+    /// Each earlier history, with where the log left it.
+    pub past: Mutex<Vec<(u32, u64)>>,
+    /// What a standby knows of its primary's open transactions. Whoever changes the server by the log holds this.
+    pub replay: Mutex<Option<crate::standby::Replay>>,
     /// Keeps other servers out of the folder.
     lock: File,
 }
@@ -471,7 +478,7 @@ pub struct Db {
     state: RwLock<State>,
     /// Held while someone comes in, and while it is copied, renamed or dropped.
     pub door: Mutex<()>,
-    cluster: &'static Cluster,
+    pub cluster: &'static Cluster,
 }
 
 impl Deref for Db {
@@ -544,7 +551,9 @@ pub const STATS: u32 = 3;
 /// Those of real comments are higher.
 pub const NOTES: u32 = 4;
 
-const MAGIC: &[u8] = b"pgrattle base 17\n";
+const MAGIC: &[u8] = b"pgrattle base 18\n";
+/// That of version 0.4, which had no number of the system in its head.
+const MAGIC_BEFORE: &[u8] = b"pgrattle base 17\n";
 
 impl Object {
     pub fn id(&self) -> u32 {
@@ -974,7 +983,7 @@ impl Db {
         out
     }
 
-    fn every_table(&self) -> Vec<Arc<Table>> {
+    pub fn every_table(&self) -> Vec<Arc<Table>> {
         let state = self.seen();
         let tables = state.objects.values().filter_map(|o| if let Object::Table(t) = o { Some(t.clone()) } else { None });
         let mut out: Vec<Arc<Table>> = tables.collect();
@@ -1757,6 +1766,19 @@ impl Db {
         if !(0..100).any(is_free) {
             return Ok(err("55006", format!("the data folder \"{folder}\" is in use by another server")));
         }
+        let is_there = |name: &str| fs::exists(format!("{folder}/{name}"));
+        // Only one with a primary to follow does without the end of recovery.
+        let recovers = is_there(crate::standby::RECOVERY)? && !is_there(crate::standby::SIGNAL)?;
+        let is_standby = recovers || is_there(crate::standby::SIGNAL)?;
+        if recovers && crate::config::get("restore_command").is_empty() {
+            return Ok(err("22023", "must specify \"restore_command\" when standby mode is not enabled".to_string()));
+        }
+        let stop = if is_standby { crate::archive::stop() } else { Ok(crate::archive::Stop::Never) };
+        let stop = match stop {
+            Ok(stop) => stop,
+            Err(e) => return Ok(Err(e)),
+        };
+        let least = crate::backup::restore(folder, recovers)?;
         let (mut newest, mut logs) = (0, Vec::new());
         for entry in fs::read_dir(folder)? {
             let name = entry?.file_name().to_string_lossy().to_string();
@@ -1777,6 +1799,7 @@ impl Db {
         logs.retain(|n| newest > 0 && *n >= newest);
         let txns = Txns::new();
         txns.load(head.floor, head.next, &head.committed);
+        let mut running: std::collections::BTreeSet<u64> = head.running.iter().copied().collect();
         // Those before are there for slots, and each ends where the next one begins.
         let (mut starts, mut start) = (Vec::new(), head.start);
         for n in older.into_iter().rev() {
@@ -1794,15 +1817,28 @@ impl Db {
             let before = end;
             starts.push((end, *n));
             let read = wal::replay(&path, end, &mut |r, _| {
-                next = next.max(r.xid + 1);
+                if r.xid >= next {
+                    if is_standby {
+                        running.extend(next..=r.xid);
+                    }
+                    next = r.xid + 1;
+                }
                 match r.kind {
-                    wal::COMMIT => {
-                        txns.commit_again(r.xid);
-                        (0..r.body.len() / 8).for_each(|i| txns.commit_again(u64_at(r.body, i * 8)));
+                    wal::COMMIT | wal::ABORT => {
+                        let others = r.ended().1;
+                        for xid in others.iter().copied().chain([r.xid]) {
+                            running.remove(&xid);
+                            if r.kind == wal::COMMIT {
+                                txns.commit_again(xid);
+                            }
+                        }
                         promises.retain(|p| p.own.xid != r.xid);
                     }
                     wal::PREPARE => promises.push(Record::read(&mut Reader { bytes: r.body, at: 0 })),
-                    wal::ABORT => promises.retain(|p| p.own.xid != r.xid),
+                    wal::RUNNING => {
+                        let (first, others) = crate::standby::read_running(r);
+                        running.retain(|x| *x >= first || others.binary_search(x).is_ok());
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -1820,6 +1856,10 @@ impl Db {
                 file.set_len(end - before)?;
                 file.sync_all()?;
             }
+        }
+        // A standby gets the rest from its primary.
+        if end < least && !is_standby {
+            return Ok(err_hint("XX001", "the backup lacks a part of the write-ahead log that it needs".to_string(), "Let pg_basebackup bring it with -X stream or -X fetch, or put its files into pg_wal."));
         }
         let log = logs.last().copied().unwrap_or(newest) + 1;
         starts.push((end, log));
@@ -1843,12 +1883,19 @@ impl Db {
             promises: Mutex::new(Vec::new()),
             checked: AtomicU64::new(end),
             started: crate::session::now(),
+            system_id: head.system_id,
+            timeline: AtomicU32::new(head.timeline),
+            past: Mutex::new(head.past),
+            replay: Mutex::new(None),
         });
         let all = NOWHERE.get_or_init(|| Db { id: 0, state: RwLock::new(State::default()), door: Mutex::new(()), cluster });
         if newest == 0 {
             all.first_objects();
         }
-        let mut files = Found { promised: promises.iter().map(|p| p.own.clone()).collect(), ..Found::default() };
+        if is_standby {
+            cluster.storage.txns.follow(running.into_iter().collect(), next);
+        }
+        let mut files = Found { promised: promises.iter().map(|p| p.own.clone()).collect(), keeps_open: is_standby, ..Found::default() };
         if let Err(e) = all.load(&base, head.end, &mut files) {
             return Ok(Err(e));
         }
@@ -1861,8 +1908,10 @@ impl Db {
                 Err(e) => return Ok(Err(e)),
             }
         }
-        cluster.storage.txns.end_recovery(next);
-        files.promised.iter().for_each(|own| cluster.storage.txns.resume(own));
+        if !is_standby {
+            cluster.storage.txns.end_recovery(next);
+            files.promised.iter().for_each(|own| cluster.storage.txns.resume(own));
+        }
         // Some were never finished, or are gone.
         cluster.databases.write().retain(|d| matches!(all.object(d.id), Some(Object::Database(_))));
         files.added.values_mut().for_each(|a| {
@@ -1876,22 +1925,24 @@ impl Db {
                 return Ok(Err(e));
             }
         }
-        for record in promises {
-            enter(cluster.content(record.database));
-            if let Err(e) = the().resume(record, &mut files) {
-                return Ok(Err(e));
-            }
+        if is_standby {
+            *cluster.replay.lock() = Some(crate::standby::Replay::new(cluster, files, promises, next, stop));
+            crate::standby::begin();
+        } else if let Err(e) = cluster.resume_all(promises, &mut files) {
+            return Ok(Err(e));
         }
         CURRENT.with(|c| c.set(None));
         crate::peers::adopt(Arc::new(crate::peers::Peer::new(0, 0, "postgres", "postgres", "", false, None)));
-        drop(files);
         cluster.checkpoint(true)?;
+        if least > 0 {
+            crate::backup::restored(folder, recovers)?;
+        }
         Ok(Ok(()))
     }
 
     /// After a crash, brings a table's indexes up to date, or builds them again. `number` is whose view of the catalog
     /// counts, and `own` are the ids of its transaction.
-    fn make_indexes(&self, table: &Table, files: &Found, number: u32, own: &Own) -> Res<()> {
+    pub fn make_indexes(&self, table: &Table, files: &Found, number: u32, own: &Own) -> Res<()> {
         let enter = || {
             table.enter_again(files.freed.get(&table.heap.id), files.added.get(&table.heap.id).map_or(&[], |a| a.as_slice()))?;
             for index in table.indexes.iter().filter(|i| !i.tree.is_ready()) {
@@ -1916,15 +1967,15 @@ impl Db {
         let mut p = Promise::new(record, None);
         let me = Arc::new(crate::peers::Peer::new(p.number, 0, "", "", "", false, None));
         crate::peers::adopt(me.clone());
-        for (xid, id, late) in std::mem::take(&mut files.later) {
-            match late {
-                Late::Object(bytes) if own.has(xid) => p.undo.push(self.redo_object(id, &bytes, files, xid)?),
-                Late::Number(n, is_given) if p.undo.iter().any(|u| u.0 == id) => {
-                    if let Some(Object::Sequence(s)) = self.object(id) {
-                        *s.state.0.lock() = (n, is_given, 0);
+        for late in std::mem::take(&mut files.later) {
+            match &late.what {
+                What::Object(bytes) if own.has(late.xid) => p.undo.push(self.redo_object(late.id, bytes, files, late.xid)?),
+                What::Number(n, is_given) if p.undo.iter().any(|u| u.0 == late.id) => {
+                    if let Some(Object::Sequence(s)) = self.object(late.id) {
+                        *s.state.0.lock() = (*n, *is_given, 0);
                     }
                 }
-                late => files.later.push((xid, id, late)),
+                _ => files.later.push(late),
             }
         }
         for (id, old) in &p.undo {
@@ -2067,13 +2118,40 @@ impl Db {
                 }
             }
             for _ in 0..r.num() {
-                let (xid, id, bytes) = (r.long().cast_unsigned(), r.num(), r.blob());
-                if self.storage.txns.is_committed(xid) {
-                    db.redo_object(id, &bytes, files, 0)?;
-                } else if files.promised.iter().any(|own| own.has(xid)) {
-                    files.later.push((xid, id, Late::Object(bytes)));
+                let late = Late { xid: r.long().cast_unsigned(), db: db.id, id: r.num(), what: What::Object(r.blob()) };
+                db.redo_late(late, files)?;
+            }
+        }
+        if base.starts_with(MAGIC) {
+            for late in r.list(Late::read) {
+                self.redo_late(late, files)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Does what a transaction did if that has committed, or keeps it if that may still.
+    pub fn redo_late(&self, late: Late, files: &mut Found) -> Res<()> {
+        if !self.storage.txns.is_committed(late.xid) {
+            if files.keeps_open || files.promised.iter().any(|own| own.has(late.xid)) {
+                files.later.push(late);
+            }
+            return Ok(());
+        }
+        let db = self.content(late.db);
+        match late.what {
+            What::Object(bytes) => {
+                enter(db);
+                db.redo_object(late.id, &bytes, files, 0)?;
+            }
+            What::Number(n, is_given) => {
+                if let Some(Object::Sequence(s)) = db.object(late.id) {
+                    *s.state.0.lock() = (n, is_given, 0);
                 }
             }
+            // One that was set may go back, but a commit doesn't.
+            What::Origin(remote, _) if late.xid == FROZEN => crate::origin::set(late.id, remote),
+            What::Origin(remote, lsn) => crate::origin::note(late.id, remote, lsn),
         }
         Ok(())
     }
@@ -2084,6 +2162,12 @@ impl Db {
         if bytes.is_empty() {
             return Ok(self.put(id, None, xid));
         }
+        let object = self.read_object(id, bytes, files)?;
+        Ok(self.put(object.id(), Some(object), xid))
+    }
+
+    /// An object as the log has it.
+    pub fn read_object(&self, id: u32, bytes: &[u8], files: &mut Found) -> Res<Object> {
         let object = match (self.decode(bytes, files)?, self.object(id)) {
             // Whoever locks one version of a table locks them all.
             (Object::Table(t), Some(Object::Table(old))) => Object::Table(Arc::new(Table { guard: old.guard.clone(), ..(*t).clone() })),
@@ -2095,44 +2179,29 @@ impl Db {
             o => o.id() + 2,
         };
         self.next_oid.fetch_max(last + 1, Ordering::Relaxed);
-        Ok(self.put(object.id(), Some(object), xid))
+        Ok(object)
     }
 
-    fn redo(&self, r: &wal::Record, lsn: u64, files: &mut Found) -> Res<()> {
+    pub fn redo(&self, r: &wal::Record, lsn: u64, files: &mut Found) -> Res<()> {
         match r.kind {
-            wal::COMMIT | wal::PREPARE | wal::ABORT | wal::CHANGES => Ok(()),
-            wal::ORIGIN => {
-                if self.storage.txns.is_committed(r.xid) {
-                    let remote = u64_at(r.body, 0);
-                    // One that was set may go back, but a commit doesn't.
-                    if r.xid == FROZEN {
-                        crate::origin::set(r.table, remote);
-                    } else {
-                        crate::origin::note(r.table, remote, lsn);
-                    }
-                }
-                Ok(())
-            }
+            wal::COMMIT | wal::PREPARE | wal::ABORT | wal::CHANGES | wal::RUNNING | wal::SWITCH | wal::POINT => Ok(()),
+            wal::ORIGIN => self.redo_late(Late { xid: r.xid, db: 0, id: r.table, what: What::Origin(u64_at(r.body, 0), lsn) }, files),
             wal::SEQUENCE => {
                 // Numbers that were given out stay so, whatever became of who took them.
-                if !files.promised.is_empty() {
-                    files.later.push((0, r.table, Late::Number(u64_at(r.body, 0).cast_signed(), u64_at(r.body, 8) != 0)));
+                let (n, is_given, db) = (u64_at(r.body, 0).cast_signed(), u64_at(r.body, 8) != 0, low32(u64_at(r.body, 16)));
+                // An open transaction may have made it or changed it, which then has to come before this.
+                if let Some(xid) = files.later.iter().rfind(|l| l.id == r.table && matches!(l.what, What::Object(_))).map(|l| l.xid) {
+                    files.later.retain(|l| l.id != r.table || !matches!(l.what, What::Number(..)));
+                    files.later.push(Late { xid, db, id: r.table, what: What::Number(n, is_given) });
                 }
-                if let Some(Object::Sequence(s)) = self.content(low32(u64_at(r.body, 16))).object(r.table) {
-                    *s.state.0.lock() = (u64_at(r.body, 0).cast_signed(), u64_at(r.body, 8) != 0, 0);
+                if let Some(Object::Sequence(s)) = self.content(db).object(r.table) {
+                    *s.state.0.lock() = (n, is_given, 0);
                 }
                 Ok(())
             }
             wal::PUT | wal::REMOVE => {
-                let bytes = part(r.body, 8, r.body.len());
-                if self.storage.txns.is_committed(r.xid) {
-                    let db = self.content(low32(u64_at(r.body, 0)));
-                    enter(db);
-                    db.redo_object(r.table, bytes, files, 0)?;
-                } else if files.promised.iter().any(|own| own.has(r.xid)) {
-                    files.later.push((r.xid, r.table, Late::Object(bytes.to_vec())));
-                }
-                Ok(())
+                let bytes = part(r.body, 8, r.body.len()).to_vec();
+                self.redo_late(Late { xid: r.xid, db: low32(u64_at(r.body, 0)), id: r.table, what: What::Object(bytes) }, files)
             }
             _ => {
                 let first = u64_at(r.body, 0);
@@ -2182,6 +2251,11 @@ impl Db {
     }
 }
 
+/// Where what all databases share is.
+pub fn nowhere() -> &'static Db {
+    NOWHERE.get().unwrap_or_else(|| crate::safe::bug("no database is open"))
+}
+
 /// The part of the server that has no database of its own.
 pub fn cluster() -> Option<&'static Cluster> {
     CLUSTER.get()
@@ -2195,7 +2269,7 @@ impl Cluster {
     /// What a database holds, which is nothing if there is none with that oid yet.
     pub fn content(&self, id: u32) -> &'static Db {
         if id == 0 {
-            return NOWHERE.get().unwrap_or_else(|| crate::safe::bug("no database is open"));
+            return nowhere();
         }
         let mut all = self.databases.write();
         if let Some(db) = all.iter().find(|d| d.id == id) {
@@ -2233,9 +2307,15 @@ impl Cluster {
         File::open(&self.folder)?.sync_all()?;
         // Most of the log is written before anyone has to wait.
         storage.wal.sync(storage.wal.end()).map_err(fail)?;
-        let (start, oldest, promises, origins) = {
+        let (start, oldest, promises, origins, running, held) = {
             let _gate = storage.gate.write();
-            (storage.wal.switch(file, next).map_err(fail)?, storage.txns.oldest(), self.promises.lock().clone(), crate::origin::all())
+            let mut replay = self.replay.lock();
+            let held = replay.as_mut().map(|r| r.hold(self));
+            let promises: Vec<Record> = match &*replay {
+                Some(replay) => replay.promises.clone(),
+                None => self.promises.lock().iter().map(|p| p.record.clone()).collect(),
+            };
+            (storage.wal.switch(file, next).map_err(fail)?, storage.txns.oldest(), promises, crate::origin::all(), storage.txns.running(), held)
         };
         files.log = next;
         // Every page that was changed before `start` is written once from here on.
@@ -2260,6 +2340,15 @@ impl Cluster {
                 }
             }
         }
+        // A standby may have rows of tables that it doesn't know yet.
+        let later = held.map_or(Vec::new(), |(open, later)| {
+            for heap in open {
+                if !heaps.iter().any(|h| Arc::ptr_eq(h, &heap)) {
+                    heaps.push(heap);
+                }
+            }
+            later
+        });
         let limit = oldest.saturating_sub(OLD).max(files.forgotten);
         if limit - files.forgotten > OLD / 10 {
             store.forget_before(limit, storage, oldest).map_err(fail)?;
@@ -2290,6 +2379,13 @@ impl Cluster {
         store.sync()?;
         let floor = places.iter().flatten().map(|p| p.1).min().unwrap_or(u64::MAX).min(oldest).max(files.floor);
         let mut out = Out(MAGIC.to_vec());
+        out.long(self.system_id.cast_signed());
+        out.num(self.timeline());
+        out.list(&self.past.lock(), |out, (timeline, end)| {
+            out.num(*timeline);
+            out.long(end.cast_signed());
+        });
+        out.list(&running, |out, x| out.long(x.cast_signed()));
         out.num(self.next_oid.load(Ordering::Relaxed));
         out.num(self.next_heap.load(Ordering::Relaxed));
         out.long(start.cast_signed());
@@ -2297,7 +2393,7 @@ impl Cluster {
         out.long(floor.cast_signed());
         out.long(next_xid.cast_signed());
         out.blob(&committed);
-        out.list(&promises, |out, p| p.record.write(out));
+        out.list(&promises, |out, p| p.write(out));
         out.list(&origins, |out, (id, p)| {
             out.num(*id);
             out.long(p.remote.cast_signed());
@@ -2337,6 +2433,7 @@ impl Cluster {
                 out.blob(&o.as_ref().map_or(Vec::new(), encode));
             });
         });
+        out.list(&later, |out, l| l.write(out));
         let sum = wal::checksum(&out.0);
         let temporary = format!("{}/new", self.folder);
         let mut file = File::create(&temporary)?;
@@ -2362,17 +2459,80 @@ impl Cluster {
                 let _ = fs::remove_file(format!("{}/{name}", self.folder));
             }
         }
+        if crate::standby::is_on() {
+            crate::archive::clean(self, start);
+        }
         Ok(())
     }
 
-    /// Vacuums each database's tables now and then, for as long as the server runs.
+    /// Brings back the prepared transactions, with what they have changed.
+    fn resume_all(&'static self, promises: Vec<Record>, files: &mut Found) -> Res<()> {
+        for record in promises {
+            enter(self.content(record.database));
+            the().resume(record, files)?;
+        }
+        Ok(())
+    }
+
+    /// Ends being a standby: no open transaction of the primary's goes on but for prepared ones, and the log has a history
+    /// of its own from here.
+    pub fn promote(&'static self, timeline: u32) -> Res<()> {
+        let mut replay = self.replay.lock();
+        let Some(mut old) = replay.take() else { return Ok(()) };
+        self.storage.txns.end_all();
+        old.files.promised.iter().for_each(|own| self.storage.txns.resume(own));
+        self.resume_all(old.promises, &mut old.files)?;
+        self.past.lock().push((self.timeline(), self.storage.wal.end()));
+        self.timeline.store(timeline, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Goes on in another history of its primary's, which has begun after what this has.
+    pub fn join(&self, timeline: u32, past: Vec<(u32, u64)>) {
+        *self.past.lock() = past;
+        self.timeline.store(timeline, Ordering::Relaxed);
+    }
+
+    pub fn system_id(&self) -> u64 {
+        self.system_id
+    }
+
+    /// Where a history before this one ended, and which came next.
+    pub fn fork(&self, timeline: u32) -> Option<(u64, u32)> {
+        let past = self.past.lock();
+        let i = past.iter().position(|p| p.0 == timeline)?;
+        Some((at(&past, i).1, past.get(i + 1).map_or(self.timeline(), |p| p.0)))
+    }
+
+    pub fn timeline(&self) -> u32 {
+        self.timeline.load(Ordering::Relaxed)
+    }
+
+    /// Where the log was at the last checkpoint.
+    pub fn checked(&self) -> u64 {
+        self.checked.load(Ordering::Relaxed)
+    }
+
+    /// Where the last checkpoint has the log start, its number, and its two files. `hold` is told the first while no other
+    /// checkpoint can come.
     #[unconfined]
+    pub fn last_checkpoint(&self, hold: impl Fn(u64) + Drop) -> io::Result<(u64, u64, File, File)> {
+        let files = self.files.lock();
+        let start = self.checked();
+        hold(start);
+        Ok((start, files.log, File::open(format!("{}/base.{}", self.folder, files.log))?, File::open(format!("{}/pages", self.folder))?))
+    }
+
+    /// Vacuums each database's tables now and then, for as long as the server runs.
     #[unconfined]
     pub fn tidy(&self) {
         loop {
             // PostgreSQL looks every minute.
             let pause = crate::config::given("autovacuum_naptime").and_then(|n| crate::settings::read_amount(&n, "s"));
             thread::sleep(Duration::from_secs_f64(pause.unwrap_or(20.0).max(1.0)));
+            if crate::standby::is_on() {
+                continue;
+            }
             for db in self.databases() {
                 enter(db);
                 db.tidy();
@@ -2383,12 +2543,16 @@ impl Cluster {
     /// Makes checkpoints and keeps memory free, for as long as the server runs.
     #[unconfined]
     pub fn keep(&self) {
-        let mut last = Instant::now();
+        let (mut last, mut noted, mut noted_at) = (Instant::now(), self.checked(), Instant::now());
         loop {
             thread::sleep(Duration::from_millis(100));
+            if noted_at.elapsed() > Duration::from_secs(10) {
+                (noted, noted_at) = (crate::standby::note_running(self, noted), Instant::now());
+            }
             if let Some(store) = crate::store::get() {
                 store.make_room(&self.storage.txns);
             }
+            crate::syncrep::wake();
             // What `synchronous_commit = off` has left.
             let _ = self.storage.wal.sync(self.storage.wal.owed.load(Ordering::Acquire));
             let grown = self.storage.wal.end() - self.checked.load(Ordering::Relaxed);
@@ -3414,6 +3578,11 @@ pub fn encode(object: &Object) -> Vec<u8> {
 /// What a base file starts with.
 #[derive(Drop)]
 struct Head {
+    system_id: u64,
+    timeline: u32,
+    past: Vec<(u32, u64)>,
+    /// The transactions that ran where the log starts.
+    running: Vec<u64>,
     next_oid: u32,
     next_heap: u32,
     /// Where the log starts that comes after it.
@@ -3428,15 +3597,26 @@ struct Head {
 }
 
 fn read_head(base: &[u8]) -> Res<Head> {
+    // As PostgreSQL makes it: from the time, and something that differs between two that start at once.
+    let new_id = || (((crate::session::now() / 1_000_000 + 946_684_800) as u64) << 32) | (crate::session::now().cast_unsigned() % 1_000_000) << 12 | std::process::id() as u64 & 0xfff;
     if base.is_empty() {
-        return Ok(Head { next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), origins: Vec::new(), end: 0 });
+        return Ok(Head { system_id: new_id(), timeline: 1, past: Vec::new(), running: Vec::new(), next_oid: FIRST_OID, next_heap: 1, start: 0, floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), origins: Vec::new(), end: 0 });
     }
     let end = base.len().saturating_sub(8);
-    if !base.starts_with(MAGIC) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {
+    if !(base.starts_with(MAGIC) || base.starts_with(MAGIC_BEFORE)) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {
         return err("XX001", "the base file is damaged, or of an older version".to_string());
     }
     let mut r = Reader { bytes: base, at: MAGIC.len() };
+    let (system_id, timeline, past, running) = if base.starts_with(MAGIC) {
+        (r.long().cast_unsigned(), r.num(), r.list(|r| (r.num(), r.long().cast_unsigned())), r.list(|r| r.long().cast_unsigned()))
+    } else {
+        (new_id(), 1, Vec::new(), Vec::new())
+    };
     Ok(Head {
+        system_id,
+        timeline,
+        past,
+        running,
         next_oid: r.num(),
         next_heap: r.num(),
         start: r.long().cast_unsigned(),
@@ -3451,27 +3631,75 @@ fn read_head(base: &[u8]) -> Res<Head> {
 
 /// What recovery has found of the files so far.
 #[derive(Default, Drop)]
-struct Found {
-    heaps: HashMap<u32, Arc<Heap>>,
-    trees: HashMap<u32, Arc<Tree>>,
+pub struct Found {
+    pub heaps: HashMap<u32, Arc<Heap>>,
+    pub trees: HashMap<u32, Arc<Tree>>,
     /// The versions of each heap that indexes may not have yet, and the slots that a vacuum has freed.
-    added: HashMap<u32, Vec<Tid>>,
-    freed: HashMap<u32, HashSet<Tid>>,
-    /// The ids of prepared transactions, and what is to be done for them once all else is: each with its id, or 0 if
-    /// it counts whoever did it, and the object's.
-    promised: Vec<Own>,
-    later: Vec<(u64, u32, Late)>,
+    pub added: HashMap<u32, Vec<Tid>>,
+    pub freed: HashMap<u32, HashSet<Tid>>,
+    /// The ids of prepared transactions, and what is to be done for them once all else is.
+    pub promised: Vec<Own>,
+    pub later: Vec<Late>,
+    /// Whether that also has what other open transactions did, as they may still commit.
+    keeps_open: bool,
 }
 
-#[derive(Drop)]
-enum Late {
+/// What a transaction did to something other than rows.
+#[derive(Clone, Drop)]
+pub struct Late {
+    pub xid: u64,
+    /// The database, and the object's id.
+    pub db: u32,
+    pub id: u32,
+    pub what: What,
+}
+
+#[derive(Clone, Drop)]
+pub enum What {
+    /// It is like this now, or gone if that is empty.
     Object(Vec<u8>),
     /// A sequence's number, and whether it was given out.
     Number(i64, bool),
+    /// Up to where an origin's log is here, and where that is noted.
+    Origin(u64, u64),
+}
+
+impl Late {
+    fn write(&self, out: &mut Out) {
+        out.long(self.xid.cast_signed());
+        out.num(self.db);
+        out.num(self.id);
+        match &self.what {
+            What::Object(bytes) => {
+                out.num(0);
+                out.blob(bytes);
+            }
+            What::Number(n, is_given) => {
+                out.num(1);
+                out.long(*n);
+                out.flag(*is_given);
+            }
+            What::Origin(remote, lsn) => {
+                out.num(2);
+                out.long(remote.cast_signed());
+                out.long(lsn.cast_signed());
+            }
+        }
+    }
+
+    fn read(r: &mut Reader) -> Late {
+        let (xid, db, id) = (r.long().cast_unsigned(), r.num(), r.num());
+        let what = match r.num() {
+            0 => What::Object(r.blob()),
+            1 => What::Number(r.long(), r.flag()),
+            _ => What::Origin(r.long().cast_unsigned(), r.long().cast_unsigned()),
+        };
+        Late { xid, db, id, what }
+    }
 }
 
 impl Found {
-    fn heap(&mut self, db: &Db, id: u32) -> &Arc<Heap> {
+    pub fn heap(&mut self, db: &Db, id: u32) -> &Arc<Heap> {
         db.next_heap.fetch_max(id + 1, Ordering::Relaxed);
         self.heaps.entry(id).or_insert_with(|| make_heap(id, true))
     }

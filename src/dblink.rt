@@ -1,0 +1,453 @@
+//! The extension dblink: statements for other servers, whose connections a session opens and ends itself.
+
+use crate::ast::Name;
+use crate::catalog::{self, quote_name, quote_text};
+use crate::eval::F;
+use crate::expr::{SetCall, X};
+use crate::foreign;
+use crate::funcs::{SetF, int, text};
+use crate::link::{Answer, Link};
+use crate::peers;
+use crate::roles;
+use crate::safe::at;
+use crate::session;
+use crate::settings;
+use crate::things::Sort;
+use crate::types::{List, PgErr, Res, Ty, Val, err, err_detail, parse, show_string};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+type Emit<'e> = &'e mut dyn FnMut(Vec<Val<'static>>) -> Res<bool>;
+
+#[derive(Drop)]
+struct Open {
+    link: Link,
+    /// Whether the transaction there is one that a cursor needed, and how many cursors do.
+    is_ours: bool,
+    cursors: usize,
+    /// Whether it was asked something whose answer nobody has read, and what is left of the answer.
+    is_asked: bool,
+    answers: VecDeque<Res<Answer>>,
+}
+
+/// By session, and by the name, which is empty for the one without a name.
+static ALL: Mutex<BTreeMap<(u32, String), Arc<Mutex<Open>>>> = Mutex::new(BTreeMap::new());
+
+/// Ends a session's connections.
+pub fn close(pid: u32) {
+    ALL.lock().retain(|k, _| k.0 != pid);
+}
+
+fn named(name: &str) -> Option<Arc<Mutex<Open>>> {
+    ALL.lock().get(&(peers::me().pid, name.to_string())).cloned()
+}
+
+fn needed(name: &str) -> Res<Arc<Mutex<Open>>> {
+    match named(name) {
+        Some(found) => Ok(found),
+        None if name.is_empty() => err("08003", "connection not available".to_string()),
+        None => err("08003", format!("connection \"{name}\" not available")),
+    }
+}
+
+fn is_superuser() -> bool {
+    roles::name_of(roles::current()).is_some_and(|n| roles::is_superuser(&n))
+}
+
+/// Connects with a connection string or the name of a foreign server.
+fn connect(place: &str) -> Res<Open> {
+    let db = crate::db::the();
+    let asked = match db.thing_named(Sort::Server, 0, place).and_then(|id| db.thing(id)) {
+        Some(server) => {
+            roles::check(server.id, b'U', 0)?;
+            let role = roles::current();
+            let mapping = [role, 0].iter().find_map(|r| db.thing_named(Sort::Mapping, 0, &format!("{r}/{}", server.id))).and_then(|id| db.thing(id));
+            let Some(mapping) = mapping else {
+                return err("42704", format!("user mapping not found for user \"{}\", server \"{place}\"", roles::name_of(role).unwrap_or_default()));
+            };
+            let mut all = foreign::read(server.part("srvoptions"));
+            all.extend(foreign::read(mapping.part("umoptions")));
+            all.retain(|o| o.0 != "use_scram_passthrough");
+            all
+        }
+        None => crate::subscribe::read_connection(place).or_else(|e| err_detail("08001", "could not establish connection".to_string(), e.msg.trim_start_matches("invalid connection string syntax: ").trim_end().to_string()))?,
+    };
+    let refuse = |detail: &str| err_detail::<Open>("2F003", "password or GSSAPI delegated credentials required".to_string(), detail.to_string());
+    if !is_superuser() && !asked.iter().any(|a| a.0 == "password" && !a.1.is_empty()) {
+        return refuse("Non-superusers must provide a password in the connection string or send delegated GSSAPI credentials.");
+    }
+    let mut link = Link::open_plain(&asked, "").or_else(|e| err_detail("08001", "could not establish connection".to_string(), e.msg.clone()))?;
+    if !is_superuser() && !link.used_password {
+        return refuse("Non-superuser cannot connect if the server does not request a password or use GSSAPI with delegated credentials.");
+    }
+    link.patience(Some(Duration::from_millis(100)))?;
+    Ok(Open { link, is_ours: false, cursors: 0, is_asked: false, answers: VecDeque::new() })
+}
+
+/// A function's texts, and whether it is to fail if the statement does, which its last argument may say.
+fn given<'v>(v: &'v [Val]) -> (Vec<&'v str>, bool) {
+    let fails = !matches!(v.last(), Some(Val::Bool(false)));
+    (v.iter().filter_map(|v| if let Val::Text(t) = v { Some(&**t) } else { None }).collect(), fails)
+}
+
+fn which(name: &str) -> String {
+    if name.is_empty() { "unnamed dblink connection".to_string() } else { format!("dblink connection named \"{name}\"") }
+}
+
+/// Says what was being done when an error came.
+fn during(mut e: Box<PgErr>, what: &str, name: &str) -> Box<PgErr> {
+    e.inner().context.push(format!("while {what} on {}", which(name)));
+    e
+}
+
+/// The result, or none if there is an error and it is only to be told.
+fn unless<T: Drop>(result: Res<T>, fails: bool) -> Res<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if fails => Err(e),
+        Err(e) => {
+            session::tell_all("NOTICE", Err(e));
+            Ok(None)
+        }
+    }
+}
+
+/// Runs something with the connection of a name, or with one for just this.
+fn with<T: Drop>(place: Option<&str>, f: impl FnOnce(&mut Open, &str) -> Res<T> + Drop) -> Res<T> {
+    match place {
+        None => f(&mut *needed("")?.lock(), ""),
+        Some(name) => match named(name) {
+            Some(found) => f(&mut *found.lock(), name),
+            None => f(&mut connect(name)?, ""),
+        },
+    }
+}
+
+/// The rows of an answer as the query wants them.
+fn give(link: &Link, answer: Answer, set: &SetCall, emit: Emit) -> Res<bool> {
+    let Some(width) = answer.width else {
+        // The tag of a statement without rows is one.
+        return emit(vec![Val::text(answer.tag)]);
+    };
+    if width != set.columns.len() {
+        return err("42804", "remote query result rowtype does not match the specified FROM clause rowtype".to_string());
+    }
+    // Dates and intervals are written as the other server is set to.
+    let old = settings::current();
+    for (name, value) in &link.styles {
+        settings::change(&mut |s| {
+            let _ = s.set(name, Some(value));
+        });
+    }
+    let mut rows = Vec::new();
+    let mut failure = None;
+    for fields in answer.rows {
+        let read = |(t, c): (Option<String>, &(String, Ty))| t.map_or(Ok(Val::Null), |t| parse(&t, c.1));
+        match fields.into_iter().zip(&set.columns).map(read).collect::<Res<Vec<_>>>() {
+            Ok(row) => rows.push(row),
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    settings::enter(old);
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    for row in rows {
+        if !emit(row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn run(open: &mut Open, sql: &str, what: &str, name: &str) -> Res<Answer> {
+    open.link.last(sql).map_err(|e| during(e, what, name))
+}
+
+fn record(set: &SetCall, v: &[Val], emit: Emit) -> Res<bool> {
+    let (texts, fails) = given(v);
+    let (place, sql) = if let [place, sql] = texts.as_slice() { (Some(*place), *sql) } else { (None, texts.first().copied().unwrap_or("")) };
+    with(place, |open, name| match unless(run(open, sql, "executing query", name), fails)? {
+        Some(answer) => give(&open.link, answer, set, emit),
+        None => Ok(true),
+    })
+}
+
+fn fetch(set: &SetCall, v: &[Val], emit: Emit) -> Res<bool> {
+    let (texts, fails) = given(v);
+    let (name, cursor) = if let [name, cursor] = texts.as_slice() { (*name, *cursor) } else { ("", texts.first().copied().unwrap_or("")) };
+    let count = v.iter().find_map(|v| if let Val::Int(n) = v { Some(*n) } else { None }).unwrap_or(0);
+    let open = needed(name)?;
+    let mut open = open.lock();
+    match unless(run(&mut open, &format!("FETCH {count} FROM {cursor}"), &format!("fetching from cursor \"{cursor}\""), name), fails)? {
+        Some(answer) => give(&open.link, answer, set, emit),
+        None => Ok(true),
+    }
+}
+
+fn result(set: &SetCall, v: &[Val], emit: Emit) -> Res<bool> {
+    let (texts, fails) = given(v);
+    let name = texts.first().copied().unwrap_or("");
+    let open = needed(name)?;
+    let mut open = open.lock();
+    if std::mem::take(&mut open.is_asked) {
+        open.answers = open.link.answers()?.into();
+    }
+    let Some(next) = open.answers.pop_front() else { return Ok(true) };
+    match unless(next.map_err(|e| during(e, "executing query", name)), fails)? {
+        Some(answer) => give(&open.link, answer, set, emit),
+        None => Ok(true),
+    }
+}
+
+fn notes(v: &[Val], emit: Emit) -> Res<bool> {
+    let open = needed(given(v).0.first().copied().unwrap_or(""))?;
+    let notes = open.lock().link.notes()?;
+    for (pid, channel, text) in notes {
+        if !emit(vec![Val::text(channel), Val::Int(pid as i64), Val::text(text)])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn say(what: &str) -> Res<Val<'static>> {
+    Ok(Val::text(what.to_string()))
+}
+
+fn open(v: &[Val]) -> Res<Val<'static>> {
+    let (texts, fails) = given(v);
+    let (name, cursor, sql) = match texts.as_slice() {
+        [name, cursor, sql] => (*name, *cursor, *sql),
+        [cursor, sql] => ("", *cursor, *sql),
+        _ => return err("XX000", "wrong number of arguments".to_string()),
+    };
+    let open = needed(name)?;
+    let mut open = open.lock();
+    if open.link.state == b'I' {
+        run(&mut open, "BEGIN", "opening a cursor", name)?;
+        (open.is_ours, open.cursors) = (true, 0);
+    }
+    if open.is_ours {
+        open.cursors += 1;
+    }
+    let done = unless(run(&mut open, &format!("DECLARE {cursor} CURSOR FOR {sql}"), &format!("opening cursor \"{cursor}\""), name), fails)?;
+    say(if done.is_some() { "OK" } else { "ERROR" })
+}
+
+fn close_cursor(v: &[Val]) -> Res<Val<'static>> {
+    let (texts, fails) = given(v);
+    let (name, cursor) = if let [name, cursor] = texts.as_slice() { (*name, *cursor) } else { ("", texts.first().copied().unwrap_or("")) };
+    let open = needed(name)?;
+    let mut open = open.lock();
+    if unless(run(&mut open, &format!("CLOSE {cursor}"), &format!("closing cursor \"{cursor}\""), name), fails)?.is_none() {
+        return say("ERROR");
+    }
+    if open.is_ours {
+        open.cursors = open.cursors.saturating_sub(1);
+        if open.cursors == 0 {
+            open.is_ours = false;
+            run(&mut open, "COMMIT", "closing a cursor", name)?;
+        }
+    }
+    say("OK")
+}
+
+fn exec(v: &[Val]) -> Res<Val<'static>> {
+    let (texts, fails) = given(v);
+    let (place, sql) = if let [place, sql] = texts.as_slice() { (Some(*place), *sql) } else { (None, texts.first().copied().unwrap_or("")) };
+    with(place, |open, name| match unless(run(open, sql, "executing command", name), fails)? {
+        Some(answer) if answer.width.is_some() => err("2F003", "statement returning results not allowed".to_string()),
+        Some(answer) => say(&answer.tag),
+        None => say("ERROR"),
+    })
+}
+
+fn connect_as(i: &crate::eval::CallInfo, v: &[Val]) -> Res<Val<'static>> {
+    // `dblink_connect_u` does it with its owner's rights.
+    let Some(f) = crate::db::the().function(i.proc).filter(|f| f.is_definer) else { return connect_to(v) };
+    let old = settings::act_as(f.owner, "security-definer function");
+    let result = connect_to(v);
+    settings::change(&mut |s| (s.user, s.bounds) = (old.0.clone(), old.1));
+    result
+}
+
+fn connect_to(v: &[Val]) -> Res<Val<'static>> {
+    let (texts, _) = given(v);
+    let (name, place) = if let [name, place] = texts.as_slice() { (*name, *place) } else { ("", texts.first().copied().unwrap_or("")) };
+    let new = connect(place)?;
+    let key = (peers::me().pid, name.to_string());
+    let mut all = ALL.lock();
+    if !name.is_empty() && all.contains_key(&key) {
+        return err("42710", "duplicate connection name".to_string());
+    }
+    all.insert(key, Arc::new(Mutex::new(new)));
+    say("OK")
+}
+
+fn disconnect(v: &[Val]) -> Res<Val<'static>> {
+    let name = given(v).0.first().copied().unwrap_or("");
+    needed(name)?;
+    ALL.lock().remove(&(peers::me().pid, name.to_string()));
+    say("OK")
+}
+
+// Statements for a row of a table here.
+
+/// What the functions that write a statement are given: the table's name as SQL, its columns, those of the key, and the
+/// key's values here and there.
+#[derive(Drop)]
+struct Wanted {
+    table: String,
+    columns: Vec<String>,
+    keys: Vec<usize>,
+}
+
+fn table_named(name: &str) -> Res<Arc<crate::heap::Table>> {
+    let id = catalog::reg_named(2205, name)?;
+    let db = crate::db::the();
+    let Some(t) = db.table_by_id(id) else { return err("42809", format!("\"{name}\" is not a table")) };
+    if !roles::may(roles::current(), t.owner, &t.rights, b'r') {
+        return err("42501", format!("permission denied for table {}", t.name));
+    }
+    Ok(t)
+}
+
+fn wanted(v: &[Val]) -> Res<Wanted> {
+    let t = table_named(text(v, 0))?;
+    let count = int(v, 2);
+    if count <= 0 {
+        return err("22023", "number of key attributes must be > 0".to_string());
+    }
+    let numbers: Vec<i64> = if let Some(Val::List(l)) = v.get(1) { l.vals.iter().filter_map(|v| if let Val::Int(n) = v { Some(*n) } else { None }).collect() } else { Vec::new() };
+    let mut keys = Vec::new();
+    for n in numbers.into_iter().take(count as usize) {
+        match usize::try_from(n - 1) {
+            Ok(i) if i < t.columns.len() => keys.push(i),
+            _ => return err("22023", format!("invalid attribute number {n}")),
+        }
+    }
+    Ok(Wanted { table: catalog::reg_name(2205, t.id), columns: t.columns.iter().map(|c| quote_name(&c.name)).collect(), keys })
+}
+
+fn values(v: Option<&Val>, wanted: &Wanted, what: &str) -> Res<Vec<Option<String>>> {
+    let Some(Val::List(l)) = v else { return Ok(Vec::new()) };
+    if l.vals.len() != wanted.keys.len() {
+        return err("22023", format!("{what} key array length must match number of key attributes"));
+    }
+    Ok(l.vals.iter().map(|v| if v.is_null() { None } else { Some(show_string(v, Ty::Text)) }).collect())
+}
+
+fn quoted(v: &Option<String>) -> String {
+    v.as_ref().map_or("NULL".to_string(), |v| quote_text(v))
+}
+
+fn condition(w: &Wanted, keys: &[Option<String>]) -> String {
+    let test = |(k, v): (&usize, &Option<String>)| if v.is_some() { format!("{} = {}", at(&w.columns, *k), quoted(v)) } else { format!("{} IS NULL", at(&w.columns, *k)) };
+    w.keys.iter().zip(keys).map(test).collect::<Vec<_>>().join(" AND ")
+}
+
+/// The values of the row here, with another key.
+fn renamed(v: &[Val], w: &Wanted) -> Res<(Vec<Option<String>>, Vec<Option<String>>)> {
+    let (here, there) = (values(v.get(3), w, "source")?, values(v.get(4), w, "target")?);
+    let list: Vec<String> = w.columns.iter().map(|c| format!("{c}::text")).collect();
+    let (_, rows) = session::query(&format!("SELECT {} FROM {} WHERE {}", list.join(", "), w.table, condition(w, &here)))?;
+    let Some(row) = rows.into_iter().next() else { return err("21000", "source row not found".to_string()) };
+    let mut row: Vec<Option<String>> = row.iter().map(|v| if v.is_null() { None } else { Some(show_string(v, Ty::Text)) }).collect();
+    for (k, v) in w.keys.iter().zip(&there) {
+        *crate::safe::at_mut(&mut row, *k) = v.clone();
+    }
+    Ok((row, there))
+}
+
+fn insert_text(v: &[Val]) -> Res<Val<'static>> {
+    let w = wanted(v)?;
+    let (row, _) = renamed(v, &w)?;
+    say(&format!("INSERT INTO {}({}) VALUES({})", w.table, w.columns.join(","), row.iter().map(quoted).collect::<Vec<_>>().join(",")))
+}
+
+fn update_text(v: &[Val]) -> Res<Val<'static>> {
+    let w = wanted(v)?;
+    let (row, there) = renamed(v, &w)?;
+    let sets: Vec<String> = w.columns.iter().zip(&row).map(|(c, v)| format!("{c} = {}", quoted(v))).collect();
+    say(&format!("UPDATE {} SET {} WHERE {}", w.table, sets.join(", "), condition(&w, &there)))
+}
+
+fn delete_text(v: &[Val]) -> Res<Val<'static>> {
+    let w = wanted(v)?;
+    let there = values(v.get(3), &w, "target")?;
+    say(&format!("DELETE FROM {} WHERE {}", w.table, condition(&w, &there)))
+}
+
+fn keys(v: &[Val], emit: Emit) -> Res<bool> {
+    let t = table_named(text(v, 0))?;
+    let Some(index) = t.indexes.iter().find(|i| i.is_primary) else { return Ok(true) };
+    for (i, key) in index.keys.iter().enumerate() {
+        let X::Col(c) = key else { continue };
+        if !emit(vec![Val::Int(i as i64 + 1), Val::text(at(&t.columns, *c as usize).name.clone())])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn find(symbol: &str) -> Option<F> {
+    Some(match symbol {
+        "dblink_connect" => |i, _, v| connect_as(i, v),
+        "dblink_disconnect" => |_, _, v| disconnect(v),
+        "dblink_open" => |_, _, v| open(v),
+        "dblink_close" => |_, _, v| close_cursor(v),
+        "dblink_exec" => |_, _, v| exec(v),
+        "dblink_build_sql_insert" => |_, _, v| insert_text(v),
+        "dblink_build_sql_update" => |_, _, v| update_text(v),
+        "dblink_build_sql_delete" => |_, _, v| delete_text(v),
+        "dblink_current_query" => |_, _, _| Ok(session::query("SELECT pg_catalog.current_query()")?.1.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Val::Null)),
+        "dblink_send_query" => |_, _, v| {
+            let open = needed(text(v, 0))?;
+            let mut open = open.lock();
+            open.link.send_query(text(v, 1))?;
+            open.is_asked = true;
+            Ok(Val::Int(1))
+        },
+        "dblink_is_busy" => |_, _, v| {
+            let open = needed(text(v, 0))?;
+            let mut open = open.lock();
+            let is_busy = open.is_asked && !open.link.has_more()?;
+            Ok(Val::Int(is_busy as i64))
+        },
+        "dblink_get_connections" => |_, _, _| {
+            let me = peers::me().pid;
+            let names: Vec<Val<'static>> = ALL.lock().keys().filter(|k| k.0 == me && !k.1.is_empty()).map(|k| Val::text(k.1.clone())).collect();
+            Ok(if names.is_empty() { Val::Null } else { List::array(Ty::Text, names) })
+        },
+        "dblink_cancel_query" => |_, _, v| {
+            needed(text(v, 0))?.lock().link.cancel();
+            say("OK")
+        },
+        "dblink_error_message" => |_, _, v| {
+            let open = needed(text(v, 0))?;
+            let said = open.lock().link.said.clone();
+            say(if said.is_empty() { "OK" } else { &said })
+        },
+        "dblink_fdw_validator" => |_, _, v| {
+            let (options, class) = foreign::given(v);
+            crate::remote::validate_link(&options, class).map(|_| Val::Null)
+        },
+        _ => return None,
+    })
+}
+
+pub fn find_set(symbol: &str) -> Option<SetF> {
+    Some(match symbol {
+        "dblink_record" => SetF(|set, _, v, emit| record(set, v, emit)),
+        "dblink_fetch" => SetF(|set, _, v, emit| fetch(set, v, emit)),
+        "dblink_get_result" => SetF(|set, _, v, emit| result(set, v, emit)),
+        "dblink_get_pkey" => SetF(|_, _, v, emit| keys(v, emit)),
+        "dblink_get_notify" => SetF(|_, _, v, emit| notes(v, emit)),
+        _ => return None,
+    })
+}

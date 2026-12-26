@@ -1,0 +1,240 @@
+//! Commits that wait until standby servers have them, as `synchronous_standby_names` says.
+
+use crate::changes::{self, Slot};
+use crate::peers;
+use crate::types::{Res, err, err_detail};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+
+#[derive(Clone, PartialEq, Debug, Drop)]
+struct Wanted {
+    /// Whether any of them do, not only those that come first in the list.
+    is_any: bool,
+    count: usize,
+    names: Vec<String>,
+}
+
+static WANTED: RwLock<Option<Arc<Wanted>>> = RwLock::new(None);
+/// Whether there is one. Each commit asks.
+static IS_WANTED: AtomicBool = AtomicBool::new(false);
+static TURN: Mutex<()> = Mutex::new(());
+static NEWS: Condvar = Condvar::new();
+
+#[derive(PartialEq, Clone, Debug, Drop)]
+enum Word {
+    Name(String),
+    Number(String),
+    Sign(char),
+}
+
+fn split(text: &str) -> Result<Vec<Word>, String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let is_part = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii();
+        match c {
+            c if c.is_ascii_whitespace() => {}
+            ',' | '(' | ')' => out.push(Word::Sign(c)),
+            '*' => out.push(Word::Name("*".to_string())),
+            '"' => {
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('"') if chars.next_if_eq(&'"').is_none() => break,
+                        Some(c) => name.push(c),
+                        None => return Err("unterminated quoted identifier at end of input".to_string()),
+                    }
+                }
+                out.push(Word::Name(name));
+            }
+            c if c.is_ascii_digit() => {
+                let mut n = c.to_string();
+                while let Some(d) = chars.next_if(|d| d.is_ascii_digit()) {
+                    n.push(d);
+                }
+                out.push(Word::Number(n));
+            }
+            c if c != '$' && is_part(&c) => {
+                let mut name = c.to_string();
+                while let Some(d) = chars.next_if(is_part) {
+                    name.push(d);
+                }
+                out.push(Word::Name(name));
+            }
+            c => return Err(format!("syntax error at or near \"{c}\"")),
+        }
+    }
+    Ok(out)
+}
+
+/// `[[FIRST | ANY] count (] name, … [)]`. None if it is empty.
+fn read(text: &str) -> Result<Option<Wanted>, String> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    // A quoted one is a name.
+    let is_word = |w: Option<&Word>, what: &str| matches!(w, Some(Word::Name(n)) if n.eq_ignore_ascii_case(what)) && !text.trim_start().starts_with('"');
+    let mut words = split(text)?.into_iter().peekable();
+    let is_any = is_word(words.peek(), "any");
+    let mut has_count = is_any || is_word(words.peek(), "first");
+    let mut names = Vec::new();
+    let mut count = "1".to_string();
+    let wrong = |w: Option<Word>| match w {
+        Some(Word::Name(w) | Word::Number(w)) => Err(format!("syntax error at or near \"{w}\"")),
+        Some(Word::Sign(c)) => Err(format!("syntax error at or near \"{c}\"")),
+        None => Err("syntax error at end of input".to_string()),
+    };
+    if has_count {
+        words.next();
+    }
+    if let Some(Word::Number(n)) = words.next_if(|w| matches!(w, Word::Number(_))) {
+        if words.next_if_eq(&Word::Sign('(')).is_some() {
+            (count, has_count) = (n, true);
+        } else if has_count {
+            return wrong(words.next());
+        } else {
+            names.push(n);
+        }
+    } else if has_count {
+        return wrong(words.next());
+    }
+    if names.is_empty() || words.next_if_eq(&Word::Sign(',')).is_some() {
+        loop {
+            match words.next() {
+                Some(Word::Name(n) | Word::Number(n)) => names.push(n),
+                other => return wrong(other),
+            }
+            if words.next_if_eq(&Word::Sign(',')).is_none() {
+                break;
+            }
+        }
+    }
+    if has_count && words.next_if_eq(&Word::Sign(')')).is_none() || words.peek().is_some() {
+        return wrong(words.next());
+    }
+    match count.parse::<i32>() {
+        Ok(n @ 1..) => Ok(Some(Wanted { is_any, count: n.unsigned_abs() as usize, names })),
+        _ => Err(format!("number of synchronous standbys ({count}) must be greater than zero")),
+    }
+}
+
+/// Fails if the setting can't be this.
+pub fn check(text: &str) -> Res<()> {
+    match read(text) {
+        Ok(_) => Ok(()),
+        Err(e) if e.starts_with("number") => err("22023", e),
+        Err(e) => err_detail("42601", format!("invalid value for parameter \"synchronous_standby_names\": \"{text}\""), e),
+    }
+}
+
+/// Takes up what the server's files say.
+pub fn renew(text: &str) {
+    let new = read(text).ok().flatten().map(Arc::new);
+    IS_WANTED.store(new.is_some(), Ordering::Release);
+    *WANTED.write() = new;
+    wake();
+}
+
+pub fn is_wanted() -> bool {
+    IS_WANTED.load(Ordering::Relaxed)
+}
+
+/// Has those that wait look again.
+pub fn wake() {
+    let _turn = TURN.lock();
+    NEWS.notify_all();
+}
+
+/// All that the log is sent to, each with its place in the list, from 1 on, or 0 if it isn't there. All have the first if
+/// any will do.
+fn ranked(wanted: Option<&Wanted>) -> Vec<(Arc<Slot>, usize)> {
+    let mut out = Vec::new();
+    for slot in changes::senders() {
+        let pid = slot.pid.load(Ordering::Acquire);
+        if pid == 0 || slot.sent.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let name = peers::all().iter().find(|p| p.pid == pid).map(|p| p.doing.lock().app.clone()).unwrap_or_default();
+        let rank = match wanted {
+            Some(w) if !crate::standby::is_on() => w.names.iter().position(|n| n == "*" || n.eq_ignore_ascii_case(&name)).map_or(0, |i| if w.is_any { 1 } else { i + 1 }),
+            _ => 0,
+        };
+        out.push((slot, rank));
+    }
+    out
+}
+
+/// Those that count now.
+fn chosen(wanted: &Wanted) -> Vec<Arc<Slot>> {
+    let mut all = ranked(Some(wanted));
+    all.retain(|(slot, rank)| *rank > 0 && slot.is_current.load(Ordering::Acquire) && slot.place() > 0);
+    all.sort_by_key(|(_, rank)| *rank);
+    if !wanted.is_any {
+        all.truncate(wanted.count);
+    }
+    all.into_iter().map(|(slot, _)| slot).collect()
+}
+
+/// What `pg_stat_replication` says of each: the slot, its `sync_priority` and its `sync_state`.
+pub fn states() -> Vec<(Arc<Slot>, usize, &'static str)> {
+    let wanted = WANTED.read().clone();
+    let chosen = wanted.as_ref().map_or(Vec::new(), |w| chosen(w));
+    let is_any = wanted.as_ref().is_some_and(|w| w.is_any);
+    ranked(wanted.as_deref()).into_iter().map(|(slot, rank)| {
+        let state = match rank {
+            0 => "async",
+            _ if !chosen.iter().any(|c| Arc::ptr_eq(c, &slot)) => "potential",
+            _ if is_any => "quorum",
+            _ => "sync",
+        };
+        (slot, rank, state)
+    }).collect()
+}
+
+/// Returns once as many standbys as are wanted have the log up to `end`, or once the client no longer wants to wait. The
+/// commit is on this server's disk either way. Gives what to tell the client.
+pub fn wait(end: u64) -> Option<Res<()>> {
+    if !is_wanted() || crate::standby::is_on() {
+        return None;
+    }
+    let place: fn(&Slot) -> u64 = match crate::settings::current().get("synchronous_commit").as_deref() {
+        Some("on") => |s| s.place(),
+        Some("remote_write") => |s| s.written.load(Ordering::Acquire).max(s.place()),
+        Some("remote_apply") => |s| s.replayed.load(Ordering::Acquire),
+        _ => return None,
+    };
+    let me = peers::me();
+    let mut turn = TURN.lock();
+    loop {
+        let wanted = WANTED.read().clone()?;
+        if chosen(&wanted).iter().filter(|s| place(s) >= end).count() >= wanted.count {
+            return None;
+        }
+        if let Err(e) = me.check() {
+            let what = if e.code == "57014" { "canceling wait for synchronous replication due to user request" } else { "canceling the wait for synchronous replication and terminating connection due to administrator command" };
+            let code = if e.code == "57014" { "01000" } else { "57P01" };
+            return Some(err_detail(code, what.to_string(), "The transaction has already committed locally, but might not have been replicated to the standby.".to_string()));
+        }
+        // `Cluster::keep` also wakes it now and then.
+        turn = NEWS.wait(turn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        let wanted = |is_any, count, names: &[&str]| Ok(Some(Wanted { is_any, count, names: names.iter().map(|n| n.to_string()).collect() }));
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read("a, \"B c\"\n"), wanted(false, 1, &["a", "B c"]));
+        assert_eq!(read("2 (a, 3, *)"), wanted(false, 2, &["a", "3", "*"]));
+        assert_eq!(read("first 1 (a)"), wanted(false, 1, &["a"]));
+        assert_eq!(read("ANY 2(s1,s2,s3)"), wanted(true, 2, &["s1", "s2", "s3"]));
+        assert_eq!(read("7, a"), wanted(false, 1, &["7", "a"]));
+        for (text, fault) in [("a b", "near \"b\""), ("any (a)", "near \"(\""), ("2 (a", "end of input"), ("a,", "end of input"), ("0 (a)", "greater than zero"), ("a-b", "near \"-\""), ("\"a", "unterminated")] {
+            assert!(read(text).is_err_and(|e| e.contains(fault)), "{text}");
+        }
+    }
+}
