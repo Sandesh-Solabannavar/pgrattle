@@ -10,15 +10,16 @@ use crate::ast::Op;
 use crate::eval::{Ctx, Keys, NO_ROW, Row, Sub, eval, is_true, row_key};
 use crate::expr::{Agg, AggFunc, SetCall, SubKind, X, costs, is_same, is_volatile, split, walk};
 use crate::funcs::{self, AggF};
-use crate::heap::{self, Reading, Index, Locked, Page, Range, Table, Tid, Writer, page_of, settle, slot_of, tid};
+use crate::heap::{self, Reading, Index, Locked, Page, Passed, Range, Table, Tid, Writer, page_of, settle, slot_of, tid};
 use crate::size::{join_rows, read};
-use crate::spill::{MOST_LEVELS, Parts, Sorter, room, sort_by_all, sort_key, unpack_row, weight};
+use crate::spill::{Best, MOST_LEVELS, Parts, Sorter, room, sort_by_all, sort_key, unpack_row, weight};
 use crate::invert::{self, Need};
 use crate::only::Only;
+use crate::estimate;
 use crate::plan::{Apply, FromCall, IndexJoin, Join, LockTarget, Path, Plan, Query, SYSTEM_COLUMNS, Search, SortKey, Wanted, guess, is_tiny, runs_queries};
 use crate::settings;
 use crate::shelf::Shelf;
-use crate::walk::{Walk, inner_index, walk_all, walk_for};
+use crate::walk::{Known, Walk, ends_of, inner_index, is_few, walk_all, walk_for};
 use crate::early::branches;
 use crate::system;
 use crate::tally;
@@ -38,7 +39,7 @@ use std::thread;
 pub const AGAIN: &str = "again";
 
 /// 8 MiB of pages, below which PostgreSQL doesn't use workers either.
-const PARALLEL_PAGES: usize = 1024;
+pub const PARALLEL_PAGES: usize = 1024;
 const PARALLEL_TIDS: usize = 8192;
 /// How many of an index's entries a thread takes at once.
 const TIDS: usize = 512;
@@ -585,7 +586,7 @@ fn move_out(acc: &mut Acc) -> Res<()> {
         _ => 0,
     };
     if used > room() {
-        let all = std::mem::replace(acc, Acc::Many(Box::new(Mutex::new(Sorter::new(room())))));
+        let all = std::mem::replace(acc, Acc::Many(Box::new(Mutex::new(Sorter::of_rows()))));
         if let Acc::Many(sorter) = acc {
             give_distinct(sorter, all)?;
         }
@@ -960,7 +961,7 @@ fn finish_all(vals: &[Val<'static>], agg: &Agg, c: &Ctx) -> Res<Val<'static>> {
         _ => None,
     };
     if let Some(mut ranks) = ranks {
-        sort_by_all(&mut ranks, &|a, b| a.cmp(b));
+        sort_by_all(&mut ranks, &|a, b| a.0.cmp(&b.0));
         rows = ranks.iter().map(|(_, i)| *item(&rows, *i as usize)).collect();
     } else if !agg.order.is_empty() {
         sort_by_all(&mut rows, &|a, b| {
@@ -995,7 +996,7 @@ fn can_skip(plan: &Plan) -> bool {
 }
 
 /// Whether threads can run a plan, each by itself.
-fn can_share(plan: &Plan) -> bool {
+pub fn can_share(plan: &Plan) -> bool {
     let mut all = match plan {
         Plan::Agg { aggs, .. } => aggs.iter().all(|a| a.own.is_none()),
         Plan::Apply(_) | Plan::Join(_) | Plan::IndexJoin(_) | Plan::Sort { .. } | Plan::Limit { .. } | Plan::Distinct(..) | Plan::Append(_) | Plan::Gate(..) => true,
@@ -1011,7 +1012,7 @@ fn can_share(plan: &Plan) -> bool {
 
 /// Whether a plan's first input is long, so that it is worth it to have threads look whether they can share it, and none of
 /// its joins gives rows only at its end.
-fn is_long(plan: &Plan) -> bool {
+pub fn is_long(plan: &Plan) -> bool {
     match plan {
         Plan::Scan { table, path, filter, .. } => table.heap.page_count() >= PARALLEL_PAGES && (path.is_seq() || {
             let mut conditions = Vec::new();
@@ -1171,7 +1172,7 @@ impl<'a> Exec<'a> {
 
     /// All ranges of keys that a scan of one index covers.
     pub fn ranges(&self, path: &Path) -> Res<Vec<Range>> {
-        let Path::Each { index, equal, values, is_array } = path else { return Ok(self.range(path)?.into_iter().collect()) };
+        let Path::Each { index, equal, values, is_array, then } = path else { return Ok(self.range(path)?.into_iter().collect()) };
         let mut keys: Vec<Val<'static>> = Vec::new();
         for x in values {
             match eval(x, &NO_ROW, self.constants)? {
@@ -1184,8 +1185,8 @@ impl<'a> Exec<'a> {
         keys.dedup_by(|a, b| a.order(b) == Ordering::Equal);
         let mut out = Vec::new();
         for v in keys {
-            let equal = equal.iter().cloned().chain([X::Const(v)]).collect();
-            let one = Path::Index { index: index.clone(), equal, low: None, high: None };
+            let equal = equal.iter().cloned().chain([X::Const(v)]).chain(then.equal.iter().cloned()).collect();
+            let one = Path::Index { index: index.clone(), equal, low: then.low.clone(), high: then.high.clone() };
             out.extend(self.range(&one)?);
         }
         Ok(out)
@@ -1204,7 +1205,7 @@ impl<'a> Exec<'a> {
         if path.index().is_some() {
             self.note_searched(place(path));
         }
-        let found = match path {
+        let mut found = match path {
             Path::Seq => return Ok(None),
             Path::Keyed { column, value } => return Ok(self.keyed(table, path, *column, value)?.map(|f| (f, false))),
             Path::Index { index, .. } | Path::Each { index, .. } => {
@@ -1216,6 +1217,7 @@ impl<'a> Exec<'a> {
                 }
                 found
             }
+            Path::Placed { used, is_range } => return Ok(self.placed(table, used, *is_range)?.map(|f| (f, false))),
             Path::Found { search, .. } => {
                 if is_tiny(table) {
                     return Ok(None);
@@ -1237,7 +1239,94 @@ impl<'a> Exec<'a> {
             return Ok(Some((found, true)));
         }
         // Its condition is checked again on each row, so either way gives the same rows.
-        if found.len() > 1000 && found.len() * 5 > table.heap.row_count() { Ok(None) } else { Ok(Some((found, false))) }
+        if found.len() > 1000 && found.len() * 5 > table.heap.row_count() {
+            return Ok(None);
+        }
+        // With a unique key, more than one are versions of one row.
+        if (found.len() > 1 && !path.is_one() || self.constants.env.probe.is_some()) && path.index().is_some() {
+            match path.way(table, found.len() as f64) {
+                estimate::Way::All => return Ok(None),
+                estimate::Way::Along => {}
+                estimate::Way::Apart => found.sort_unstable(),
+            }
+        }
+        Ok(Some((found, false)))
+    }
+
+    /// The places that conditions on `ctid` leave. None if reading the whole table is no more work.
+    fn placed(&self, table: &Table, used: &[X], is_range: bool) -> Res<Option<Vec<Tid>>> {
+        let count = table.heap.page_count();
+        let mut found = Vec::new();
+        if !is_range {
+            for x in used {
+                if !self.places(table, x, &mut found)? {
+                    return Ok(None);
+                }
+            }
+            found.retain(|t| page_of(*t) < count);
+            found.sort_unstable();
+            found.dedup();
+            return Ok(Some(found));
+        }
+        let (mut low, mut high) = (0, i64::MAX);
+        for x in used {
+            let X::Cmp(op, a, b) = x else { continue };
+            let (op, value) = if crate::expr::is_constant(b) { (*op, b) } else { (op.flipped(), a) };
+            let Val::Int(v) = eval(value, &NO_ROW, self.constants)? else { return Ok(Some(found)) };
+            match op {
+                Op::Gt => low = low.max(v.saturating_add(1)),
+                Op::Ge => low = low.max(v),
+                Op::Lt => high = high.min(v.saturating_sub(1)),
+                _ => high = high.min(v),
+            }
+        }
+        if low > high {
+            return Ok(Some(found));
+        }
+        let (from, to) = (low.cast_unsigned() as usize >> 16, (high.cast_unsigned() as usize >> 16).min(count.saturating_sub(1)));
+        if (to + 1).saturating_sub(from) * 5 > count.max(1000) {
+            return Ok(None);
+        }
+        for i in from..count.min(to + 1) {
+            crate::peers::me().check()?;
+            let page = table.heap.page(i);
+            let page = page.read();
+            found.extend((0..page.slots.len()).filter(|s| page.holds_row(*s) && matches!(crate::kinds::tid(i, *s), Val::Int(v) if low <= v && v <= high)).map(|s| tid(i, s)));
+        }
+        Ok(Some(found))
+    }
+
+    /// Adds the places that a condition names. False if it doesn't say.
+    fn places(&self, table: &Table, x: &X, out: &mut Vec<Tid>) -> Res<bool> {
+        let mut add = |v: Val| match v {
+            Val::Int(v) if v & 0xffff != 0 => out.push(tid(v.cast_unsigned() as usize >> 16, (v & 0xffff) as usize - 1)),
+            Val::List(l) => out.extend(l.vals.iter().filter_map(|v| if let Val::Int(v) = v { (v & 0xffff != 0).then(|| tid(v.cast_unsigned() as usize >> 16, (v & 0xffff) as usize - 1)) } else { None })),
+            _ => {}
+        };
+        match x {
+            X::Cmp(_, a, b) => add(eval(if crate::expr::is_constant(b) { b } else { a }, &NO_ROW, self.constants)?),
+            X::In(_, list, _) => {
+                for x in list {
+                    add(eval(x, &NO_ROW, self.constants)?);
+                }
+            }
+            X::AnyOf(_, list, _, _) => add(eval(list, &NO_ROW, self.constants)?),
+            X::Or(arms) => {
+                for x in arms {
+                    if !self.places(table, x, out)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            X::Call(_, args) => {
+                let Some(name) = args.first() else { return Ok(false) };
+                let Val::Text(name) = eval(name, &NO_ROW, self.constants)? else { return Ok(false) };
+                let Some(place) = crate::session::place_of(&name, table.id) else { return Ok(false) };
+                out.push(place);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Which entries of an index the rows must have. None if that can't be said. If a value can't be had, that matters
@@ -1258,17 +1347,19 @@ impl<'a> Exec<'a> {
             Search::Index(index, wanted) if index.is_btree => {
                 // How a text starts is a range of its order.
                 let Some((Need::Some(_, list), _)) = self.needs(index, wanted) else { return Ok(None) };
-                match list.as_slice() {
-                    [Need::Between(from, to)] => {
-                        self.note_search(index);
-                        self.note_searched(place(search));
-                        let mut found = index.search(Range::Bytes(from.clone(), to.clone()));
-                        found.sort_unstable();
-                        found.dedup();
-                        Some((found, false))
-                    }
-                    _ => None,
+                // Of several ones it's what they share.
+                let mut both: Option<(&Vec<u8>, &Vec<u8>)> = None;
+                for need in &list {
+                    let Need::Between(from, to) = need else { return Ok(None) };
+                    both = Some(both.map_or((from, to), |(a, b)| (a.max(from), b.min(to))));
                 }
+                let Some((from, to)) = both else { return Ok(None) };
+                self.note_search(index);
+                self.note_searched(place(search));
+                let mut found = if from < to { index.search(Range::Bytes(from.clone(), to.clone())) } else { Vec::new() };
+                found.sort_unstable();
+                found.dedup();
+                Some((found, false))
             }
             Search::Index(index, wanted) => self.needs(index, wanted).and_then(|(need, is_exact)| {
                 self.note_search(index);
@@ -1458,23 +1549,47 @@ impl<'a> Exec<'a> {
             let me = crate::peers::me();
             let mut from = next.fetch_add(TIDS, Memory::Relaxed);
             let mut end = from + TIDS;
+            let passed = Passed::default();
+            let is_placed = matches!(path, Path::Placed { .. });
+            let (mut rows, mut data) = (Vec::new(), Vec::new());
             while let Some(&t) = found.get(from) {
-                from += 1;
+                // Those of one page are taken together, so that sessions don't get in each other's way as much.
+                let number = page_of(t);
+                let count = part(found, from, end.min(found.len())).iter().take_while(|t| page_of(**t) == number).count();
+                rows.clear();
+                data.clear();
+                {
+                    let page = table.heap.page(number);
+                    let page = page.read();
+                    for t in part(found, from, from + count) {
+                        // A place that was asked for means what is there, not what came after it.
+                        let own = |s: usize| page.slots.get(s).filter(|v| page.holds_row(s) && txns.sees(v.xmin, v.xmax, self.snap)).map(|_| s);
+                        let Some(slot) = (if is_placed { own(slot_of(*t)) } else { page.find(number, slot_of(*t), txns, self.snap) }) else {
+                            passed.note(&page, *t, txns);
+                            continue;
+                        };
+                        let (start, s) = (data.len(), *item(&page.slots, slot));
+                        data.extend_from_slice(page.row(slot));
+                        rows.push((tid(number, slot), start, data.len(), s.xmin, s.xmax));
+                    }
+                    reading.page(rows.len());
+                }
+                from += count;
                 if from == end {
                     me.check()?;
                     from = next.fetch_add(TIDS, Memory::Relaxed);
                     end = from + TIDS;
                 }
-                let number = page_of(t);
-                let page = table.heap.page(number);
-                let page = page.read();
-                let slot = page.find(number, slot_of(t), txns, self.snap);
-                reading.page(slot.is_some() as usize);
-                let Some(slot) = slot else { continue };
-                let (bytes, s) = (page.row(slot).to_vec(), *item(&page.slots, slot));
-                drop(page);
-                if !give(tid(number, slot), &bytes, s.xmin, s.xmax)? {
-                    return Ok(false);
+                for (t, start, end, xmin, xmax) in &rows {
+                    if !give(*t, part(&data, *start, *end), *xmin, *xmax)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            if let (Path::Index { index, .. } | Path::Each { index, .. }, true, true) = (path, share.is_none(), passed.is_much(found.len())) {
+                for range in self.ranges(path)? {
+                    let (from, to) = range.ends();
+                    index.tidy(&self.db.storage, &table.heap, &from, &to);
                 }
             }
             return Ok(true);
@@ -1586,6 +1701,28 @@ impl<'a> Exec<'a> {
     }
 
     #[inline]
+    /// A system table's rows that may pass a filter, if it says what one of their values equals.
+    fn found(&self, rows: &system::SystemRows, filter: &Option<X>) -> Option<Vec<Arc<Vec<Val<'static>>>>> {
+        let all = match filter {
+            Some(X::And(list)) => list.as_slice(),
+            Some(x) => std::slice::from_ref(x),
+            None => &[],
+        };
+        let mut tests = Vec::new();
+        for x in all {
+            let X::Cmp(Op::Eq, a, b) = x else { continue };
+            let (column, x) = match (&**a, &**b) {
+                (X::Col(c), x) | (x, X::Col(c)) if crate::expr::is_constant(x) => (*c, x),
+                _ => continue,
+            };
+            // An error is for the filter to find.
+            let Ok(v @ (Val::Int(_) | Val::Text(_))) = eval(x, &NO_ROW, self.constants) else { continue };
+            tests.push((column, v));
+        }
+        let best = if tests.len() < 2 { tests.first() } else { tests.iter().min_by_key(|t| rows.count(t.0, &t.1)) };
+        best.map(|t| rows.find(t.0, &t.1))
+    }
+
     pub fn passes(&self, filter: &Option<X>, row: &Row) -> Res<bool> {
         match filter {
             Some(x) => is_true(x, row, self.constants),
@@ -1668,9 +1805,21 @@ impl<'a> Exec<'a> {
             Plan::Gate(input, x) => if is_true(x, &NO_ROW, c)? { self.run_share(input, share, sink) } else { Ok(true) },
             Plan::Family { root, .. } => err("XX000", format!("the plan has no scans of \"{}\"", root.name)),
             Plan::System(rel, filter, _) => {
-                for row in system::rows(self.db, rel, c)?.iter() {
+                let rows = system::rows(self.db, rel, c)?;
+                let mut take = |row: &Vec<Val<'static>>| -> Res<bool> {
                     let row = Row::Vals(row);
-                    if self.passes(filter, &row)? && !sink(&row)? {
+                    Ok(!self.passes(filter, &row)? || sink(&row)?)
+                };
+                let Some(found) = self.found(&rows, filter) else {
+                    for row in rows.iter() {
+                        if !take(row)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                };
+                for row in found {
+                    if !take(&row)? {
                         return Ok(false);
                     }
                 }
@@ -1723,7 +1872,7 @@ impl<'a> Exec<'a> {
                 None => self.window(input, overs, stages, sink),
             },
             Plan::Expand { input, sets } => self.expand(input, sets, share, sink),
-            Plan::Sort { input, keys, width } => self.sort(input, keys, *width, usize::MAX, sink),
+            Plan::Sort { input, keys, width, keeps } => self.sort(input, keys, (*width, *keeps), usize::MAX, sink),
             Plan::Limit { input, limit, offset, ties } => {
                 let mut counts = Vec::new();
                 for (x, code, what) in [(limit, "2201W", "LIMIT"), (offset, "2201X", "OFFSET")] {
@@ -1777,7 +1926,15 @@ impl<'a> Exec<'a> {
                 let short = first.as_ref().map(|(from, rows)| self.with(Given::Rows(from, rows)));
                 let me = short.as_ref().unwrap_or(self);
                 match &**input {
-                    Plan::Sort { input, keys, width } if ties.is_empty() => self.sort(input, keys, *width, end, &mut take)?,
+                    Plan::Sort { input, keys, width, .. } if ties.is_empty() => self.sort(input, keys, (*width, false), end, &mut take)?,
+                    // What is made of the rows is only made of those that are wanted.
+                    Plan::Project(sorted, list) if ties.is_empty() && first.is_none() && matches!(&**sorted, Plan::Sort { .. }) => {
+                        let Plan::Sort { input, keys, width, .. } = &**sorted else { return Ok(true) };
+                        self.sort(input, keys, (*width, false), end, &mut |row| {
+                            let out = list.iter().map(|x| eval(x, row, c)).collect::<Res<Vec<Val>>>()?;
+                            take(&Row::Vals(&out))
+                        })?
+                    }
                     Plan::Lock { input: sorted, targets, width } if matches!(&**sorted, Plan::Sort { .. }) && end <= 100_000 => {
                         self.lock_first(sorted, targets, *width, end, &mut take)?
                     }
@@ -1809,6 +1966,11 @@ impl<'a> Exec<'a> {
             }
             Plan::SetOp(op, is_all, by, a, b) => {
                 let key_of_row = |row: &Row| if by.is_empty() { key_of_row(row) } else { key_of(&by.iter().map(|c| row.get(*c)).collect::<Vec<Val>>()) };
+                /// So few rows of the first side are kept instead of all of the other.
+                const FEW: f64 = 1000.0;
+                if !is_all && crate::size::rows(a) <= FEW {
+                    return self.few_of(*op == SetOp::Except, &key_of_row, a, b, sink);
+                }
                 let mut counts: HashMap<Vec<u8>, i64> = HashMap::new();
                 self.run(b, &mut |row| {
                     *counts.entry(key_of_row(row)).or_insert(0) += 1;
@@ -1833,6 +1995,35 @@ impl<'a> Exec<'a> {
             Plan::Lock { input, targets, width } => self.lock_rows(input, targets, *width, sink),
             Plan::Modify(m) => self.modify(m, sink),
         }
+    }
+
+    /// The few different rows of a plan that another one has too, or hasn't.
+    fn few_of(&self, is_except: bool, key_of: &dyn Fn(&Row) -> Vec<u8>, a: &Plan, b: &Plan, sink: Sink) -> Res<bool> {
+        let mut places: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut rows: Vec<(Vec<Val<'static>>, bool)> = Vec::new();
+        self.run(a, &mut |row| {
+            if let std::collections::hash_map::Entry::Vacant(e) = places.entry(key_of(row)) {
+                e.insert(rows.len());
+                rows.push((row.owned(), false));
+            }
+            Ok(true)
+        })?;
+        let mut left = rows.len();
+        if left > 0 {
+            self.run(b, &mut |row| {
+                if let Some(own) = places.get(&key_of(row)).and_then(|i| rows.get_mut(*i)).filter(|r| !r.1) {
+                    own.1 = true;
+                    left -= 1;
+                }
+                Ok(left > 0)
+            })?;
+        }
+        for (row, is_in) in &rows {
+            if *is_in != is_except && !sink(&Row::Vals(row))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A `WITH` query's rows, which it gives only once for the same values from around it.
@@ -2113,7 +2304,7 @@ impl<'a> Exec<'a> {
         let Plan::Sort { input, keys, .. } = sorted else { return self.lock_rows(sorted, targets, width, sink) };
         let mut tried: HashSet<Vec<u8>> = HashSet::new();
         loop {
-            let rows = self.top(input, keys, most)?;
+            let rows = self.top(input, keys, most, true)?;
             for row in &rows {
                 let row = Row::Vals(row);
                 let mut place = Vec::new();
@@ -2177,6 +2368,34 @@ impl<'a> Exec<'a> {
     }
 
     fn grouping_sets(&self, input: &Plan, groups: &[X], aggs: &[Agg], sets: &[Vec<usize>], sink: Sink) -> Res<bool> {
+        let of = |set: &[usize]| set.iter().map(|g| item(groups, *g).clone()).collect::<Vec<X>>();
+        // Rows as all sets give them: nulls for what one doesn't group by, and at the end which ones those are.
+        let give = |set: &[usize], row: &Row, sink: Sink| {
+            let mut out: Vec<Val> = Vec::with_capacity(groups.len() + aggs.len() + 1);
+            for g in 0..groups.len() {
+                out.push(set.iter().position(|s| *s == g).map_or(Val::Null, |i| row.get(i)));
+            }
+            out.extend((0..aggs.len()).map(|i| row.get(set.len() + i)));
+            out.push(Val::Int((0..groups.len()).filter(|g| !set.contains(g)).fold(0, |mask, g| mask | 1 << g)));
+            sink(&Row::Vals(&out))
+        };
+        let mut sets = sets;
+        if let ([first, rest @ ..], false) = (sets, aggs.iter().any(|a| a.direct > 0)) {
+            // Whole pages at a time are fast enough to read them again for the other sets.
+            let is_batched = if input.is_steady() { self.batch_aggregate(input, &of(first), aggs, &mut |row| give(first, row, sink))? } else { None };
+            match is_batched {
+                Some(true) => sets = rest,
+                Some(false) => return Ok(false),
+                None => {
+                    for (set, (all, later)) in sets.iter().zip(self.gather_sets(input, groups, aggs, sets)?) {
+                        if !self.give_groups(all, later, &of(set), aggs, &mut |row| give(set, row, sink))? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+        }
         // Each set reads the input anew, so one that would differ is kept.
         let kept;
         let input = if input.is_steady() {
@@ -2186,8 +2405,6 @@ impl<'a> Exec<'a> {
             &kept
         };
         for set in sets {
-            let own: Vec<X> = set.iter().map(|g| item(groups, *g).clone()).collect();
-            let mut mask = 0i64;
             // What a set doesn't group by is null in the direct arguments, too.
             let nulled;
             let aggs = if aggs.iter().any(|a| a.direct > 0) {
@@ -2196,28 +2413,69 @@ impl<'a> Exec<'a> {
             } else {
                 aggs
             };
-            for g in 0..groups.len() {
-                if !set.contains(&g) {
-                    mask |= 1 << g;
-                }
-            }
-            let is_open = self.aggregate(input, &own, aggs, &mut |row| {
-                let mut out: Vec<Val> = Vec::with_capacity(groups.len() + aggs.len() + 1);
-                for g in 0..groups.len() {
-                    out.push(match set.iter().position(|s| *s == g) {
-                        Some(i) => row.get(i),
-                        None => Val::Null,
-                    });
-                }
-                out.extend((0..aggs.len()).map(|i| row.get(set.len() + i)));
-                out.push(Val::Int(mask));
-                sink(&Row::Vals(&out))
-            })?;
-            if !is_open {
+            if !self.aggregate(input, &of(set), aggs, &mut |row| give(set, row, sink))? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// The groups of each of several sets, for which the input is read once.
+    fn gather_sets(&self, input: &Plan, groups: &[X], aggs: &[Agg], sets: &[Vec<usize>]) -> Res<Vec<(Groups, Parts)>> {
+        let c = self.constants;
+        let gather = |source: Source, room: usize| -> Res<Vec<(Groups, Parts)>> {
+            let mut all: Vec<(Groups, Parts)> = sets.iter().map(|_| (Groups::new(), Parts::new(0))).collect();
+            source(&mut |row| {
+                let mut values = Vec::with_capacity(groups.len());
+                for x in groups {
+                    values.push(eval(x, row, c)?);
+                }
+                for (set, (out, later)) in sets.iter().zip(&mut all) {
+                    let own: Vec<Val> = set.iter().map(|g| item(&values, *g).clone()).collect();
+                    add_row(out, later, (Key::of(&own), &|| Ok(own.iter().map(|v| v.clone().owned()).collect())), (aggs, room / sets.len()), (row, c))?;
+                }
+                Ok(true)
+            })?;
+            Ok(all)
+        };
+        // Text is put together in the order of the rows, which threads don't keep.
+        let is_ordered = |a: &Agg| a.order.is_empty() && matches!(new_acc(a), Acc::Text(..) | Acc::All(_));
+        let is_shared = groups.iter().all(is_shareable) && aggs.iter().all(|a| !is_ordered(a) && can_share_agg(a)) && matches!(self.given, Given::Nothing);
+        let parts = if is_shared { self.in_parts(input, |source| gather(source, room() / threads()))? } else { None };
+        let mut parts = match parts {
+            Some(parts) => parts,
+            None => vec![gather(&mut |sink| self.run(input, sink), room())?],
+        }.into_iter();
+        let mut all = parts.next().unwrap_or_default();
+        let mut spilled = Vec::new();
+        for part in parts {
+            for (i, (groups, later)) in part.into_iter().enumerate() {
+                let own = at_mut(&mut all, i);
+                own.0 = combine(std::mem::replace(&mut own.0, Groups::new()), groups, aggs)?;
+                spilled.push((i, later));
+            }
+        }
+        for (set, own) in sets.iter().zip(&mut all) {
+            if set.is_empty() && own.0.keys.is_empty() {
+                own.0.keys.push(Vec::new());
+                own.0.accs = aggs.iter().map(new_acc).collect();
+            }
+        }
+        // One thread may have had room for a group that another had none for.
+        if !spilled.is_empty() {
+            for (i, own) in all.iter_mut().enumerate() {
+                spilled.push((i, std::mem::replace(&mut own.1, Parts::new(0))));
+            }
+        }
+        for (i, later) in spilled {
+            let of: Vec<X> = item(sets, i).iter().map(|g| item(groups, *g).clone()).collect();
+            let own = at_mut(&mut all, i);
+            for rows in later.parts.into_iter().filter(|p| !p.is_empty()) {
+                let mut rows = Some(rows);
+                self.gather(&mut own.0, &mut |sink| rows.take().map_or(Ok(true), |p| p.give(sink)), &of, aggs, 0, &mut own.1)?;
+            }
+        }
+        Ok(all)
     }
 
     pub fn rows(&self, plan: &Plan) -> Res<Vec<Vec<Val<'static>>>> {
@@ -2751,8 +3009,10 @@ impl<'a> Exec<'a> {
             let mut count = Count { loops: 1, ..Count::default() };
             self.note_read(table, &path)?;
             self.note_searched(place(&join.index));
-            let range = self.range(&path)?;
+            let range = self.range(&path)?.map(|r| r.ends());
             let mut has_match = false;
+            // Whether no more rows are wanted at all, rather than for this outer one.
+            let is_shut = Cell::new(false);
             let mut give = |row: &Row, filter: &Option<X>| -> Res<bool> {
                 if !self.passes(filter, row)? {
                     count.removed += 1;
@@ -2773,11 +3033,12 @@ impl<'a> Exec<'a> {
                 let given = probe.map(|_| clock());
                 let is_open = sink(&out)?;
                 count.first += given.map_or(0, since);
-                Ok(is_open)
+                is_shut.set(!is_open);
+                Ok(is_open && !join.is_one)
             };
             let mut fetched = 0;
             let found = if let Some(only) = join.only.as_ref().filter(|o| o.has_all) {
-                let ranges = range.into_iter().map(|r| r.ends()).collect();
+                let ranges = range.clone().into_iter().collect();
                 let (is_open, asked) = self.entries(table, &join.index, ranges, None, &mut |leaf, seen| {
                     let mut row = only.row();
                     for i in seen {
@@ -2789,13 +3050,16 @@ impl<'a> Exec<'a> {
                     Ok(true)
                 })?;
                 fetched = asked;
-                if !is_open && !join.is_anti {
+                if !is_open && is_shut.get() {
                     return Ok(false);
                 }
                 Vec::new()
             } else {
-                range.map_or(Vec::new(), |r| join.index.search(r))
+                let mut found = Vec::new();
+                range.iter().for_each(|(from, to)| join.index.tree.search(from, to, &mut found));
+                found
             };
+            let (count_found, passed) = (found.len(), Passed::default());
             join.index.tree.heap.count(heap::RETURNED, found.len() as u64);
             tally::count(tally::RETURNED, found.len() as u64);
             let reading = Reading::by(&table.heap, Some(&join.index.tree.heap));
@@ -2804,7 +3068,10 @@ impl<'a> Exec<'a> {
                 let page = page.read();
                 let slot = page.find(page_of(t), slot_of(t), txns, self.snap);
                 reading.page(slot.is_some() as usize);
-                let Some(slot) = slot else { continue };
+                let Some(slot) = slot else {
+                    passed.note(&page, t, txns);
+                    continue;
+                };
                 let (bytes, s) = (page.row(slot).to_vec(), *item(&page.slots, slot));
                 drop(page);
                 let row = Row::Stored(&table.tys, &bytes);
@@ -2813,12 +3080,15 @@ impl<'a> Exec<'a> {
                 } else {
                     give(&row, &join.filter)?
                 };
-                if !is_open && !join.is_anti {
+                if is_shut.get() {
                     return Ok(false);
                 }
                 if !is_open {
                     break;
                 }
+            }
+            if let (true, Some((from, to))) = (passed.is_much(count_found), &range) {
+                join.index.tidy(&self.db.storage, &table.heap, from, to);
             }
             if let Some((probe, start)) = probe {
                 // What the sink took is in `first` until here.
@@ -2832,35 +3102,28 @@ impl<'a> Exec<'a> {
     }
 
     /// The rows of a plan of which the first `most` in an order are among.
-    fn first(&self, input: &Plan, most: usize, compare: &(dyn Fn(&Row, &Row) -> Ordering + Sync)) -> Res<Vec<Vec<Val<'static>>>> {
+    fn first(&self, input: &Plan, most: usize, is_limit: bool, is_few: bool, compare: &(dyn Fn(&Row, &Row) -> Ordering + Sync)) -> Res<Vec<Vec<Val<'static>>>> {
         let order = |a: &Vec<Val<'static>>, b: &Vec<Val<'static>>| compare(&Row::Vals(a), &Row::Vals(b));
         let work = |source: &mut dyn FnMut(Sink) -> Res<bool>| {
-            let mut rows: Vec<Vec<Val<'static>>> = Vec::new();
-            // Once enough rows are known, one that sorts after all of them isn't kept at all.
-            let mut is_full = false;
+            let mut best = Best::<Vec<Val<'static>>>::new(most, is_limit);
             source(&mut |row| {
-                if is_full && compare(row, &Row::Vals(item(&rows, most - 1))) != Ordering::Less {
-                    return Ok(true);
-                }
-                rows.push(row.owned());
-                // Under a limit, only the first rows are kept, with room to spare so that this is rare.
-                if rows.len() / 2 > most && rows.len() > 1024 {
-                    rows.sort_by(order);
-                    rows.truncate(most);
-                    is_full = most > 0;
+                if best.last().is_none_or(|last| compare(row, &Row::Vals(last)).is_lt()) {
+                    best.push(row.owned(), &order);
                 }
                 Ok(true)
             })?;
-            Ok(rows)
+            Ok(best.sorted(&order))
         };
-        match self.in_parts(input, &work)? {
+        match if is_few { None } else { self.in_parts(input, &work)? } {
             Some(parts) => Ok(parts.into_iter().flatten().collect()),
             None => work(&mut |sink| self.run(input, sink)),
         }
     }
 
-    fn sort(&self, input: &Plan, keys: &[SortKey], width: usize, most: usize, sink: Sink) -> Res<bool> {
-        if let Some(walk) = if walk_for(self.given, input, keys, most).is_none() { walk_all(self.given, input, keys) } else { None } {
+    fn sort(&self, input: &Plan, keys: &[SortKey], (width, keeps): (usize, bool), most: usize, sink: Sink) -> Res<bool> {
+        let known = self.known_first(input, keys, most);
+        let is_known = matches!(known.as_deref(), Some(Known::Walk(_) | Known::Few));
+        if let Some(walk) = if !is_known && walk_for(self.given, input, keys, most).is_none() { walk_all(self.given, input, keys) } else { None } {
             let mut left = most;
             let is_open = self.run_share(input, Some(Share::walk(&walk)), &mut |row| {
                 left = left.saturating_sub(1);
@@ -2870,7 +3133,7 @@ impl<'a> Exec<'a> {
             return Ok(is_open || left == 0);
         }
         if most > 100_000 {
-            let mut sorter = Sorter::new(room());
+            let mut sorter = if keeps { Sorter::new(crate::spill::room()) } else { Sorter::of_rows() };
             self.run(input, &mut |row| {
                 sorter.push(|out| {
                     sort_key(row, keys, out);
@@ -2886,7 +3149,7 @@ impl<'a> Exec<'a> {
                 Ok(sink(&Row::Vals(&unpack_row(row)))? && left > 0)
             }).map(|is_open| is_open || left == 0);
         }
-        for row in &self.top(input, keys, most)? {
+        for row in &self.top(input, keys, most, true)? {
             if !sink(&Row::Vals(part(row, 0, width)))? {
                 return Ok(false);
             }
@@ -2894,8 +3157,8 @@ impl<'a> Exec<'a> {
         Ok(true)
     }
 
-    /// The first rows in an order.
-    pub fn top(&self, input: &Plan, keys: &[SortKey], most: usize) -> Res<Vec<Vec<Val<'static>>>> {
+    /// The first rows in an order, up to a `LIMIT` or where something else stops.
+    pub fn top(&self, input: &Plan, keys: &[SortKey], most: usize, is_limit: bool) -> Res<Vec<Vec<Val<'static>>>> {
         let compare = |a: &Row, b: &Row| {
             for k in keys {
                 let order = compare_by(&a.get(k.column), &b.get(k.column), k.desc, k.nulls_first);
@@ -2907,18 +3170,26 @@ impl<'a> Exec<'a> {
         };
         let order = |a: &[Val], b: &[Val]| compare(&Row::Vals(a), &Row::Vals(b));
         let mut rows = Vec::new();
-        if let (Given::Nothing, Some((append, count))) = (self.given, branches(input)) {
+        let known = self.known_first(input, keys, most);
+        let along = if let Some(Known::Walk(walk)) = known.as_deref() { self.walk_along(&walk.again(), input, keys, most)? } else { None };
+        if let Some(found) = along {
+            rows = found;
+        } else if let Some(Known::Few) = known.as_deref() {
+            rows = self.first(input, most, is_limit, true, &compare)?;
+        } else if let (Given::Nothing, Some((append, count))) = (self.given, branches(input)) {
             for i in 0..count {
-                rows.extend(self.with(Given::Branch(append, i)).top(input, keys, most)?);
+                rows.extend(self.with(Given::Branch(append, i)).top(input, keys, most, is_limit)?);
             }
+        } else if let Some(found) = self.walk_below(input, keys, most)? {
+            rows = found;
         } else if let Some(found) = self.walk_first(input, keys, most)? {
             rows = found;
         } else if let Some(found) = self.first_groups(input, keys, most)? {
             rows = found;
-        } else if let Some(found) = self.batch_first(input, keys, most, &order)? {
+        } else if let Some(found) = self.batch_first(input, keys, most, is_limit, &order)? {
             rows = found;
         } else {
-            rows = self.first(input, most, &compare)?;
+            rows = self.first(input, most, is_limit, false, &compare)?;
         }
         rows.sort_by(|a, b| order(a, b));
         // The workers' rows together may be more.
@@ -2996,34 +3267,9 @@ impl<'a> Exec<'a> {
             out.accs = aggs.iter().map(new_acc).collect();
         }
         source(&mut |row| {
-            let mut first = 0;
-            if !groups.is_empty() {
-                let Some(key) = self.key(groups, row, false)? else { return Ok(true) };
-                let group = match out.map.get(&key) {
-                    Some(g) => g,
-                    None if out.used > most => {
-                        let hash = key.mix();
-                        later.push(hash, row)?;
-                        return Ok(true);
-                    }
-                    None => {
-                        let g = len32(out.keys.len());
-                        out.map.put(key, g);
-                        let mut values = Vec::with_capacity(groups.len());
-                        for x in groups {
-                            values.push(eval(x, row, c)?.owned());
-                        }
-                        out.used += weight(&values) * 2 + aggs.len() * size_of::<Acc>();
-                        out.keys.push(values);
-                        out.accs.extend(aggs.iter().map(new_acc));
-                        g
-                    }
-                };
-                first = group as usize * aggs.len();
-            }
-            for (i, agg) in aggs.iter().enumerate() {
-                take(at_mut(&mut out.accs, first + i), agg, row, c)?;
-            }
+            let Some(key) = (if groups.is_empty() { Some(Key::Bytes(Vec::new())) } else { self.key(groups, row, false)? }) else { return Ok(true) };
+            let values = || groups.iter().map(|x| Ok(eval(x, row, c)?.owned())).collect();
+            add_row(out, later, (key, &values), (aggs, most), (row, c))?;
             Ok(true)
         })?;
         Ok(())
@@ -3079,7 +3325,18 @@ impl<'a> Exec<'a> {
     }
 
     pub fn aggregate(&self, input: &Plan, groups: &[X], aggs: &[Agg], sink: Sink) -> Res<bool> {
-        if let Some(row) = self.walk_ends(input, groups, aggs)? {
+        let known = self.known(input, 0, &|| match ends_of(self.given, input, groups, aggs) {
+            Some(orders) if orders.iter().all(|o| o.1.near.is_none()) => Known::Ends(orders),
+            None if is_few(input) => Known::Few,
+            _ => Known::Other,
+        });
+        if let Some(Known::Few) = known.as_deref() {
+            let (mut all, mut later) = (Groups::new(), Parts::new(0));
+            self.gather(&mut all, &mut |sink| self.run(input, sink), groups, aggs, room(), &mut later)?;
+            return self.give_groups(all, later, groups, aggs, sink);
+        }
+        let ends = if let Some(Known::Ends(orders)) = known.as_deref() { self.first_ends(input, orders)? } else { self.walk_ends(input, groups, aggs)? };
+        if let Some(row) = ends {
             return sink(&Row::Vals(&row));
         }
         if let Some(is_open) = self.batch_aggregate(input, groups, aggs, sink)? {
@@ -3087,7 +3344,7 @@ impl<'a> Exec<'a> {
         }
         let mut is_shared = groups.iter().all(is_shareable);
         for agg in aggs {
-            is_shared &= can_split(agg) && agg.arg.iter().chain(&agg.more).chain(agg.order.iter().map(|o| &o.0)).chain(&agg.filter).all(is_shareable);
+            is_shared &= can_share_agg(agg);
         }
         let (mut all, mut later) = (Groups::new(), Parts::new(0));
         match branches(input) {
@@ -3157,6 +3414,37 @@ impl<'a> Exec<'a> {
         }
         Ok(all)
     }
+}
+
+/// Whether threads can each take a part of the rows of an aggregate.
+fn can_share_agg(agg: &Agg) -> bool {
+    can_split(agg) && agg.arg.iter().chain(&agg.more).chain(agg.order.iter().map(|o| &o.0)).chain(&agg.filter).all(is_shareable)
+}
+
+/// Adds a row to the group with its key, which without values is the only one. It goes to `later` if there is no room for
+/// a new group.
+fn add_row(out: &mut Groups, later: &mut Parts, (key, values): (Key, &dyn Fn() -> Res<Vec<Val<'static>>>), (aggs, most): (&[Agg], usize), (row, c): (&Row, &Ctx)) -> Res<()> {
+    let is_one = matches!(&key, Key::Bytes(b) if b.is_empty());
+    let group = match out.map.get(&key) {
+        _ if is_one && !out.keys.is_empty() => 0,
+        Some(g) => g,
+        None if out.used > most => return later.push(key.mix(), row),
+        None => {
+            let g = len32(out.keys.len());
+            if !is_one {
+                out.map.put(key, g);
+            }
+            let values = values()?;
+            out.used += weight(&values) * 2 + aggs.len() * size_of::<Acc>();
+            out.keys.push(values);
+            out.accs.extend(aggs.iter().map(new_acc));
+            g
+        }
+    };
+    for (i, agg) in aggs.iter().enumerate() {
+        take(at_mut(&mut out.accs, group as usize * aggs.len() + i), agg, row, c)?;
+    }
+    Ok(())
 }
 
 /// What gives rows to a sink.

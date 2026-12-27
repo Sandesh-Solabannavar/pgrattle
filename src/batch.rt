@@ -12,6 +12,7 @@ use crate::plan::{Join, Path, Plan, SortKey};
 use crate::row::{bitmap_len, text_bytes};
 use crate::safe::{at, at_mut, len32, part, signed};
 use crate::settings;
+use crate::spill::Best;
 use crate::types::{Form, Res, Ty, Val, err, out_of_range};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -83,14 +84,34 @@ impl Divisor {
     }
 }
 
+/// `LIKE` with a constant pattern on a `char(n)` column, whose blanks at the end count.
+fn like_of_padded<'a>(x: &X) -> Option<Step<'a>> {
+    let X::Call(info, args) = x else { return None };
+    let [a, X::Const(Val::Text(pattern))] = &args[..] else { return None };
+    if !matches!(info.proc, 1631 | 1632) || crate::collation::is_loose(info.coll) {
+        return None;
+    }
+    let (column, width) = match a {
+        X::Col(i) => (*i, 0),
+        X::Cast(a, Ty::Char(n), to, _) if *to == Ty::Char(0) || *to == crate::types::BARE => match &**a {
+            X::Col(i) => (*i, usize::try_from(*n).unwrap_or(0)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // A `%` after a letter takes the blanks, too.
+    let is_open = pattern.strip_suffix('%').and_then(|p| p.chars().last()).is_some_and(|c| !matches!(c, ' ' | '_' | '%' | '\\'));
+    Some(Step::Like(column, pattern.to_string(), info.proc == 1632, if is_open { 0 } else { width }))
+}
+
 /// What happens to the rows of a batch, in order.
 #[derive(Drop)]
 enum Step<'a> {
     Compare(Op, V, V),
     /// A condition that is checked a row at a time.
     Check(X),
-    /// `LIKE` with a constant pattern on a text column. The flag is for `NOT`.
-    Like(usize, String, bool),
+    /// `LIKE` with a constant pattern on a text column. The flag is for `NOT`. Shorter texts get blanks up to the length.
+    Like(usize, String, bool, usize),
     /// Whether a value is one of several, which are sorted. The flag is for none of them.
     Among(V, Vec<i64>, bool),
     /// Finds the rows of a join's hashed side.
@@ -595,10 +616,14 @@ impl<'a> Exec<'a> {
                 if let X::Like(a, b, not, false) = &x {
                     if let (X::Col(i), X::Const(Val::Text(p))) = (&**a, &**b) {
                         if tys.get(*i).is_some_and(|ty| ty.form() == Form::Text) {
-                            pipe.steps.push(Step::Like(*i, p.to_string(), *not));
+                            pipe.steps.push(Step::Like(*i, p.to_string(), *not, 0));
                             return true;
                         }
                     }
+                }
+                if let Some(step) = like_of_padded(&x) {
+                    pipe.steps.push(step);
+                    return true;
                 }
                 let is_own = is_own(&x, tys.len());
                 if is_own {
@@ -641,6 +666,7 @@ impl<'a> Exec<'a> {
                 pipe.own = pipe.steps.len();
                 Some(pipe)
             }
+            Plan::Gate(input, x) if is_true(x, &NO_ROW, self.constants).unwrap_or(false) => self.pipe(input),
             Plan::Filter(input, x, _) => {
                 let mut pipe = self.pipe(input)?;
                 let x = self.replace(x, &pipe.columns)?;
@@ -921,12 +947,24 @@ impl<'a> Exec<'a> {
                     let has = |v: i64| if values.len() <= 8 { values.contains(&v) } else { values.binary_search(&v).is_ok() };
                     (0..count).filter(|&i| !ints.is_null(i) && has(*at(&ints.values, i)) != *not).map(|i| i as u32).collect()
                 }
-                Step::Like(column, pattern, not) => {
+                Step::Like(column, pattern, not, width) => {
                     let mut rows = Vec::new();
+                    let mut padded = Vec::new();
                     let columns = pipe.table.tys.len();
                     for (i, start) in batch.starts.iter().enumerate() {
                         let text = text_bytes(columns, part(page.data(), *start as usize, page.data().len()), *column);
-                        if text.is_some_and(|t| like(&t, pattern.as_bytes()) != *not) {
+                        let is_match = |t: &[u8]| {
+                            // Bytes that go on with a character aren't counted.
+                            let count = if *width == 0 { 0 } else { t.iter().filter(|&b| b & 0xc0 != 0x80).count() };
+                            if count >= *width {
+                                return like(t, pattern.as_bytes());
+                            }
+                            padded.clear();
+                            padded.extend_from_slice(t);
+                            padded.resize(t.len() + width - count, b' ');
+                            like(&padded, pattern.as_bytes())
+                        };
+                        if text.as_deref().map(is_match).is_some_and(|is_match| is_match != *not) {
                             rows.push(i as u32);
                         }
                     }
@@ -1113,6 +1151,7 @@ impl<'a> Exec<'a> {
         input: &'a Plan,
         keys: &[SortKey],
         most: usize,
+        is_limit: bool,
         order: &(impl Fn(&[Val], &[Val]) -> Ordering + Sync),
     ) -> Res<Option<Vec<Vec<Val<'static>>>>> {
         let Some(pipe) = self.pipe(input) else { return Ok(None) };
@@ -1121,12 +1160,11 @@ impl<'a> Exec<'a> {
         }
         let first = *at(keys, 0);
         let key = self.ranks_of(at(&pipe.columns, first.column), &pipe.table.tys).map(|k| k.0);
-        // Each worker's rows, and once it has enough of them, the last one that others have to reach.
-        let new = || (Vec::<Vec<Val<'static>>>::new(), None::<Vec<Val<'static>>>);
-        let parts = self.drive(&pipe, &[], &new, &|(rows, last), batch| {
+        let order = |a: &Vec<Val<'static>>, b: &Vec<Val<'static>>| order(a, b);
+        let parts = self.drive(&pipe, &[], &|| Best::<Vec<Val<'static>>>::new(most, is_limit), &|best, batch| {
             let count = batch.starts.len();
             let mut kept: Vec<u32> = Vec::new();
-            match (&key, last.as_ref().and_then(|row| rank(at(row, first.column)))) {
+            match (&key, best.last().and_then(|row| rank(at(row, first.column)))) {
                 (Some(key), Some(last)) => {
                     let ints = ints(&pipe, &[], key, batch)?;
                     for (i, &v) in ints.values.iter().enumerate() {
@@ -1139,7 +1177,7 @@ impl<'a> Exec<'a> {
             }
             'rows: for i in kept {
                 let row = row(&pipe, batch, i as usize);
-                if let Some(last) = last {
+                if let Some(last) = best.last() {
                     for k in keys {
                         match compare_by(&eval(at(&pipe.columns, k.column), &row, self.constants)?, at(last, k.column), k.desc, k.nulls_first) {
                             Ordering::Less => break,
@@ -1152,19 +1190,13 @@ impl<'a> Exec<'a> {
                 for x in &pipe.columns {
                     out.push(eval(x, &row, self.constants)?.owned());
                 }
-                rows.push(out);
-            }
-            // There is room to spare, so that this is rare.
-            if rows.len() / 2 > most && rows.len() > 256 {
-                rows.sort_by(|a, b| order(a, b));
-                rows.truncate(most);
-                *last = rows.last().cloned();
+                best.push(out, &order);
             }
             Ok(())
         })?;
         let mut out = Vec::new();
-        for (rows, _) in parts {
-            out.extend(rows);
+        for best in parts {
+            out.extend(best.sorted(&order));
         }
         Ok(Some(out))
     }

@@ -2,11 +2,11 @@
 
 use crate::ast::Action;
 use crate::catalog::{self, INFORMATION_SCHEMA, PG_CATALOG, PUBLIC, SystemRel, lines, quote_name, reg_name, unescape};
-use crate::db::{self, Db, FIRST_ROLE, Object, Trigger};
+use crate::db::{self, Db, FIRST_ROLE, Object, Touch, Trigger};
 use crate::family;
 use crate::analyze::Reader;
 use crate::writer::{Shown, Want};
-use crate::eval::{Ctx, Rows};
+use crate::eval::Ctx;
 use crate::expr::{X, columns_of};
 use crate::heap::{Index, Right, Table};
 use crate::info::{LETTERS, check_text, default_text, typed};
@@ -16,7 +16,8 @@ use crate::settings;
 use crate::things::Sort;
 use crate::stats;
 use crate::types::{List, Res, Ty, Val, vector};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// What went wrong, without the number that Rattle adds.
@@ -78,19 +79,221 @@ fn read(fields: &[&str], columns: &[(String, Ty)]) -> Res<Row> {
     Ok(row)
 }
 
-static KEPT: OnceLock<Mutex<HashMap<u32, Rows>>> = OnceLock::new();
+/// Where the rows with each value of a column are.
+type Places = HashMap<Vec<u8>, Vec<usize>>;
+
+/// Rows of a system table, which can be found by their values.
+#[derive(Default, Drop)]
+struct Part {
+    rows: Vec<Arc<Row>>,
+    by: Mutex<HashMap<usize, Arc<Places>>>,
+    asked: AtomicUsize,
+}
+
+impl Part {
+    fn new(rows: Vec<Arc<Row>>) -> Arc<Part> {
+        Arc::new(Part { rows, ..Part::default() })
+    }
+
+    /// The rows with a number or a text.
+    fn find(&self, column: usize, v: &Val) -> Vec<Arc<Row>> {
+        if self.asked.fetch_add(1, Ordering::Relaxed) < FEW {
+            return self.rows.iter().filter(|r| has(r, column, v)).cloned().collect();
+        }
+        let mut key = Vec::new();
+        v.pack(&mut key);
+        let all = self.places(column);
+        all.get(&key).into_iter().flatten().filter_map(|i| self.rows.get(*i).cloned()).collect()
+    }
+
+    /// How many rows `find` gives.
+    fn count(&self, column: usize, v: &Val) -> usize {
+        if self.asked.fetch_add(1, Ordering::Relaxed) < FEW {
+            return self.rows.iter().filter(|r| has(r, column, v)).count();
+        }
+        let mut key = Vec::new();
+        v.pack(&mut key);
+        self.places(column).get(&key).map_or(0, |p| p.len())
+    }
+
+    fn places(&self, column: usize) -> Arc<Places> {
+        self.by.lock().entry(column).or_insert_with(|| {
+            let mut out = Places::new();
+            for (i, row) in self.rows.iter().enumerate() {
+                out.entry(key_in(row, column)).or_default().push(i);
+            }
+            Arc::new(out)
+        }).clone()
+    }
+}
+
+/// The rows that say what there is now, by the objects that they are of, so that a change makes only a few anew.
+#[derive(Default, Drop)]
+struct Made {
+    pieces: BTreeMap<u32, Arc<Piece>>,
+    len: usize,
+    by: Mutex<HashMap<usize, Arc<Finder>>>,
+    asked: AtomicUsize,
+}
+
+/// The rows of an object.
+#[derive(Drop)]
+struct Piece {
+    rows: Vec<Arc<Row>>,
+    /// The other objects that they depend on, `NAMES` for what any is called, or none if that is too much to tell.
+    needs: Option<Vec<u32>>,
+}
+
+/// Where the rows with each value of a column are: the object, and which of its rows.
+type Finder = HashMap<Vec<u8>, Vec<(u32, u32)>>;
+
+fn key_in(row: &Row, column: usize) -> Vec<u8> {
+    let mut key = Vec::new();
+    row.get(column).unwrap_or(&Val::Null).pack(&mut key);
+    key
+}
+
+impl Made {
+    /// Rows that belong to no object.
+    fn of(rows: Vec<Arc<Row>>) -> Arc<Made> {
+        let mut out = Made::default();
+        out.put(0, Piece { rows, needs: None });
+        Arc::new(out)
+    }
+
+    /// One to change, which others don't see.
+    fn own(made: Arc<Made>) -> Made {
+        Arc::try_unwrap(made).unwrap_or_else(|m| Made { pieces: m.pieces.clone(), len: m.len, by: Mutex::default(), asked: AtomicUsize::new(m.asked.load(Ordering::Relaxed)) })
+    }
+
+    fn put(&mut self, id: u32, piece: Piece) {
+        self.remove(id);
+        self.len += piece.rows.len();
+        for (column, finder) in self.by.lock().iter_mut() {
+            let Some(finder) = Arc::get_mut(finder) else { continue };
+            for (i, row) in piece.rows.iter().enumerate() {
+                let places = finder.entry(key_in(row, *column)).or_default();
+                let place = (id, crate::safe::len32(i));
+                places.insert(places.partition_point(|p| *p < place), place);
+            }
+        }
+        let _old = self.pieces.insert(id, Arc::new(piece));
+    }
+
+    fn remove(&mut self, id: u32) {
+        let Some(old) = self.pieces.remove(&id) else { return };
+        self.len -= old.rows.len();
+        // No other has one of them while this is changed.
+        for (column, finder) in self.by.lock().iter_mut() {
+            let Some(finder) = Arc::get_mut(finder) else { continue };
+            for row in &old.rows {
+                if let Some(places) = finder.get_mut(&key_in(row, *column)) {
+                    let first = places.partition_point(|p| p.0 < id);
+                    if places.get(first).is_some_and(|p| p.0 == id) {
+                        let _gone = places.remove(first);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &Arc<Row>> + Drop {
+        self.pieces.values().flat_map(|p| &p.rows)
+    }
+
+    /// The rows with a number or a text.
+    fn find(&self, column: usize, v: &Val) -> Vec<Arc<Row>> {
+        let Some(finder) = self.finder(column) else { return self.rows().filter(|r| has(r, column, v)).cloned().collect() };
+        let mut key = Vec::new();
+        v.pack(&mut key);
+        let places = finder.get(&key).map_or(&[][..], |p| p.as_slice());
+        places.iter().filter_map(|(id, i)| self.pieces.get(id)?.rows.get(*i as usize).cloned()).collect()
+    }
+
+    /// How many rows `find` gives.
+    fn count(&self, column: usize, v: &Val) -> usize {
+        let Some(finder) = self.finder(column) else { return self.rows().filter(|r| has(r, column, v)).count() };
+        let mut key = Vec::new();
+        v.pack(&mut key);
+        finder.get(&key).map_or(0, |p| p.len())
+    }
+
+    /// Where the rows are, by the values of a column, once that has been asked for so often that it is worth it.
+    fn finder(&self, column: usize) -> Option<Arc<Finder>> {
+        (self.asked.fetch_add(1, Ordering::Relaxed) >= FEW).then(|| self.by.lock().entry(column).or_insert_with(|| {
+            let mut out = Finder::new();
+            for (id, piece) in &self.pieces {
+                for (i, row) in piece.rows.iter().enumerate() {
+                    out.entry(key_in(row, column)).or_default().push((*id, crate::safe::len32(i)));
+                }
+            }
+            Arc::new(out)
+        }).clone())
+    }
+}
+
+/// So often it is less work to look at each row than to sort all by their values.
+const FEW: usize = 4;
+
+fn has(row: &Row, column: usize, v: &Val) -> bool {
+    match (row.get(column), v) {
+        (Some(Val::Int(a)), Val::Int(b)) => a == b,
+        (Some(Val::Text(a)), Val::Text(b)) => **a == **b,
+        _ => false,
+    }
+}
+
+/// All rows of a system table: those that it starts with, and those that say what there is now.
+#[derive(Clone, Default, Drop)]
+pub struct SystemRows {
+    first: Arc<Part>,
+    made: Arc<Made>,
+}
+
+impl SystemRows {
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Row>> + Drop {
+        self.first.rows.iter().chain(self.made.rows())
+    }
+
+    pub fn len(&self) -> usize {
+        self.first.rows.len() + self.made.len
+    }
+
+    pub fn count(&self, column: usize, v: &Val) -> usize {
+        self.first.count(column, v) + self.made.count(column, v)
+    }
+
+    /// The rows with a value, which may be a number or a text.
+    pub fn find(&self, column: usize, v: &Val) -> Vec<Arc<Row>> {
+        let mut out = self.first.find(column, v);
+        out.append(&mut self.made.find(column, v));
+        out
+    }
+}
+
+static KEPT: OnceLock<Mutex<HashMap<u32, Arc<Part>>>> = OnceLock::new();
+
+/// Those that only say what objects there are, so that they stay the same until the catalog changes.
+const LASTING: [u32; 39] = [1213, 1260, 1261, 2601, 2616, 2753, 2602, 2603, 2605, 2607, 2612, 3602, 3600, 3601, 3764, 3603, 3350, 1249, 1247, 1259, 2610, 2606, 2604, 2615, 2608, 2609, 2396, 2611, 1255, 2618, 2620, 3501, 3541, 2224, 3256, 2600, 3381, 3456, 2617];
+
+/// What the rows of a system table depend on: the catalog's version, whose changes are in it that aren't there for all,
+/// and what the session's settings do to names and texts.
+type Stamp = (u64, u32, Vec<u32>, String);
+
+/// The last rows of each system table, by the database.
+static MADE: OnceLock<Mutex<HashMap<(u32, u32), (Stamp, SystemRows)>>> = OnceLock::new();
 
 /// The rows that a system table starts with, which are read once.
-fn first_rows(rel: &SystemRel) -> Res<Rows> {
+fn first_rows(rel: &SystemRel) -> Res<Arc<Part>> {
     let kept = KEPT.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(rows) = kept.lock().get(&rel.oid) {
         return Ok(rows.clone());
     }
     let mut out = Vec::new();
     for fields in lines(source(rel.oid)) {
-        out.push(read(&fields, &rel.columns)?);
+        out.push(Arc::new(read(&fields, &rel.columns)?));
     }
-    let out: Rows = Arc::new(out);
+    let out = Part::new(out);
     kept.lock().insert(rel.oid, out.clone());
     Ok(out)
 }
@@ -100,25 +303,91 @@ fn first_rows(rel: &SystemRel) -> Res<Rows> {
 struct Maker {
     rel: &'static SystemRel,
     usual: Row,
-    rows: Vec<Row>,
+    rows: Vec<Arc<Row>>,
+    /// Where the columns of the last row were, as the next one has mostly the same.
+    places: Vec<usize>,
+    /// Those of the objects that are there already.
+    made: Made,
+    /// The objects whose rows have to be made, if not all.
+    asked: Option<BTreeSet<u32>>,
+    /// The object whose rows come now, and what else they depend on.
+    open: Option<(u32, Option<Vec<u32>>)>,
+}
+
+/// The system tables whose rows are each of an object, and depend on little else.
+fn is_piecewise(class: u32) -> bool {
+    matches!(class, CLASS | 1249 | TYPE | 2610 | CONSTRAINT | 2608 | 1255 | ATTRDEF | NAMESPACE | 2224 | 3501 | 3541 | 2609 | 2396) || class < 6000 && Sort::of_class(class).is_some()
+}
+
+/// Stands for the names of all objects among those that others depend on.
+const NAMES: u32 = 0;
+
+/// The tables that the rows of a table depend on besides itself, unless they depend on more.
+fn needs(db: &Db, t: &Table, has_texts: bool) -> Option<Vec<u32>> {
+    let is_much = t.rights.is_some() || !t.kin.parents.is_empty() || t.kin.split.is_some();
+    let is_plain = |id: u32| db.table_by_id(id).is_some_and(|t| t.kin.split.is_none());
+    (!is_much && t.foreigns.iter().all(|f| is_plain(f.target))).then(|| t.foreigns.iter().map(|f| f.target).chain(has_texts.then_some(NAMES)).collect())
 }
 
 impl Maker {
     fn new(rel: &'static SystemRel, usual: &'static str) -> Res<Maker> {
         let fields: Vec<&str> = usual.split('|').collect();
-        Ok(Maker { rel, usual: read(&fields, &rel.columns)?, rows: Vec::new() })
+        Ok(Maker { rel, usual: read(&fields, &rel.columns)?, rows: Vec::new(), places: Vec::new(), made: Made::default(), asked: None, open: None })
     }
 
     fn add(&mut self, set: &[(&str, Val<'static>)]) {
         let mut row = self.usual.clone();
-        for (name, val) in set {
-            if let Some(i) = self.rel.columns.iter().position(|c| c.0 == *name) {
-                if let Some(place) = row.get_mut(i) {
-                    *place = val.clone();
-                }
+        for (n, (name, val)) in set.iter().enumerate() {
+            let known = self.places.get(n).copied().filter(|i| self.rel.columns.get(*i).is_some_and(|c| c.0 == *name));
+            let Some(i) = known.or_else(|| self.rel.columns.iter().position(|c| c.0 == *name)) else { continue };
+            if n < self.places.len() { *at_mut(&mut self.places, n) = i } else if n == self.places.len() { self.places.push(i) }
+            if let Some(place) = row.get_mut(i) {
+                *place = val.clone();
             }
         }
-        self.rows.push(row);
+        self.rows.push(Arc::new(row));
+    }
+
+    /// Leaves out what has changed since the rows were made, so that only that is made again.
+    fn follow(&mut self, made: Arc<Made>, touched: &[(u32, Touch)]) {
+        self.made = Made::own(made);
+        let has_names = touched.iter().any(|t| t.1 == Touch::Named);
+        let is_changed = |id: &u32| [Touch::Changed, Touch::Named].iter().any(|t| touched.binary_search(&(*id, *t)).is_ok());
+        // Only these two say something of the tables that foreign keys lead to.
+        let looks_there = matches!(self.rel.oid, CONSTRAINT | 2608);
+        let stale = self.made.pieces.iter().filter(|p| p.1.needs.as_ref().is_none_or(|n| n.iter().any(|id| if *id == NAMES { has_names } else { looks_there && is_changed(id) }))).map(|p| *p.0);
+        let stale: BTreeSet<u32> = stale.chain(touched.iter().map(|t| t.0)).collect();
+        stale.iter().for_each(|id| self.made.remove(*id));
+        self.asked = Some(stale);
+    }
+
+    /// The objects whose rows have to be made.
+    fn objects(&self, db: &Db) -> Vec<Object> {
+        let Some(asked) = &self.asked else { return db.all() };
+        let is_own = |o: &Object| !matches!(o, Object::Table(t) if t.id < db::FIRST_OID);
+        asked.iter().filter_map(|id| db.object(*id)).filter(is_own).collect()
+    }
+
+    fn tables(&self, db: &Db) -> Vec<Arc<Table>> {
+        if self.asked.is_none() {
+            return db.tables();
+        }
+        self.objects(db).into_iter().filter_map(|o| if let Object::Table(t) = o { Some(t) } else { None }).collect()
+    }
+
+    /// The rows from now on are of an object. What it needs are the others that they depend on, or none if that is too
+    /// much to tell.
+    fn of(&mut self, id: u32, needs: Option<Vec<u32>>) {
+        self.end();
+        self.open = Some((id, needs));
+    }
+
+    fn end(&mut self) {
+        let Some((id, needs)) = self.open.take() else { return };
+        let rows = std::mem::take(&mut self.rows);
+        if !rows.is_empty() {
+            self.made.put(id, Piece { rows, needs });
+        }
     }
 }
 
@@ -596,7 +865,7 @@ fn is_whole(db: &Db, t: &Table, index: u32) -> bool {
 }
 
 /// The rows of a system table that aren't there from the start.
-fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
+fn made_rows(db: &'static Db, rel: &'static SystemRel, old: Option<(Arc<Made>, Vec<(u32, Touch)>)>) -> Res<Arc<Made>> {
     let usual = match rel.oid {
         1259 => "0||2200|0|0|10|0|0|0|0|-1|0|0|0|f|f|p|r|0|0|f|f|f|f|f|t|n|f|0|0|0|\\N|\\N|\\N",
         1249 => "0||0|-1|0|-1|0|f|i|p||f|f|f|||f|t|0|0|\\N|\\N|\\N|\\N|\\N",
@@ -612,13 +881,20 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
         _ => "",
     };
     let mut m = Maker::new(rel, if usual.is_empty() { "\\N" } else { usual })?;
+    if let Some((made, touched)) = old {
+        m.follow(made, &touched);
+    }
     match rel.oid {
         CLASS => {
-            let targets: std::collections::HashSet<u32> = db.tables().iter().flat_map(|t| family::all_foreigns(db, t)).map(|f| f.target).collect();
-            for o in db.all() {
+            let targets: Option<HashSet<u32>> = m.asked.is_none().then(|| db.tables().iter().flat_map(|t| family::all_foreigns(db, t)).map(|f| f.target).collect());
+            for o in m.objects(db) {
+                m.of(o.id(), if let Object::Table(t) = &o { needs(db, t, false) } else { o.rights().is_none().then(Vec::new) });
                 match o {
                     Object::Table(t) => {
-                        let is_target = targets.contains(&t.id);
+                        let is_target = match &targets {
+                            Some(all) => all.contains(&t.id),
+                            None => db.is_target(t.id) || !t.kin.parents.is_empty() && db.tables().iter().any(|o| family::derived(db, o.id).iter().any(|d| d.target == t.id)),
+                        };
                         let is_split = t.kin.split.is_some();
                         let has_children = !db.children(t.id).is_empty();
                         let known = db.known(t.id);
@@ -730,7 +1006,8 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         1249 => {
-            for o in db.all() {
+            for o in m.objects(db) {
+                m.of(o.id(), if let Object::Table(t) = &o { needs(db, t, false) } else { o.rights().is_none().then(Vec::new) });
                 match o {
                     Object::Table(t) => {
                         for (i, c) in t.columns.iter().enumerate() {
@@ -787,7 +1064,9 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         TYPE => {
-            for o in db.all() {
+            for o in m.objects(db) {
+                let is_plain = matches!(o, Object::Table(_) | Object::View(_) | Object::Composite(_) | Object::Enum(_) | Object::Range(_)) && o.rights().is_none();
+                m.of(o.id(), is_plain.then(Vec::new));
                 match o {
                     Object::Table(t) => add_type(&mut m, t.id + 1, t.schema, &t.name, t.owner, 'c', t.id),
                     Object::View(v) => add_type(&mut m, v.id + 1, v.schema, &v.name, v.owner, 'c', v.id),
@@ -804,8 +1083,9 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         3541 => {
-            for o in db.all() {
+            for o in m.objects(db) {
                 let Object::Range(r) = o else { continue };
+                m.of(r.id, Some(Vec::new()));
                 m.add(&[
                     ("rngtypid", oid(r.id)),
                     ("rngsubtype", oid(r.sub.oid())),
@@ -818,7 +1098,9 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         2610 => {
-            for t in db.tables() {
+            for t in m.tables(db) {
+                let has_texts = t.indexes.iter().any(|i| i.filter_text.is_some() || i.keys.iter().any(|x| crate::derive::column_of(x).is_none()));
+                m.of(t.id, needs(db, &t, has_texts));
                 for i in &t.indexes {
                     let mut places = Vec::new();
                     let mut expressions = Vec::new();
@@ -856,8 +1138,9 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         CONSTRAINT => {
-            let constraints: HashMap<u32, u32> = db.tables().iter().flat_map(|t| t.indexes.iter().map(|i| (i.id, i.constraint)).collect::<Vec<_>>()).collect();
-            for t in db.tables() {
+            for t in m.tables(db) {
+                m.of(t.id, needs(db, &t, !t.checks.is_empty()));
+                let above: Vec<Arc<Table>> = t.kin.parents.iter().filter_map(|p| db.table_by_id(*p)).collect();
                 let place = [("connamespace", oid(t.schema)), ("conrelid", oid(t.id))];
                 let mut add = |more: &[(&str, Val<'static>)]| {
                     let mut set = place.to_vec();
@@ -894,7 +1177,7 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
                             ("condeferred", yes(i.is_deferred)),
                             ("conindid", oid(i.id)),
                             ("conkey", numbers(&i.columns())),
-                            ("conparentid", oid(constraints.get(&i.parent).copied().unwrap_or(0))),
+                            ("conparentid", oid(above.iter().flat_map(|p| &p.indexes).find(|p| p.id == i.parent).map_or(0, |p| p.constraint))),
                             ("conislocal", yes(i.parent == 0)),
                             ("coninhcount", int((i.parent != 0) as usize)),
                             ("connoinherit", yes(i.parent == 0)),
@@ -943,7 +1226,10 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
                     ]);
                 }
             }
-            for o in db.all() {
+            for o in m.objects(db) {
+                if !matches!(o, Object::Table(_)) {
+                    m.of(o.id(), None);
+                }
                 if let Object::Trigger(t) = &o {
                     if t.is_constraint {
                         let schema = db.form(t.table).map_or(0, |f| f.schema);
@@ -979,8 +1265,13 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         ATTRDEF => {
-            let views = db.all().into_iter().filter_map(|o| if let Object::View(v) = o { Some(v) } else { None });
-            for t in db.tables().into_iter().chain(views.filter(|v| !v.defaults.is_empty()).map(|v| Arc::new(v.form()))) {
+            for o in m.objects(db) {
+                let t = match o {
+                    Object::Table(t) => t,
+                    Object::View(v) if !v.defaults.is_empty() => Arc::new(v.form()),
+                    _ => continue,
+                };
+                m.of(t.id, Some(vec![NAMES]));
                 for (i, c) in t.columns.iter().enumerate() {
                     if c.default.is_some() {
                         let shown = default_text(&t, i).map_or(Val::Null, Val::text);
@@ -992,10 +1283,12 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
         NAMESPACE => {
             let owner = roles::name_of(FIRST_ROLE).map_or(String::new(), |n| quote_name(&n));
             let open = |letters: &str| List::array(Ty::Other(1033), vec![Val::text(format!("{owner}=UC/{owner}")), Val::text(format!("={letters}/{owner}"))]);
+            m.of(1, None);
             m.add(&[("oid", Val::Int(99)), ("nspname", text("pg_toast")), ("nspowner", oid(FIRST_ROLE))]);
             m.add(&[("oid", oid(PG_CATALOG)), ("nspname", text("pg_catalog")), ("nspowner", oid(FIRST_ROLE)), ("nspacl", open("U"))]);
             m.add(&[("oid", oid(INFORMATION_SCHEMA)), ("nspname", text("information_schema")), ("nspowner", oid(FIRST_ROLE)), ("nspacl", open("U"))]);
-            for o in db.all() {
+            for o in m.objects(db) {
+                m.of(o.id(), None);
                 if let Object::Schema(s) = o {
                     let rights = if s.id == PUBLIC && s.rights.is_none() {
                         List::array(Ty::Other(1033), vec![text("pg_database_owner=UC/pg_database_owner"), text("=U/pg_database_owner")])
@@ -1092,7 +1385,8 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         2224 => {
-            for o in db.all() {
+            for o in m.objects(db) {
+                m.of(o.id(), Some(Vec::new()));
                 if let Object::Sequence(s) = o {
                     m.add(&[
                         ("seqrelid", oid(s.id)),
@@ -1108,7 +1402,8 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         3501 => {
-            for o in db.all() {
+            for o in m.objects(db) {
+                m.of(o.id(), Some(Vec::new()));
                 if let Object::Enum(e) = o {
                     for l in &e.labels {
                         m.add(&[("oid", oid(l.oid)), ("enumtypid", oid(e.id)), ("enumsortorder", Val::Float(l.order as f64)), ("enumlabel", text(&l.name))]);
@@ -1117,7 +1412,8 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         2609 | 2396 => {
-            for o in db.all() {
+            for o in m.objects(db) {
+                m.of(o.id(), Some(Vec::new()));
                 if let Object::Comment(c) = o {
                     if c.class < db::NOTES {
                         continue;
@@ -1194,8 +1490,9 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
         }
         class if Sort::of_class(class).is_some() => {
             // Others' as well, as all databases share the table.
-            let every = if class == 6100 { crate::subscriber::every().into_iter().map(Object::Thing).collect() } else { db.all() };
+            let every = if class == 6100 { crate::subscriber::every().into_iter().map(Object::Thing).collect() } else { m.objects(db) };
             for o in every {
+                m.of(o.id(), o.rights().is_none().then(|| vec![NAMES]));
                 if let (2605, Object::Range(r)) = (class, &o) {
                     m.add(&[
                         ("oid", oid(r.id + 9)),
@@ -1279,7 +1576,8 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         2608 => {
-            for o in db.all() {
+            for o in m.objects(db) {
+                m.of(o.id(), if let Object::Table(t) = &o { needs(db, t, false).filter(|_| t.view.is_none()) } else { None });
                 match o {
                     Object::Table(t) => {
                         for (i, c) in t.columns.iter().enumerate() {
@@ -1418,7 +1716,8 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
             }
         }
         1255 => {
-            for o in db.all() {
+            for o in m.objects(db) {
+                m.of(o.id(), o.rights().is_none().then(Vec::new));
                 let Object::Function(f) = o else { continue };
                 let ins: Vec<&crate::ast::Arg> = f.args.iter().filter(|a| !matches!(a.mode, b'o' | b't')).collect();
                 let null = || Val::Null;
@@ -1574,7 +1873,9 @@ fn made_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Vec<Row>> {
         }
         _ => {}
     }
-    Ok(std::mem::take(&mut m.rows))
+    m.end();
+    let rows = std::mem::take(&mut m.rows);
+    Ok(if rows.is_empty() { Arc::new(std::mem::take(&mut m.made)) } else { Made::of(rows) })
 }
 
 /// Rows about what a view's rule reads.
@@ -1591,35 +1892,123 @@ fn depend_view(m: &mut Maker, db: &Db, view: u32, needs: &[(u32, u32)]) {
     }
 }
 
-pub fn rows(db: &'static Db, rel: &'static SystemRel, c: &Ctx) -> Res<Rows> {
+/// What is known of the lasting system tables, by the database: how many rows they had when their values were counted.
+static KNOWN: OnceLock<Mutex<HashMap<(u32, u32), (usize, Arc<stats::Known>)>>> = OnceLock::new();
+
+/// How many rows a system table has, and what is known of its values.
+pub fn known(db: &'static Db, id: u32) -> Option<(f64, Arc<stats::Known>)> {
+    let rel = catalog::system_rel(id).filter(|_| LASTING.contains(&id))?;
+    let rows = all_rows(db, rel).ok()?;
+    let all = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    let known = all.lock().get(&(db.id, id)).filter(|k| rows.len() / 2 <= k.0 && k.0 <= rows.len() * 2).map(|k| k.1.clone());
+    let known = known.unwrap_or_else(|| {
+        let known = Arc::new(stats::Known { columns: (0..rel.columns.len()).map(|c| spread(id, &rows, c)).collect(), ..stats::Known::default() });
+        let _old = all.lock().insert((db.id, id), (rows.len(), known.clone()));
+        known
+    });
+    Some((rows.len() as f64, known))
+}
+
+/// What some of the rows say of a column's values.
+fn spread(id: u32, rows: &SystemRows, column: usize) -> stats::Spread {
+    const SOME: usize = 600;
+    let mut seen: HashMap<Vec<u8>, (usize, &Val)> = HashMap::new();
+    let (mut count, mut nulls) = (0, 0);
+    for row in rows.iter().step_by(rows.len().div_ceil(SOME).max(1)) {
+        count += 1;
+        match row.get(column) {
+            None | Some(Val::Null) => nulls += 1,
+            Some(v) => {
+                let mut key = Vec::new();
+                v.pack(&mut key);
+                seen.entry(key).or_insert((0, v)).0 += 1;
+            }
+        }
+    }
+    let (some, all, different) = ((count - nulls) as f64, rows.len() as f64, seen.len() as f64);
+    let once = seen.values().filter(|n| n.0 == 1).count() as f64;
+    // As `ANALYZE` does it, by those that were seen once.
+    let distinct = if once == some { -1.0 } else { some * different / (some - once + once * some / all) };
+    // Those that are more common than others, or all if there are few.
+    let mut common: Vec<(usize, &Val)> = seen.into_values().filter(|n| n.0 > 1 && (once == 0.0 || n.0 as f64 > 1.25 * some / different)).collect();
+    common.sort_by_key(|n| std::cmp::Reverse(n.0));
+    common.truncate(100);
+    let mut slots = Vec::new();
+    if !common.is_empty() {
+        let shares = common.iter().map(|n| n.0 as f32 / count as f32).collect();
+        slots.push(stats::Slot { kind: stats::MOST_COMMON, numbers: Some(shares), values: Some(common.iter().map(|n| n.1.owned()).collect()), ..stats::Slot::default() });
+    }
+    stats::Spread { relation: id, column: column as u32 + 1, nulls: nulls as f32 / count.max(1) as f32, distinct: distinct as f32, slots, ..stats::Spread::default() }
+}
+
+/// A system table in the form of others, without its rows, for estimates.
+pub fn form(rel: &'static SystemRel) -> Arc<Table> {
+    static FORMS: OnceLock<Mutex<HashMap<u32, Arc<Table>>>> = OnceLock::new();
+    FORMS.get_or_init(|| Mutex::new(HashMap::new())).lock().entry(rel.oid).or_insert_with(|| {
+        let view = db::View { id: rel.oid, schema: rel.schema, name: rel.name.to_string(), columns: rel.columns.clone(), ..db::View::default() };
+        Arc::new(view.form())
+    }).clone()
+}
+
+pub fn rows(db: &'static Db, rel: &'static SystemRel, c: &Ctx) -> Res<SystemRows> {
     if matches!(rel.oid, 1260 | 1418 | 6100) && !roles::is_superuser(&c.env.settings.user) {
         // Views read it for everyone.
         // Someone else's view could show them, so whoever isn't a superuser gets no passwords.
-        let mut rows = made_rows(db, rel)?;
+        let mut rows: Vec<Arc<Row>> = made_rows(db, rel, None)?.rows().cloned().collect();
         if let Some(i) = rel.columns.iter().position(|c| matches!(c.0.as_str(), "rolpassword" | "subconninfo")) {
             for row in &mut rows {
-                if let Some(place) = row.get_mut(i) {
+                if let Some(place) = Arc::make_mut(row).get_mut(i) {
                     *place = Val::Null;
                 }
             }
         }
-        return Ok(Arc::new(rows));
+        return Ok(SystemRows { made: Made::of(rows), ..SystemRows::default() });
     }
     all_rows(db, rel)
 }
 
+/// Whether a system table's rows stay the same until the catalog changes.
+pub fn is_lasting(id: u32) -> bool {
+    LASTING.contains(&id)
+}
+
 /// All rows of a system table, whoever asks.
-pub fn all_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Rows> {
+pub fn all_rows(db: &'static Db, rel: &'static SystemRel) -> Res<SystemRows> {
+    if !LASTING.contains(&rel.oid) {
+        return rows_now(db, rel, None);
+    }
+    let now: Stamp = (db.version.load(Ordering::Acquire), db.watcher(), catalog::search_path(), settings::current().looks());
+    let made = MADE.get_or_init(|| Mutex::new(HashMap::new()));
+    // Whoever comes at the same time makes all of them.
+    let old = {
+        let mut made = made.lock();
+        match made.get(&(db.id, rel.oid)) {
+            Some((of, rows)) if *of == now => return Ok(rows.clone()),
+            Some((of, _)) if (&of.2, &of.3) == (&now.2, &now.3) && is_piecewise(rel.oid) => made.remove(&(db.id, rel.oid)),
+            _ => None,
+        }
+    };
+    let old = old.and_then(|(of, rows)| Some((rows.made.clone(), db.touched_since(of.0, of.1 != now.1)?)));
+    let rows = rows_now(db, rel, old)?;
+    // If something has changed in the meantime, the next one makes that again.
+    let _old = made.lock().insert((db.id, rel.oid), (now, rows.clone()));
+    Ok(rows)
+}
+
+fn rows_now(db: &'static Db, rel: &'static SystemRel, old: Option<(Arc<Made>, Vec<(u32, Touch)>)>) -> Res<SystemRows> {
     let mut first = first_rows(rel)?;
+    // Where some rights have changed, a table gets rows of its own.
+    let own = |first: &mut Arc<Part>| if Arc::strong_count(first) > 1 { *first = Part::new(first.rows.clone()) };
     if matches!(rel.oid, 1255 | CLASS | 2612) && crate::things::HAS_RIGHTS.load(std::sync::atomic::Ordering::Relaxed) {
         let place = |end: &str| rel.columns.iter().position(|c| c.0.ends_with(end));
         if let (Some(id), Some(acl)) = (place("oid"), place("acl")) {
-            for row in Arc::make_mut(&mut first) {
+            own(&mut first);
+            for row in Arc::get_mut(&mut first).map(|p| p.rows.iter_mut()).into_iter().flatten() {
                 if let Some(rights) = row.get(id).and_then(|v| if let Val::Int(n) = v { u32::try_from(*n).ok() } else { None }).and_then(|id| roles::system_rights(rel.oid, id)) {
                     match acl_of(db::FIRST_ROLE, &Some(rights), 0) {
                         // Only columns have others.
                         Val::Null => {}
-                        rights => *at_mut(row, acl) = rights,
+                        rights => *at_mut(Arc::<Row>::make_mut(row).as_mut_slice(), acl) = rights,
                     }
                 }
             }
@@ -1632,27 +2021,18 @@ pub fn all_rows(db: &'static Db, rel: &'static SystemRel) -> Res<Rows> {
             _ => None,
         }).filter(|k| k.1.iter().any(|r| r.column > 0)).collect();
         if let (Some(id), Some(number), Some(acl), false) = (place("attrelid"), place("attnum"), place("attacl"), known.is_empty()) {
-            for row in Arc::make_mut(&mut first) {
+            own(&mut first);
+            for row in Arc::get_mut(&mut first).map(|p| p.rows.iter_mut()).into_iter().flatten() {
                 let (Some(Val::Int(of)), Some(Val::Int(n))) = (row.get(id), row.get(number)) else { continue };
                 if let (Some((_, rights)), Ok(n)) = (known.iter().find(|k| k.0 == *of), usize::try_from(*n)) {
                     if n > 0 {
-                        *at_mut(row, acl) = acl_of(db::FIRST_ROLE, &Some(rights.clone()), n);
+                        *at_mut(Arc::<Row>::make_mut(row).as_mut_slice(), acl) = acl_of(db::FIRST_ROLE, &Some(rights.clone()), n);
                     }
                 }
             }
         }
     }
-    let made = made_rows(db, rel)?;
-    if made.is_empty() {
-        return Ok(first);
-    }
-    if first.is_empty() {
-        return Ok(Arc::new(made));
-    }
-    let mut out = Vec::with_capacity(first.len() + made.len());
-    out.extend(first.iter().cloned());
-    out.extend(made);
-    Ok(Arc::new(out))
+    Ok(SystemRows { first, made: made_rows(db, rel, old)? })
 }
 
 /// What PostgreSQL's own catalog says of an object. With class 0, that of any class.
