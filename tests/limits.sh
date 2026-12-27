@@ -30,6 +30,14 @@ for bytes in '\x00\x00\x00\x08\x04\xd2\x16\x2f' '\xff\xff\xff\xff\x00\x00\x00\x0
     timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; printf '$bytes' >&3; cat <&3 >/dev/null" 2>/dev/null
 done
 head -c 300000 /dev/urandom | timeout 1 bash -c "cat > /dev/tcp/127.0.0.1/$PORT" 2>/dev/null
+# A table that is filled and emptied again and again gets no page with too many places for an index.
+psql -h 127.0.0.1 -p "$PORT" -U postgres -d postgres -XAtq > /dev/null 2>&1 <<'E'
+create table often(id int primary key, v text);
+select format(q, g) from generate_series(1, 700) g, (values (1, 'insert into often values (%s, ''x'')'), (2, 'delete from often where id = %s'), (3, 'do $$ begin perform count(*) from often; end $$')) v(i, q) order by g, i \gexec
+insert into often values (1, 'y');
+vacuum often;
+E
+is "select 'emptied ' || v from often" "emptied y"
 is "select 'still here'" "still here"
 [ $failed = 0 ] && echo "limits: passed"
 exit $failed

@@ -16,6 +16,40 @@ rules() { printf '%s\n' "$@" > "$d/data/pg_hba.conf"; }
 
 printf '[req]\ndistinguished_name = name\n[name]\n' > "$d/openssl.cnf"
 
+# A folder that is made before the server runs in it.
+make() { "$bin" init -D "$d/data" "$@" 2>&1; }
+echo "se cret" > "$d/password"
+is "init" "*initialized with locale*Success*" "$(make -U boss -A scram-sha-256 --pwfile "$d/password" --locale en_US.utf8 -c work_mem=5MB -T german)"
+is "init again" "*exists but is not empty*" "$(make)"
+is "its mode" "700 600" "$(stat -c %a "$d/data" "$d/data/pg_hba.conf" | xargs)"
+is "nobody runs there" "*no server running" "$("$bin" -D "$d/data" status 2>&1)"
+start
+is "a chosen role" "boss 10 5MB german c en_US.utf8 " "$(q "user=boss password='se cret'" "select concat_ws(' ', current_user, (select oid from pg_roles where rolname = current_user), current_setting('work_mem'), split_part(current_setting('default_text_search_config'), '.', 2), datlocprovider, datcollate) from pg_database where datname = current_database()")"
+is "its password" "*password authentication failed*" "$(q "user=boss password=no")"
+is "a chosen order" "a B " "$(q "user=boss password='se cret'" "select string_agg(x, ' ' order by x) from (values ('B'), ('a')) v(x)")"
+is "no other role" "*authentication failed*" "$(q "user=postgres password=x")"
+stop; rm -r "$d/data"
+is "icu" "*default collation: sv*Success*" "$(make --locale-provider icu --icu-locale sv --auth trust)"
+start
+is "icu's order" "a z ö " "$(q user=postgres "select string_agg(x, ' ' order by x) from (values ('z'), ('ö'), ('a')) v(x)")"
+is "a new database" "CREATE DATABASE i sv " "$(q user=postgres "create database other")$(q user=postgres "select concat_ws(' ', datlocprovider, datlocale) from pg_database where datname = 'other'")"
+stop; rm -r "$d/data"
+while IFS='|' read -r args want; do
+    is "init $args" "*$want*" "$(make $args)"
+    [[ -e $d/data ]] && { echo "init $args: left the folder"; failed=1; rm -r "$d/data"; }
+done <<'E'
+--locale xx_YY|invalid locale name "xx_YY"
+--locale-provider icu|locale must be specified if provider is icu
+-E LATIN1|encoding mismatch
+-A scram-sha-256|must specify a password
+-A peer|invalid authentication method "peer"
+-U pg_me|role names cannot begin with "pg_"
+-c foo=bar|foo
+-c work_mem=x|invalid value for parameter "work_mem"
+--wal-segsize 3|must be a power of two
+--nonsense|unrecognized option
+E
+
 start
 is "a new folder trusts this machine" "postgres " "$(q user=postgres)"
 is "its mode" 700 "$(stat -c %a "$d/data")"

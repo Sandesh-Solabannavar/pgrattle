@@ -1,0 +1,71 @@
+-- Scans of several values with bounds after them, grouping sets in one pass, small sides of set operations, LIKE on char(n).
+create table ea(a int, b int, c int, d text);
+insert into ea select g%7, g%50, g, 'x'||g%13 from generate_series(1,60000) g;
+insert into ea values(1,null,5,'x1'),(null,3,6,'x2');
+create index on ea(a,b,c); create index on ea(d,c desc);
+vacuum analyze ea;
+select count(*),sum(c) from ea where a in (1,3) and b=5 and c>30000;
+select count(*),sum(c) from ea where a in (1,3) and b is null;
+select count(*),sum(c) from ea where a=2 and b in (5,9,11) and c between 300 and 9000;
+select count(*),sum(c) from ea where a=2 and b=any('{5,9,null,9}') and c<9000;
+select count(*),sum(c) from ea where d in ('x1','x5') and c<9000;
+select count(*),sum(c) from ea where d in ('x1','x5') and c<=26 ;
+select * from ea where d in ('x1','x5') and c<=26 order by d, c desc;
+select * from ea where d in ('x1','x5') and c<=2600 order by d desc, c limit 5;
+select count(*),sum(c) from ea where a in (1,3) and (b,c)>(48,59000);
+select count(*),sum(c) from ea where a in (1,3) and b>47;
+select count(*),sum(c) from ea where a in (1,3) and b>null;
+select count(*) from ea x join ea y on y.a in (1,2) and y.b=x.b and y.c>x.c-3 and y.c<x.c+3 where x.c<100;
+select count(*) from ea x left join ea y on y.a in (1,2) and y.c>x.c-3 and y.c<x.c+3 and y.b in (3,8,9) where x.c<100;
+create table gs(a int, b text, c int, n numeric, f float8);
+insert into gs select g%5, 'k'||g%7, g%11, g*0.25, g from generate_series(1,30000) g;
+insert into gs values(null,null,null,null,null),(1,null,3,4,5);
+analyze gs;
+select a,b,count(*),sum(c),avg(n),min(b),grouping(a,b) from gs group by rollup(a,b) order by 1,2,7;
+select a,b,c,count(distinct n),sum(n) from gs where c<4 group by cube(a,b,c) order by 1,2,3,4,5 limit 50;
+select a,array_agg(distinct c order by c),string_agg(b,',' order by n) filter (where n<3) from gs group by grouping sets((a),(a),(),()) order by 1,2,3;
+select upper(b), count(*) from gs group by grouping sets((1),()) order by 1,2;
+select upper(b), count(*) from gs where c>100 group by grouping sets((1),()) order by 1,2;
+select a||'x', c, count(*), max(b) from gs where a>100 group by grouping sets((1,2),(),(2),()) order by 1,2,3;
+select x.a, y.b, count(*) from gs x join gs y on x.n=y.n+100 group by rollup(1,2) having count(*)>400 order by 1,2,3;
+select upper(b), n, count(*) from gs group by grouping sets((1,2),(2)) order by 2,1 limit 20;
+set work_mem='64kB';
+select sum(k),sum(q),count(*) from (select upper(b), n k, count(*) q from gs group by grouping sets((1,2),(2),(1))) x;
+reset work_mem;
+select a, percentile_cont(0.5) within group (order by n), grouping(a) from gs group by rollup(a) order by 1,3;
+select a%2, random()<2, count(*) from gs group by rollup(1,2) order by 1,2,3;
+select a%2, count(*) from (select a, random() from gs) x group by rollup(1) order by 1,2;
+create table lk(id int, c char(5), t text);
+insert into lk select g, (array['ab','ab   ','abcde','é','ééé','','x','a b',null,'%_'])[g%10+1], 't' from generate_series(1,1000) g;
+analyze lk;
+select p, n from (values (1)) o(z), lateral (select '%b%' p, count(*) n from lk where c like '%b%' union all select '%b', count(*) from lk where c like '%b' union all select '_____', count(*) from lk where c like '_____' union all select '%  %', count(*) from lk where c like '%  %' union all select '% %', count(*) from lk where c like '% %' union all select 'ab   ', count(*) from lk where c like 'ab   ' union all select 'no __', count(*) from lk where c not like '__' union all select 'not', count(*) from lk where c not like '%b%' union all select 'é    ', count(*) from lk where c like 'é    ' union all select 'e_%', count(*) from lk where c like 'ééé_%' union all select '\%', count(*) from lk where c like '%\%' union all select '\_%', count(*) from lk where c like '%\_%' union all select 'all', count(*) from lk where c like '%' union all select 'e', count(*) from lk where c like '') s order by p collate "C";
+create table st(id int primary key, u int, tags text[], j jsonb);
+insert into st select g, g%40, array['t'||g%9], jsonb_build_object('c', g%3) from generate_series(1,3000) g;
+create index on st(u); analyze st;
+-- What is null without a partner drops the rows of an outer join.
+select count(*) from st a left join st b on b.id=a.id+2900 where b.tags @> '{t3}';
+select count(*) from st a left join st b on b.id=a.id+2900 where b.j->>'c'='1';
+select count(*) from st a left join st b on b.id=a.id+2900 where b.j->>'c'='1' or b.id is null;
+select count(*) from st a left join st b on b.id=a.id+2900 where concat(b.j->>'c','x')='x';
+select count(*) from st a left join st b on b.id=a.id+2900 where coalesce(b.j->>'c','2')='2';
+-- A constant and a value from outside for one column.
+select a.id from st a where (select count(*) from st b where b.u=a.id and b.u=7)>=3 order by 1;
+select a.id, (select count(*) from st b where b.u=a.id and b.u=7 and b.u=a.u) from st a where a.id<9 order by 1;
+prepare one(int) as select count(*) from st where u=$1 and u=5;
+set plan_cache_mode=force_generic_plan;
+execute one(5); execute one(6); execute one(null);
+reset plan_cache_mode;
+-- Set operations with a small first side.
+select u from st where id<4 intersect select u from st order by 1;
+select u from st where id<4 except select u+1 from st where id<3 order by 1;
+select null::int intersect select u from st where id<4;
+select null::int intersect select null::int from st;
+(select u from st where id=0) intersect (select u from st) order by 1;
+select u from st where id in (1,41,81) except select 99 order by 1;
+select u from st where id in (1,41,81) intersect all select 1 from st where id<3;
+-- Bounds from another row next to constant ones.
+select g, count(s.id) from generate_series(100,1000,300) g left join st s on s.id>=g and s.id<g+50 and s.id>420 and s.u in (1,2,3,20) group by g order by g;
+-- Searches for each row where only a few are wanted.
+select a.id from st a where exists (select 1 from st b join st c on c.id=b.u where b.u=a.id and c.j->>'c'='1') order by a.id desc limit 3;
+select a.id from st a where a.u=5 and (select count(*) from st b where b.u=a.id)>10 order by a.id limit 2;
+drop table ea; drop table gs; drop table lk; drop table st;

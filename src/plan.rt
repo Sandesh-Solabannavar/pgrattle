@@ -17,6 +17,7 @@ use crate::invert::{self, Kind, Want};
 use crate::locals::Locals;
 use crate::modify::Modify;
 use crate::only::Only;
+use crate::estimate::Way;
 use crate::order;
 use crate::view::Target;
 use crate::roles::Use;
@@ -29,14 +30,17 @@ pub enum Path {
     Seq,
     /// Values for the index's first keys, and then bounds on the next, which may include their ends.
     Index { index: Arc<Index>, equal: Vec<X>, low: Option<(X, bool)>, high: Option<(X, bool)> },
-    /// Values for the index's first keys, and then any of several for the next. An array holds them if the flag is set.
-    Each { index: Arc<Index>, equal: Vec<X>, values: Vec<X>, is_array: bool },
+    /// Values for the index's first keys, any of several for the next, and what the keys after that one must be. An array
+    /// holds the several if the flag is set.
+    Each { index: Arc<Index>, equal: Vec<X>, values: Vec<X>, is_array: bool, then: Box<Bounds> },
     /// Reads the whole table for the rows with a value in a column, which the rows of another query give. If there are
     /// many of those, the statement makes itself a hash table.
     Keyed { column: usize, value: X },
     /// Finds rows by several conditions or indexes and then reads them in the table's order.
     /// `rest` is what is left to check if the search says that its rows fulfil the conditions in `used`.
     Found { search: Box<Search>, used: Vec<X>, rest: Option<X> },
+    /// Reads rows by their `ctid`: those that one condition names, or a range that some leave.
+    Placed { used: Vec<X>, is_range: bool },
 }
 
 /// A condition that an index helps with: on which key, how it compares that, and with what.
@@ -69,12 +73,28 @@ impl Plan {
 }
 
 impl Path {
+    /// How to read some number of rows that it leads to.
+    pub fn way(&self, table: &Table, found: f64) -> Way {
+        let (index, count) = match self {
+            Path::Index { index, equal, low, high } => (index, equal.len() + low.is_some() as usize + high.is_some() as usize),
+            Path::Each { index, equal, then, .. } => (index, equal.len() + 1 + then.count()),
+            Path::Seq | Path::Keyed { .. } => return Way::All,
+            Path::Found { .. } | Path::Placed { .. } => return Way::Apart,
+        };
+        crate::estimate::way_to(table, index, count, found)
+    }
+
     /// The one index that it looks into.
     pub fn index(&self) -> Option<&Index> {
         match self {
             Path::Index { index, .. } | Path::Each { index, .. } => Some(index),
             _ => None,
         }
+    }
+
+    /// Whether it leads to one row at most, by all keys of a unique index.
+    pub fn is_one(&self) -> bool {
+        matches!(self, Path::Index { index, equal, .. } if index.is_unique && !index.is_deferrable && equal.len() == index.keys.len() && !equal.iter().any(|x| matches!(x, X::IsNull(..))))
     }
 
     /// Whether no index helps.
@@ -141,7 +161,8 @@ pub enum Plan {
     /// Adds the values of set-returning functions, one row for each.
     Expand { input: Box<Plan>, sets: Vec<SetCall> },
     /// Sorts by columns of its input, and keeps the first `width` of those.
-    Sort { input: Box<Plan>, keys: Vec<SortKey>, width: usize },
+    /// With `keeps`, rows that sort alike stay as they came. If not, they come as PostgreSQL has them.
+    Sort { input: Box<Plan>, keys: Vec<SortKey>, width: usize, keeps: bool },
     Limit { input: Box<Plan>, limit: Option<X>, offset: Option<X>, ties: Vec<usize> },
     /// Keeps the first row for each value of some columns, or of all.
     Distinct(Box<Plan>, Option<Vec<usize>>),
@@ -269,6 +290,8 @@ pub struct IndexJoin {
     pub inner_columns: Vec<usize>,
     pub is_left: bool,
     pub is_anti: bool,
+    /// Whether the first partner is enough.
+    pub is_one: bool,
     pub on: Option<X>,
 }
 
@@ -297,6 +320,68 @@ pub struct Query {
     pub firm: Vec<usize>,
     /// Rows for the query around it to lock. Their places are in further columns.
     pub locks: Vec<LockTarget>,
+    /// What it is made of, if the query around it asked for that and can join it together with its own relations.
+    pub raw: Option<Arc<Raw>>,
+}
+
+/// A query that only joins relations, picks rows and works out columns of them.
+#[derive(Clone, Debug, Drop)]
+pub struct Raw {
+    rels: Vec<Rel>,
+    trees: Vec<Tree>,
+    conditions: Vec<X>,
+    list: Vec<X>,
+    /// For a `UNION`, that of each of its queries instead of the above. For a `DISTINCT`, that of the query without it.
+    parts: Vec<Option<Arc<Raw>>>,
+}
+
+impl Raw {
+    /// The plan of such a query with more conditions on its rows, so that they too decide in which order it joins.
+    fn narrowed(&self, plan: Plan, conditions: Vec<X>) -> Res<Plan> {
+        if self.parts.is_empty() {
+            let mut all = self.conditions.clone();
+            for x in &conditions {
+                split(change_columns(x, &self.list)?, &mut all);
+            }
+            let mut used = Vec::new();
+            self.list.iter().for_each(|x| columns_of(x, &mut used));
+            let part = join_all(self.rels.clone(), self.trees.clone(), all, &used, None)?;
+            let list = self.list.iter().map(|x| place(x, &part.ids)).collect::<Res<_>>()?;
+            return Ok(Plan::Project(Box::new(part.plan), list));
+        }
+        Ok(match plan {
+            Plan::Project(input, list) => {
+                let conditions = conditions.iter().map(|x| change_columns(x, &list)).collect::<Res<_>>()?;
+                Plan::Project(Box::new(self.narrowed(*input, conditions)?), list)
+            }
+            Plan::Distinct(input, None) if self.parts.len() == 1 => {
+                let Some(Some(raw)) = self.parts.first() else { return Ok(push_all(Plan::Distinct(input, None), conditions)) };
+                Plan::Distinct(Box::new(raw.narrowed(*input, conditions)?), None)
+            }
+            Plan::Distinct(input, firsts) => Plan::Distinct(Box::new(self.narrowed(*input, conditions)?), firsts),
+            Plan::Sort { input, keys, width, keeps } => Plan::Sort { input: Box::new(self.narrowed(*input, conditions)?), keys, width, keeps },
+            Plan::Append(list) if list.len() == self.parts.len() => {
+                let mut out = Vec::new();
+                for (plan, raw) in list.into_iter().zip(&self.parts) {
+                    out.push(match raw {
+                        Some(raw) => raw.narrowed(plan, conditions.clone())?,
+                        None => push_all(plan, conditions.clone()),
+                    });
+                }
+                Plan::Append(out)
+            }
+            plan => push_all(plan, conditions),
+        })
+    }
+}
+
+fn push_all(plan: Plan, conditions: Vec<X>) -> Plan {
+    conditions.into_iter().fold(plan, push)
+}
+
+/// Puts expressions in the place of an expression's columns.
+fn change_columns(x: &X, list: &[X]) -> Res<X> {
+    put_in(x, list).map_or_else(|| err("XX000", "a plan lost a column".to_string()), Ok)
 }
 
 impl Query {
@@ -308,6 +393,10 @@ impl Query {
         }
         let mut list: Vec<X> = (0..self.tys.len() + places_of(&self.locks).len()).map(X::Col).collect();
         let from = if from == Ty::Unknown { Ty::Text } else { from };
+        if let Some(raw) = self.raw.as_mut().filter(|r| r.parts.is_empty()) {
+            let x = at_mut(&mut Arc::make_mut(raw).list, column);
+            *x = X::Cast(Box::new(x.clone()), from, to, false);
+        }
         *at_mut(&mut list, column) = X::Cast(Box::new(X::Col(column)), from, to, false);
         let plan = std::mem::replace(&mut self.plan, Plan::Once);
         self.plan = Plan::Project(Box::new(plan), list);
@@ -384,6 +473,8 @@ pub struct Binder<'a> {
     locks: Vec<Locking>,
     /// How the query around the next one locks its rows, and whether that is a view's.
     pending: Option<(Locking, bool)>,
+    /// Whether the query around the next one wants to know what it is made of.
+    pub gives_raw: bool,
     /// What a `MERGE` may do to its target, while it looks for that.
     pub merging: Option<u8>,
     /// The table or view whose rows a statement is asked for, instead of changing them.
@@ -451,7 +542,7 @@ pub struct Binder<'a> {
 }
 
 /// A table or the like in a `FROM`.
-#[derive(Drop)]
+#[derive(Clone, Debug, Drop)]
 pub struct Rel {
     plan: Plan,
     /// Its first column's position in the scope, and how many it has.
@@ -466,9 +557,11 @@ pub struct Rel {
     is_marked: bool,
     /// What it is called, if it is a query of its own.
     label: Option<Arc<Label>>,
+    /// What it is made of, if that can be joined together with the others.
+    raw: Option<Arc<Raw>>,
 }
 
-#[derive(Drop)]
+#[derive(Clone, Debug, Drop)]
 enum Tree {
     Leaf(usize),
     Join { kind: JoinKind, left: Box<Tree>, right: Box<Tree>, on: Vec<X> },
@@ -495,7 +588,7 @@ fn late(input: Plan, outputs: Vec<X>, keys: Vec<SortKey>, width: usize, is_late:
     }
     let count = inner.len();
     let keys = keys.into_iter().map(|k| SortKey { column: *at(&moved, k.column), ..k }).collect();
-    let mut plan = Plan::Sort { input: Box::new(Plan::Project(Box::new(input), inner)), keys, width: count };
+    let mut plan = Plan::Sort { input: Box::new(Plan::Project(Box::new(input), inner)), keys, width: count, keeps: false };
     if let Some(firsts) = firsts {
         plan = Plan::Distinct(Box::new(plan), Some(firsts.into_iter().map(|c| *at(&moved, c)).collect()));
     }
@@ -775,6 +868,7 @@ impl<'a> Binder<'a> {
             role: 0,
             locks: Vec::new(),
             pending: None,
+            gives_raw: false,
             merging: None,
             rows_of: None,
             passed: None,
@@ -933,7 +1027,10 @@ impl<'a> Binder<'a> {
             let (query, args) = match recursive {
                 Some(s) => self.nested(&mut scope, &mut |b| b.recursive(cte, s, id, depth))?,
                 None => self.nested(&mut scope, &mut |b| match &*cte.stmt {
-                    Stmt::Select(s) => b.select(s).map(|q| q.known().with_fields()),
+                    Stmt::Select(s) => {
+                        b.gives_raw = true;
+                        b.select(s).map(|q| q.known().with_fields())
+                    }
                     stmt => b.modify(stmt),
                 })?,
             };
@@ -1046,16 +1143,17 @@ impl<'a> Binder<'a> {
             by.clear();
         }
         let plan = Plan::Recursive { id, end: self.cells, base: Box::new(base.plan), step: Box::new(step.plan), is_all: *is_all, by };
-        Ok(Query { plan, names, tys: base.tys, colls: base.colls, firm: Vec::new(), locks: Vec::new() })
+        Ok(Query { plan, names, tys: base.tys, colls: base.colls, firm: Vec::new(), locks: Vec::new(), raw: None })
     }
 
     pub fn select(&mut self, s: &Select) -> Res<Query> {
         let outer = self.pending.take();
+        let gives_raw = std::mem::take(&mut self.gives_raw) && outer.is_none();
         let before = self.with(&s.with, Some(s))?;
         let mut locks = s.locks.clone();
         locks.extend(outer.as_ref().map(|o| o.0.clone()));
         let locks = std::mem::replace(&mut self.locks, locks);
-        let query = self.select_only(s, outer);
+        let query = self.select_only(s, outer, gives_raw);
         self.locks = locks;
         self.forget(before);
         query
@@ -1067,7 +1165,7 @@ impl<'a> Binder<'a> {
         Some(Locking { tables: Vec::new(), ..lock.clone() })
     }
 
-    fn select_only(&mut self, s: &Select, outer: Option<(Locking, bool)>) -> Res<Query> {
+    fn select_only(&mut self, s: &Select, outer: Option<(Locking, bool)>, gives_raw: bool) -> Res<Query> {
         if let (Some(_), Some((lock, false))) = (&s.set, &outer) {
             return err("0A000", format!("{} is not allowed with UNION/INTERSECT/EXCEPT", strength_name(lock.strength)));
         }
@@ -1078,10 +1176,10 @@ impl<'a> Binder<'a> {
             return err("0A000", format!("{} cannot be applied to VALUES", strength_name(lock.strength)));
         }
         if let Some((op, is_all, left, right)) = &s.set {
-            return self.set_op(s, *op, *is_all, left, right);
+            return self.set_op(s, *op, *is_all, left, right, gives_raw);
         }
         if !s.values.is_empty() {
-            return self.values(s);
+            return self.values(s, gives_raw);
         }
         let mut scope = Scope::default();
         let mut rels = Vec::new();
@@ -1089,7 +1187,7 @@ impl<'a> Binder<'a> {
         for item in &s.from {
             trees.push(self.from(item, &mut scope, &mut rels)?);
         }
-        self.finish_select(s, scope, rels, trees, outer)
+        self.finish_select(s, scope, rels, trees, outer, gives_raw)
     }
 
     /// Plans the target of an `UPDATE` or `DELETE` together with the tables of its `FROM`. Gives the rows' places and
@@ -1157,8 +1255,9 @@ impl<'a> Binder<'a> {
         };
         let with_old: Vec<usize> = ids.iter().copied().chain(OLD..OLD + own + OLD_MORE).collect();
         let bound = place_all(&bound, &with_old)?;
-        let part = join_all(rels, trees, conditions, &used)?;
-        let list: Vec<X> = first.iter().chain(&others).map(|c| X::Col(*c)).collect();
+        let lists = merge(&mut rels, &mut trees, &mut conditions, &mut used)?;
+        let part = join_all(rels, trees, conditions, &used, None)?;
+        let list = first.iter().chain(&others).map(|c| swapped(&X::Col(*c), &lists)).collect::<Res<Vec<X>>>()?;
         Ok((Plan::Project(Box::new(part.plan), place_all(&list, &part.ids)?), again, bound, is_read, moving(&others, own)))
     }
 
@@ -1192,6 +1291,7 @@ impl<'a> Binder<'a> {
         if without_source {
             let Tree::Leaf(i) = tree else { return unsupported("WHEN NOT MATCHED BY SOURCE with a join as the source") };
             let rel = at_mut(&mut rels, i);
+            rel.raw = None;
             if matches!(rel.plan, Plan::Scan { .. } | Plan::Family { .. }) {
                 has_source = X::IsNull(Box::new(X::Col(rel.start + rel.width - 1)), true);
             } else {
@@ -1231,7 +1331,9 @@ impl<'a> Binder<'a> {
             (false, false) => JoinKind::Inner,
         };
         let tree = Tree::Join { kind, left: Box::new(Tree::Leaf(0)), right: Box::new(tree), on: conditions };
-        let part = join_all(rels, vec![tree], Vec::new(), &used)?;
+        let (mut trees, mut conditions) = (vec![tree], Vec::new());
+        let lists = merge(&mut rels, &mut trees, &mut conditions, &mut used)?;
+        let part = join_all(rels, trees, conditions, &used, None)?;
         let mut list = vec![X::Col(place_column), has_source];
         if is_family {
             list.push(X::Col(own));
@@ -1239,7 +1341,9 @@ impl<'a> Binder<'a> {
         if is_view {
             list.extend((0..own).map(X::Col));
         }
-        list.extend(others.iter().map(|c| X::Col(*c)));
+        for c in &others {
+            list.push(swapped(&X::Col(*c), &lists)?);
+        }
         let moving = moving(&others, own);
         let ids: Vec<usize> = (0..own).chain(others).chain(OLD..OLD + own + OLD_MORE).collect();
         let filter = match all_of(hidden) {
@@ -1266,6 +1370,7 @@ impl<'a> Binder<'a> {
         let rel = match &t.source {
             Some(view) => {
                 let mut rel = self.view_rel(view, name, given, scope)?;
+                rel.raw = None;
                 if self.merging.is_some() {
                     // A view's row has no place, so this tells whether there is one.
                     let list = (0..rel.width).map(X::Col).chain([X::Const(Val::Bool(true))]).collect();
@@ -1293,6 +1398,7 @@ impl<'a> Binder<'a> {
         mut rels: Vec<Rel>,
         mut trees: Vec<Tree>,
         outer: Option<(Locking, bool)>,
+        gives_raw: bool,
     ) -> Res<Query> {
         let mut conditions = Vec::new();
         if let Some(filter) = &s.filter {
@@ -1402,7 +1508,7 @@ impl<'a> Binder<'a> {
                 placed(check_order(*ty), place_of(&o.expr))?;
             }
             let column = match tys.get(column) {
-                Some(ty) if named.is_some() && !crate::collation::is_bytes(way(*at(&colls, column), *ty)) => {
+                Some(ty) if named.is_some() && (crate::derive::has_blanks(*ty) || !crate::collation::is_bytes(way(*at(&colls, column), *ty))) => {
                     let x = self.order_key(at(&outputs, column).clone(), *ty, *at(&colls, column))?;
                     self.output(x, &mut outputs, width, false, &o.expr)?
                 }
@@ -1422,7 +1528,7 @@ impl<'a> Binder<'a> {
                         return placed(err("42883", format!("could not identify an equality operator for type {}", ty.name())), place);
                     }
                 }
-                let needs_key = |i: usize, coll: u32| coll == UNKNOWN || crate::collation::is_loose(way(coll, *at(&tys, i)));
+                let needs_key = |i: usize, coll: u32| coll == UNKNOWN || crate::collation::is_loose(way(coll, *at(&tys, i))) || crate::derive::has_blanks(*at(&tys, i));
                 if colls.iter().enumerate().any(|(i, c)| needs_key(i, *c)) {
                     let mut columns = Vec::new();
                     for (i, coll) in colls.iter().enumerate() {
@@ -1442,7 +1548,7 @@ impl<'a> Binder<'a> {
                 let mut columns = Vec::new();
                 for e in list {
                     columns.push(match self.output_named(e, &names, &outputs, "DISTINCT ON")? {
-                        Some(i) if i < width && !crate::collation::is_bytes(way(*at(&colls, i), *at(&tys, i))) => {
+                        Some(i) if i < width && (crate::derive::has_blanks(*at(&tys, i)) || !crate::collation::is_bytes(way(*at(&colls, i), *at(&tys, i)))) => {
                             let x = self.order_key(at(&outputs, i).clone(), *at(&tys, i), *at(&colls, i))?;
                             self.output(x, &mut outputs, width, false, e)?
                         }
@@ -1477,6 +1583,15 @@ impl<'a> Binder<'a> {
         let asked = outputs.len();
         let locks = self.locks.clone();
         let mut targets = self.lock_targets(&locks, &scope, &mut rels, &mut outputs)?;
+        if !targets.is_empty() && trees.iter().any(|t| matches!(t, Tree::Join { .. })) {
+            let known: Vec<Option<Rel>> = rels.iter().cloned().map(Some).collect();
+            let mut nulled = Vec::new();
+            trees.iter().for_each(|t| nullable(&simpler(t.clone(), &conditions, &known), &known, &mut nulled));
+            let is_nulled = |t: &&LockTarget| matches!(outputs.get(t.column), Some(X::Col(c)) if nulled.contains(c));
+            if let Some(t) = targets.iter().find(is_nulled) {
+                return err("0A000", format!("{} cannot be applied to the nullable side of an outer join", strength_name(t.strength)));
+            }
+        }
         let is_gathered = !s.groups.is_empty() || s.distinct.is_some() || s.having.is_some();
         if is_view && (is_gathered || scope.aggs.as_ref().is_some_and(|a| !a.is_empty()) || scope.overs.as_ref().is_some_and(|o| !o.is_empty())) {
             targets.clear();
@@ -1529,18 +1644,55 @@ impl<'a> Binder<'a> {
         trees.iter().for_each(|t| join_columns(t, &mut read));
         rels.iter().for_each(|r| r.args.iter().for_each(|x| columns_of(x, &mut read)));
         self.reads(&scope, &read);
-        let Part { mut plan, ids, .. } = join_all(rels, trees, conditions, &used)?;
+        let lists = merge(&mut rels, &mut trees, &mut conditions, &mut used)?;
+        let is_plain = s.groups.is_empty() && s.having.is_none() && (s.distinct.is_none() || is_distinct && firsts.is_none());
+        let is_simple = is_plain && !is_grouped && overs.is_empty() && expands.is_empty() && s.order.is_empty() && s.limit.is_none() && s.offset.is_none();
+        let raw = if gives_raw && is_simple && self.locks.is_empty() && !outputs.iter().any(is_volatile) {
+            let list = outputs.iter().map(|x| swapped(x, &lists)).collect::<Res<_>>()?;
+            let raw = Arc::new(Raw { rels: rels.clone(), trees: trees.clone(), conditions: conditions.clone(), list, parts: Vec::new() });
+            Some(if is_distinct { Arc::new(Raw { rels: Vec::new(), trees: Vec::new(), conditions: Vec::new(), list: Vec::new(), parts: vec![Some(raw)] }) } else { raw })
+        } else {
+            None
+        };
+        // How many rows are needed, and in which order, if it isn't all of them.
+        let most = |e: &Option<Expr>| match e {
+            Some(Expr::Lit(Val::Int(n), _, _)) => Some(*n as f64),
+            // shortcut: what a parameter says isn't known here, which matters once it is a large number.
+            Some(Expr::Param(..)) => Some(1000.0),
+            None => Some(0.0),
+            _ => None,
+        };
+        let wish = match (most(&s.limit), most(&s.offset)) {
+            (Some(limit), Some(offset)) if s.limit.is_some() && (rels.len() > 1 || asks_queries(&conditions)) && overs.is_empty() && expands.is_empty() && targets.is_empty() && sets.len() < 2 && firsts.is_none() => {
+                let mut order = Vec::new();
+                for k in &keys {
+                    let x = at(&outputs, k.column);
+                    let mut is_known = true;
+                    walk(x, &mut |x| is_known &= !matches!(x, X::Agg(_)));
+                    if !is_known {
+                        break;
+                    }
+                    order.push((swapped(x, &lists)?, k.desc, k.nulls_first));
+                }
+                let of = if is_grouped { Some(&groups[..]) } else if is_distinct { outputs.get(..width) } else { None };
+                let of = of.map(|list| list.iter().map(|x| swapped(x, &lists)).collect::<Res<Vec<X>>>()).transpose()?;
+                Some(Wish { is_ordered: !keys.is_empty(), keys: order, groups: of, most: (limit + offset).max(1.0) })
+            }
+            _ => None,
+        };
+        let Part { mut plan, ids, .. } = join_all(rels, trees, conditions, &used, wish.as_ref())?;
+        let put = |x: &X| place(&swapped(x, &lists)?, &ids);
         let mut width_now = ids.len();
 
         if is_grouped {
             let grouped = groups.len();
-            let mut keys = place_all(&groups, &ids)?;
+            let mut keys = change_all(&groups, &mut |x| put(x))?;
             let first = scope.group_sets;
             if first > 0 {
                 // Functions that give the groups' values run before there are any groups.
                 let mut early: Vec<SetCall> = expands.drain(..first).collect();
                 for set in &mut early {
-                    set.args = place_all(&set.args, &ids)?;
+                    set.args = change_all(&set.args, &mut |x| put(x))?;
                     let mut is_nested = false;
                     set.args.iter().for_each(|x| walk(x, &mut |x| is_nested |= matches!(x, X::Set(_))));
                     if is_nested {
@@ -1553,7 +1705,8 @@ impl<'a> Binder<'a> {
             let mask = grouped + aggs.len();
             let columns = &scope.columns;
             let mut regroup = |x: &X| -> Res<X> {
-                rewrite(x, &mut |x| {
+                let mut lost = None;
+                let regrouped = rewrite(x, &mut |x| {
                     if let X::Agg(i) = x {
                         return Ok(Some(X::Col(groups.len() + i)));
                     }
@@ -1583,12 +1736,21 @@ impl<'a> Binder<'a> {
                         }
                     }
                     if let X::Col(c) = x {
+                        lost = Some(*c);
                         let c = at(columns, *c);
                         let msg = "must appear in the GROUP BY clause or be used in an aggregate function";
                         return err("42803", format!("column \"{}.{}\" {msg}", c.table, c.name));
                     }
                     Ok(None)
-                })
+                });
+                match (regrouped, lost) {
+                    (Err(mut e), Some(c)) if !is_outside(x, c) => {
+                        let c = at(columns, c);
+                        e.msg = format!("subquery uses ungrouped column \"{}.{}\" from outer query", c.table, c.name);
+                        Err(e)
+                    }
+                    (regrouped, _) => regrouped,
+                }
             };
             outputs = change_all(&outputs, &mut regroup)?;
             // An output that a group is for has its value, even if others have the same expression.
@@ -1612,7 +1774,7 @@ impl<'a> Binder<'a> {
                         return Err(e);
                     }
                 }
-                ready.push(change_agg(agg, &mut |x| place(x, &ids))?);
+                ready.push(change_agg(agg, &mut |x| put(x))?);
             }
             width_now = groups.len() + aggs.len() + has_sets as usize;
             // PostgreSQL sorts what it can't hash.
@@ -1626,7 +1788,7 @@ impl<'a> Binder<'a> {
                 plan = Plan::Filter(Box::new(plan), x, None);
             }
         } else {
-            let mut here = |x: &X| place(x, &ids);
+            let mut here = |x: &X| put(x);
             outputs = change_all(&outputs, &mut here)?;
             for (over, _) in &mut overs {
                 *over = change_over(over, &mut here)?;
@@ -1698,8 +1860,51 @@ impl<'a> Binder<'a> {
                 }
                 plan = Plan::Project(Box::new(plan), kept.iter().map(|c| X::Col(*c)).collect());
             }
+            let stages_width = overs.len();
             if !overs.is_empty() {
                 plan = Plan::Window { input: Box::new(plan), overs: overs.into_iter().map(|o| o.0).collect(), first: kept.len(), stages };
+            }
+            // Functions that no order needs run on rows that are in order already.
+            let first_set = kept.len() + stages_width;
+            let is_early = |i: usize| {
+                let mut columns = Vec::new();
+                columns_of(at(&outputs, i), &mut columns);
+                columns.iter().all(|c| *c < first_set)
+            };
+            if !expands.is_empty() && !s.order.is_empty() && !is_distinct && targets.is_empty() && !s.with_ties && keys.iter().all(|k| is_early(k.column)) && firsts.iter().flatten().all(|c| is_early(*c)) {
+                let mut list: Vec<X> = (0..first_set).map(X::Col).collect();
+                let mut early = Vec::new();
+                // The first of each kind is taken before its functions run.
+                let firsts = firsts.take().map(|columns| {
+                    let place = |c: &usize| match at(&outputs, *c) {
+                        X::Col(c) => *c,
+                        x => {
+                            list.push(x.clone());
+                            list.len() - 1
+                        }
+                    };
+                    columns.iter().map(place).collect::<Vec<_>>()
+                });
+                for k in std::mem::take(&mut keys) {
+                    let x = at(&outputs, k.column);
+                    if !is_fixed(&plan, x) {
+                        let column = if let X::Col(c) = x { *c } else { list.len() };
+                        if column == list.len() {
+                            list.push(x.clone());
+                        }
+                        early.push(SortKey { column, ..k });
+                    }
+                }
+                outputs.truncate(width);
+                plan = Plan::Project(Box::new(plan), list);
+                let list_width = if let Plan::Project(_, list) = &plan { list.len() } else { first_set };
+                if !comes_sorted(&plan, &early) {
+                    plan = Plan::Sort { input: Box::new(plan), keys: early, width: if firsts.is_some() { list_width } else { first_set }, keeps: is_distinct };
+                }
+                if firsts.is_some() {
+                    plan = Plan::Distinct(Box::new(plan), firsts);
+                    plan = Plan::Project(Box::new(plan), (0..first_set).map(X::Col).collect());
+                }
             }
             let mut waiting: Vec<Option<SetCall>> = expands.into_iter().map(Some).collect();
             for level in 0..=levels.iter().max().copied().unwrap_or(0) {
@@ -1726,7 +1931,7 @@ impl<'a> Binder<'a> {
             let mut list: Vec<X> = (0..width).map(X::Col).collect();
             list.extend(places_of(&targets).into_iter().map(X::Col));
             if all > list.len() {
-                plan = Plan::Project(Box::new(Plan::Sort { input: Box::new(plan), keys: std::mem::take(&mut keys), width: all }), list);
+                plan = Plan::Project(Box::new(Plan::Sort { input: Box::new(plan), keys: std::mem::take(&mut keys), width: all, keeps: false }), list);
             }
             let mut next = width;
             for t in &mut targets {
@@ -1738,7 +1943,7 @@ impl<'a> Binder<'a> {
                 }
             }
             let plan = self.finish(plan, keys, next, s)?;
-            return Ok(Query { plan, names, tys, colls, firm, locks: targets });
+            return Ok(Query { plan, names, tys, colls, firm, locks: targets, raw: None });
         }
         if let (Plan::Project(_, outputs), Some(columns), true) = (&plan, &firsts, targets.is_empty() && !s.order.is_empty()) {
             let is_late: Vec<bool> = outputs.iter().enumerate().map(|(i, x)| i < width && !columns.contains(&i) && !keys.iter().any(|k| k.column == i) && is_volatile(x)).collect();
@@ -1751,7 +1956,7 @@ impl<'a> Binder<'a> {
             // Without an order, the first of each kind is found as well, and rows are locked as they come.
             let needs_order = if firsts.is_none() { !keys.is_empty() } else { !(is_distinct && s.order.is_empty() && tys.iter().all(|t| can_hash(*t))) };
             if needs_order {
-                plan = Plan::Sort { input: Box::new(plan), keys, width: all };
+                plan = Plan::Sort { input: Box::new(plan), keys, width: all, keeps: is_distinct };
             }
             if firsts.is_some() {
                 plan = Plan::Distinct(Box::new(plan), firsts);
@@ -1765,7 +1970,7 @@ impl<'a> Binder<'a> {
             keys = Vec::new();
         }
         let plan = self.finish(plan, keys, width, s)?;
-        Ok(Query { plan, names, tys, colls, firm, locks: Vec::new() })
+        Ok(Query { plan, names, tys, colls, firm, locks: Vec::new(), raw })
     }
 
     /// Finds an expression among the outputs, or adds it behind them.
@@ -1916,6 +2121,7 @@ impl<'a> Binder<'a> {
                     }
                     found = Some(at(items, *n as usize - 1));
                 }
+                Expr::Lit(_, _, place) => return placed(err("42601", "non-integer constant in GROUP BY".to_string()), *place),
                 Expr::Col(parts, _) if parts.len() == 1 => {
                     let name = at(parts, 0);
                     let is_input = scope.columns.iter().any(|c| c.name == *name && !c.is_system);
@@ -1935,7 +2141,7 @@ impl<'a> Binder<'a> {
             }
             scope.is_unhashed |= !can_hash(ty);
             let (x, coll) = b.settled(x)?;
-            let is_loose = crate::collation::is_loose(way(coll, ty));
+            let is_loose = crate::collation::is_loose(way(coll, ty)) || crate::derive::has_blanks(ty);
             let key = if coll == UNKNOWN || is_loose { b.order_key(x.clone(), ty, coll)? } else { x.clone() };
             let place = found.and_then(|f| items.iter().position(|i| std::ptr::eq(i, f)));
             let is_tied = |i: usize| match scope.ties.as_ref().and_then(|t| *t.get(i)?) {
@@ -2141,9 +2347,9 @@ impl<'a> Binder<'a> {
                         found
                     };
                     let is_late: Vec<bool> = outputs.iter().enumerate().map(|(i, x)| i < width && !keys.iter().any(|k| k.column == i) && is_costly(x)).collect();
-                    if is_late.contains(&true) { late(*input, outputs, keys, width, &is_late, None)? } else { Plan::Sort { input: Box::new(Plan::Project(input, outputs)), keys, width: kept } }
+                    if is_late.contains(&true) { late(*input, outputs, keys, width, &is_late, None)? } else { Plan::Sort { input: Box::new(Plan::Project(input, outputs)), keys, width: kept, keeps: false } }
                 }
-                plan => Plan::Sort { input: Box::new(plan), keys, width: kept },
+                plan => Plan::Sort { input: Box::new(plan), keys, width: kept, keeps: false },
             };
         }
         let is_all = |e: &Option<Expr>| matches!(e, None | Some(Expr::Lit(Val::Null, _, _)));
@@ -2177,7 +2383,7 @@ impl<'a> Binder<'a> {
         Ok(plan)
     }
 
-    fn values(&mut self, s: &Select) -> Res<Query> {
+    fn values(&mut self, s: &Select, gives_raw: bool) -> Res<Query> {
         let mut columns: Vec<Vec<(X, Ty)>> = Vec::new();
         for (n, row) in s.values.iter().enumerate() {
             let bound = self.bind_list(row, &mut Scope { clause: "VALUES", ..Scope::default() })?;
@@ -2206,7 +2412,13 @@ impl<'a> Binder<'a> {
             names.push(format!("column{}", i + 1));
             tys.push(ty);
         }
-        self.order_only(s, Query { plan: Plan::Values(rows), names, tys, colls, firm: Vec::new(), locks: Vec::new() })
+        let is_simple = gives_raw && s.order.is_empty() && s.limit.is_none() && s.offset.is_none();
+        let raw = match rows.as_slice() {
+            [row] if is_simple && row.iter().all(crate::expr::is_constant) => Some(Arc::new(Raw { rels: Vec::new(), trees: Vec::new(), conditions: Vec::new(), list: row.clone(), parts: Vec::new() })),
+            _ => None,
+        };
+        let query = self.order_only(s, Query { plan: Plan::Values(rows), names, tys, colls, firm: Vec::new(), locks: Vec::new(), raw: None })?;
+        Ok(Query { raw, ..query })
     }
 
     /// Adds the order and limit of a query whose rows are already there.
@@ -2222,7 +2434,7 @@ impl<'a> Binder<'a> {
         let mut keys = Vec::new();
         for o in &s.order {
             let column = match self.output_named(&o.expr, &names, &outputs, "ORDER BY")? {
-                Some(column) if column < width && !crate::collation::is_bytes(way(colls.get(column).copied().unwrap_or(0), *at(&tys, column))) => {
+                Some(column) if column < width && (crate::derive::has_blanks(*at(&tys, column)) || !crate::collation::is_bytes(way(colls.get(column).copied().unwrap_or(0), *at(&tys, column)))) => {
                     outputs.push(keyed(X::Col(column), *at(&tys, column), *at(&colls, column))?);
                     outputs.len() - 1
                 }
@@ -2246,13 +2458,17 @@ impl<'a> Binder<'a> {
             plan = Plan::Project(Box::new(plan), outputs);
         }
         let plan = self.finish(plan, keys, width, s)?;
-        Ok(Query { plan, names, tys, colls, firm: Vec::new(), locks: Vec::new() })
+        Ok(Query { plan, names, tys, colls, firm: Vec::new(), locks: Vec::new(), raw: None })
     }
 
-    fn set_op(&mut self, s: &Select, op: SetOp, is_all: bool, left: &Select, right: &Select) -> Res<Query> {
+    fn set_op(&mut self, s: &Select, op: SetOp, is_all: bool, left: &Select, right: &Select, gives_raw: bool) -> Res<Query> {
         // Where an error about the second query's column is.
         let items = &right.items;
-        let (mut left, mut right) = (self.select(left)?, self.select(right)?);
+        let gives_raw = gives_raw && op == SetOp::Union && s.order.is_empty() && s.limit.is_none() && s.offset.is_none();
+        self.gives_raw = gives_raw;
+        let mut left = self.select(left)?;
+        self.gives_raw = gives_raw;
+        let mut right = self.select(right)?;
         let mut colls = Vec::new();
         let name = match op {
             SetOp::Union => "UNION",
@@ -2275,16 +2491,26 @@ impl<'a> Binder<'a> {
             let second = items.get(i).and_then(|i| if let Item::Expr(e, _) = i { Some(e) } else { None });
             colls.push(self.common(left.state(i), right.state(i), is_all && op == SetOp::Union, second)?);
         }
+        let mut parts = Vec::new();
         let plan = match op {
             SetOp::Union => {
                 let mut list = Vec::new();
-                for plan in [left.plan, right.plan] {
+                for (plan, raw) in [(left.plan, left.raw), (right.plan, right.raw)] {
                     match plan {
-                        Plan::Append(inner) => list.extend(inner),
-                        plan => list.push(plan),
+                        Plan::Append(inner) => {
+                            parts.extend(raw.map_or_else(|| vec![None; inner.len()], |r| r.parts.clone()));
+                            list.extend(inner);
+                        }
+                        plan => {
+                            parts.push(raw);
+                            list.push(plan);
+                        }
                     }
                 }
-                let both = Plan::Append(list);
+                // Branches without rows are left out.
+                let has_more = list.iter().any(|p| !is_empty(p));
+                list.retain(|p| !has_more || !is_empty(p));
+                let both = if list.len() == 1 { list.remove(0) } else { Plan::Append(list) };
                 if is_all { both } else { crate::derive::distinct(both, &left.tys, &colls)? }
             }
             op => {
@@ -2295,7 +2521,9 @@ impl<'a> Binder<'a> {
                 if list.len() == width { plan } else { Plan::Project(Box::new(plan), (0..width).map(X::Col).collect()) }
             }
         };
-        self.order_only(s, Query { plan, names: left.names, tys: left.tys, colls, firm: Vec::new(), locks: Vec::new() })
+        let raw = (gives_raw && parts.iter().any(|r| r.is_some())).then(|| Arc::new(Raw { rels: Vec::new(), trees: Vec::new(), conditions: Vec::new(), list: Vec::new(), parts }));
+        let query = self.order_only(s, Query { plan, names: left.names, tys: left.tys, colls, firm: Vec::new(), locks: Vec::new(), raw: None })?;
+        Ok(Query { raw, ..query })
     }
 
     fn check_new_name(&self, scope: &Scope, name: &str) -> Res<()> {
@@ -2348,7 +2576,7 @@ impl<'a> Binder<'a> {
             }
             plan = Plan::Family { root: table.clone(), name: name.into(), filter: None };
         }
-        Ok(Rel { plan, start, width: scope.columns.len() - start, rows: rows as f64, args: Vec::new(), locks: Vec::new(), is_marked: false, label: None })
+        Ok(Rel { plan, start, width: scope.columns.len() - start, rows: rows as f64, args: Vec::new(), locks: Vec::new(), is_marked: false, label: None, raw: None })
     }
 
     /// The condition that a table's sample has for its rows' places, given these and the table's id.
@@ -2412,20 +2640,8 @@ impl<'a> Binder<'a> {
             scope.columns.push(Column { table: shown.clone(), name: column, ty: *ty, is_merged: false, is_system: false });
         }
         self.add_table(scope, name, start, row)?;
-        // What it needs may all come from the queries around this one, and not from its neighbours.
-        let is_lateral = args.iter().any(|x| {
-            let mut columns = Vec::new();
-            columns_of(x, &mut columns);
-            !columns.is_empty()
-        });
-        let (plan, args) = if is_lateral || args.is_empty() {
-            (plan, args)
-        } else {
-            let inner_columns = (0..tys.len()).collect();
-            let apply = Apply { outer: Plan::Once, inner: plan, is_steady: false, args, outer_columns: Vec::new(), inner_columns, is_left: false, on: None };
-            (Plan::Apply(Box::new(apply)), Vec::new())
-        };
-        Ok(Rel { plan, start, width: tys.len(), rows, args, locks: Vec::new(), is_marked: false, label })
+        let (plan, args) = alone(plan, args, tys.len());
+        Ok(Rel { plan, start, width: tys.len(), rows, args, locks: Vec::new(), is_marked: false, label, raw: None })
     }
 
     fn from(&mut self, item: &From, scope: &mut Scope, rels: &mut Vec<Rel>) -> Res<Tree> {
@@ -2455,6 +2671,7 @@ impl<'a> Binder<'a> {
                     return deep_change();
                 }
                 self.pending = self.covering(alias.name.as_deref().unwrap_or_default()).map(|l| (l, false));
+                self.gives_raw = true;
                 let (query, args) = if *is_lateral {
                     self.nested(scope, &mut |b| b.select(query))?
                 } else {
@@ -2463,14 +2680,18 @@ impl<'a> Binder<'a> {
                 let query = query.known().with_fields();
                 let name = alias.name.clone().unwrap_or_default();
                 let rows = crate::size::rows(&query.plan);
-                let rel = self.add_rel(query.plan, args, rows, &name, query.names, &query.tys, 2249, &alias.columns, scope)?;
+                let raw = query.raw.filter(|_| args.is_empty());
+                let mut rel = self.add_rel(query.plan, args, rows, &name, query.names, &query.tys, 2249, &alias.columns, scope)?;
+                rel.raw = raw;
                 self.note_colls(scope, rel.start, &query.colls);
                 rel.locked(query.locks, scope)
             }
             From::Function { calls, with_ordinality, alias } => {
                 let first = calls.first().map_or(String::new(), |c| default_name(&c.0));
                 let name = alias.name.clone().unwrap_or_else(|| first.clone());
+                let clause = std::mem::replace(&mut scope.clause, "functions in FROM");
                 let (bound, args) = self.nested(scope, &mut |b| b.from_calls(calls))?;
+                scope.clause = clause;
                 if let [FromCall::Set(s)] = bound.as_slice() {
                     let is_table = s.json.is_some() || s.xml.is_some();
                     if is_table && s.columns.len() < alias.columns.len() {
@@ -2511,8 +2732,12 @@ impl<'a> Binder<'a> {
                 }
                 let row = if tys.len() == 1 { 0 } else { 2249 };
                 let rows = bound.iter().map(|c| if let FromCall::Set(s) = c { crate::explain::set_rows(s) } else { 1.0 }).fold(1.0, f64::max);
+                let value = |c: &FromCall| if let FromCall::One(x @ X::Const(_), _, _) = c { Some(x.clone()) } else { None };
+                let list: Option<Vec<X>> = bound.iter().map(value).collect();
+                let list = list.filter(|_| !with_ordinality);
                 let plan = Plan::Function { calls: bound, with_ordinality: *with_ordinality, label: Arc::default() };
-                let rel = self.add_rel(plan, args, rows, &name, names, &tys, row, &alias.columns, scope)?;
+                let mut rel = self.add_rel(plan, args, rows, &name, names, &tys, row, &alias.columns, scope)?;
+                rel.raw = list.map(|list| Arc::new(Raw { rels: Vec::new(), trees: Vec::new(), conditions: Vec::new(), list, parts: Vec::new() }));
                 self.note_colls(scope, rel.start, &colls);
                 rel
             }
@@ -2528,15 +2753,20 @@ impl<'a> Binder<'a> {
                 let left = self.from(left, scope, rels)?;
                 scope.is_outer = was_outer || matches!(kind, JoinKind::Left | JoinKind::Full);
                 let (middle, middle_star, middle_merge) = (scope.columns.len(), scope.star.len(), scope.merged.len());
-                let was_apart = scope.is_apart;
+                let barred = scope.barred.len();
                 if matches!(kind, JoinKind::Right | JoinKind::Full) {
-                    (scope.low, scope.is_apart) = (middle, true);
+                    scope.barred.push((start, middle));
                 }
                 let first_right = rels.len();
                 let right = self.from(right, scope, rels)?;
                 scope.is_outer = was_outer;
-                (scope.low, scope.is_apart) = (start, was_apart);
-                if matches!(kind, JoinKind::Right | JoinKind::Full) && rels.iter().skip(first_right).any(|r| !r.args.is_empty()) {
+                scope.low = start;
+                scope.barred.truncate(barred);
+                if matches!(kind, JoinKind::Right | JoinKind::Full) && rels.iter().skip(first_right).any(|r| {
+                    let mut columns = Vec::new();
+                    r.args.iter().for_each(|x| columns_of(x, &mut columns));
+                    columns.iter().any(|c| (start..middle).contains(c))
+                }) {
                     return err("42P10", "invalid reference to FROM-clause entry: a RIGHT or FULL JOIN can't be LATERAL".to_string());
                 }
                 let mut conditions = Vec::new();
@@ -2593,8 +2823,9 @@ impl<'a> Binder<'a> {
                     scope.star.extend(rest);
                     scope.merged.extend(merged);
                 } else if let Some(on) = on {
-                    scope.clause = "JOIN conditions";
+                    let clause = std::mem::replace(&mut scope.clause, "JOIN conditions");
                     split(self.condition(on, scope, "JOIN/ON")?, &mut conditions);
+                    scope.clause = clause;
                 }
                 scope.low = low;
                 scope.fresh = fresh;
@@ -2737,13 +2968,17 @@ impl<'a> Binder<'a> {
                 return self.add_rel(Plan::Values(rows), Vec::new(), t.rows.len() as f64, shown, t.shape.names.clone(), &t.shape.tys, 2249, renamed, scope);
             }
             if let Some(k) = self.known.iter().rev().find(|k| k.name == name.name).cloned() {
+                let mut raw = None;
                 let plan = match &k.query {
                     None => {
                         scope.is_step = true;
                         Plan::Work(k.id, Arc::new(Label { source: k.name.clone(), ..Label::default() }))
                     }
                     // Within a subquery it is only so if reading it again and again costs little.
-                    Some(query) if k.is_single && (k.depth == self.levels.len() || query.plan.is_plain()) => query.plan.clone(),
+                    Some(query) if k.is_single && (k.depth == self.levels.len() || query.plan.is_plain()) => {
+                        raw = query.raw.clone();
+                        query.plan.clone()
+                    }
                     Some(query) => {
                         if query.tys.is_empty() {
                             return err("0A000", format!("WITH query \"{}\" does not have a RETURNING clause", k.name));
@@ -2753,7 +2988,8 @@ impl<'a> Binder<'a> {
                     }
                 };
                 let rows = crate::size::rows(&plan);
-                let rel = self.add_rel(plan, Vec::new(), rows, shown, k.names, &k.tys, 2249, renamed, scope)?;
+                let mut rel = self.add_rel(plan, Vec::new(), rows, shown, k.names, &k.tys, 2249, renamed, scope)?;
+                rel.raw = raw;
                 self.note_colls(scope, rel.start, &k.colls);
                 scope.star.truncate(scope.star.len() - k.added);
                 return Ok(rel);
@@ -2791,14 +3027,17 @@ impl<'a> Binder<'a> {
                     Some(Ty::Record(oid)) if rel.schema == catalog::PG_CATALOG => oid,
                     _ => 2249,
                 };
+                let mut raw = None;
                 let plan = match &rel.query {
                     Some(text) => {
                         let query = self.view(text, &tys, None)?;
+                        raw = query.raw;
                         query.plan
                     }
                     None => Plan::System(rel, None, Arc::default()),
                 };
-                let rel = self.add_rel(plan, Vec::new(), 2000.0, shown, names, &tys, row, renamed, scope)?;
+                let mut rel = self.add_rel(plan, Vec::new(), 2000.0, shown, names, &tys, row, renamed, scope)?;
+                rel.raw = raw;
                 if self.has_marks {
                     // The system's own texts sort by their bytes in every database.
                     let colls: Vec<u32> = tys.iter().map(|ty| if crate::derive::is_collatable(*ty) { crate::collation::C } else { 0 }).collect();
@@ -2840,13 +3079,17 @@ impl<'a> Binder<'a> {
         let colls = query.colls;
         let plan = if is_barrier { Plan::Limit { input: Box::new(query.plan), limit: None, offset: None, ties: Vec::new() } } else { query.plan };
         let rows = crate::size::rows(&plan);
-        let rel = self.add_rel(plan, Vec::new(), rows, shown, names, &tys, view.id + 1, renamed, scope)?;
+        let mut rel = self.add_rel(plan, Vec::new(), rows, shown, names, &tys, view.id + 1, renamed, scope)?;
+        rel.raw = query.raw.filter(|_| !is_barrier);
         self.note_colls(scope, rel.start, &colls);
         Ok(rel.locked(query.locks, scope))
     }
 
     fn view(&mut self, text: &str, tys: &[Ty], view: Option<&View>) -> Res<Query> {
-        let mut query = self.inside(text, view, &mut |b, s| b.select(s))?.known();
+        let mut query = self.inside(text, view, &mut |b, s| {
+            b.gives_raw = true;
+            b.select(s)
+        })?.known();
         for (i, to) in tys.iter().enumerate() {
             if let Some(from) = query.tys.get(i).copied() {
                 if from.form() != to.form() || from.plain() != to.plain() {
@@ -3056,7 +3299,7 @@ fn aside<T: Drop>(result: Res<T>, scope: &Scope) -> Res<T> {
         } else {
             return e;
         };
-        e.hint = Some(format!("To reference that {what}, you must mark this subquery with LATERAL.")).filter(|_| place >= scope.low);
+        e.hint = Some(format!("To reference that {what}, you must mark this subquery with LATERAL.")).filter(|_| scope.may_use(place));
         e
     })
 }
@@ -3568,38 +3811,58 @@ fn with_constant<'x>(op: Op, a: &'x X, b: &'x X) -> Option<(&'x X, Op, &'x X)> {
     }
 }
 
-/// Values for an index's first keys, and then bounds on the next, which may include their ends.
-#[derive(Drop)]
+/// Values for some of an index's keys, and then bounds on the next, which may include their ends.
+#[derive(Clone, Debug, Drop)]
 pub struct Bounds {
     pub equal: Vec<X>,
     pub low: Option<(X, bool)>,
     pub high: Option<(X, bool)>,
 }
 
-pub fn bounds(index: &Index, usable: &[(&X, Op, &X)], conditions: &[X]) -> Bounds {
+impl Bounds {
+    pub fn count(&self) -> usize {
+        self.equal.len() + self.low.is_some() as usize + self.high.is_some() as usize
+    }
+
+    /// All that it needs.
+    pub fn values(&self) -> impl Iterator<Item = &X> {
+        self.equal.iter().chain(self.low.iter().chain(&self.high).map(|b| &b.0))
+    }
+}
+
+/// The bounds that conditions give the keys of an index after some first ones.
+pub fn bounds(index: &Index, first: usize, usable: &[(&X, Op, &X)], conditions: &[X]) -> Bounds {
     let mut equal = Vec::new();
-    for key in &index.keys {
+    for key in index.keys.iter().skip(first) {
         match usable.iter().find(|u| u.1 == Op::Eq && is_on(key, u.0)) {
             Some(u) => equal.push(as_key(key, u.0, u.2)),
             None => break,
         }
     }
-    let (mut low, mut high) = (None, None);
-    if let Some(next) = index.keys.get(equal.len()) {
+    let (mut low, mut high): (Option<(X, bool)>, Option<(X, bool)>) = (None, None);
+    // Of several constants the one that keeps out more is best, but any will do. What each row of others gives mostly
+    // keeps out more than they do.
+    let is_better = |old: &Option<(X, bool)>, new: &X, wanted: std::cmp::Ordering| match (old, new) {
+        (None, _) => true,
+        (Some((X::Const(_), _)), new) if is_open(new) => true,
+        (Some((X::Const(old), _)), X::Const(new)) => !new.is_null() && new.order(old) == wanted,
+        _ => false,
+    };
+    if let Some(next) = index.keys.get(first + equal.len()) {
         for (on, op, value) in usable {
             if !is_same(on, next) {
                 continue;
             }
             match op {
-                Op::Gt | Op::Ge if low.is_none() => low = Some(((*value).clone(), *op == Op::Ge)),
-                Op::Lt | Op::Le if high.is_none() => high = Some(((*value).clone(), *op == Op::Le)),
+                Op::Gt | Op::Ge if is_better(&low, value, std::cmp::Ordering::Greater) => low = Some(((*value).clone(), *op == Op::Ge)),
+                Op::Lt | Op::Le if is_better(&high, value, std::cmp::Ordering::Less) => high = Some(((*value).clone(), *op == Op::Le)),
                 _ => {}
             }
         }
     }
     // Compared rows bound several keys together.
     for x in conditions {
-        let Some((count, left, op, right)) = row_bound(index, equal.len(), x).filter(|r| r.0 > 1) else { continue };
+        let Some((count, left, op, right)) = row_bound(index, first + equal.len(), x).filter(|r| r.0 > 1) else { continue };
         let side = if matches!(op, Op::Gt | Op::Ge) { &mut low } else { &mut high };
         if side.as_ref().is_none_or(|s| right.first().is_some_and(|r| is_same(&s.0, r))) {
             let is_in = count < left.len() || matches!(op, Op::Ge | Op::Le);
@@ -3639,9 +3902,71 @@ fn guess_of(scan: &Plan) -> f64 {
     guess(table, &conditions)
 }
 
+/// What of a condition says which places rows can have, if any of it does.
+fn places_of_rows(x: &X, own: &X) -> Option<X> {
+    let is_one = match x {
+        X::Cmp(Op::Eq, a, b) => is_same(a, own) && is_constant(b) || is_same(b, own) && is_constant(a),
+        X::Call(info, _) => info.name == crate::expr::CURRENT_OF,
+        X::Or(arms) => {
+            let arms: Option<Vec<X>> = arms.iter().map(|arm| if let X::And(list) = arm { list.iter().find_map(|x| places_of_rows(x, own)) } else { places_of_rows(arm, own) }).collect();
+            return arms.map(X::Or);
+        }
+        x => any_of(x).is_some_and(|a| is_same(a.0, own)),
+    };
+    is_one.then(|| x.clone())
+}
+
+/// The way to rows by their places.
+fn placed_in(table: &Table, conditions: &[X]) -> Option<Path> {
+    let own = X::Col(table.columns.len() + 1);
+    if table.remote.is_some() {
+        return None;
+    }
+    if let Some(x) = conditions.iter().find_map(|x| places_of_rows(x, &own)) {
+        return Some(Path::Placed { used: vec![x], is_range: false });
+    }
+    let is_bound = |x: &&X| matches!(x, X::Cmp(op, a, b) if matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && with_constant(*op, a, b).is_some_and(|c| is_same(c.0, &own)));
+    let used: Vec<X> = conditions.iter().filter(is_bound).cloned().collect();
+    (!used.is_empty()).then_some(Path::Placed { used, is_range: true })
+}
+
 /// Finds an index for conditions on one table, and how many rows there are at most if that is sure.
 pub fn path_to(table: &Table, conditions: &[X]) -> (Path, Option<f64>) {
     path_for(table, conditions, None)
+}
+
+/// How many rows an index finds by what a path wants of its first keys.
+pub fn read_by(table: &Table, path: &Path, conditions: &[X]) -> f64 {
+    let mut list = Vec::new();
+    let (index, first, equal, low, high) = match path {
+        Path::Index { index, equal, low, high } => (index, 0, equal, low, high),
+        Path::Each { index, equal, then, .. } => {
+            let own = Path::Index { index: index.clone(), equal: equal.clone(), low: None, high: None };
+            list.extend(conditions.iter().filter(|x| any_of(x).is_some_and(|a| index.keys.get(equal.len()).is_some_and(|k| is_on(k, a.0)))).cloned());
+            if list.is_empty() {
+                return read_by(table, &own, conditions);
+            }
+            list.extend(index.keys.iter().zip(equal).map(|(k, v)| same_as(k, v)));
+            (index, equal.len() + 1, &then.equal, &then.low, &then.high)
+        }
+        _ => return guess(table, conditions),
+    };
+    list.extend(index.keys.iter().skip(first).zip(equal).map(|(k, v)| same_as(k, v)));
+    if let Some(key) = index.keys.get(first + equal.len()) {
+        list.extend(low.iter().map(|v| compares(Op::Ge, key, &v.0)));
+        list.extend(high.iter().map(|v| compares(Op::Le, key, &v.0)));
+    }
+    guess(table, &list)
+}
+
+fn same_as(key: &X, v: &X) -> X {
+    compares(Op::Eq, key, v)
+}
+
+/// What a bound says about an index's key.
+fn compares(op: Op, key: &X, v: &X) -> X {
+    let v = if let X::Row(_, list) = v { at(list, 0) } else { v };
+    if matches!(v, X::IsNull(..)) { v.clone() } else { X::Cmp(op, Box::new(crate::derive::unkeyed(key).clone()), Box::new(v.clone())) }
 }
 
 /// The same, which prefers an index that has all columns that are read, of those that are as good otherwise.
@@ -3659,24 +3984,39 @@ fn path_for(table: &Table, conditions: &[X], reads: Option<&[usize]>) -> (Path, 
         _ => Path::Seq,
     };
     let mut best_score = 0;
+    let mut found: Vec<(usize, Path, Option<f64>)> = Vec::new();
     for index in &table.indexes {
         if !index.is_btree || !index.is_ready() || !index.is_in_order() || !covers(index, conditions) {
             continue;
         }
-        let Bounds { equal, low, high } = bounds(index, &usable, conditions);
+        let Bounds { equal, low, high } = bounds(index, 0, &usable, conditions);
         let is_exact = index.is_unique && !index.is_deferrable && !equal.iter().any(|x| matches!(x, X::IsNull(..)));
         let is_one = is_exact && equal.len() == index.keys.len();
         let score = equal.len() * 4 + low.is_some() as usize + high.is_some() as usize + is_one as usize * 100;
         let list = index.keys.get(equal.len()).and_then(|k| lists.iter().find(|l| is_on(k, l.0)).map(|l| (k, l)));
         let (score, new, few) = match list {
             Some((key, (on, values, is_array))) => {
-                let is_few = is_exact && equal.len() + 1 == index.keys.len() && !is_array;
+                let then = bounds(index, equal.len() + 1, &usable, conditions);
+                let is_few = is_exact && equal.len() + 1 + then.equal.len() == index.keys.len() && !is_array && !then.equal.iter().any(|x| matches!(x, X::IsNull(..)));
                 let values: Vec<X> = values.iter().map(|v| as_key(key, on, v)).collect();
                 let few = is_few.then_some(values.len() as f64);
-                (equal.len() * 4 + 3, Path::Each { index: index.clone(), equal, values, is_array: *is_array }, few)
+                let score = (equal.len() + then.equal.len()) * 4 + 3 + then.low.is_some() as usize + then.high.is_some() as usize;
+                (score, Path::Each { index: index.clone(), equal, values, is_array: *is_array, then: Box::new(then) }, few)
             }
             None => (score, Path::Index { index: index.clone(), equal, low, high }, is_one.then_some(1.0)),
         };
+        if score > 0 {
+            found.push((score, new, few));
+        }
+    }
+    // One that finds a single row is best. Else those are that find about the fewest rows by their first keys.
+    if found.len() > 1 && !found.iter().any(|f| f.0 >= 100) {
+        let counts: Vec<f64> = found.iter().map(|f| read_by(table, &f.1, conditions)).collect();
+        let least = counts.iter().fold(f64::MAX, |a, b| a.min(*b));
+        let mut counts = counts.into_iter();
+        found.retain(|_| counts.next().is_some_and(|c| c <= least * 1.5));
+    }
+    for (score, new, few) in found {
         // Of those that lead to as few rows by their first keys, others can help more.
         let help = |path: &Path| {
             let count = path.index().map_or(0, |i| on_keys(i, &mut conditions.to_vec()).len());
@@ -3684,6 +4024,11 @@ fn path_for(table: &Table, conditions: &[X], reads: Option<&[usize]>) -> (Path, 
         };
         if score > best_score || score > 0 && score == best_score && rows.is_none() && help(&new) > help(&best) {
             (best_score, best, rows) = (score, new, few);
+        }
+    }
+    if let Some(path) = placed_in(table, conditions) {
+        if best_score == 0 || matches!(path, Path::Placed { is_range: false, .. }) {
+            return (path, None);
         }
     }
     if best_score < 3 && !table.indexes.is_empty() {
@@ -3695,24 +4040,65 @@ fn path_for(table: &Table, conditions: &[X], reads: Option<&[usize]>) -> (Path, 
 }
 
 /// Another way to an `EXISTS` with this plan, if it needs nothing from outside but values to compare a table's with.
-pub fn lookup(plan: &Plan) -> Option<crate::expr::Lookup> {
+pub fn lookup(plan: &Plan, raw: Option<&Raw>) -> Option<crate::expr::Lookup> {
     let mut plan = plan;
     while let Plan::Project(input, _) | Plan::Sort { input, .. } = plan {
         plan = input;
     }
-    let Plan::Scan { table, name, filter: Some(x), is_whole: false, .. } = plan else { return None };
-    let is_open = |x: &X| {
-        let mut found = false;
-        crate::expr::walk(x, &mut |x| found |= matches!(x, X::Var(_)));
-        found
-    };
+    if let (Plan::Scan { table, name, filter: Some(x), is_whole: false, .. }, true) = (plan, raw.is_none_or(|r| r.rels.len() == 1)) {
+        let mut all = Vec::new();
+        split(x.clone(), &mut all);
+        let (rest, own, keys) = asked(all)?;
+        let mut reads = Vec::new();
+        own.iter().for_each(|x| columns_of(x, &mut reads));
+        let (scan, _) = scan_of(table.clone(), name.clone(), rest, false, Some(reads.into()));
+        return Some(crate::expr::Lookup { plan: Plan::Project(Box::new(scan), own), tables: vec![table.clone()], keys });
+    }
+    // One that joins relations, or reads something else than a table.
+    let raw = raw.filter(|r| r.parts.is_empty())?;
+    let (mut trees, mut all) = (Vec::new(), raw.conditions.clone());
+    raw.trees.iter().for_each(|t| flatten(t.clone(), &mut trees, &mut all));
+    if raw.rels.iter().any(|r| has_open(&r.plan) || r.args.iter().any(is_open)) || trees.iter().any(asks) {
+        return None;
+    }
+    let (rest, own, keys) = asked(all)?;
+    let mut used = Vec::new();
+    own.iter().for_each(|x| columns_of(x, &mut used));
+    let part = join_all(raw.rels.clone(), trees, rest, &used, None).ok()?;
+    let own = own.iter().map(|x| place(x, &part.ids)).collect::<Res<_>>().ok()?;
+    let tables = raw.rels.iter().filter_map(|r| origin(&r.plan)).map(|o| o.0).collect();
+    Some(crate::expr::Lookup { plan: Plan::Project(Box::new(part.plan), own), tables, keys })
+}
+
+/// Whether something needs a value from outside.
+fn is_open(x: &X) -> bool {
+    let mut found = false;
+    walk(x, &mut |x| found |= matches!(x, X::Var(_)));
+    found
+}
+
+fn has_open(plan: &Plan) -> bool {
+    let mut found = false;
+    plan.each_x(&mut |x| found |= is_open(x));
+    plan.each_input(&mut |p| found |= has_open(p));
+    found
+}
+
+/// Whether an outer join's condition needs a value from outside.
+fn asks(tree: &Tree) -> bool {
+    match tree {
+        Tree::Leaf(_) => false,
+        Tree::Join { left, right, on, .. } => on.iter().any(is_open) || asks(left) || asks(right),
+    }
+}
+
+/// Conditions that need nothing from outside, what the others say about, and the values from outside that this equals.
+fn asked(all: Vec<X>) -> Option<(Vec<X>, Vec<X>, Vec<X>)> {
     let has_columns = |x: &X| {
         let mut columns = Vec::new();
         columns_of(x, &mut columns);
         !columns.is_empty()
     };
-    let mut all = Vec::new();
-    split(x.clone(), &mut all);
     let (mut rest, mut own, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for x in all {
         if !is_open(&x) {
@@ -3727,10 +4113,7 @@ pub fn lookup(plan: &Plan) -> Option<crate::expr::Lookup> {
         own.push(*a);
         keys.push(*b);
     }
-    let mut reads = Vec::new();
-    own.iter().for_each(|x| columns_of(x, &mut reads));
-    let (scan, _) = scan_of(table.clone(), name.clone(), rest, false, Some(reads.into()));
-    Some(crate::expr::Lookup { plan: Plan::Project(Box::new(scan), own), table: table.clone(), keys })
+    (!own.is_empty()).then_some((rest, own, keys))
 }
 
 /// Where the target's system columns are among those of other tables.
@@ -3791,8 +4174,9 @@ pub fn push(plan: Plan, x: X) -> Plan {
         }
         Plan::Gate(input, gate) => Plan::Gate(Box::new(push(*input, x)), gate),
         Plan::System(rel, filter, label) => {
-            let mut conditions: Vec<X> = filter.into_iter().collect();
-            conditions.push(x);
+            let mut conditions = Vec::new();
+            filter.into_iter().chain([x]).for_each(|x| split(x, &mut conditions));
+            conditions.sort_by(|a, b| crate::expr::costs(a).total_cmp(&crate::expr::costs(b)));
             Plan::System(rel, all_of(conditions), label)
         }
         Plan::Filter(input, y, label) if !may_tell(&x) => Plan::Filter(Box::new(push(*input, x)), y, label),
@@ -3837,7 +4221,7 @@ pub fn push(plan: Plan, x: X) -> Plan {
                 None => Plan::Filter(Box::new(Plan::Agg { input, groups, aggs, sets }), x, None),
             }
         }
-        Plan::Sort { input, keys, width } => Plan::Sort { input: Box::new(push(*input, x)), keys, width },
+        Plan::Sort { input, keys, width, keeps } => Plan::Sort { input: Box::new(push(*input, x)), keys, width, keeps },
         Plan::Window { input, overs, first, stages } if !needs.is_empty() && !tells_images(&x) && overs.iter().all(|o| needs.iter().all(|c| o.partition.iter().any(|p| matches!(p, X::Col(own) if own == c)))) => {
             Plan::Window { input: Box::new(push(*input, x)), overs, first, stages }
         }
@@ -4113,35 +4497,79 @@ fn checked(part: &mut Part, x: X) -> Res<()> {
     }
 }
 
-/// Whether a join that can't hash finds its inner rows in an index.
-fn is_looked_up(outer: &Part, inner: &Part, on: &[X]) -> bool {
-    let Plan::Scan { table, filter, is_whole: false, .. } = &inner.plan else { return false };
-    let is_equal = |x: &X| match x {
-        X::Cmp(Op::Eq, a, b) => is_within(a, &outer.ids) && is_within(b, &inner.ids) || is_within(b, &outer.ids) && is_within(a, &inner.ids),
-        _ => false,
-    };
-    if table.heap.row_count() < 100 || on.iter().any(is_equal) {
-        return false;
+/// How an index finds a relation's rows by conditions with values of others, if none finds about as few without them.
+fn path_by(inner: &Part, on: &[&X]) -> Option<Path> {
+    let Plan::Scan { table, filter, is_whole: false, .. } = &inner.plan else { return None };
+    if table.heap.row_count() < 100 || table.indexes.is_empty() {
+        return None;
     }
     let mut args = Vec::new();
     let mut conditions = Vec::new();
     if let Some(x) = filter {
         split(x.clone(), &mut conditions);
     }
-    let had = path_to(table, &conditions).0.is_seq();
+    let own = path_to(table, &conditions).0;
+    let few = if own.is_seq() { None } else { Some(read_by(table, &own, &conditions) / 2.0) };
     for x in on.iter().filter(|x| !is_volatile(x) && can_pass(x)) {
-        match pass(x, &outer.ids, &inner.ids, &mut args) {
-            Ok(x) => conditions.push(x),
-            Err(_) => return false,
-        }
+        let mut others = Vec::new();
+        columns_of(x, &mut others);
+        others.retain(|c| !inner.ids.contains(c));
+        conditions.push(pass(x, &others, &inner.ids, &mut args).ok()?);
     }
-    had && matches!(path_to(table, &conditions).0, Path::Each { .. })
+    Some(path_to(table, &conditions).0).filter(|p| !p.is_seq() && few.is_none_or(|few| read_by(table, p, &conditions) < few))
+}
+
+/// Of how many tables a plan gives the rows, one after the other.
+fn parts_of(plan: &Plan) -> usize {
+    if let Plan::Append(list) = plan { list.len() } else { 0 }
+}
+
+/// Whether each table of a relation that has several finds its rows by a condition with values of others.
+fn is_found_in(inner: &Part, x: &X) -> bool {
+    let Plan::Append(list) = &inner.plan else { return false };
+    if is_volatile(x) || !can_pass(x) || !inner.args.is_empty() {
+        return false;
+    }
+    let mut others = Vec::new();
+    columns_of(x, &mut others);
+    others.retain(|c| !inner.ids.contains(c));
+    let Ok(x) = pass(x, &others, &inner.ids, &mut Vec::new()) else { return false };
+    list.iter().all(|plan| {
+        let mut plan = &push(plan.clone(), x.clone());
+        while let Plan::Project(input, _) | Plan::Filter(input, _, _) = plan {
+            plan = input;
+        }
+        matches!(plan, Plan::Scan { table, path, .. } if table.remote.is_none() && (is_tiny(table) || path.index().is_some()))
+    })
+}
+
+/// Whether a join that can't hash finds its inner rows in an index, `rows` in all.
+fn is_looked_up(outer: &Part, inner: &Part, on: &[X], rows: f64) -> bool {
+    let is_equal = |x: &X| match x {
+        X::Cmp(Op::Eq, a, b) => is_within(a, &outer.ids) && is_within(b, &inner.ids) || is_within(b, &outer.ids) && is_within(a, &inner.ids),
+        _ => false,
+    };
+    if let Plan::System(..) = &inner.plan {
+        let is_key = |x: &X| is_equal(x) && can_pass(x) && !is_volatile(x) && matches!(x, X::Cmp(_, a, b) if [a, b].iter().any(|x| matches!(&***x, X::Col(c) if inner.ids.contains(c))));
+        return on.iter().any(is_key) && order::finds(outer.rows, rows, (inner.rows, rows_read(inner))).is_some();
+    }
+    if order::finds_in((parts_of(&inner.plan), outer.rows, rows), (inner.rows, rows_read(inner))).is_some() && on.iter().any(|x| is_equal(x) && is_found_in(inner, x)) {
+        return true;
+    }
+    if on.is_empty() || on.iter().any(is_equal) {
+        return false;
+    }
+    match path_by(inner, &on.iter().collect::<Vec<_>>()) {
+        None => false,
+        Some(Path::Each { equal, values, .. }) if equal.iter().chain(&values).any(is_open) => true,
+        Some(_) => order::searches(outer.rows, rows, (inner.rows, rows_read(inner))).is_some(),
+    }
 }
 
 /// Joins two parts, which are to give so many rows.
 fn join_two(mut outer: Part, mut inner: Part, kind: JoinKind, mut on: Vec<X>, rows: f64, used: &[usize], shares: &estimate::Rels) -> Res<Part> {
     let probe = shares.probes.iter().find(|p| kind == JoinKind::Inner && inner.ids.contains(&p.0) && is_within(&p.1, &outer.ids));
-    if let Some((_, x)) = probe.filter(|_| order::probes(outer.rows, (inner.rows, rows_read(&inner))).is_some()) {
+    if let Some((_, x)) = probe.filter(|_| order::probes(outer.rows, (inner.rows, rows_read(&inner)), shares.times.get()).is_some()) {
         let mut rest: Vec<X> = Vec::new();
         for x in on {
             let mut columns = Vec::new();
@@ -4174,6 +4602,9 @@ fn join_two(mut outer: Part, mut inner: Part, kind: JoinKind, mut on: Vec<X>, ro
             *x = lift(x, &ids, &mut outer.args)?;
         }
     }
+    if kind == JoinKind::Full {
+        (inner.plan, inner.args) = alone(inner.plan, inner.args, inner.ids.len());
+    }
     let is_left = matches!(kind, JoinKind::Left | JoinKind::Full);
     // The columns of a result that has some of both sides' ones.
     let made = |outer: &[usize], inner: &[usize], used: &[usize]| {
@@ -4184,7 +4615,7 @@ fn join_two(mut outer: Part, mut inner: Part, kind: JoinKind, mut on: Vec<X>, ro
     };
     let (outer_columns, inner_columns, ids) = made(&outer.ids, &inner.ids, used);
     let is_lateral = !inner.args.is_empty();
-    let is_loop = is_lateral || (kind != JoinKind::Full && is_looked_up(&outer, &inner, &on));
+    let is_loop = is_lateral || (kind != JoinKind::Full && is_looked_up(&outer, &inner, &on, rows));
     if is_loop {
         let mut args = if is_lateral { place_all(&inner.args, &outer.ids)? } else { (0..open_vars(&inner.plan)).map(X::Var).collect() };
         let mut rest = Vec::new();
@@ -4229,7 +4660,7 @@ fn join_two(mut outer: Part, mut inner: Part, kind: JoinKind, mut on: Vec<X>, ro
     // A small outer side is looked up in the inner table's index, if one begins with keys.
     if let (Plan::Scan { table, name, filter, is_whole, .. }, true) = (&inner.plan, kind != JoinKind::Full) {
         let keys: Vec<&X> = inner_keys.iter().collect();
-        let found = order::index_for(outer.rows, (inner.rows, rows_read(&inner)), table, &keys, &|k| shares.one(at(&whole, k)));
+        let found = order::index_for((outer.rows, crate::exec::is_long(&outer.plan)), (inner.rows, rows_read(&inner)), table, &keys, &|k| shares.one(at(&whole, k)));
         if let Some(((index, places), _)) = found {
             let keys = index.keys.iter().zip(&places).map(|(key, k)| as_key(key, at(&inner_keys, *k), at(&outer_keys, *k))).collect();
             // Keys that the index doesn't have are compared in the result.
@@ -4256,6 +4687,7 @@ fn join_two(mut outer: Part, mut inner: Part, kind: JoinKind, mut on: Vec<X>, ro
                 inner_columns,
                 is_left,
                 is_anti: false,
+                is_one: false,
                 on,
             };
             return Ok(Part { plan: Plan::IndexJoin(Box::new(join)), ids, rows, args: outer.args, label: None });
@@ -4277,6 +4709,195 @@ fn join_columns(tree: &Tree, used: &mut Vec<usize>) {
         join_columns(left, used);
         join_columns(right, used);
     }
+}
+
+/// A relation that needs nothing of its neighbours as one that runs by itself: what it needs may all come from the
+/// queries around this one.
+fn alone(plan: Plan, args: Vec<X>, width: usize) -> (Plan, Vec<X>) {
+    let mut columns = Vec::new();
+    args.iter().for_each(|x| columns_of(x, &mut columns));
+    if args.is_empty() || !columns.is_empty() {
+        return (plan, args);
+    }
+    let inner_columns = (0..width).collect();
+    let apply = Apply { outer: Plan::Once, inner: plan, is_steady: false, args, outer_columns: Vec::new(), inner_columns, is_left: false, on: None };
+    (Plan::Apply(Box::new(apply)), Vec::new())
+}
+
+/// Puts what simple queries are made of in their place among the relations, so that all are joined in the best order.
+/// Gives what the columns from each place on stand for then.
+fn merge(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec<X>, used: &mut Vec<usize>) -> Res<Vec<(usize, Vec<X>)>> {
+    if !rels.iter().any(|r| r.raw.is_some()) {
+        return Ok(Vec::new());
+    }
+    let mut above = used.clone();
+    conditions.iter().chain(rels.iter().flat_map(|r| &r.args)).for_each(|x| columns_of(x, &mut above));
+    let mut read = above.clone();
+    trees.iter().for_each(|t| join_columns(t, &mut read));
+    let first = read.iter().filter(|c| **c < OLD).max().map_or(0, |c| c + 1);
+    let next = rels.iter().map(|r| r.start + r.width).fold(first, usize::max);
+    let mut merging = Merging { rels, read, above, next, lists: Vec::new() };
+    let mut own = Vec::new();
+    let mut merged = Vec::new();
+    for tree in std::mem::take(trees) {
+        merged.extend(merging.tree(tree, Some(&mut own), 0, true)?);
+    }
+    let lists = merging.lists;
+    own.append(conditions);
+    *conditions = swapped_all(&own, &lists)?;
+    *trees = merged.into_iter().map(|t| swapped_in(t, &lists)).collect::<Res<_>>()?;
+    for rel in rels {
+        if !rel.args.is_empty() {
+            let args = rel.args.iter().map(|x| swapped(x, &lists)).collect::<Res<_>>()?;
+            (rel.plan, rel.args) = alone(std::mem::replace(&mut rel.plan, Plan::Once), args, rel.width - rel.is_marked as usize);
+        }
+    }
+    let before = std::mem::take(used);
+    for c in before {
+        columns_of(&swapped(&X::Col(c), &lists)?, used);
+    }
+    Ok(lists)
+}
+
+/// An expression with what the columns of merged queries stand for.
+fn swapped(x: &X, lists: &[(usize, Vec<X>)]) -> Res<X> {
+    if lists.is_empty() {
+        return Ok(x.clone());
+    }
+    let own = |c: usize| lists.iter().find_map(|(start, list)| c.checked_sub(*start).and_then(|i| list.get(i)).cloned());
+    rewrite(x, &mut |x| Ok(match x {
+        X::Col(c) => own(*c),
+        X::Cmp(_, a, b) | X::Arith(_, _, a, b) => {
+            let value = |x: &X| if let X::Col(c) = x { own(*c) } else { Some(x.clone()) }.filter(|x| matches!(x, X::Const(_)));
+            match (value(a), value(b)) {
+                (Some(a), Some(b)) => Some(crate::expr::folded(match x {
+                    X::Cmp(op, _, _) => X::Cmp(*op, Box::new(a), Box::new(b)),
+                    X::Arith(op, ty, _, _) => X::Arith(*op, *ty, Box::new(a), Box::new(b)),
+                    x => x.clone(),
+                })),
+                _ => None,
+            }
+        }
+        _ => None,
+    }))
+}
+
+/// The same for conditions, without those that are true.
+fn swapped_all(conditions: &[X], lists: &[(usize, Vec<X>)]) -> Res<Vec<X>> {
+    let mut out = Vec::new();
+    for x in conditions {
+        out.push(swapped(x, lists)?);
+    }
+    out.retain(|x| !matches!(x, X::Const(Val::Bool(true))));
+    Ok(out)
+}
+
+fn swapped_in(tree: Tree, lists: &[(usize, Vec<X>)]) -> Res<Tree> {
+    Ok(match tree {
+        Tree::Leaf(i) => Tree::Leaf(i),
+        Tree::Join { kind, left, right, on } => Tree::Join {
+            kind,
+            left: Box::new(swapped_in(*left, lists)?),
+            right: Box::new(swapped_in(*right, lists)?),
+            on: swapped_all(&on, lists)?,
+        },
+    })
+}
+
+#[derive(Drop)]
+struct Merging<'a> {
+    rels: &'a mut Vec<Rel>,
+    /// The columns that something reads.
+    read: Vec<usize>,
+    /// Those that something above the current join reads, from the outermost on.
+    above: Vec<usize>,
+    /// The first number that no column has.
+    next: usize,
+    lists: Vec<(usize, Vec<X>)>,
+}
+
+impl Merging<'_> {
+    /// Merges the queries in a tree. Their conditions go to `out`, if there is a place that has the same effect. The
+    /// first `nulled` ones of the columns that are read above see nulls where a join has no row of the tree. Nothing is
+    /// left of a tree without any relations, where it `can_go`.
+    fn tree(&mut self, tree: Tree, out: Option<&mut Vec<X>>, nulled: usize, can_go: bool) -> Res<Option<Tree>> {
+        let (kind, left, right, on) = match tree {
+            Tree::Leaf(i) => return self.leaf(i, out, nulled, can_go),
+            Tree::Join { kind, left, right, on } => (kind, left, right, on),
+        };
+        let (mut own, mut out) = (Vec::new(), out);
+        let all = self.above.len();
+        on.iter().for_each(|x| columns_of(x, &mut self.above));
+        let (left, right) = match kind {
+            JoinKind::Inner => (self.tree(*left, Some(&mut own), nulled, can_go)?, self.tree(*right, Some(&mut own), nulled, can_go)?),
+            JoinKind::Left => (self.tree(*left, out.as_deref_mut(), nulled, false)?, self.tree(*right, Some(&mut own), all, false)?),
+            JoinKind::Right => (self.tree(*left, Some(&mut own), all, false)?, self.tree(*right, out.as_deref_mut(), nulled, false)?),
+            JoinKind::Full => (self.tree(*left, None, all, false)?, self.tree(*right, None, all, false)?),
+        };
+        self.above.truncate(all);
+        own.extend(on);
+        // Only an inner join can lose a side.
+        let (left, right) = match (left, right) {
+            (Some(left), Some(right)) => (left, right),
+            (left, right) => {
+                let Some(out) = out else { return err("XX000", "a join lost its conditions".to_string()) };
+                out.append(&mut own);
+                return Ok(left.or(right));
+            }
+        };
+        Ok(Some(Tree::Join { kind, left: Box::new(left), right: Box::new(right), on: own }))
+    }
+
+    fn leaf(&mut self, i: usize, out: Option<&mut Vec<X>>, nulled: usize, can_go: bool) -> Res<Option<Tree>> {
+        /// PostgreSQL doesn't merge what has more relations than that either.
+        const MOST: usize = 8;
+        let count = self.rels.len();
+        let rel = at_mut(self.rels, i);
+        let Some(raw) = rel.raw.take_if(|r| r.parts.is_empty()) else { return Ok(Some(Tree::Leaf(i))) };
+        let (start, marker) = (rel.start, rel.start + rel.width - 1);
+        let ids: Vec<usize> = raw.rels.iter().flat_map(|r| r.start..r.start + r.width).collect();
+        // Where a join has no row, all has to be null.
+        let is_null = |(i, x): (usize, &X)| !self.above.iter().take(nulled).any(|c| *c == start + i) || is_null_with(x, &ids);
+        if (raw.rels.len() > 1 && count + raw.rels.len() > MOST + 1)
+            || (raw.trees.is_empty() && !can_go)
+            || (out.is_none() && !raw.conditions.is_empty())
+            || (rel.is_marked && self.read.contains(&marker))
+            || (nulled > 0 && !raw.list.iter().enumerate().all(is_null))
+        {
+            return Ok(Some(Tree::Leaf(i)));
+        }
+        let by = self.next;
+        let moved = |x: &X| rewrite(x, &mut |x| Ok(if let X::Col(c) = x { Some(X::Col(c + by)) } else { None }));
+        let moved_all = |list: &[X]| list.iter().map(moved).collect::<Res<Vec<X>>>();
+        for (j, r) in raw.rels.iter().enumerate() {
+            let r = Rel { start: r.start + by, args: moved_all(&r.args)?, ..r.clone() };
+            self.next = self.next.max(r.start + r.width);
+            if j == 0 { *at_mut(self.rels, i) = r } else { self.rels.push(r) }
+        }
+        if let Some(out) = out {
+            out.extend(moved_all(&raw.conditions)?);
+        }
+        self.lists.push((start, moved_all(&raw.list)?));
+        let place = |j: usize| if j == 0 { i } else { count + j - 1 };
+        let mut trees = raw.trees.iter().map(|t| moved_tree(t, &moved, &place)).collect::<Res<Vec<Tree>>>()?.into_iter();
+        let Some(mut all) = trees.next() else { return Ok(None) };
+        for tree in trees {
+            all = Tree::Join { kind: JoinKind::Inner, left: Box::new(all), right: Box::new(tree), on: Vec::new() };
+        }
+        Ok(Some(all))
+    }
+}
+
+fn moved_tree(tree: &Tree, moved: &dyn Fn(&X) -> Res<X>, place: &dyn Fn(usize) -> usize) -> Res<Tree> {
+    Ok(match tree {
+        Tree::Leaf(i) => Tree::Leaf(place(*i)),
+        Tree::Join { kind, left, right, on } => Tree::Join {
+            kind: *kind,
+            left: Box::new(moved_tree(left, moved, place)?),
+            right: Box::new(moved_tree(right, moved, place)?),
+            on: on.iter().map(moved).collect::<Res<_>>()?,
+        },
+    })
 }
 
 /// The query that a condition looks for a value in, what its columns then have to equal, and the same condition with a
@@ -4304,11 +4925,6 @@ fn among(x: &X) -> Option<(Plan, Vec<X>, Option<X>)> {
         }
         _ => return None,
     };
-    let reads_row = |x: &X| {
-        let mut columns = Vec::new();
-        columns_of(x, &mut columns);
-        !columns.is_empty()
-    };
     if keys.iter().any(|x| is_volatile(x) || !can_pass(x)) || !keys.iter().any(reads_row) {
         return None;
     }
@@ -4318,7 +4934,7 @@ fn among(x: &X) -> Option<(Plan, Vec<X>, Option<X>)> {
             let pair = |i: usize| X::Cmp(Op::Eq, Box::new(X::Col(i)), Box::new(X::Var(i)));
             let found = (0..keys.len()).map(pair).fold(plan.clone(), push);
             is_found(&found).then(|| {
-                let lookup = lookup(&found);
+                let lookup = lookup(&found, None);
                 let sub = SubPlan { id: sub.id, query: Query { plan: found, ..sub.query.clone() }, kind: SubKind::Exists, is_steady: true, lookup };
                 X::Sub(Arc::new(sub), keys.clone(), None)
             })
@@ -4327,17 +4943,34 @@ fn among(x: &X) -> Option<(Plan, Vec<X>, Option<X>)> {
     Some((plan, keys, probe))
 }
 
+/// Whether an expression has a column by itself, and not only for a subquery.
+fn is_outside(x: &X, column: usize) -> bool {
+    let (mut all, mut inside) = (Vec::new(), Vec::new());
+    columns_of(x, &mut all);
+    walk(x, &mut |x| if let X::Sub(_, args, _) = x { args.iter().for_each(|x| columns_of(x, &mut inside)) });
+    let count = |list: &[usize]| list.iter().filter(|c| **c == column).count();
+    count(&all) > count(&inside)
+}
+
+fn reads_row(x: &X) -> bool {
+    let mut columns = Vec::new();
+    columns_of(x, &mut columns);
+    !columns.is_empty()
+}
+
 /// Whether a plan finds its rows in an index by a value from outside.
 fn is_found(plan: &Plan) -> bool {
-    let is_open = |list: &[X]| list.iter().any(|x| {
-        let mut found = false;
-        walk(x, &mut |x| found |= matches!(x, X::Var(_)));
-        found
-    });
+    /// So few rows are read as fast as found.
+    const FEW: f64 = 64.0;
     match plan {
         Plan::Project(input, _) | Plan::Sort { input, .. } => is_found(input),
-        Plan::Scan { path: Path::Index { equal, .. }, .. } => is_open(equal),
-        Plan::Scan { path: Path::Each { equal, values, .. }, .. } => is_open(equal) || is_open(values),
+        Plan::Scan { path: Path::Index { equal, .. }, .. } => equal.iter().any(is_open),
+        Plan::Scan { path: Path::Each { equal, values, then, .. }, .. } => equal.iter().chain(values).chain(&then.equal).any(is_open),
+        Plan::IndexJoin(j) => is_found(&j.outer),
+        Plan::Join(j) => {
+            let is_small = |p: &Plan| is_found(p) || crate::size::read(p) <= FEW;
+            (is_found(&j.outer) || is_found(&j.inner)) && is_small(&j.outer) && is_small(&j.inner)
+        }
         _ => false,
     }
 }
@@ -4390,7 +5023,16 @@ fn join_queries(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec
             let is_unique = is_not || crate::size::is_unique(&plan, &columns);
             (if is_unique { plan } else { Plan::Distinct(Box::new(plan), None) }, keys.len(), columns)
         });
-        let on = keys.into_iter().zip(own).map(|(x, c)| X::Cmp(Op::Eq, Box::new(x), Box::new(X::Col(start + c))));
+        // What isn't from the rest decides which rows of it count.
+        let (mut plan, mut pairs) = (plan, Vec::new());
+        for (x, c) in keys.into_iter().zip(own) {
+            if is_not && !reads_row(&x) {
+                plan = push(plan, X::Cmp(Op::Eq, Box::new(X::Col(c)), Box::new(x)));
+            } else {
+                pairs.push((x, c));
+            }
+        }
+        let on = pairs.into_iter().map(|(x, c)| X::Cmp(Op::Eq, Box::new(x), Box::new(X::Col(start + c))));
         let probe = probe.filter(|_| !is_table);
         if is_not {
             without.push(Without { rel: rels.len(), on: on.collect(), probe: probe.map(|_| x) });
@@ -4399,7 +5041,7 @@ fn join_queries(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec
             probes.extend(probe.map(|x| (start, x)));
             trees.push(Tree::Leaf(rels.len()));
         }
-        rels.push(Rel { rows: crate::size::rows(&plan), plan, start, width, args: Vec::new(), locks: Vec::new(), is_marked: false, label: None });
+        rels.push(Rel { rows: crate::size::rows(&plan), plan, start, width, args: Vec::new(), locks: Vec::new(), is_marked: false, label: None, raw: None });
         start += width;
     }
     (probes, without)
@@ -4411,7 +5053,7 @@ fn leave_out(outer: Part, rels: &mut Vec<Option<Rel>>, w: Without, used: &[usize
     let inner = Part { plan: rel.plan, ids: (rel.start..rel.start + rel.width).collect(), rows: rel.rows, args: Vec::new(), label: None };
     let rows = (outer.rows * (1.0 - (inner.rows * shares.all(&w.on)).min(1.0))).max(1.0);
     let mut outer = outer;
-    if let Some(x) = w.probe.filter(|_| order::probes(outer.rows, (inner.rows, rows_read(&inner))).is_some()) {
+    if let Some(x) = w.probe.filter(|_| order::probes(outer.rows, (inner.rows, rows_read(&inner)), shares.times.get()).is_some()) {
         filtered(&mut outer, x)?;
         outer.rows = rows;
         return Ok(outer);
@@ -4425,9 +5067,43 @@ fn leave_out(outer: Part, rels: &mut Vec<Option<Rel>>, w: Without, used: &[usize
     Ok(part)
 }
 
+/// A tree without the outer joins that change nothing: those with at most one row for each other one, of which nobody
+/// reads anything. `read` are the columns that something above reads.
+fn needed(tree: Tree, rels: &[Rel], read: Vec<usize>) -> Tree {
+    let Tree::Join { kind, left, right, on } = tree else { return tree };
+    let (kind, left, right) = if kind == JoinKind::Right { (JoinKind::Left, right, left) } else { (kind, left, right) };
+    if let (JoinKind::Left, Tree::Leaf(i)) = (kind, &*right) {
+        let rel = at(rels, *i);
+        let own = |c: usize| (rel.start..rel.start + rel.width).contains(&c);
+        let has_own = |x: &X| {
+            let mut columns = Vec::new();
+            columns_of(x, &mut columns);
+            columns.into_iter().any(own)
+        };
+        let equal: Vec<usize> = on.iter().filter_map(|x| match x {
+            X::Cmp(Op::Eq, a, b) => match (&**a, &**b) {
+                (X::Col(c), x) | (x, X::Col(c)) if own(*c) && !has_own(x) => Some(c - rel.start),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        if !read.iter().any(|c| own(*c)) && !on.iter().any(is_volatile) && rel.plan.is_steady() && crate::size::is_unique(&rel.plan, &equal) {
+            return needed(*left, rels, read);
+        }
+    }
+    let mut read = read;
+    on.iter().for_each(|x| columns_of(x, &mut read));
+    Tree::Join { kind, left: Box::new(needed(*left, rels, read.clone())), right: Box::new(needed(*right, rels, read)), on }
+}
+
 /// Joins the relations of a `FROM`, each condition as early as it can be checked.
-fn join_all(rels: Vec<Rel>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize]) -> Res<Part> {
+fn join_all(rels: Vec<Rel>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize], wish: Option<&Wish>) -> Res<Part> {
     let (mut rels, mut trees, mut conditions) = (rels, trees, conditions);
+    if trees.iter().any(|t| matches!(t, Tree::Join { .. })) {
+        let mut read = used.to_vec();
+        conditions.iter().chain(rels.iter().flat_map(|r| &r.args)).for_each(|x| columns_of(x, &mut read));
+        trees = trees.into_iter().map(|t| needed(t, &rels, read.clone())).collect();
+    }
     let (probes, without) = join_queries(&mut rels, &mut trees, &mut conditions, used);
     let asked = used;
     // A join needs the columns of its conditions too, though they may not go into the result.
@@ -4449,9 +5125,9 @@ fn join_all(rels: Vec<Rel>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize]
         Some((table, inherited, _)) => estimate::Rel::new(table, *inherited),
         None => estimate::Rel::other(rel.rows),
     });
-    let shares = estimate::Rels { rels: known.collect(), columns: &columns, probes };
+    let shares = estimate::Rels { rels: known.collect(), columns: &columns, probes, times: std::cell::Cell::new(1.0) };
     let mut rels: Vec<Option<Rel>> = rels.into_iter().map(Some).collect();
-    let mut part = join_trees(&mut rels, trees, conditions, &used, &shares)?;
+    let mut part = join_trees(&mut rels, trees, conditions, &used, &shares, wish)?;
     let mut without: Vec<Option<Without>> = without.into_iter().map(Some).collect();
     for i in 0..without.len() {
         let Some(one) = at_mut(&mut without, i).take() else { continue };
@@ -4469,6 +5145,7 @@ fn origin(plan: &Plan) -> Option<Origin> {
     match plan {
         Plan::Scan { table, .. } => Some((table.clone(), false, (0..table.columns.len()).map(Some).collect())),
         Plan::Family { root, .. } => Some((root.clone(), true, (0..root.columns.len()).map(Some).collect())),
+        Plan::System(rel, _, _) => Some((crate::system::form(rel), false, (0..rel.columns.len()).map(Some).collect())),
         Plan::Filter(input, _, _) => origin(input),
         Plan::Project(input, list) => {
             let (table, inherited, columns) = origin(input)?;
@@ -4547,8 +5224,32 @@ fn ordered(conditions: Vec<X>, table: &Table) -> Vec<X> {
     out
 }
 
+/// What nobody reads of a plan's first columns needn't be worked out, nor kept while the rows are sorted.
+fn drop_unread(plan: &mut Plan, mut read: Vec<usize>, width: usize, is_kept: bool) {
+    match plan {
+        Plan::Project(_, list) => {
+            for (i, x) in list.iter_mut().enumerate().take(width) {
+                if !read.contains(&i) && !matches!(x, X::Const(_)) && (is_kept || !matches!(x, X::Col(_))) && !is_volatile(x) {
+                    *x = X::Const(Val::Null);
+                }
+            }
+        }
+        Plan::Sort { input, keys, .. } => {
+            read.extend(keys.iter().map(|k| k.column));
+            if let Plan::Scan { .. } = &**input {
+                let all = keys.iter().map(|k| k.column + 1).fold(width, usize::max);
+                let scan = std::mem::replace(&mut **input, Plan::Once);
+                let _once = std::mem::replace(&mut **input, Plan::Project(Box::new(scan), (0..all).map(X::Col).collect()));
+            }
+            drop_unread(input, read, width, true);
+        }
+        Plan::Limit { input, ties, .. } if ties.is_empty() => drop_unread(input, read, width, is_kept),
+        _ => {}
+    }
+}
+
 /// Plans one relation or outer join, with the conditions on just it.
-fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &[usize], shares: &estimate::Rels) -> Res<Part> {
+fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &[usize], shares: &estimate::Rels, wish: Option<&Wish>) -> Res<Part> {
     match tree {
         Tree::Leaf(r) => {
             let Some(rel) = at_mut(rels, r).take() else { return err("XX000", "a relation was planned twice".to_string()) };
@@ -4585,7 +5286,8 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
                 });
                 own = ordered(all.into_iter().filter(|x| !matches!(x, X::Const(Val::Bool(true)))).collect(), &table);
                 if own.iter().any(|x| matches!(x, X::Const(Val::Bool(false) | Val::Null))) {
-                    return Ok(Part { plan: Plan::Values(Vec::new()), ids, rows: 1.0, args: rel.args, label: None });
+                    let plan = Plan::Scan { table, name, path: Path::Seq, filter: None, is_whole: true, reads: None, only: None };
+                    return Ok(Part { plan: Plan::Gate(Box::new(plan), X::Const(Val::Bool(false))), ids, rows: 1.0, args: rel.args, label: None });
                 }
                 let first_system = rel.start + table.columns.len();
                 // The conditions of row-level security are in it already, and `used` doesn't have their columns.
@@ -4647,14 +5349,15 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
                 let plan = if list.len() == 1 { list.remove(0) } else if list.is_empty() { Plan::Values(Vec::new()) } else { Plan::Append(list) };
                 return Ok(Part { plan, ids, rows, args: rel.args, label: None });
             }
-            if let Plan::Project(_, list) = &mut plan {
-                // What nobody reads needn't be worked out.
-                let mut read = Vec::new();
-                own.iter().for_each(|x| columns_of(x, &mut read));
-                for (i, x) in list.iter_mut().enumerate() {
-                    if !used.contains(&(rel.start + i)) && !read.contains(&i) && !matches!(x, X::Col(_) | X::Const(_)) && !is_volatile(x) {
-                        *x = X::Const(Val::Null);
-                    }
+            let mut read: Vec<usize> = used.iter().filter(|c| **c >= rel.start).map(|c| c - rel.start).collect();
+            own.iter().for_each(|x| columns_of(x, &mut read));
+            drop_unread(&mut plan, read, rel.width, false);
+            if let Some(raw) = rel.raw.filter(|r| !r.parts.is_empty()) {
+                let (inside, others): (Vec<X>, Vec<X>) = own.into_iter().partition(|x| !is_volatile(x) && !refuses(&plan, x));
+                own = others;
+                if !inside.is_empty() {
+                    inside.iter().for_each(|_| rows *= 0.3);
+                    plan = raw.narrowed(plan, inside)?;
                 }
             }
             for x in own {
@@ -4663,6 +5366,9 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
                     None => push(plan, x),
                 };
                 rows *= 0.3;
+            }
+            if let Plan::System(..) = &plan {
+                rows = crate::size::rows(&plan);
             }
             Ok(Part { plan, ids, rows: rows.max(1.0), args: rel.args, label: rel.label })
         }
@@ -4686,18 +5392,45 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
                     // A condition on just the inner side limits what it can match, so it goes below the join.
                     if !columns.is_empty() && is_within(&x, &right_ids) { to_right.push(x) } else { rest.push(x) }
                 }
+                // What is known of a row's side of an equality holds for all that can match it.
+                for x in &rest {
+                    let X::Cmp(Op::Eq, a, b) = x else { continue };
+                    for (own, other) in [(a, b), (b, a)] {
+                        let known = to_left.iter().find_map(|x| match x {
+                            X::Cmp(Op::Eq, c, v) if is_same(c, own) && is_constant(v) => Some(v.clone()),
+                            _ => None,
+                        });
+                        if let Some(v) = known.filter(|_| is_within(other, &right_ids) && !is_constant(other)) {
+                            to_right.push(X::Cmp(Op::Eq, other.clone(), v));
+                        }
+                    }
+                }
             }
             let mut used = used.to_vec();
             above.iter().chain(&rest).for_each(|x| columns_of(x, &mut used));
             let used = &used;
-            let left = join_trees(rels, vec![*left], to_left, used, shares)?;
-            let right = join_trees(rels, vec![*right], to_right, used, shares)?;
+            let left = join_trees(rels, vec![*left], to_left, used, shares, wish.filter(|_| kind == JoinKind::Left))?;
+            if kind == JoinKind::Left && is_empty(&left.plan) {
+                return Ok(Part { ids: [left.ids, right_ids].concat(), ..left });
+            }
+            let right = if kind == JoinKind::Left && rest.iter().any(is_never) {
+                nothing(&[*right], rels)
+            } else {
+                join_trees(rels, vec![*right], to_right, used, shares, None)?
+            };
             let mut part = {
                 let mut rows = (left.rows * right.rows * shares.all(&rest)).max(left.rows);
                 if kind == JoinKind::Full {
                     rows = rows.max(right.rows);
                 }
-                join_two(left, right, kind, rest, rows, used, shares)?
+                // If a few rows of the first side are enough, all of the other needn't be hashed.
+                let few = wish.filter(|_| kind == JoinKind::Left && above.is_empty()).and_then(|w| w.share(&left, &left.ids, left.rows.max(1.0), shares).map(|s| s.0).filter(|s| left.rows * s <= w.most * 2.0));
+                let left = Part { rows: few.map_or(left.rows, |s| (left.rows * s).max(1.0)), ..left };
+                let mut part = join_two(left, right, kind, rest, rows, used, shares)?;
+                if let (Plan::Join(join), Some(_)) = (&mut part.plan, few) {
+                    join.is_turned = false;
+                }
+                part
             };
             if let Some(x) = all_of(above) {
                 filtered(&mut part, x)?;
@@ -4726,6 +5459,7 @@ fn is_null_with(x: &X, ids: &[usize]) -> bool {
         X::Arith(_, _, a, b) | X::Cmp(_, a, b) | X::Like(a, b, _, _) => is_null_with(a, ids) || is_null_with(b, ids),
         X::Neg(_, a) | X::Cast(a, _, _, _) | X::Not(a) => is_null_with(a, ids),
         X::In(a, _, _) => is_null_with(a, ids),
+        X::Call(info, args) => info.is_strict && !info.is_spread && args.iter().any(|x| is_null_with(x, ids)),
         _ => false,
     }
 }
@@ -4769,6 +5503,19 @@ fn simpler(tree: Tree, conditions: &[X], rels: &[Option<Rel>]) -> Tree {
     Tree::Join { kind, left, right, on }
 }
 
+/// The columns that are null where an outer join has no row for another one.
+fn nullable(tree: &Tree, rels: &[Option<Rel>], out: &mut Vec<usize>) {
+    let Tree::Join { kind, left, right, .. } = tree else { return };
+    if matches!(kind, JoinKind::Left | JoinKind::Full) {
+        ids_of(right, rels, out);
+    }
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        ids_of(left, rels, out);
+    }
+    nullable(left, rels, out);
+    nullable(right, rels, out);
+}
+
 fn needs_args(tree: &Tree, rels: &[Option<Rel>], out: &mut Vec<usize>) {
     match tree {
         Tree::Leaf(r) => {
@@ -4783,11 +5530,33 @@ fn needs_args(tree: &Tree, rels: &[Option<Rel>], out: &mut Vec<usize>) {
     }
 }
 
-fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize], shares: &estimate::Rels) -> Res<Part> {
+/// Whether an outer join only adds columns that nothing else to be joined looks at. Then all others can come first, of
+/// which a few rows may be enough.
+fn can_wait(tree: &Tree, units: &[Tree], conditions: &[X], rels: &[Option<Rel>]) -> bool {
+    let Tree::Join { kind: kind @ (JoinKind::Left | JoinKind::Right), left, right, on } = tree else { return false };
+    if on.iter().any(is_volatile) {
+        return false;
+    }
+    let (mut ids, mut read) = (Vec::new(), Vec::new());
+    ids_of(if *kind == JoinKind::Left { right } else { left }, rels, &mut ids);
+    conditions.iter().for_each(|x| columns_of(x, &mut read));
+    units.iter().filter(|t| !std::ptr::eq(*t, tree)).for_each(|t| needs_args(t, rels, &mut read));
+    !read.iter().any(|c| ids.contains(c))
+}
+
+fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize], shares: &estimate::Rels, wish: Option<&Wish>) -> Res<Part> {
     let (mut units, mut conditions) = (Vec::new(), conditions);
     for tree in trees {
         let tree = simpler(tree, &conditions, rels);
         flatten(tree, &mut units, &mut conditions);
+    }
+    if wish.is_some() && units.len() > 1 && !conditions.iter().any(is_volatile) {
+        if let Some(i) = units.iter().position(|t| can_wait(t, &units, &conditions, rels)) {
+            let Tree::Join { kind, left, right, on } = units.remove(i) else { return err("XX000", "a join is gone".to_string()) };
+            let (left, right) = if kind == JoinKind::Right { (right, left) } else { (left, right) };
+            let left = units.into_iter().fold(left, |all, t| Box::new(Tree::Join { kind: JoinKind::Inner, left: all, right: Box::new(t), on: Vec::new() }));
+            return join_trees(rels, vec![Tree::Join { kind: JoinKind::Left, left, right, on }], conditions, used, shares, wish);
+        }
     }
     if units.is_empty() {
         let plan = match all_of(conditions) {
@@ -4795,6 +5564,13 @@ fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>,
             None => Plan::Once,
         };
         return Ok(Part { plan, ids: Vec::new(), rows: 1.0, args: Vec::new(), label: None });
+    }
+    // What no row has a part in is checked once.
+    let (mut gates, others) = gates(conditions);
+    conditions = others;
+    gates.extend(told_once(&mut conditions));
+    if gates.iter().any(is_never) {
+        return Ok(nothing(&units, rels));
     }
     let mut spans: Vec<Vec<usize>> = Vec::new();
     let mut wants: Vec<Vec<usize>> = Vec::new();
@@ -4814,6 +5590,9 @@ fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>,
     };
     conditions = conditions.into_iter().flat_map(factored).collect();
     add_equal(&mut conditions);
+    if contradicts(&conditions) {
+        return Ok(nothing(&units, rels));
+    }
     let classes = classes(&mut conditions, |x| match units_of(x, &spans).as_slice() {
         [r] => Some(*r),
         _ => None,
@@ -4875,7 +5654,12 @@ fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>,
     let used = &used;
     let mut parts: Vec<Option<Part>> = Vec::new();
     for (tree, own) in units.into_iter().zip(own) {
-        parts.push(Some(unit(rels, tree, own, used, shares)?));
+        let part = unit(rels, tree, own, used, shares, wish.filter(|_| spans.len() == 1))?;
+        // Joined to nothing, all others give nothing either.
+        if is_empty(&part.plan) {
+            return Ok(if spans.len() < 2 { part } else { Part { plan: Plan::Values(Vec::new()), ids: spans.concat(), ..part } });
+        }
+        parts.push(Some(part));
     }
     for (r, x) in early {
         if let Some(own) = at_mut(&mut parts, r) {
@@ -4883,7 +5667,10 @@ fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>,
         }
     }
 
-    let steps = order_of(&parts, &pending, &spans, &wants, shares)?;
+    let (steps, few) = order_of(&parts, &pending, &spans, &wants, shares, wish)?;
+    if let (Some(rows), Some(Some(part))) = (few, steps.first().and_then(|s| parts.get_mut(s.unit))) {
+        part.rows = rows;
+    }
     // Each of those goes where the fewest rows are, from its own relation on.
     let mut after: Vec<Vec<X>> = steps.iter().map(|_| Vec::new()).collect();
     for (r, x) in late {
@@ -4926,7 +5713,98 @@ fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>,
     if let Some(x) = all_of(pending.into_iter().map(|p| p.x).collect()) {
         filtered(&mut current, x)?;
     }
+    if let Some(x) = all_of(gates) {
+        let x = if current.args.is_empty() { x } else { lift(&x, &current.ids, &mut current.args)? };
+        current.plan = Plan::Gate(Box::new(std::mem::replace(&mut current.plan, Plan::Once)), x);
+    }
     Ok(current)
+}
+
+/// Whether a condition is true for nothing.
+pub fn is_never(x: &X) -> bool {
+    match x {
+        X::Const(Val::Bool(false) | Val::Null) => true,
+        X::And(list) => list.iter().any(is_never),
+        X::Cmp(_, a, b) => matches!((&**a, &**b), (X::Const(Val::Null), _) | (_, X::Const(Val::Null))),
+        _ => false,
+    }
+}
+
+/// If a column has to equal both a constant and a value from outside, those have to be equal, which is checked once.
+fn told_once(conditions: &mut Vec<X>) -> Vec<X> {
+    let known: Vec<(usize, Val<'static>)> = conditions.iter().filter_map(|x| match x {
+        X::Cmp(Op::Eq, a, b) => match (&**a, &**b) {
+            (X::Col(c), X::Const(v)) | (X::Const(v), X::Col(c)) => Some((*c, v.clone())),
+            _ => None,
+        },
+        _ => None,
+    }).collect();
+    let mut gates = Vec::new();
+    if !known.is_empty() {
+        conditions.retain(|x| {
+            let X::Cmp(Op::Eq, a, b) = x else { return true };
+            let ((X::Col(c), v) | (v, X::Col(c))) = (&**a, &**b) else { return true };
+            let Some((_, k)) = known.iter().find(|k| k.0 == *c && is_open(v) && is_constant(v)) else { return true };
+            gates.push(X::Cmp(Op::Eq, Box::new(v.clone()), Box::new(X::Const(k.clone()))));
+            false
+        });
+    }
+    gates
+}
+
+/// Whether some conditions want one thing to have two different values.
+fn contradicts(conditions: &[X]) -> bool {
+    let equal: Vec<(&X, &Val)> = conditions.iter().filter_map(|x| if let X::Cmp(Op::Eq, a, b) = x {
+        match (&**a, &**b) {
+            (a, X::Const(v)) | (X::Const(v), a) => Some((a, v)),
+            _ => None,
+        }
+    } else { None }).collect();
+    // Nor one that isn't in a list.
+    let is_out = |a: &X, v: &Val| conditions.iter().filter_map(any_of).any(|(b, list, is_array)| match list.as_slice() {
+        [X::Const(Val::List(l))] if is_array => l.vals.iter().all(|w| w.is_null() || differ(v, w)) && is_same(a, b),
+        list if !is_array => list.iter().all(|w| matches!(w, X::Const(w) if differ(v, w))) && is_same(a, b),
+        _ => false,
+    });
+    equal.iter().enumerate().any(|(i, (a, v))| equal.iter().skip(i + 1).any(|(b, w)| differ(v, w) && is_same(a, b)) || is_out(a, v))
+}
+
+/// Whether two values of one type are known to be different.
+fn differ(a: &Val, b: &Val) -> bool {
+    matches!(a, Val::Int(_) | Val::Text(_) | Val::Bool(_) | Val::Date(_) | Val::Time(_) | Val::Num(_)) && std::mem::discriminant(a) == std::mem::discriminant(b) && a.order(b).is_ne()
+}
+
+/// Whether a plan is known to have no rows.
+fn is_empty(plan: &Plan) -> bool {
+    match plan {
+        Plan::Values(rows) => rows.is_empty(),
+        Plan::Gate(input, x) => is_never(x) || is_empty(input),
+        Plan::Project(input, _) | Plan::Filter(input, _, _) | Plan::Distinct(input, _) | Plan::Sort { input, .. } => is_empty(input),
+        _ => false,
+    }
+}
+
+/// Splits conditions into what no row has a part in, which is checked once, and the others.
+pub fn gates(conditions: Vec<X>) -> (Vec<X>, Vec<X>) {
+    conditions.into_iter().partition(is_gate)
+}
+
+pub fn is_gate(x: &X) -> bool {
+    let mut has_column = false;
+    walk(x, &mut |x| has_column |= matches!(x, X::Col(_)));
+    !has_column && is_constant(x)
+}
+
+/// No rows, with the columns of some relations.
+fn nothing(units: &[Tree], rels: &[Option<Rel>]) -> Part {
+    let mut ids = Vec::new();
+    units.iter().for_each(|t| ids_of(t, rels, &mut ids));
+    // The table stays below, for the names of its columns.
+    let plan = match units {
+        [Tree::Leaf(i)] => rels.get(*i).and_then(|r| r.as_ref()).filter(|r| r.args.is_empty()).map(|r| Plan::Gate(Box::new(r.plan.clone()), X::Const(Val::Bool(false)))),
+        _ => None,
+    };
+    Part { plan: plan.unwrap_or(Plan::Values(Vec::new())), ids, rows: 1.0, args: Vec::new(), label: None }
 }
 
 /// A condition that waits for all the parts that it needs. Of those of one class, the first that is ready says it all.
@@ -4936,6 +5814,13 @@ struct Pending {
     needs: Vec<usize>,
     share: f64,
     class: Option<usize>,
+}
+
+/// Whether some conditions have queries, which may become joins.
+fn asks_queries(conditions: &[X]) -> bool {
+    let mut found = false;
+    conditions.iter().for_each(|x| walk(x, &mut |x| found |= matches!(x, X::Sub(..))));
+    found
 }
 
 /// Whether an expression runs a query anew for each row.
@@ -5015,13 +5900,78 @@ fn classes(conditions: &mut Vec<X>, unit_of: impl Fn(&X) -> Option<usize> + Drop
     found
 }
 
-/// The order in which to join some parts, by the conditions over several of them.
-fn order_of(parts: &[Option<Part>], conditions: &[Pending], spans: &[Vec<usize>], wants: &[Vec<usize>], shares: &estimate::Rels) -> Res<Vec<order::Step>> {
+/// What a `LIMIT` leaves: how many rows, or groups if these have expressions, in which order.
+#[derive(Drop)]
+struct Wish {
+    /// The first few expressions of the order, as far as rows have those before they are grouped.
+    keys: Vec<(X, bool, bool)>,
+    is_ordered: bool,
+    groups: Option<Vec<X>>,
+    most: f64,
+}
+
+impl Wish {
+    /// Which share of so many joined rows it takes if one part's rows come first, in the order that is asked for, and how
+    /// many rows a scan in that order passes by in all.
+    fn share(&self, part: &Part, span: &[usize], total: f64, shares: &estimate::Rels) -> Option<(f64, f64)> {
+        let mut plan = &part.plan;
+        let count = loop {
+            plan = match plan {
+                Plan::Scan { table, .. } if table.remote.is_none() => break 0,
+                Plan::Join(join) if join.is_left && !join.is_full => &join.outer,
+                Plan::IndexJoin(join) if join.is_left => &join.outer,
+                Plan::Apply(apply) if apply.is_left => &apply.outer,
+                plan => break crate::early::branches(plan)?.1,
+            };
+        };
+        if !part.args.is_empty() || !self.is_ordered && self.groups.is_some() {
+            return None;
+        }
+        let mut most = self.most;
+        let mut all = if let Plan::Scan { table, .. } = &part.plan { table.heap.row_count() as f64 } else { part.rows };
+        if let Some(groups) = &self.groups {
+            most *= total / shares.groups(groups, total);
+        }
+        if self.is_ordered {
+            let mut order = Vec::new();
+            for (x, desc, nulls_first) in self.keys.iter().take_while(|k| is_within(&k.0, span)) {
+                order.push((place(x, &part.ids).ok()?, *desc, *nulls_first));
+            }
+            let is_all = order.len() == self.keys.len();
+            let walks = match count {
+                0 => vec![crate::walk::walk_in(crate::exec::Given::Nothing, &part.plan, order, Some(self.most as usize))?],
+                _ => crate::walk::walks_below(&part.plan, &order, self.most as usize)?,
+            };
+            if let (Plan::Scan { table, filter: Some(x), .. }, [walk]) = (&part.plan, &walks[..]) {
+                let mut conditions = Vec::new();
+                split(x.clone(), &mut conditions);
+                all = all.min(read_by(table, &walk.path, &conditions));
+            }
+            if !walks.iter().all(|w| w.is_whole) || !is_all {
+                // All rows that are alike so far are sorted by the rest.
+                let known = walks.iter().map(|w| w.known).min().unwrap_or(0);
+                let known: Vec<X> = self.keys.iter().take(known).map(|k| k.0.clone()).collect();
+                most += total / shares.groups(&known, total);
+            }
+            // Each of several plans gives as many.
+            most *= count.max(1) as f64;
+        }
+        Some(((most / total).min(1.0), all))
+    }
+}
+
+/// How many times what a hash table costs a search for each row may cost if only a few rows are wanted.
+const IN_HURRY: f64 = 3.0;
+
+/// The order in which to join some parts, by the conditions over several of them. If only a few rows of the first one
+/// are needed, it also gives how many.
+fn order_of(parts: &[Option<Part>], conditions: &[Pending], spans: &[Vec<usize>], wants: &[Vec<usize>], shares: &estimate::Rels, wish: Option<&Wish>) -> Res<(Vec<order::Step>, Option<f64>)> {
     let holders = |columns: &[usize]| spans.iter().enumerate().filter(|s| columns.iter().any(|c| s.1.contains(c))).fold(0u128, |all, s| all | 1 << s.0);
-    let units: Vec<order::Unit> = parts.iter().flatten().zip(wants).map(|(part, wants)| {
+    let mut units: Vec<order::Unit> = parts.iter().flatten().zip(wants).map(|(part, wants)| {
         let table = if let Plan::Scan { table, .. } = &part.plan { Some(&**table) } else { None };
-        let is_probed = shares.probes.iter().any(|p| part.ids.contains(&p.0));
-        order::Unit { rows: part.rows.max(1.0), read: rows_read(part), table, needs: holders(wants), is_probed }
+        let probed = shares.probes.iter().any(|p| part.ids.contains(&p.0)).then_some(1.0);
+        let is_system = matches!(part.plan, Plan::System(..));
+        order::Unit { rows: part.rows.max(1.0), read: rows_read(part), is_long: crate::exec::is_long(&part.plan), table, needs: holders(wants), probed, is_system, parts: parts_of(&part.plan) }
     }).collect();
     let mut links: Vec<order::Link> = Vec::new();
     for p in conditions.iter().filter(|c| c.needs.len() > 1) {
@@ -5037,9 +5987,34 @@ fn order_of(parts: &[Option<Part>], conditions: &[Pending], spans: &[Vec<usize>]
                 }
             }
         }
-        links.push(order::Link { units: p.needs.iter().fold(0, |all, n| all | 1 << n), share: p.share, keys, class: p.class });
+        let has_path = |r: &&usize| parts.get(**r).and_then(|p| p.as_ref()).is_some_and(|part| path_by(part, &[&p.x]).is_some());
+        let has_paths = |r: &&usize| parts.get(**r).and_then(|p| p.as_ref()).is_some_and(|part| is_found_in(part, &p.x));
+        let searched = if keys.is_empty() { p.needs.iter().filter(has_path).copied().collect() } else { p.needs.iter().filter(has_paths).copied().collect() };
+        links.push(order::Link { units: p.needs.iter().fold(0, |all, n| all | 1 << n), share: p.share, keys, class: p.class, searched });
     }
-    Ok(order::best(&units, &links, &bounds_of(&units, &links)))
+    let bounds = bounds_of(&units, &links);
+    let (mut steps, cost) = order::best(&units, &links, &bounds, None);
+    let mut few = None;
+    if let Some(wish) = wish {
+        let total = steps.last().map_or(1.0, |s| s.rows).max(1.0);
+        let mut least = if units.len() < 2 { f64::MAX } else { cost / 1.5 };
+        units.iter_mut().for_each(|u| u.probed = u.probed.map(|_| IN_HURRY));
+        for (i, (part, span)) in parts.iter().flatten().zip(spans).enumerate() {
+            let Some((share, all)) = wish.share(part, span, total, shares) else { continue };
+            let rows = (part.rows * share).max(1.0);
+            let unit = at_mut(&mut units, i);
+            let own = (unit.rows, unit.read, unit.is_long);
+            (unit.rows, unit.read, unit.is_long) = (rows, all * share * order::FETCHED, false);
+            let (order, cost) = order::best(&units, &links, &bounds, Some(i));
+            let unit = at_mut(&mut units, i);
+            (unit.rows, unit.read, unit.is_long) = own;
+            if cost < least {
+                (steps, few, least) = (order, Some(rows), cost);
+                shares.times.set(IN_HURRY);
+            }
+        }
+    }
+    Ok((steps, few))
 }
 
 /// Where conditions between two relations give the whole key of one, each row of the other has one match, however few
@@ -5082,7 +6057,9 @@ fn add_equal(conditions: &mut Vec<X>) {
     for (a, b) in pairs {
         for (from, to) in [(a, b), (b, a)] {
             let known = values.iter().find(|v| v.0 == from).map(|v| v.1.clone());
-            if let (Some(v), None) = (known, values.iter().find(|v| v.0 == to)) {
+            let Some(v) = known else { continue };
+            // Two different constants can't be equal.
+            if values.iter().filter(|v| v.0 == to).all(|o| matches!((&o.1, &v), (X::Const(a), X::Const(b)) if differ(a, b))) {
                 conditions.push(X::Cmp(Op::Eq, Box::new(X::Col(to)), Box::new(v.clone())));
                 values.push((to, v));
             }
@@ -5098,7 +6075,7 @@ pub fn whole(n: i64) -> Val<'static> {
 
 fn sorted(input: Plan, count: usize, width: usize) -> Plan {
     let keys = (0..count).map(|column| SortKey { column, desc: false, nulls_first: false }).collect();
-    Plan::Sort { input: Box::new(input), keys, width }
+    Plan::Sort { input: Box::new(input), keys, width, keeps: false }
 }
 
 /// Whether PostgreSQL has a hash function for a type.

@@ -12,7 +12,7 @@ insert into v(ct) values (true);
 update v set bb = bb || '!' where aa = 2 returning *;
 update v set c1 = 5;
 update v set bb = 'x' where aa = 1;
-update v x set bb = x.bb || t.a from t where t.a = x.aa and t.a < 5 returning x.*, t.a;
+with u as (update v x set bb = x.bb || t.a from t where t.a = x.aa and t.a < 5 returning x.*, t.a) select * from u order by aa;
 delete from v where aa = 1 returning *;
 delete from v where c1 = 21 returning aa, u;
 delete from v using t where t.a = v.aa and t.a = 3 returning *;

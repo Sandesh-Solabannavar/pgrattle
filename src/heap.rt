@@ -17,7 +17,7 @@ use crate::safe::{at as item, at_mut, len32, part, put_at, bug};
 use crate::spill::Sorter;
 use crate::tally;
 use crate::store::Frame;
-use crate::lists::Gathered;
+use crate::lists::{Gathered, Mix};
 use crate::locks::{Guard, Tag, bit, covers};
 use crate::tree::{Key, Leaf, Tree};
 use crate::txn::{FROZEN, NOBODY, Own, Snapshot, Txns};
@@ -25,7 +25,8 @@ use crate::types::{Res, Ty, Val, about, err, err_detail, show_string};
 use crate::wal::{self, Wal, u32_at, u64_at};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -94,6 +95,8 @@ pub struct Page {
     lsn: u64,
     /// Whether the file lacks a change.
     pub is_dirty: AtomicBool,
+    /// Whether new versions take the slots of those that are gone, as they do after a `VACUUM`.
+    refills: AtomicBool,
     /// Whether only the file has the page.
     pub is_out: bool,
     /// What it has if it isn't one of a table's.
@@ -148,12 +151,16 @@ impl Page {
 
     /// What is left in memory of a page that only the file has.
     pub fn absent() -> Page {
-        Page { slots: Vec::new(), data: Vec::new(), is_all_visible: false, starts: Vec::new(), newest: 0, lsn: 0, is_dirty: AtomicBool::new(false), is_out: true, leaf: None }
+        Page { slots: Vec::new(), data: Vec::new(), is_all_visible: false, starts: Vec::new(), newest: 0, lsn: 0, is_dirty: AtomicBool::new(false), refills: AtomicBool::new(false), is_out: true, leaf: None }
     }
 
     /// One of an index.
     pub fn leaf(leaf: Arc<Leaf>) -> Page {
         Page { leaf: Some(leaf), is_out: false, is_all_visible: true, is_dirty: AtomicBool::new(true), ..Page::absent() }
+    }
+
+    pub fn is_leaf(&self) -> bool {
+        self.leaf.is_some()
     }
 
     #[inline]
@@ -178,7 +185,8 @@ impl Page {
 
     /// About how much memory it takes, or will once it is full.
     pub fn size(&self) -> usize {
-        PAGE.max(self.data.len()) + 2500
+        let slots = if self.slots.is_empty() { PAGE / 2 } else { self.slots.capacity() * size_of::<Slot>() + self.starts.capacity() * 4 };
+        self.leaf.as_ref().map_or(self.data.capacity() + slots, |l| l.size()) + size_of::<Page>() + 100
     }
 
     /// The page as the file has it, and the oldest transaction id in that. Ids that no longer matter are left out,
@@ -230,21 +238,32 @@ impl Page {
         (out, first)
     }
 
-    /// Reads an image, and which page it is of. None if it is damaged.
-    pub fn read_image(image: &[u8]) -> Option<(Page, usize)> {
+    /// Whether an image is of an index's page.
+    pub fn is_leaf_image(image: &[u8]) -> bool {
+        u32_at(image, 28) == LEAF
+    }
+
+    /// Reads an image into the memory of a page that isn't needed any more, and which page it is of. None if it is damaged.
+    pub fn read_image(image: &[u8], old: Page) -> Option<(Page, usize)> {
         let len = u32_at(image, 32) as usize;
         if len < IMAGE || len > image.len() || wal::checksum(part(image, 8, len)) != u64_at(image, 0) {
             return None;
         }
-        if u32_at(image, 28) == LEAF {
-            let page = Page::leaf(Arc::new(Leaf::read(part(image, IMAGE, len))));
+        if Page::is_leaf_image(image) {
+            let old = old.leaf.and_then(|l| Arc::try_unwrap(l).ok());
+            let page = Page::leaf(Arc::new(Leaf::read(part(image, IMAGE, len), old)));
             page.is_dirty.store(false, Ordering::Relaxed);
             return Some((page, u64_at(image, 12) as usize));
         }
-        let mut page = Page::new();
+        let Page { mut slots, mut data, mut starts, .. } = old;
+        slots.clear();
+        data.clear();
+        starts.clear();
+        let mut page = Page { slots, data, starts, is_out: false, ..Page::absent() };
         page.lsn = u64_at(image, 20);
         let count = u32_at(image, 28) as usize;
-        page.slots.reserve(count);
+        page.slots.reserve_exact(count);
+        page.starts.reserve_exact(count);
         page.is_all_visible = true;
         let mut last = FROZEN | NOBODY;
         let (mut at, mut start) = (IMAGE, 0);
@@ -278,7 +297,9 @@ impl Page {
             page.newest = page.newest.max(s.xmax).max(if s.xmin >= FROZEN { 0 } else { s.xmin });
             page.slots.push(s);
         }
-        page.data.extend_from_slice(image.get(at..len)?);
+        let data = image.get(at..len)?;
+        page.data.reserve_exact(data.len());
+        page.data.extend_from_slice(data);
         if page.data.len() != start as usize {
             return None;
         }
@@ -372,9 +393,20 @@ impl Page {
         self.is_all_visible = false;
     }
 
-    /// A row that is longer than a page gets one of its own.
+    /// Whether there is so little room that PostgreSQL would take a page's dead versions away.
+    fn is_short(&self) -> bool {
+        self.room() < PAGE / 10
+    }
+
+    /// A row that is longer than a page gets one of its own. Slots of deleted rows count, so that a page never has too many.
     fn fits(&self, len: usize) -> bool {
-        (self.data.is_empty() && len > 0) || self.data.len() + len + (self.slots.len() + 1) * OVERHEAD <= PAGE
+        if self.data.is_empty() && len > 0 && self.slots.len() < PAGE / OVERHEAD {
+            return true;
+        }
+        let size = self.data.len() + len + (self.slots.len() + 1) * OVERHEAD;
+        // So many slots have to be free for it.
+        let over = size.saturating_sub(PAGE).div_ceil(OVERHEAD);
+        over == 0 || over <= self.slots.len() && self.slots.iter().filter(|s| s.kind == Kind::Unused).nth(over - 1).is_some()
     }
 
     fn put(&mut self, slot: usize, kind: Kind, xid: u64, bytes: &[u8]) {
@@ -385,13 +417,14 @@ impl Page {
     }
 
     fn add(&mut self, kind: Kind, xid: u64, bytes: &[u8]) -> usize {
-        let slot = match self.slots.iter().position(|s| s.kind == Kind::Unused) {
-            Some(free) => free,
-            None => {
-                self.slots.push(EMPTY);
-                self.slots.len() - 1
-            }
-        };
+        // Otherwise it is at the end, where PostgreSQL has it too, so that the rows come in the same order.
+        let is_full = self.data.len() + bytes.len() + (self.slots.len() + 1) * OVERHEAD > PAGE - PAGE / 10;
+        let free = if is_full || self.refills.load(Ordering::Relaxed) { self.slots.iter().position(|s| s.kind == Kind::Unused) } else { None };
+        let slot = free.unwrap_or_else(|| {
+            self.refills.store(false, Ordering::Relaxed);
+            self.slots.push(EMPTY);
+            self.slots.len() - 1
+        });
         self.put(slot, kind, xid, bytes);
         slot
     }
@@ -465,66 +498,79 @@ impl Page {
         }
     }
 
+    /// How many rows it has, but for those that someone deletes.
+    fn rows(&self) -> i64 {
+        self.slots.iter().filter(|s| matches!(s.kind, Kind::Root | Kind::HeapOnly) && s.xmax == 0).count() as i64
+    }
+
+    /// Whether nobody can see any version in an index entry's chain any more.
+    fn is_gone(&self, page: usize, slot: usize, txns: &Txns, oldest: u64) -> bool {
+        match self.slots.get(slot).map(|s| s.kind) {
+            Some(Kind::Dead) => true,
+            Some(Kind::Root | Kind::Redirect) => self.chain(page, slot).into_iter().all(|at| is_dead(item(&self.slots, at), txns, oldest)),
+            _ => false,
+        }
+    }
+
     /// Frees the versions that no snapshot can see any more.
     fn prune(&mut self, page: usize, txns: &Txns, oldest: u64) -> Pruned {
-        let before: Vec<(Kind, Tid)> = self.slots.iter().map(|s| (s.kind, s.next)).collect();
-        let is_dead = |s: &Slot| {
-            txns.is_aborted(s.xmin) || (s.xmax != 0 && s.xmax < oldest && txns.is_committed(s.xmax))
-        };
+        // Mostly a page has none, which is found out soon.
+        if !self.slots.iter().any(|s| s.xmax != 0 && s.xmax < oldest || txns.is_aborted(s.xmin)) {
+            return Vec::new();
+        }
+        let mut changed = Vec::new();
         let mut keep = vec![false; self.slots.len()];
         for root in 0..self.slots.len() {
-            let start = match item(&self.slots, root).kind {
+            let s = item(&self.slots, root);
+            let start = match s.kind {
+                // Most rows have one version, which stays.
+                Kind::Root if s.xmax == 0 && !txns.is_aborted(s.xmin) => continue,
                 Kind::Root => root,
-                Kind::Redirect => slot_of(item(&self.slots, root).next),
+                Kind::Redirect => slot_of(s.next),
                 _ => continue,
             };
             let mut live = Some(start);
             while let Some(at) = live {
-                if !is_dead(item(&self.slots, at)) {
+                if !is_dead(item(&self.slots, at), txns, oldest) {
                     break;
                 }
                 live = self.next_in_chain(page, at);
             }
-            let Some(first) = live else {
-                *at_mut(&mut self.slots, root) = Slot { kind: Kind::Dead, ..EMPTY };
-                continue;
-            };
-            if first != root {
-                *at_mut(&mut self.slots, root) = Slot { kind: Kind::Redirect, next: tid(page, first), ..EMPTY };
+            if live != Some(start) {
+                let new = match live {
+                    Some(first) => Slot { kind: Kind::Redirect, next: tid(page, first), ..EMPTY },
+                    None => Slot { kind: Kind::Dead, ..EMPTY },
+                };
+                *at_mut(&mut self.slots, root) = new;
+                note_pruned(&mut changed, root, &new);
             }
-            let mut at = Some(first);
-            while let Some(slot) = at {
+            while let Some(slot) = live {
                 // An aborted version at the end of a chain goes too. Whoever follows it checks who made it.
                 if txns.is_aborted(item(&self.slots, slot).xmin) {
                     break;
                 }
                 *at_mut(&mut keep, slot) = true;
-                at = self.next_in_chain(page, slot);
+                live = self.next_in_chain(page, slot);
             }
         }
-        for i in 0..self.slots.len() {
-            if item(&self.slots, i).kind == Kind::HeapOnly && !*item(&keep, i) {
-                *at_mut(&mut self.slots, i) = EMPTY;
-            }
-        }
-        let mut changed = Vec::new();
-        for (i, (s, old)) in self.slots.iter().zip(&before).enumerate() {
-            if s.kind != old.0 || (s.kind == Kind::Redirect && s.next != old.1) {
+        for (i, (s, keep)) in self.slots.iter_mut().zip(&keep).enumerate() {
+            if s.kind == Kind::HeapOnly && !keep {
+                *s = EMPTY;
                 note_pruned(&mut changed, i, s);
             }
         }
         if !changed.is_empty() {
-            self.trim();
+            self.trim(false);
         }
         changed
     }
 
-    /// Lets go of what pruned slots held.
-    fn trim(&mut self) {
-        while self.slots.last().is_some_and(|s| s.kind == Kind::Unused) {
+    /// Lets go of what pruned slots held, and of the last ones if those are to be used again.
+    fn trim(&mut self, frees: bool) {
+        self.compact();
+        while (frees || self.is_short()) && self.slots.last().is_some_and(|s| s.kind == Kind::Unused) {
             self.slots.pop();
         }
-        self.compact();
         self.is_dirty.store(true, Ordering::Relaxed);
     }
 
@@ -540,22 +586,30 @@ impl Page {
             }
         }
         self.is_all_visible = false;
-        self.trim();
+        self.trim(true);
     }
 
     /// Drops the bytes that no slot uses. The rows move, so where they start is noted anew.
     fn compact(&mut self) {
         self.starts.clear();
-        let used: usize = (0..self.slots.len()).filter(|&i| self.holds_row(i)).map(|i| item(&self.slots, i).len as usize).sum();
-        let mut data = Vec::with_capacity(PAGE.max(used));
-        for i in 0..self.slots.len() {
-            if self.holds_row(i) {
-                let at = len32(data.len());
-                data.extend_from_slice(self.row(i));
-                at_mut(&mut self.slots, i).at = at;
-                self.starts.push(at);
+        let old = std::mem::take(&mut self.data);
+        let mut data = Vec::with_capacity(PAGE.max(old.len()));
+        // Rows that lie one after the other move together.
+        let (mut from, mut to, mut end) = (0, 0, 0);
+        for s in &mut self.slots {
+            if !matches!(s.kind, Kind::Root | Kind::HeapOnly) {
+                continue;
             }
+            if s.at != to {
+                data.extend_from_slice(part(&old, from as usize, to as usize));
+                from = s.at;
+            }
+            to = s.at + s.len;
+            s.at = end;
+            self.starts.push(end);
+            end += s.len;
         }
+        data.extend_from_slice(part(&old, from as usize, to as usize));
         self.data = data;
     }
 
@@ -585,6 +639,41 @@ impl Page {
                 None => return Claim::Free,
             }
         }
+    }
+}
+
+/// Whether no snapshot can see a version any more.
+fn is_dead(s: &Slot, txns: &Txns, oldest: u64) -> bool {
+    txns.is_aborted(s.xmin) || (s.xmax != 0 && s.xmax < oldest && txns.is_committed(s.xmax))
+}
+
+/// Counts the entries that a search has come by whose rows nobody can see any more. Once there are some, they are taken
+/// out of the index, so that the next one doesn't meet them again.
+#[derive(Default, Drop)]
+pub struct Passed {
+    oldest: Cell<u64>,
+    count: Cell<usize>,
+}
+
+impl Passed {
+    /// Notes an entry that the search doesn't see.
+    #[inline(never)]
+    pub fn note(&self, page: &Page, t: Tid, txns: &Txns) {
+        if self.oldest.get() == 0 {
+            self.oldest.set(txns.oldest());
+        }
+        if page.is_gone(page_of(t), slot_of(t), txns, self.oldest.get()) {
+            self.count.set(self.count.get() + 1);
+        }
+    }
+
+    /// Whether to take them out, of so many entries that were read. If so, it counts from the start again.
+    pub fn is_much(&self, read: usize) -> bool {
+        let is_much = self.count.get() >= 8 && self.count.get() * 8 >= read;
+        if is_much {
+            self.count.set(0);
+        }
+        is_much
     }
 }
 
@@ -844,9 +933,33 @@ impl Index {
         out
     }
 
-    fn clash(&self, db: &Storage, heap: &Heap, own: &Own, skip: Tid, key: &Key) -> Clash {
+    /// Takes the entries out of a range whose rows nobody can see any more. Nobody else has to be done with them first,
+    /// since their places stay taken until the table is vacuumed.
+    pub fn tidy(&self, db: &Storage, heap: &Heap, from: &(Key, Tid), to: &(Key, Tid)) {
+        // A server that only reads leaves this to the one that it follows.
+        if !self.is_btree || crate::standby::is_on() {
+            return;
+        }
+        let oldest = db.txns.oldest();
+        // With this, no place is given to another row meanwhile.
         let _looking = heap.looking.read();
-        for old in self.tree.with_key(key) {
+        let mut found = Vec::new();
+        self.tree.search(from, to, &mut found);
+        found.retain(|t| heap.page(page_of(*t)).read().is_gone(page_of(*t), slot_of(*t), &db.txns, oldest));
+        self.tree.forget(from, to, &found.into_iter().collect());
+    }
+
+    fn clash(&self, db: &Storage, heap: &Heap, own: &Own, skip: Tid, key: &Key) -> Clash {
+        let mut _looking = heap.looking.read();
+        let mut found = self.tree.with_key(key);
+        if found.len() > 16 {
+            // Rows that come and go with the same key would leave more and more entries.
+            drop(_looking);
+            self.tidy(db, heap, &(key.clone(), 0), &(key.clone(), NONE));
+            _looking = heap.looking.read();
+            found = self.tree.with_key(key);
+        }
+        for old in found {
             if old == skip {
                 continue;
             }
@@ -1339,8 +1452,9 @@ pub struct Heap {
     /// How many rows have such a lock, so that most changes needn't look.
     locked: AtomicUsize,
     /// About how many rows have died since the last vacuum whose index entries are still there.
-    /// shortcut: those of transactions that were rolled back don't count, nor those from before the server started.
     pub dead: AtomicUsize,
+    /// How many more rows were inserted than deleted by transactions that were rolled back, by the tallies.
+    undone: AtomicI64,
     /// What happened to the rows since the server started, by the sessions' stripes.
     tallies: Vec<Tally>,
     /// When it was last scanned, or 0.
@@ -1424,6 +1538,54 @@ impl std::fmt::Debug for Heap {
     }
 }
 
+thread_local! {
+    /// How many more rows the transaction has inserted into each table than deleted, from each of its savepoints on.
+    static CHANGED: RefCell<Vec<HashMap<usize, (Arc<Heap>, i64), BuildHasherDefault<Mix>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Notes that a row came or went.
+fn note_change(heap: &Arc<Heap>, n: i64) {
+    CHANGED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_empty() {
+            c.push(HashMap::default());
+        }
+        if let Some(last) = c.last_mut() {
+            last.entry(Arc::as_ptr(heap) as usize).or_insert_with(|| (heap.clone(), 0)).1 += n;
+        }
+    });
+}
+
+/// Begins to count for another savepoint.
+pub fn mark_changes() {
+    CHANGED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_empty() {
+            c.push(HashMap::default());
+        }
+        c.push(HashMap::default());
+    });
+}
+
+/// Ends the counts from one on, whose changes stay or are gone. The first one is the transaction's own.
+pub fn end_changes(first: usize, is_kept: bool) {
+    let ended = CHANGED.with(|c| {
+        let mut c = c.borrow_mut();
+        let first = first.min(c.len());
+        c.split_off(first)
+    });
+    for (at, (heap, n)) in ended.into_iter().flatten() {
+        if !is_kept {
+            heap.undone.fetch_add(n, Ordering::Relaxed);
+            let _ = heap.dead.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |dead| Some(dead.saturating_add_signed(n as isize)));
+        } else if first > 0 {
+            CHANGED.with(|c| if let Some(last) = c.borrow_mut().last_mut() {
+                last.entry(at).or_insert((heap, 0)).1 += n;
+            });
+        }
+    }
+}
+
 /// What a transaction needs to change rows.
 #[derive(Drop)]
 pub struct Writer {
@@ -1486,6 +1648,7 @@ impl Heap {
             locks: Mutex::new(HashMap::new()),
             locked: AtomicUsize::new(0),
             dead: AtomicUsize::new(0),
+            undone: AtomicI64::new(0),
             tallies: (0..STRIPES).map(|_| Tally::default()).collect(),
             scanned: AtomicI64::new(0),
             missed: AtomicU64::new(0),
@@ -1856,6 +2019,17 @@ impl Heap {
         self.tallies.iter().flat_map(|t| &t.0).for_each(|n| n.store(0, Ordering::Relaxed));
         self.scanned.store(0, Ordering::Relaxed);
         self.missed.store(0, Ordering::Relaxed);
+        self.undone.store(0, Ordering::Relaxed);
+    }
+
+    /// About how many rows there are, as far as it was counted.
+    pub fn live(&self) -> i64 {
+        (self.tallied(0) - self.tallied(2) - self.undone.load(Ordering::Relaxed)).max(0)
+    }
+
+    /// Has the count start from a number that was found out.
+    pub fn set_live(&self, rows: i64) {
+        self.undone.store(self.tallied(0) - self.tallied(2) - rows, Ordering::Relaxed);
     }
 
     /// Goes on with what was counted for another heap, whose place it takes in a table.
@@ -1866,23 +2040,26 @@ impl Heap {
         }
         self.scanned.store(old.scanned.load(Ordering::Relaxed), Ordering::Relaxed);
         self.missed.store(old.missed.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.set_live(if self.page_count() == 0 { 0 } else { old.live() });
     }
 
     /// All that was counted, for the next server.
-    pub fn counted(&self) -> [i64; 11] {
-        let mut out = [0; 11];
+    pub fn counted(&self) -> [i64; 12] {
+        let mut out = [0; 12];
         out.iter_mut().take(8).enumerate().for_each(|(i, n)| *n = self.tallied(i));
         out[8] = self.scanned.load(Ordering::Relaxed);
         out[9] = self.missed.load(Ordering::Relaxed).cast_signed();
         out[10] = self.dead.load(Ordering::Relaxed) as i64;
+        out[11] = self.undone.load(Ordering::Relaxed);
         out
     }
 
-    pub fn count_again(&self, all: &[i64; 11]) {
+    pub fn count_again(&self, all: &[i64; 12]) {
         all.iter().take(8).enumerate().for_each(|(i, n)| self.count(i, n.cast_unsigned()));
         self.scanned.fetch_max(all[8], Ordering::Relaxed);
         self.missed.fetch_add(all[9].cast_unsigned(), Ordering::Relaxed);
         self.dead.fetch_add(all[10] as usize, Ordering::Relaxed);
+        self.undone.fetch_add(all[11], Ordering::Relaxed);
     }
 
     /// What was counted of one of the kinds that `Tally` has.
@@ -2016,6 +2193,7 @@ impl Table {
             (_, Some(other)) => Err(other),
             (new, None) => {
                 self.heap.tally(w.stripe, 0);
+                note_change(&self.heap, 1);
                 self.note(w, changes::INSERT, &[], bytes)?;
                 Ok(new)
             }
@@ -2124,6 +2302,7 @@ impl Table {
             let Change::Update(bytes) = decided else {
                 heap.log(db, &mut page, wal::DELETE, own.xid, &[at], &[])?;
                 heap.dead.fetch_add(1, Ordering::Relaxed);
+                note_change(&self.heap, -1);
                 drop(page);
                 crate::serial::wrote(self, own.xid, &[&old], now.xmin)?;
                 self.note(w, changes::DELETE, &old, &[])?;
@@ -2132,11 +2311,15 @@ impl Table {
             let known: &[u8] = if strength == Strength::Update || self.replica.0 == b'f' { &old } else { &[] };
             let same_keys = self.same_keys(&old, &bytes, false)?;
             let short = self.squeezed(&bytes, Some(&old));
-            if same_keys && !page.fits(short.len()) {
+            let mut has_room = same_keys && page.fits(short.len());
+            if same_keys && !has_room {
                 let pruned = page.prune(page_of(at), &db.txns, db.txns.oldest());
-                heap.log_pruned(db, &mut page, page_of(at), &pruned)?;
+                if !pruned.is_empty() {
+                    heap.log_pruned(db, &mut page, page_of(at), &pruned)?;
+                    has_room = page.fits(short.len());
+                }
             }
-            if same_keys && page.fits(short.len()) {
+            if has_room {
                 heap.tally(w.stripe, 3);
                 let new = tid(page_of(at), page.add(Kind::HeapOnly, own.xid, &short));
                 at_mut(&mut page.slots, slot).next = new;
@@ -2199,6 +2382,7 @@ impl Table {
         let oldest = db.txns.oldest();
         let count = self.heap.page_count();
         let mut dead: HashSet<Tid> = HashSet::new();
+        let mut live = 0;
         for i in 0..count {
             if is_over() {
                 return Ok(());
@@ -2207,6 +2391,8 @@ impl Table {
             {
                 let now = page.read();
                 if now.is_open() {
+                    now.refills.store(true, Ordering::Relaxed);
+                    live += now.rows();
                     page.note_open(&now);
                     continue;
                 }
@@ -2214,10 +2400,13 @@ impl Table {
             let frame = page;
             let mut page = frame.write();
             let pruned = page.tidy(i, &db.txns, oldest);
+            page.refills.store(true, Ordering::Relaxed);
             self.heap.log_pruned(db, &mut page, i, &pruned)?;
             frame.note_open(&page);
+            live += page.rows();
             dead.extend(page.slots.iter().enumerate().filter(|(_, s)| s.kind == Kind::Dead).map(|(j, _)| tid(i, j)));
         }
+        self.heap.set_live(live);
         if !dead.is_empty() {
             for index in &self.indexes {
                 index.tree.remove(&dead);
@@ -2243,7 +2432,7 @@ impl Table {
                         note_pruned(&mut freed, j, s);
                     }
                 }
-                page.trim();
+                page.trim(true);
                 self.heap.log(db, &mut page, wal::FREE, 0, &[i as u64], &freed)?;
                 frame.note_open(&page);
             }
