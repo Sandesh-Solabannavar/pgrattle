@@ -96,7 +96,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 - **Memory:** sorts, joins, grouping, window functions, results of `WITH` and `DISTINCT` in aggregates spill to disk. Not so `array_agg` and the like, the rows that a recursive `UNION` compares, 16 bytes for each row of a window's partition, and about 280 bytes for each 8 KB page of tables.
 - **Own types** need input and output functions of a built-in type, since C can't be loaded. Index methods that users make are only remembered.
 - **XML:** the default attributes of a document's own DTD aren't filled in.
-- **Upgrades:** 0.9 can read the data folders of 0.8, 0.7 and 0.6, which can't read them afterwards. From older ones, move the data with `pg_dump`.
+- **Upgrades:** 0.9.1 can read the data folders of 0.9, 0.8, 0.7 and 0.6, which can't read them afterwards. From older ones, move the data with `pg_dump`.
 - **100 prepared transactions** at most. No `peer`, `ident`, LDAP or other outside ways to log in.
 - **`EXPLAIN`** has PostgreSQL's form and estimates rows like it, but its costs are rough.
 - **Slower than PostgreSQL**, by up to 1.4 times: `LIKE 'ab%'` over many rows, `EXCEPT`, `array_agg`, `jsonb_pretty`, and large `DELETE`s.
@@ -106,7 +106,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 
 ## Benchmark
 
-`bench/all.sh` runs PostgreSQL 18.7, [pgrust](https://github.com/malisper/pgrust) 0.4-beta and this in the same container image with the same client, one after the other. `results/` has each measurement. pgrattle is compiled with a [profile](dev/profile) of which code runs often, made without the benchmark's queries, and that alone gives about 13% on small transactions. The other two are the builds that their projects publish.
+`bench/all.sh` runs PostgreSQL 18.7, [pgrust](https://github.com/malisper/pgrust) 0.4-beta and this in the same container image with the same client, one after the other. `results/` has each measurement. They are of 0.9: 0.9.1 only corrects the join of a table with itself. pgrattle is compiled with a [profile](dev/profile) of which code runs often, made without the benchmark's queries, and that alone gives about 13% on small transactions. The other two are the builds that their projects publish.
 
 | | PostgreSQL 18.7 | pgrust 0.4 | pgrattle |
 |---|---|---|---|
