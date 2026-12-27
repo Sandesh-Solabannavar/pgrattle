@@ -15,7 +15,7 @@ dev/fetch.sh        # Rattle, a compiler, PostgreSQL 18.6's source and pgrust, 1
 dev/build.sh && sha256sum -c results/pgrattle.sha256      # 25 seconds
 ```
 
-Builds are deterministic, so you get the file of our release and of our benchmark, bit for bit. You can also use the release for the other steps: unpack it and give its path instead of `run/pgrattle`.
+Builds are deterministic, so you get the file of our release, bit for bit. Our benchmark ran with 0.9, whose source only lacks a fix. You can also use the release for the other steps: unpack it and give its path instead of `run/pgrattle`.
 
 **The compiler is the weak spot.** Anthropic publishes Rattle's source but no binary, and building it takes hours. We used [another person's build](https://github.com/psiloceyeben/rattle-compiler/actions/runs/51012593138) of commit `3237c14`, made by GitHub's machines, with the hash `f33002fb…`. We didn't check that it is that source, and a bad compiler could put anything into our binary. GitHub keeps it until 2027-03-22. To leave it out, [build your own](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source) and run `COMPILER=/path/to/rattle dev/build.sh`. We haven't done that, so we can't say whether you will get the same file.
 
