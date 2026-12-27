@@ -6,9 +6,9 @@
 use crate::ast::{ExplainOptions, FrameMode, Op, SetOp};
 use crate::derive::unkeyed;
 use crate::catalog::{quote_name, schema_name};
-use crate::deparse::{show_as, type_of};
+use crate::deparse::type_of;
 use crate::estimate::{Rel, Rels, Way, whole};
-use crate::expr::{Agg, AggFunc, Edge, Over, SetCall, Stage, SubKind, WinFunc, X, from_rows, is_same, rewrite, split};
+use crate::expr::{Agg, AggFunc, Edge, Over, Pick, SetCall, Stage, SubKind, WinFunc, X, from_rows, is_same, rewrite, split};
 use crate::heap::{Column, Index, Table};
 use crate::modify::Modify;
 use crate::only::Only;
@@ -40,6 +40,12 @@ pub struct Count {
     pub is_whole: bool,
     /// How many rows a `MERGE` has inserted, updated, deleted and skipped.
     pub acts: [u64; 4],
+    /// How much it kept at once in memory, and how much of that in files.
+    pub bytes: u64,
+    pub disk: u64,
+    /// Whether it only kept the first rows.
+    pub is_top: bool,
+    pub kept: u64,
 }
 
 /// Counts by where the nodes are in memory, for `EXPLAIN ANALYZE`.
@@ -59,16 +65,43 @@ impl Probe {
         count.total += new.total;
         count.is_whole |= new.is_whole;
         count.acts.iter_mut().zip(new.acts).for_each(|(n, more)| *n += more);
+        (count.bytes, count.disk, count.kept) = (count.bytes.max(new.bytes), count.disk.max(new.disk), count.kept.max(new.kept));
+        count.is_top |= new.is_top;
     }
 
-    fn get(&self, node: usize) -> Option<Count> {
+    pub fn get(&self, node: usize) -> Option<Count> {
         self.0.lock().get(&node).copied()
     }
+}
+
+/// An expression as SQL, which is all on one line here, unlike in definitions.
+fn show_as(x: &X, ty: Option<Ty>, columns: &[Column]) -> String {
+    let text = crate::deparse::show_as(x, ty, columns);
+    if text.contains("CASE\n") { text.replace("\n    WHEN ", " WHEN ").replace("\n    ELSE ", " ELSE ").replace("\nEND", " END") } else { text }
 }
 
 /// Where a node is in memory.
 pub fn place<T>(node: &T) -> usize {
     node as *const T as usize
+}
+
+/// Where a node's list is that has something in it.
+pub fn spot<T>(list: &[T]) -> usize {
+    list.as_ptr() as usize
+}
+
+/// What there is to say of a whole statement.
+#[derive(Default, Drop)]
+pub struct More {
+    pub times: Vec<(&'static str, f64)>,
+    /// How many bytes the server grew by while it planned.
+    pub grown: u64,
+    /// How long its rows took to write as for a client, and how many bytes they were.
+    pub written: (u64, u64),
+}
+
+fn kilobytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1024)
 }
 
 #[unconfined]
@@ -151,6 +184,8 @@ pub struct Explainer {
     options: ExplainOptions,
     /// What a log says before the plan.
     pub heads: Vec<(&'static str, String)>,
+    /// The number of its statement, if that isn't the one inside the last.
+    pub number: Option<i64>,
     /// Whether columns are shown with their table's name.
     is_long: bool,
     probe: Option<Arc<Probe>>,
@@ -245,7 +280,17 @@ fn is_hash(index: Option<&Arc<Index>>) -> bool {
 /// Takes those conditions out that all rows of an index's range fulfil.
 pub fn leave_out(path: &Path, conditions: &mut Vec<X>) {
     if let Path::Index { .. } | Path::Each { .. } = path {
-        let used = bounds_of(path);
+        let mut used = Vec::new();
+        for x in bounds_of(path) {
+            match x {
+                // Each of several bounds from which the best is picked.
+                X::Cmp(op, key, by) if matches!(&*by, X::Pick(Pick::Highest | Pick::Lowest, _)) => {
+                    let X::Pick(_, all) = *by else { continue };
+                    used.extend(all.into_iter().map(|v| X::Cmp(op, key.clone(), Box::new(v))));
+                }
+                x => used.push(x),
+            }
+        }
         conditions.retain(|x| !used.iter().any(|u| crate::only::is_turned(x, u)));
     }
 }
@@ -443,6 +488,7 @@ impl Explainer {
         Explainer {
             options: options.clone(),
             heads: Vec::new(),
+            number: None,
             is_long: ranges > 1 || options.verbose,
             probe,
             walk: None,
@@ -522,7 +568,7 @@ impl Explainer {
             rel.rows = s.rows;
             rel
         });
-        Rels { rels: rels.collect(), columns: &self.origins, probes: Vec::new(), times: std::cell::Cell::new(1.0) }
+        Rels { rels: rels.collect(), columns: &self.origins, probes: Vec::new(), times: std::cell::Cell::new(1.0), spare: None }
     }
 
     /// How many rows some conditions leave.
@@ -721,6 +767,42 @@ impl Explainer {
         n
     }
 
+    /// How a sort was done.
+    fn show_sort(&self, n: &mut Node, spot: usize) {
+        let Some(count) = self.probe.as_ref().and_then(|p| p.get(spot)).filter(|_| n.title == "Sort") else { return };
+        let method = if count.disk > 0 { "external merge" } else if count.is_top { "top-N heapsort" } else { "quicksort" };
+        let (kind, size) = if count.disk > 0 { ("Disk", kilobytes(count.disk)) } else { ("Memory", kilobytes(count.bytes)) };
+        if self.options.format.is_empty() {
+            return n.lines.push(("Sort Method", Data::Text(format!("{method}  {kind}: {size}kB"))));
+        }
+        n.lines.push(("Sort Method", Data::Text(method.to_string())));
+        n.lines.push(("Sort Space Used", Data::Bare(size.to_string())));
+        n.lines.push(("Sort Space Type", Data::Text(kind.to_string())));
+    }
+
+    /// How much a node kept to read it again.
+    fn show_storage(&self, n: &mut Node, spot: usize) {
+        let Some(count) = self.probe.as_ref().and_then(|p| p.get(spot)) else { return };
+        let (kind, size) = if count.disk > 0 { ("Disk", kilobytes(count.disk)) } else { ("Memory", kilobytes(count.bytes)) };
+        if self.options.format.is_empty() {
+            return n.lines.push(("Storage", Data::Text(format!("{kind}  Maximum Storage: {size}kB"))));
+        }
+        n.lines.push(("Storage", Data::Text(kind.to_string())));
+        n.lines.push(("Maximum Storage", Data::Bare(size.to_string())));
+    }
+
+    fn show_hash(&self, n: &mut Node, spot: usize) {
+        let Some(count) = self.probe.as_ref().and_then(|p| p.get(spot)) else { return };
+        let (buckets, parts, size) = (count.kept.max(1024).next_power_of_two(), if count.disk > 0 { crate::spill::PARTS } else { 1 }, kilobytes(count.bytes));
+        if self.options.format.is_empty() {
+            let before = if parts > 1 { " (originally 1)" } else { "" };
+            return n.lines.push(("Buckets", Data::Text(format!("{buckets}  Batches: {parts}{before}  Memory Usage: {size}kB"))));
+        }
+        for (key, number) in [("Hash Buckets", buckets), ("Original Hash Buckets", buckets), ("Hash Batches", parts as u64), ("Original Hash Batches", 1), ("Peak Memory Usage", size)] {
+            n.lines.push((key, Data::Bare(number.to_string())));
+        }
+    }
+
     /// What a scan of an index did, and how many rows it had to look at if it only reads that.
     fn looks(&self, n: &mut Node, place: usize, is_only: bool) {
         if let Some(probe) = &self.probe {
@@ -798,7 +880,9 @@ impl Explainer {
         };
         let mut shown = quote_name(name);
         let mut schema_shown = None;
-        if let (true, Some(schema)) = (self.options.verbose, schema_name(schema)) {
+        let is_own = schema != 0 && crate::settings::ask(|s| s.temporary) == schema;
+        let schema = if is_own { Some("pg_temp".to_string()) } else { schema_name(schema) };
+        if let (true, Some(schema)) = (self.options.verbose, schema) {
             shown = format!("{}.{shown}", quote_name(&schema));
             schema_shown = Some(schema);
         }
@@ -1265,6 +1349,7 @@ impl Explainer {
             }
             if !sorted.starts_with(&keys) {
                 below = sort_node(below, keys.clone());
+                self.show_sort(&mut below, spot(part(overs, members.start, overs.len())) + 1);
                 (below.outs, below.place, below.inside) = (outs.clone(), inside, inside);
                 self.close(&mut below);
                 sorted = keys;
@@ -1282,6 +1367,7 @@ impl Explainer {
             (own.place, own.inside) = (inside, inside);
             own.cost += own.rows * TUPLE;
             own.lines.push(("Window", Data::Text(format!("{name} AS {text}"))));
+            let at_storage = spot(part(overs, members.start, overs.len()));
             own.outs = outs.clone();
             for i in members {
                 let over = at(overs, i);
@@ -1321,6 +1407,7 @@ impl Explainer {
                 let texts = self.show_all(&runs);
                 own.line("Run Condition", all_of(&texts));
             }
+            self.show_storage(&mut own, at_storage);
             is_closed = false;
             below = own;
         }
@@ -1633,6 +1720,7 @@ impl Explainer {
                     (kept.place, kept.inside) = (at_inner, at_inner);
                     kept.outs = kept.kids.first().map_or(Vec::new(), |k| k.2.outs.clone());
                     kept.start = if is_hash { kept.cost } else { 0.0 };
+                    if is_hash { self.show_hash(&mut kept, place(&**j)) } else { self.show_storage(&mut kept, place(&**j)) }
                     kept
                 } else {
                     inner
@@ -1823,6 +1911,7 @@ impl Explainer {
                 let mut outs = below.outs.clone();
                 outs.truncate(*width);
                 let mut n = presorted(sort_node(below, texts), known.map(|k| k.1));
+                self.show_sort(&mut n, spot(keys));
                 n.outs = outs;
                 n
             }
@@ -1924,7 +2013,13 @@ impl Explainer {
                 }
                 x => x,
             };
-            texts.push(format!("{}{}", self.show(&x), order_word(*desc, *nulls_first)));
+            let of = if let X::Col(c) = &x { self.origins.get(*c).copied().flatten() } else { None };
+            let own = of.and_then(|(rel, i)| self.sources.get(rel)?.table.as_ref()?.0.columns.get(i).map(|c| (c.collation, c.ty)));
+            let coll = match own {
+                Some((coll, ty)) if coll != 0 && coll != crate::system::collation(ty) => format!(" COLLATE {}", crate::collation::shown(coll)),
+                _ => String::new(),
+            };
+            texts.push(format!("{}{coll}{}", self.show(&x), order_word(*desc, *nulls_first)));
         }
         texts
     }
@@ -2233,6 +2328,7 @@ impl Explainer {
         for (key, value) in &n.lines {
             out.push((key.to_string(), value.clone()));
         }
+        out.append(&mut self.blocks());
         let is_part = matches!(counted, Some(Some(c)) if c.is_whole) || is_part && counted.is_none();
         if !n.kids.is_empty() {
             let kids = n.kids.iter().map(|(r, name, kid)| self.data(kid, Some((r, name)), is_part)).collect();
@@ -2241,8 +2337,36 @@ impl Explainer {
         Data::Group(out)
     }
 
+    /// Which blocks went through PostgreSQL's buffers. There are none here, as tables are read in place.
+    fn blocks(&self) -> Vec<(String, Data)> {
+        let mut out = Vec::new();
+        if self.options.buffers {
+            for kind in ["Shared", "Local", "Temp"] {
+                let whats: &[&str] = if kind == "Temp" { &["Read", "Written"] } else { &["Hit", "Read", "Dirtied", "Written"] };
+                out.extend(whats.iter().map(|what| (format!("{kind} {what} Blocks"), Data::Bare("0".to_string()))));
+            }
+            if crate::settings::current().get("track_io_timing").as_deref() == Some("on") {
+                for kind in ["Shared", "Local", "Temp"] {
+                    out.extend(["Read", "Write"].map(|what| (format!("{kind} I/O {what} Time"), Data::Bare("0.000".to_string()))));
+                }
+            }
+        }
+        out
+    }
+
+    /// Settings that matter for plans and aren't as they come, in the order of their names.
+    fn settings(&self) -> Vec<(String, String)> {
+        if !self.options.settings {
+            return Vec::new();
+        }
+        let now = crate::settings::current();
+        let names = crate::catalog::setting_names().into_iter().filter(|n| now.is_changed(n) && crate::catalog::flags(n).any(|f| f == "EXPLAIN"));
+        names.map(|n| (n.to_string(), now.get(n).unwrap_or_default())).collect()
+    }
+
     /// All lines for a statement, whose number `statements` may know. `effects` are the queries of its `WITH` that change something.
-    pub fn explain(&mut self, plan: &Plan, effects: &[(usize, Arc<crate::plan::Query>, String)], times: &[(&'static str, f64)]) -> Vec<String> {
+    pub fn explain(&mut self, plan: &Plan, effects: &[(usize, Arc<crate::plan::Query>, String)], more: &More) -> Vec<String> {
+        let times = &more.times;
         let mut plans: Vec<&Plan> = Vec::new();
         match plan {
             Plan::Ruled(r) => plans = r.inputs(),
@@ -2266,7 +2390,7 @@ impl Explainer {
             roots.push(n);
         }
         let mut out = Vec::new();
-        let number = if self.options.verbose { crate::statements::explained() } else { None };
+        let number = if self.options.verbose { self.number.or_else(|| crate::statements::explained(true)) } else { None };
         if self.options.format.is_empty() {
             out.extend(self.heads.iter().map(|(key, text)| format!("{key}: {text}")));
             for (i, n) in roots.iter().enumerate() {
@@ -2275,22 +2399,55 @@ impl Explainer {
                 }
                 self.write(n, 0, false, &mut out);
             }
+            let settings = self.settings();
+            if !settings.is_empty() {
+                out.push(format!("Settings: {}", settings.iter().map(|(name, value)| format!("{name} = '{value}'")).collect::<Vec<_>>().join(", ")));
+            }
             if let Some(n) = number {
                 out.push(format!("{NUMBER}: {n}"));
             }
+            if self.options.memory {
+                let size = kilobytes(more.grown);
+                out.extend(["Planning:".to_string(), format!("  Memory: used={size}kB  allocated={size}kB")]);
+            }
             out.extend(times.iter().map(|(key, ms)| format!("{key}: {ms:.3} ms")));
+            if let Some(is_binary) = self.options.serialize {
+                let time = if self.options.timing { format!("time={:.3} ms  ", more.written.0 as f64 / 1e6) } else { String::new() };
+                let line = format!("Serialization: {time}output={}kB  format={}", kilobytes(more.written.1), if is_binary { "binary" } else { "text" });
+                out.insert(out.len() - usize::from(times.last().is_some_and(|t| t.0 == "Execution Time")), line);
+            }
             return out;
         }
         let mut queries = Vec::new();
         for n in &roots {
             let mut one: Vec<(String, Data)> = self.heads.iter().map(|(key, text)| (key.to_string(), Data::Text(text.clone()))).collect();
             one.push(("Plan".to_string(), self.data(n, None, false)));
+            if self.options.settings {
+                one.push(("Settings".to_string(), Data::Group(self.settings().into_iter().map(|(name, value)| (name, Data::Text(value))).collect())));
+            }
             if let Some(n) = number {
                 one.push((NUMBER.to_string(), Data::Bare(n.to_string())));
+            }
+            let mut planning = self.blocks();
+            if self.options.memory {
+                planning.extend(["Memory Used", "Memory Allocated"].map(|key| (key.to_string(), Data::Bare(kilobytes(more.grown).to_string()))));
+            }
+            if !planning.is_empty() {
+                one.push(("Planning".to_string(), Data::Group(planning)));
             }
             for (i, (key, ms)) in times.iter().enumerate() {
                 if i == 1 {
                     one.push(("Triggers".to_string(), Data::Groups("Trigger", Vec::new())));
+                    if let Some(is_binary) = self.options.serialize {
+                        let mut group = Vec::new();
+                        if self.options.timing {
+                            group.push(("Time".to_string(), Data::Bare(format!("{:.3}", more.written.0 as f64 / 1e6))));
+                        }
+                        group.push(("Output Volume".to_string(), Data::Bare(kilobytes(more.written.1).to_string())));
+                        group.push(("Format".to_string(), Data::Text(if is_binary { "binary" } else { "text" }.to_string())));
+                        group.append(&mut self.blocks());
+                        one.push(("Serialization".to_string(), Data::Group(group)));
+                    }
                 }
                 one.push((key.to_string(), Data::Bare(format!("{ms:.3}"))));
             }

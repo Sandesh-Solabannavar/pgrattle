@@ -38,14 +38,14 @@ pair() {
       a int[], ta text[], m mood, s small, r int4range, ip inet, bo bool, bi bit(3), g int generated always as (i * 2) stored);
     create table load(id int generated always as identity primary key, v int, t text); create table keyless(a int, b text); alter table keyless replica identity full;
     create table picked(id int primary key, v int not null, hidden text, unique (id, v)); alter table picked replica identity using index picked_id_v_key; create table parts(id int, v text, primary key (id)) partition by range (id);
-    create table other(id int primary key); create table late(id int primary key); create schema \"My s\"; create table \"My s\".\"T 1\"(\"Id\" int primary key, \"Va l\" text);"
+    create table twice(id int primary key, x int, y int generated always as (x * 2) virtual); create table other(id int primary key); create table late(id int primary key); create schema \"My s\"; create table \"My s\".\"T 1\"(\"Id\" int primary key, \"Va l\" text);"
   at $a -c "$tables create table parts_1 partition of parts for values from (0) to (100); create table parts_2 partition of parts for values from (100) to (1000);
     insert into kinds select g, g, g / 7.0, g / 3.0, repeat('ü', g), 'v' || g, 'c', '\\x00ff', '2024-01-01'::date + g, '2024-01-01 10:00+02'::timestamptz + g * interval '1 hour',
       g * interval '1 day 2 hours', '00000000-0000-0000-0000-000000000001', '{\"a\": [1, null]}', '{\"b\":  1}', array[g, null], array['x,y', '\"', ''], 'ok', g, int4range(g, g + 5), '10.0.0.1/8', true, b'101' from generate_series(1, 20) g;
     insert into kinds(id) values (100); insert into load(v, t) select g, repeat('x', g % 300) from generate_series(1, 20000) g;
     insert into keyless values (1, 'a'), (1, 'a'), (2, null); insert into picked select g, g, 'secret' from generate_series(1, 20) g; insert into parts select g, 'p' || g from generate_series(1, 200) g;
-    insert into \"My s\".\"T 1\" values (1, 'eins');
-    create publication most for table kinds, load, keyless, \"My s\".\"T 1\"; create publication few for table picked (id, v) where (v > 5), parts with (publish_via_partition_root = true);" | grep ERROR
+    insert into \"My s\".\"T 1\" values (1, 'eins'); insert into twice values (1, 1), (2, 9);
+    create publication most for table kinds, load, keyless, \"My s\".\"T 1\"; create publication few for table picked (id, v) where (v > 5), twice where (y > 10), parts with (publish_via_partition_root = true);" | grep ERROR
   at $b -c "$tables alter table picked drop column hidden; alter table picked add extra int default 7; create table parts_all partition of parts default;" | grep ERROR
   # Something writes while the tables are copied.
   (for i in $(seq 40); do at $a -c "insert into load(v, t) select $i, 'during'; update load set v = v + 1 where id % 1000 = $i; delete from load where id = $((i + 5000))"; done > /dev/null) & local writer=$!
@@ -55,6 +55,7 @@ pair() {
   local picked_a='select id, v, 7 from picked where v > 5 order by id' picked_b='select * from picked order by id' parts='select * from parts order by id'
   same "all types" "$kinds"; wait $writer; same "a table that changes meanwhile" "$load"
   same "conditions and columns" "$picked_a" "$picked_b"; same "partitions" "$parts"; same "quoted names" 'select * from "My s"."T 1"'
+  at $a -c "insert into twice values (3, 5), (4, 6)"; same "conditions on virtual columns" "select * from twice where y > 10 order by id" "select * from twice order by id"
   at $a -c "begin; update kinds set id = id + 1000, t = 'new' where id < 5; update kinds set t = null, a = null, m = 'sad' where id = 7; delete from kinds where id = 9; savepoint x; delete from kinds; rollback to x;
       insert into kinds(id, i) values (200, 3); commit; begin; insert into kinds(id) values (201); rollback;
     update keyless set b = 'c' where a = 2; delete from keyless where ctid = (select min(ctid) from keyless where a = 1); update picked set v = 1 where id = 10; update picked set v = 50 where id = 2; update picked set v = v + 1 where id = 15;
@@ -70,6 +71,9 @@ pair() {
   (for i in $(seq 100); do at $a -c "insert into load(v, t) select g, 'kill $i' from generate_series(1, 50) g; update load set v = v + 1 where id = $i"; done > /dev/null) & writer=$!
   sleep 0.7; stop "$1" $a; start "$1" $a; wait $writer; same "after the publisher was killed" "$load"
   at $a -c "alter publication most add table other; insert into other values (1), (2)"; at $b -c "alter subscription sub refresh publication"; at $a -c "insert into other values (3)"; same "another table" 'select * from other order by 1'
+  # Rows are published as the publication was when they were written.
+  at $a -c "insert into other values (4)" -c "alter publication most drop table other" -c "insert into other values (5)" -c "alter publication most add table other" -c "insert into other values (6)" | grep ERROR
+  is "a publication that changes" "$(for _ in $(seq 100); do got=$(at $b -c "select string_agg(id::text, ' ' order by id) from other"); [[ $got == *6 ]] && break; sleep 0.1; done; echo "$got")" "1 2 3 4 6"; at $b -c "insert into other values (5)"
   # One is added while the subscriber is in the middle of a transaction with a row for it, which has to wait for a lock.
   at $a -c "alter publication most add table late"; at $b -c "begin; lock table keyless; select pg_sleep(1.5); commit" > /dev/null & local holder=$!
   sleep 0.5; at $a -c "begin; insert into keyless values (10, 'held'); insert into late values (1); commit"; sleep 0.5; at $b -c "alter subscription sub refresh publication"
@@ -98,7 +102,13 @@ pair() {
   at $a -c "begin; insert into load(v, t) select g, 'large' from generate_series(1, 3000) g; savepoint a; insert into load(v, t) select g, 'gone' from generate_series(1, 3000) g; savepoint b; update load set v = v + 1 where t = 'large'; rollback to a;
     insert into load(v, t) select g, 'more' from generate_series(1, 3000) g; release a; delete from load where t = 'large' and v < 9; commit; begin; insert into load(v, t) select g, 'never' from generate_series(1, 5000) g; rollback"
   same "large ones" "$load"; is "they were streamed" "$(for _ in $(seq 100); do got=$(at $a -c "select stream_txns > 0 from pg_stat_replication_slots"); [[ $got == t ]] && break; sleep 0.1; done; echo "$got"; [[ $got == t ]] || at $a -c "select * from pg_stat_replication_slots" -c "show logical_decoding_work_mem")" t
-  is "states" "$(at $b -c 'select srsubstate, count(*) from pg_subscription_rel group by 1')" 'r|8'
+  # Two at once, whose table is locked there until more of them waits than is kept in memory.
+  at $b -c "begin; lock table load in share mode; select pg_sleep(3); commit" > /dev/null & sleep 0.3
+  at $a -c "begin; insert into load(v, t) select g, 'huge' || repeat('x', 2000) from generate_series(1, 12000) g; savepoint a; insert into load(v, t) values (1, 'huge no'); rollback to a; insert into load(v, t) values (2, 'huge yes'); commit" &
+  local two=$!; at $a -c "begin; insert into load(v, t) select g, 'huge' || g from generate_series(1, 9000) g; select pg_sleep(1); delete from load where t like 'huge%' and v % 3 = 0; commit" > /dev/null; wait $two
+  same "two huge ones" "select count(*), sum(v), sum(length(t)), min(t), count(distinct t) from load"; at $a -c "delete from load where t like 'huge%'"; same "gone again" "$load"
+  [[ $2 != pgrattle ]] || is "through a file" "$(grep -c 'will serialize the remaining changes' "$d/$b.log")" 1
+  is "states" "$(at $b -c 'select srsubstate, count(*) from pg_subscription_rel group by 1')" 'r|9'
   is "the slot" "$(at $a -c "select slot_name, plugin, slot_type, database, temporary, active from pg_replication_slots; select application_name, state from pg_stat_replication")" $'sub|pgoutput|logical|postgres|f|t\nsub|streaming'
   is "dropping it" "$(at $b -c 'drop subscription sub'; at $a -c 'select count(*) from pg_replication_slots')" $'NOTICE:  dropped replication slot "sub" on publisher\n0'
   # Each follows the other, without sending back what came from there.

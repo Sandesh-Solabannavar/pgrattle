@@ -36,6 +36,7 @@ is "a backup" "$(base -D "$d/one" -c fast -l first)" ""; least=$(at $port -c "se
 is "verified" "$("$bin/pg_verifybackup" -n "$d/one" 2>&1)" "backup successfully verified"
 check "a backup" "$d/one" 1
 is "an archive" "$(base -D "$d/two" -Ft -X fetch -c fast)" ""
+is "an archive of a server that does nothing" "$(base -D "$d/quiet" -Ft -c fast; base -D "$d/quiet2" -Ft -c fast)" ""; rm -rf "$d/quiet" "$d/quiet2"
 mkdir "$d/two/data"; tar xf "$d/two/base.tar" -C "$d/two/data"; chmod 700 "$d/two/data"; check "an archive" "$d/two/data" "$least"
 is "without a log" "$(base -D "$d/three" -X none --no-manifest -c fast 2>&1)" "NOTICE:  WAL archiving is not enabled; you must ensure that all required WAL segments are copied through other means to complete the backup"
 # It needs none if nothing was written meanwhile.

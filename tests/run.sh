@@ -8,6 +8,7 @@ suite() {
         expected | login | again | prepared | inverted | spill | settings | replication | backup | standby | archive | tls | foreign | access | failover) tests/box.sh "$bin" bash $t/$1.sh /server ;;
         crash) tests/box.sh "$bin" bash $t/crash.sh /server 5505 "${ROUNDS:-3}" ;;
         crash-16mb) MEMORY=16 tests/box.sh "$bin" bash $t/crash.sh /server 5505 "${ROUNDS:-3}" ;;
+        power) docker build -q -t pgrattle-power tests/power > /dev/null && CUTS=${CUTS:-20} PG_IMAGE=pgrattle-power tests/box.sh "$bin" bash $t/crash.sh /server 5505 ;;
         fuzz) tests/box.sh "$bin" bash $t/with.sh /server $t/fuzz.sh > $o/fuzz.got && python3 tests/cmp.py tests/fuzz.want $o/fuzz.got 20 ;;
         changes) tests/changes.sh "$bin" ${SEEDS:-1 2 3} ;;
         *) echo "There is no suite $1."; false ;;

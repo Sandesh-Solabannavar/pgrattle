@@ -5,12 +5,12 @@ Research experiment. Not a product, and not a complete port of PostgreSQL.
 > [!WARNING]
 > pgrattle is not security audited, and no person has reviewed its code or its cryptography. Do not use it in production, for data that you can't lose, or on a network that you don't trust.
 
-A server that speaks PostgreSQL 18's protocol and SQL, written in native [Rattle](https://github.com/anthropics/rattle), Anthropic's language: 153,928 lines in 163 `.rt` files. `psql`, `pg_dump`, `pgbench`, Django, SQLAlchemy, asyncpg, Sequelize, Knex and TypeORM work with it. 15 applications installed themselves on it and answered, such as Nextcloud, Odoo, Keycloak and Metabase.
+A server that speaks PostgreSQL 18's protocol and SQL, written in native [Rattle](https://github.com/anthropics/rattle), Anthropic's language: 159,359 lines in 169 `.rt` files. `psql`, `pg_dump`, `pgbench`, Django, SQLAlchemy, asyncpg, Sequelize, Knex and TypeORM work with it. 15 applications installed themselves on it and answered, such as Nextcloud, Odoo, Keycloak and Metabase.
 
 What to know first:
 
-- Claude, an AI model, wrote it in four days, from 24 to 27 December 2026. No person has reviewed the code.
-- It isn't a complete port. 95.4% of the statements in PostgreSQL's own regression tests give the expected output. [What it lacks](#what-it-lacks) has the rest.
+- Claude, an AI model, wrote it in five days, from 24 to 28 December 2026. No person has reviewed the code.
+- It isn't a complete port. 96.0% of the statements in PostgreSQL's own regression tests give the expected output. [What it lacks](#what-it-lacks) has the rest.
 - Nothing is proved, though Rattle is made for proofs. It is built with `--unproved`.
 - Its files are its own: PostgreSQL can't read them, nor the other way round. Use `pg_dump` to move data.
 - It isn't a project of PostgreSQL's, Anthropic's or pgrust's, and none of them endorse it.
@@ -20,16 +20,16 @@ What to know first:
 | Claim | Check it with | What we got |
 |---|---|---|
 | The published binary is this source | `dev/build.sh` | the same file, bit for bit: [pgrattle.sha256](results/pgrattle.sha256) |
-| 95.4% of PostgreSQL 18.6's regression tests | `tests/regress.sh run/pgrattle` | 51,471 of 53,936 statements, but only 82 of 231 tests as a whole: [each test](results/regress.txt) |
-| 92.4% of its tests for the extensions below | `tests/contrib.sh run/pgrattle` | 7,616 of 8,246 statements, 85 of 149 tests as a whole: [each test](results/contrib.txt) |
+| 96.0% of PostgreSQL 18.6's regression tests | `tests/regress.sh run/pgrattle` | 51,761 of 53,936 statements, but only 100 of 231 tests as a whole: [each test](results/regress.txt) |
+| 92.4% of its tests for the extensions below | `tests/contrib.sh run/pgrattle` | 7,619 of 8,246 statements, 85 of 149 tests as a whole: [each test](results/contrib.txt) |
 | 90.2% of its tests of sessions that work at the same time | `tests/isolation.sh run/pgrattle` | 1,487 of 1,648 orders of steps, 100 of 122 tests as a whole: [each test](results/isolation.txt) |
-| Many of its tests in Perl of its programs, standbys, subscriptions and logins | `tests/programs.sh run/pgrattle` | 2,989 of the 3,104 checks that ran, 81 of 145 files as a whole: [each file](results/programs.txt). Files that need PostgreSQL's own file formats or modules in C can't pass. |
+| Many of its tests in Perl of its programs, standbys, subscriptions and logins | `tests/programs.sh run/pgrattle` | 19,010 of the 19,090 checks that ran, 129 of 183 files as a whole: [each file](results/programs.txt). Four fifths of the checks are `pg_dump`'s. Files that need PostgreSQL's own file formats or modules in C can't pass. |
 | Commits survive `kill -9`, sessions are isolated, and more | `tests/run.sh run/pgrattle` | [all 22 suites pass](results/suites.txt) |
 | Usual clients work | `tests/clients.sh run/pgrattle` | [the same steps work as with PostgreSQL](results/clients.txt) |
 | So do whole applications | `tests/apps.sh run/pgrattle` | [all 15 install themselves and answer](results/apps.txt). We tested little beyond that. |
 | Faster than PostgreSQL 18.7 and pgrust 0.4 on one benchmark | `bench/all.sh run/pgrattle` | [the table below](#benchmark) |
-| But not on everything | `bench/wide.sh run/pgrattle` | [7 of 163 statements are slower than on PostgreSQL, by up to 1.4 times](results/wide.txt) |
-| Nor on all joins | `bench/wide.sh run/pgrattle tpch.sql` | [2 of 22 queries like TPC-H's are slower, by up to 1.6 times](results/tpch.txt). They run on data of our own, so these are no TPC-H results. |
+| But not on everything | `bench/wide.sh run/pgrattle` | [6 of 163 statements are slower than on PostgreSQL, by up to 1.4 times](results/wide.txt) |
+| Faster on queries like TPC-H's | `bench/wide.sh run/pgrattle tpch.sql` | [none of 22 queries like TPC-H's is slower than on PostgreSQL](results/tpch.txt). They run on data of our own, so these are no TPC-H results. |
 
 [VERIFY.md](VERIFY.md) goes through it step by step, and says what each check doesn't show. [GitHub's machines](../../actions/workflows/verify.yml) also run all but the benchmarks for each pull request, which has to pass.
 
@@ -56,21 +56,21 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 | Transactions | read committed, repeatable read, serializable as PostgreSQL does it, savepoints, row locks, PostgreSQL's eight table locks, deadlock detection, advisory locks, two-phase commit |
 | Storage | write-ahead log with group commit, checkpoints in the background, tables larger than memory, automatic vacuum, large objects |
 | Planning | joins in the order that costs least by the statistics of `ANALYZE`, which also runs by itself; simple SQL functions become part of the statement |
-| Logical replication | in both directions between pgrattle and PostgreSQL 18: `CREATE PUBLICATION` with row filters and column lists, `CREATE SUBSCRIPTION`, two-phase commits, long transactions sent before they end, slots, also on standbys and kept over a failover, `pgoutput` and `test_decoding` |
+| Logical replication | in both directions between pgrattle and PostgreSQL 18: `CREATE PUBLICATION` with row filters and column lists, `CREATE SUBSCRIPTION`, two-phase commits, long transactions sent before they end and applied in parallel, slots, also on standbys and kept over a failover, `pgoutput` and `test_decoding` |
 | Standby servers | hot standbys that answer queries, also of other standbys, `pg_promote()`, synchronous commits, `recovery_min_apply_delay`, `pg_createsubscriber` |
 | Backups | PostgreSQL's own `pg_basebackup`, also compressed or with the server writing the files, `pg_receivewal`, `pg_backup_start()`, archiving of the log, recovery to a time, a name, a transaction or a place in the log |
 | Data elsewhere | `postgres_fdw`, `file_fdw` and `dblink`, also with partitions that are on another server |
 | Databases | several in one server, each with its own catalog and its own order of texts |
 | Languages | collations by Unicode's rules with ICU's options, also nondeterministic ones, and clients in any of PostgreSQL's encodings but `MULE_INTERNAL` |
 | Settings | `postgresql.conf`, `ALTER SYSTEM`, `pg_reload_conf()`, `-c name=value`, a log in PostgreSQL's formats |
-| Access | Unix sockets, roles, privileges down to columns, `pg_hba.conf` and `pg_ident.conf`, SCRAM passwords, TLS 1.3 with client certificates and revocation lists |
+| Access | Unix sockets, roles, privileges down to columns, `pg_hba.conf` and `pg_ident.conf`, SCRAM passwords, TLS 1.2 and 1.3 with client certificates and revocation lists |
 | Catalogs | `pg_catalog` and `information_schema`, so that `\d` and database tools work |
 | Extensions | `amcheck`, `autoinc`, `bloom`, `btree_gin`, `btree_gist`, `citext`, `cube`, `dblink`, `dict_int`, `dict_xsyn`, `earthdistance`, `file_fdw`, `fuzzystrmatch`, `hstore`, `insert_username`, `intagg`, `intarray`, `isn`, `lo`, `ltree`, `moddatetime`, `pg_buffercache`, `pg_freespacemap`, `pg_prewarm`, `pg_stat_statements`, `pg_trgm`, `pg_visibility`, `pgcrypto`, `pgrowlocks`, `pgstattuple`, `postgres_fdw`, `refint`, `seg`, `sslinfo`, `tablefunc`, `tcn`, `tsm_system_rows`, `tsm_system_time`, `unaccent`, `uuid-ossp`, `xml2`, most of each. Also the modules `auto_explain`, `auth_delay` and `passwordcheck` |
 
 ## Running it
 
 - **A new data folder** is made by the first start, or by `pgrattle init` with the options of PostgreSQL's `initdb`, for another locale, superuser or password.
-- **Control:** `run/pgrattle -D data stop`, `reload`, `promote` and `status` do what `pg_ctl` does. `pg_ctl` itself looks for PostgreSQL's program and doesn't work.
+- **Control:** `run/pgrattle -D data stop`, `reload`, `promote` and `status` do what `pg_ctl` does. `pg_ctl` itself looks for PostgreSQL's program and doesn't work. `run/pgrattle --single -D data postgres` takes statements from the terminal, without a network. A data folder that all users can read, or the group can write to, is refused, as with PostgreSQL: `chmod 700` it.
 - **Restarts:** a bug that Rattle would otherwise make undefined behaviour stops the whole server, and nothing starts it again by itself. Use a supervisor, such as systemd with `Restart=on-abnormal`. Commits are kept.
 - **Access:** the first start writes `pg_hba.conf`, which trusts everyone on the same machine. Change that and give `postgres` a password before listening anywhere else.
 - **Settings:** `postgresql.conf` in the data folder is read at the start and by `select pg_reload_conf()`. Most settings about memory, workers and costs are accepted without effect. `-m` limits the memory for tables.
@@ -83,23 +83,23 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 ## What it lacks
 
 - **Features:** incremental backups, `pg_rewind`, `pg_upgrade`, parallel plans as PostgreSQL shows them, PL/Python and others, extensions written in C, and so `pgvector` and PostGIS.
-- **Languages:** a new server's own databases sort texts by bytes. `CREATE DATABASE … TEMPLATE template0 LOCALE_PROVIDER libc LOCALE 'en_US.UTF-8'`, or an ICU locale, gives one with another order. The orders come from Unicode's CLDR 46. For `en_US.UTF-8`, random texts of letters, digits and common signs sorted as with glibc 2.41, but currency signs next to other signs may not. Range types compare texts by bytes. Databases are always in UTF-8.
-- **Logical replication:** `streaming = parallel` works like `on`, without more workers. A publication counts as it is when a change is read, not when it was made.
+- **Languages:** a new server's own databases sort texts by bytes. `CREATE DATABASE … TEMPLATE template0 LOCALE_PROVIDER libc LOCALE 'en_US.UTF-8'`, or an ICU locale, gives one with another order. The orders come from Unicode's CLDR 46. For `en_US.UTF-8`, random texts of letters, digits and common signs sorted as with glibc 2.41, but currency signs next to other signs may not. Range types compare texts by bytes.
+- **Encodings:** `CREATE DATABASE … ENCODING 'LATIN1' TEMPLATE template0 LOCALE 'C'` and `pgrattle init -E` take all of PostgreSQL's encodings for servers but `MULE_INTERNAL`. Within, all text is kept as UTF-8, so the collation `C` sorts by the characters' numbers, which differs from PostgreSQL in encodings with another order, such as `KOI8R`.
 - **Tools that read PostgreSQL's own files** can't be used: `pg_waldump`, `pg_rewind`, `pg_combinebackup` and `pg_checksums`. `pg_controldata` works, and `pg_verifybackup` for a plain backup needs `-n`.
 - **Replication of all kinds, backups and foreign tables** were tested only with small tables on one machine, never over a slow or broken network.
 - **`postgres_fdw`** sends conditions to the other server, but joins, groups, sorts and limits are done here. Each row that is changed takes two questions.
 - **Definitions only:** tablespaces keep nothing apart.
 - **Read committed:** when a row that `SELECT … FOR UPDATE` wants has changed meanwhile, the whole statement runs again on what is there now. PostgreSQL looks again at that row only, so it may show older rows of the other tables.
 - **Rules** with several actions: a subquery in one of these may see what that action has changed so far.
-- **Accepted but without effect:** most storage parameters, `UNLOGGED`, levels of compression. Virtual generated columns are stored.
+- **Accepted but without effect:** most storage parameters, `UNLOGGED`, levels of compression.
 - **Indexes:** GiST, SP-GiST, BRIN and hash indexes are accepted. Conditions that only GiST or SP-GiST can answer read the whole table.
 - **Memory:** sorts, joins, grouping, window functions, results of `WITH` and `DISTINCT` in aggregates spill to disk. Not so `array_agg` and the like, the rows that a recursive `UNION` compares, 16 bytes for each row of a window's partition, and about 280 bytes for each 8 KB page of tables.
 - **Own types** need input and output functions of a built-in type, since C can't be loaded. Index methods that users make are only remembered.
 - **XML:** the default attributes of a document's own DTD aren't filled in.
-- **Upgrades:** 0.8 can read the data folder of 0.7 and 0.6, which can't read it afterwards. From older ones, move the data with `pg_dump`.
+- **Upgrades:** 0.9 can read the data folders of 0.8, 0.7 and 0.6, which can't read them afterwards. From older ones, move the data with `pg_dump`.
 - **100 prepared transactions** at most. No `peer`, `ident`, LDAP or other outside ways to log in.
 - **`EXPLAIN`** has PostgreSQL's form and estimates rows like it, but its costs are rough.
-- **Slower than PostgreSQL**, by up to 1.6 times: some `IN (SELECT …)`, `UNION` and `EXCEPT`, long recursions, `jsonb_pretty`, sorts of whole tables, and large `UPDATE`s and `DELETE`s.
+- **Slower than PostgreSQL**, by up to 1.4 times: `LIKE 'ab%'` over many rows, `EXCEPT`, `array_agg`, `jsonb_pretty`, and large `DELETE`s.
 - **Several times slower than PostgreSQL** can be queries with a `LIMIT` that find far more or fewer rows than the statistics let one expect, such as by a property of a `jsonb` value.
 
 **Nothing is proved.** Native Rattle checks no index or overflow at run time and expects proofs instead. Here `src/safe.rt` checks each index at run time. `dev/checked.sh` builds a version that reports each overflow and lossy cast, and runs the tests on that.
@@ -110,23 +110,23 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 
 | | PostgreSQL 18.7 | pgrust 0.4 | pgrattle |
 |---|---|---|---|
-| Read one row, 1 client | 21,976/s | 29,028/s | 41,030/s |
-| Read one row, 8 clients | 71,056/s | 88,406/s | 121,452/s |
-| Bank transfer, 1 client | 3,007/s | 3,334/s | 5,963/s |
-| Bank transfer, 8 clients | 10,166/s | 11,135/s | 17,437/s |
-| Bank transfer on disk, 1 client | 123/s | 117/s | 173/s |
-| Bank transfer on disk, 8 clients | 320/s | 317/s | 957/s |
-| Load 2 million rows | 2.15 s | 1.89 s | 1.56 s |
-| Count 2 million rows | 62.3 ms | 18.1 ms | 1.6 ms |
-| Filter and sum | 76.8 ms | 24.4 ms | 8.8 ms |
-| Group into 20 | 141.9 ms | 21.7 ms | 10.9 ms |
-| Group into 100,000 | 484.8 ms | 44.9 ms | 25.9 ms |
-| Join and group | 191.6 ms | 22.9 ms | 12.8 ms |
-| Sort, keep top 10 | 138.9 ms | 24.9 ms | 8.1 ms |
-| Search in text | 159.4 ms | 152.2 ms | 8.1 ms |
-| Index range, 50,000 rows | 14.5 ms | 5.9 ms | 2.2 ms |
+| Read one row, 1 client | 21,924/s | 29,243/s | 42,822/s |
+| Read one row, 8 clients | 68,990/s | 88,437/s | 120,834/s |
+| Bank transfer, 1 client | 3,020/s | 3,320/s | 5,801/s |
+| Bank transfer, 8 clients | 10,145/s | 11,180/s | 17,222/s |
+| Bank transfer on disk, 1 client | 143/s | 128/s | 171/s |
+| Bank transfer on disk, 8 clients | 320/s | 316/s | 835/s |
+| Load 2 million rows | 2.15 s | 1.86 s | 1.57 s |
+| Count 2 million rows | 62.6 ms | 18.1 ms | 1.6 ms |
+| Filter and sum | 77.0 ms | 24.4 ms | 9.8 ms |
+| Group into 20 | 142.2 ms | 21.8 ms | 10.9 ms |
+| Group into 100,000 | 478.6 ms | 44.8 ms | 26.1 ms |
+| Join and group | 192.6 ms | 22.8 ms | 12.2 ms |
+| Sort, keep top 10 | 139.0 ms | 24.9 ms | 8.9 ms |
+| Search in text | 159.6 ms | 152.2 ms | 8.6 ms |
+| Index range, 50,000 rows | 14.6 ms | 4.6 ms | 2.1 ms |
 
-Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: pgrattle's slowest run with one client gave 151/s and PostgreSQL's fastest 149/s. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. Both other servers have 2 GB of `shared_buffers`.
+Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: pgrattle's slowest run with one client gave 131/s and PostgreSQL's fastest 168/s. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. Both other servers have 2 GB of `shared_buffers`.
 
 What to keep in mind: we chose the benchmark, and tuned pgrattle for it but not the others. "Search in text" flatters it: `pgbench` fills that column with blanks only, which pgrattle doesn't store, so there is hardly any text to read. Two searches in other texts, in `bench/wide.sh`, take about a fifth of PostgreSQL's time. It does less than PostgreSQL, which helps it. pgrust has columnar tables, which are made for such queries and which we didn't measure. It is one machine, with few cores.
 

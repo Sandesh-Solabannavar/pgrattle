@@ -13,7 +13,7 @@ if [[ ! -x $w/counting ]]; then
     box --network none -e HOME=/w/home $image bash /here/compiler.sh
 fi
 rm -rf "${w:?}/src"; cp -r src "$w/src"; cp "$here/counts.rt" "$w/src/"
-sed -i '0,/^mod copy;/s//mod copy;\nmod counts;/; s/^    journal::collect(&folder);$/&\n    counts::begin(\&folder);/' "$w/src/main.rt"
+sed -i '0,/^mod copy;/s//mod copy;\nmod counts;/; s/^ *journal::collect(&folder);$/&\n    counts::begin(\&folder);/' "$w/src/main.rt"
 [[ $(grep -c 'counts::begin\|^mod counts' "$w/src/main.rt") == 2 ]]
 train() { docker run --rm --network none --memory "${MEMORY:-12g}" -v "$w:/w" -v "$PWD:/pgrattle:ro" -v "$(realpath run/deps/postgres):/postgres:ro" --tmpfs /tmp:exec,mode=1777 --tmpfs /dev/shm:exec,size=5g --entrypoint bash "${PG_IMAGE:-postgres:18.7}" /pgrattle/dev/profile/train.sh "/w/$1" "/w/$2"; }
 folders() { echo "$w/$1/small" "$w/$1/large" "$w/$1/tests=0.02"; }

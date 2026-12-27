@@ -121,6 +121,9 @@ const SEEN: usize = 4;
 /// What the image of an index's page has for its number of slots.
 const LEAF: u32 = u32::MAX;
 
+/// Whether pages are written with checksums. Those without have 0 there.
+pub static HAS_SUMS: AtomicBool = AtomicBool::new(true);
+
 /// Writes the start of an image, and fills it up to whole units.
 fn finish(out: &mut Vec<u8>, heap: u32, number: usize, lsn: u64, count: u32) {
     let len = len32(out.len());
@@ -129,7 +132,7 @@ fn finish(out: &mut Vec<u8>, heap: u32, number: usize, lsn: u64, count: u32) {
     put_at(out, 20, &lsn.to_le_bytes());
     put_at(out, 28, &count.to_le_bytes());
     put_at(out, 32, &len.to_le_bytes());
-    let sum = wal::checksum(part(out, 8, out.len()));
+    let sum = if HAS_SUMS.load(Ordering::Relaxed) { wal::checksum(part(out, 8, out.len())) } else { 0 };
     put_at(out, 0, &sum.to_le_bytes());
     out.resize(out.len().next_multiple_of(1024), 0);
 }
@@ -246,7 +249,7 @@ impl Page {
     /// Reads an image into the memory of a page that isn't needed any more, and which page it is of. None if it is damaged.
     pub fn read_image(image: &[u8], old: Page) -> Option<(Page, usize)> {
         let len = u32_at(image, 32) as usize;
-        if len < IMAGE || len > image.len() || wal::checksum(part(image, 8, len)) != u64_at(image, 0) {
+        if len < IMAGE || len > image.len() || u64_at(image, 0) != 0 && wal::checksum(part(image, 8, len)) != u64_at(image, 0) {
             return None;
         }
         if Page::is_leaf_image(image) {
@@ -1426,6 +1429,22 @@ pub struct Table {
 }
 
 impl Table {
+    /// Whether it is a temporary table of another session, whose rows are only for that.
+    pub fn is_others(&self) -> bool {
+        self.is_temporary && self.schema != crate::settings::ask(|s| s.temporary)
+    }
+
+    /// Fails for such a table, as `verb` can't be done with it.
+    pub fn check_own(&self, verb: &str) -> Res<()> {
+        if self.is_others() { err("0A000", format!("cannot {verb} temporary tables of other sessions")) } else { Ok(()) }
+    }
+
+    /// How much of a page new rows leave free for later versions of its rows, by `fillfactor`.
+    fn spare(&self) -> usize {
+        let share = self.options.iter().find(|o| o.0 == "fillfactor").and_then(|o| o.1.parse::<usize>().ok());
+        share.map_or(0, |f| PAGE * 100usize.saturating_sub(f) / 100)
+    }
+
     /// What messages call it.
     pub fn word(&self) -> &'static str {
         if self.view.is_some() { "materialized view" } else if self.remote.is_some() { "foreign table" } else { "table" }
@@ -1663,26 +1682,28 @@ impl Heap {
         item(&self.pages.read(), i).clone()
     }
 
-    /// Stores a new version that indexes will point to.
-    fn place(&self, db: &Storage, xid: u64, stripe: usize, bytes: &[u8], from: Tid) -> Res<Tid> {
+    /// Stores a new version that indexes will point to, and leaves `spare` bytes of its page free.
+    fn place(&self, db: &Storage, xid: u64, stripe: usize, bytes: &[u8], from: Tid, spare: usize) -> Res<Tid> {
         let put = |i: usize, page: &mut Page| {
             let new = tid(i, page.add(Kind::Root, xid, bytes));
             if from == NONE { self.log(db, page, wal::INSERT, xid, &[new], bytes) } else { self.log(db, page, wal::MOVE, xid, &[new, from], bytes) }?;
             Ok(new)
         };
+        // An almost empty page takes any row, as PostgreSQL's does.
+        let wanted = if spare == 0 { bytes.len() } else { (bytes.len() + spare).min(bytes.len().max(PAGE - 176)) };
         let target = item(&self.targets, stripe % STRIPES);
         let i = target.load(Ordering::Relaxed);
         if i != usize::MAX {
             let page = self.page(i);
             let mut page = page.write();
-            if page.fits(bytes.len()) {
+            if page.fits(wanted) {
                 return put(i, &mut page);
             }
         }
         while let Some(i) = self.take_roomy() {
             let page = self.page(i);
             let mut page = page.write();
-            if page.fits(bytes.len()) {
+            if page.fits(wanted) {
                 target.store(i, Ordering::Relaxed);
                 return put(i, &mut page);
             }
@@ -1832,10 +1853,17 @@ impl Heap {
         page.slots.get(slot_of(at)).is_some_and(|s| own.has(s.xmax))
     }
 
+    /// Waits for who keeps a row from a transaction. One that has a lock on it already needn't stand in line for more, as
+    /// those in the line may wait for just that one.
+    fn wait_for<'a>(&self, db: &'a Storage, turn: &mut Option<crate::txn::Turn<'a>>, own: &Own, other: u64, at: Tid) -> Res<()> {
+        if self.holders(at).iter().any(|h| own.has(h.0)) { db.txns.wait(own.xid, other) } else { db.txns.wait_in_line(turn, own.xid, other, (self.id, at)) }
+    }
+
     /// Locks a row that a snapshot sees.
     pub fn lock_row(self: &Arc<Self>, db: &Storage, w: &Writer, found: Tid, strength: Strength, waiting: Waiting, changes: bool) -> Res<Locked> {
         // The version to lock, and who made it if it isn't the one that was found.
         let (mut at, mut by) = (found, 0);
+        let mut turn = None;
         loop {
             let page_ref = self.page(page_of(at));
             let page = page_ref.write();
@@ -1880,7 +1908,7 @@ impl Heap {
             if db.txns.is_running(xid) && waiting != Waiting::Wait {
                 return Ok(Locked::Busy);
             }
-            db.txns.wait(w.own.xid, xid)?;
+            self.wait_for(db, &mut turn, &w.own, xid, at)?;
             let is_gone = s.xmax == xid && !db.txns.is_aborted(xid);
             if is_gone {
                 // Whoever deletes it notes that after the row's own page is let go.
@@ -2153,7 +2181,7 @@ impl Table {
     /// Adds a row and its index entries. `short` is what is stored of it.
     fn enter(&self, db: &Storage, w: &Writer, (bytes, short): (&[u8], &[u8]), from: Tid, placed: &mut dyn FnMut(Tid)) -> Res<(Tid, Option<(Arc<Index>, Tid)>)> {
         let mut gate = db.gate.read();
-        let new = self.heap.place(db, w.own.xid, w.stripe, short, from)?;
+        let new = self.heap.place(db, w.own.xid, w.stripe, short, from, self.spare())?;
         placed(new);
         for index in &self.indexes {
             loop {
@@ -2235,6 +2263,7 @@ impl Table {
         }
         let (mut at, mut is_later) = (found, false);
         let (heap, own) = (&self.heap, &w.own);
+        let mut turn = None;
         loop {
             let page_ref = heap.page(page_of(at));
             let page = page_ref.read();
@@ -2255,7 +2284,7 @@ impl Table {
             if s.xmax != 0 && !db.txns.is_aborted(s.xmax) {
                 // This also returns at once for a transaction that has just committed.
                 drop(page);
-                db.txns.wait(own.xid, s.xmax)?;
+                heap.wait_for(db, &mut turn, own, s.xmax, at)?;
                 if db.txns.is_aborted(s.xmax) {
                     continue;
                 }
@@ -2291,7 +2320,7 @@ impl Table {
             }
             if let Some(xid) = heap.blocker(db, own, at, strength) {
                 drop(page);
-                db.txns.wait(own.xid, xid)?;
+                heap.wait_for(db, &mut turn, own, xid, at)?;
                 continue;
             }
             at_mut(&mut page.slots, slot).xmax = own.xid;

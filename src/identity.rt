@@ -1,0 +1,343 @@
+//! A certificate and its key: how they are read from files, and what the settings make of them.
+
+use crate::bignum::{P256, Rsa, from_bytes, to_bytes};
+use crate::ciphers::{hmac, sha1, way};
+use crate::config;
+use crate::crypto::{from_base64, sha256, sha384, sha512};
+use crate::safe::len16;
+use crate::suites::{Owner, Rules};
+use crate::system::os_error;
+use crate::trust::Trust;
+use std::sync::{Arc, OnceLock, RwLock};
+
+#[derive(Drop)]
+enum Key {
+    /// One that may only sign with RSASSA-PSS says so.
+    Rsa(Rsa, bool),
+    P256(Vec<u64>),
+}
+
+#[derive(Drop)]
+pub struct Identity {
+    /// The certificate, and those that vouch for it.
+    pub chain: Vec<Vec<u8>>,
+    key: Key,
+    /// What a client binds a password's proof to. None if the certificate's signature has no digest of its own.
+    pub binding: Option<Vec<u8>>,
+    pub curve: P256,
+    /// Whose certificates are taken from clients. Without it, they aren't asked for any.
+    pub trust: Option<Trust>,
+    pub rules: Rules,
+}
+
+/// Takes the first item of DER data: its tag, what it holds, and the rest.
+pub fn der(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (tag, first, rest) = (*data.first()?, *data.get(1)?, data.get(2..)?);
+    let (len, rest) = if first < 128 {
+        (first as usize, rest)
+    } else {
+        let (size, rest) = rest.split_at_checked(first as usize - 128)?;
+        if size.len() > 4 {
+            return None;
+        }
+        (size.iter().fold(0, |n, b| n << 8 | *b as usize), rest)
+    };
+    let (held, rest) = rest.split_at_checked(len)?;
+    Some((tag, held, rest))
+}
+
+/// The parts of a sequence.
+fn parts(data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let (0x30, data, _) = der(data)? else { return None };
+    items(data)
+}
+
+/// All items, each with its tag.
+pub fn items(mut data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let (tag, held, rest) = der(data)?;
+        out.push((tag, held));
+        data = rest;
+    }
+    Some(out)
+}
+
+pub const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
+pub const RSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 10];
+pub const PRIME256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
+
+impl Key {
+    fn rsa(data: &[u8], is_pss: bool) -> Option<Key> {
+        let all = parts(data)?;
+        Some(Key::Rsa(Rsa::new(all.get(1)?.1, all.get(3)?.1)?, is_pss))
+    }
+
+    fn curve(data: &[u8]) -> Option<Key> {
+        let all = parts(data)?;
+        let secret = all.get(1)?.1;
+        // Another curve may be named after the key.
+        let is_other = all.iter().any(|(tag, held)| *tag == 0xa0 && !held.ends_with(PRIME256));
+        let key = from_bytes(secret, 4);
+        if secret.len() > 32 || is_other || !P256::new().is_key(&key) { None } else { Some(Key::P256(key)) }
+    }
+
+    fn read(name: &str, data: &[u8]) -> Option<Key> {
+        match name {
+            "RSA PRIVATE KEY" => Key::rsa(data, false),
+            "EC PRIVATE KEY" => Key::curve(data),
+            "PRIVATE KEY" => {
+                let all = parts(data)?;
+                let (how, held) = (all.get(1)?.1, all.get(2)?.1);
+                let (_, method, rest) = der(how)?;
+                if method == RSA || method == RSA_PSS {
+                    Key::rsa(held, method == RSA_PSS)
+                } else if der(rest)?.1 == PRIME256 {
+                    Key::curve(held)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Decrypts a key file, as PKCS #5 has it: with AES in the CBC mode, by a key that PBKDF2 makes of a password.
+fn unlock(data: &[u8], password: &str) -> Option<Vec<u8>> {
+    const PKCS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d];
+    let all = parts(data)?;
+    let how = items(all.first()?.1)?;
+    if how.first()?.1.strip_prefix(PKCS)? != [1, 5, 13] {
+        return None;
+    }
+    let both = items(how.get(1)?.1)?;
+    let (stretch, cipher) = (items(both.first()?.1)?, items(both.get(1)?.1)?);
+    if stretch.first()?.1.strip_prefix(PKCS)? != [1, 5, 12] {
+        return None;
+    }
+    let size = match cipher.first()?.1.strip_prefix(&[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 1])? {
+        [2] => 16,
+        [22] => 24,
+        [42] => 32,
+        _ => return None,
+    };
+    let rest = items(stretch.get(1)?.1)?;
+    let rounds = rest.get(1)?.1.iter().fold(0u64, |n, b| n << 8 | *b as u64);
+    let (sha, block): (fn(&[u8]) -> Vec<u8>, usize) = match rest.iter().skip(2).find(|p| p.0 == 0x30) {
+        None => (sha1, 64),
+        Some((_, method)) => match der(method)?.1.strip_prefix(PKCS)? {
+            [2, 7] => (sha1, 64),
+            [2, 9] => (sha256, 64),
+            [2, 10] => (sha384, 128),
+            [2, 11] => (sha512, 128),
+            _ => return None,
+        },
+    };
+    let mut key = Vec::new();
+    for i in 1..=2u32 {
+        let mut last = rest.first()?.1.to_vec();
+        last.extend_from_slice(&i.to_be_bytes());
+        last = hmac(sha, block, password.as_bytes(), &last);
+        let mut sum = last.clone();
+        for _ in 1..rounds {
+            last = hmac(sha, block, password.as_bytes(), &last);
+            sum.iter_mut().zip(&last).for_each(|(a, b)| *a ^= *b);
+        }
+        key.extend(sum);
+    }
+    key.truncate(size);
+    way("aes-cbc").ok()?.decrypt(&key, cipher.get(1)?.1, all.get(1)?.1).ok()
+}
+
+/// Puts data of up to 255 bytes with its length before it.
+pub fn put_small(out: &mut Vec<u8>, data: &[u8]) {
+    out.push(len16(data.len()).to_be_bytes()[1]);
+    out.extend_from_slice(data);
+}
+
+/// The blocks of a PEM file, with their names.
+pub fn pem(text: &str) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for block in text.split("-----BEGIN ").skip(1) {
+        if let Some((name, rest)) = block.split_once("-----") {
+            let body = rest.split("-----END").next().unwrap_or("");
+            if let Some(data) = from_base64(body) {
+                out.push((name.to_string(), data));
+            }
+        }
+    }
+    out
+}
+
+/// The hash of a certificate by the digest that its own signature uses, as RFC 5929 says.
+pub fn binding(certificate: &[u8]) -> Option<Vec<u8>> {
+    let all = parts(certificate)?;
+    let method = der(all.get(1)?.1)?.1;
+    if method == RSA_PSS {
+        return Some(pss_hash(all.get(1)?.1)?.0(certificate));
+    }
+    let sha: fn(&[u8]) -> Vec<u8> = match method {
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 4 | 5 | 11] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 1] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2] => sha256,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 12] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 3] => sha384,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 13] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 4] => sha512,
+        _ => return None,
+    };
+    Some(sha(certificate))
+}
+
+/// A hash and the size of the salt, as the method of a signature with RSASSA-PSS names them.
+pub fn pss_hash(method: &[u8]) -> Option<(fn(&[u8]) -> Vec<u8>, usize)> {
+    let rest = items(items(method)?.get(1)?.1)?;
+    let of = |tag: u8| rest.iter().find(|p| p.0 == tag).map(|p| p.1);
+    let sha: fn(&[u8]) -> Vec<u8> = match der(der(of(0xa0)?)?.1)?.1.strip_prefix(&[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2])? {
+        [1] => sha256,
+        [2] => sha384,
+        [3] => sha512,
+        _ => return None,
+    };
+    let salt = of(0xa2).map_or(Some(20), |s| Some(der(s)?.1.iter().fold(0, |n, b| n << 8 | *b as usize)))?;
+    Some((sha, salt))
+}
+
+impl Identity {
+    /// Reads two PEM files, the second of which nobody else may read. `password` is asked if that one needs a password.
+    #[unconfined]
+    pub fn load(certificate: &str, key: &str, password: &dyn Fn() -> Result<String, String>) -> Result<Identity, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let text = std::fs::read_to_string(certificate).map_err(|e| format!("could not load certificate file \"{certificate}\": {}", os_error(&e)))?;
+        let own = std::fs::metadata(key).map_err(|e| format!("could not access private key file \"{key}\": {}", os_error(&e)))?;
+        if own.permissions().mode() & 0o077 != 0 {
+            return Err(format!("private key file \"{key}\" has group or world access"));
+        }
+        let secret = std::fs::read_to_string(key).map_err(|e| format!("could not load private key file \"{key}\": {}", os_error(&e)))?;
+        let mut blocks = pem(&secret);
+        if let Some((name, data)) = blocks.iter_mut().find(|b| b.0 == "ENCRYPTED PRIVATE KEY") {
+            let Some(plain) = unlock(data, &password()?).filter(|p| parts(p).is_some()) else { return Err(format!("could not load private key file \"{key}\": bad decrypt")) };
+            (*name, *data) = ("PRIVATE KEY".to_string(), plain);
+        }
+        Identity::read(&text, &blocks).map_err(|e| format!("{e}: \"{certificate}\", \"{key}\""))
+    }
+
+    /// Whether it wants to see certificates of clients.
+    pub fn asks(&self) -> bool {
+        self.trust.is_some()
+    }
+
+    /// The numbers of the ways that its key signs. The last one of RSA is only for TLS 1.2.
+    pub fn methods(&self, is_new: bool) -> &'static [u16] {
+        match self.key {
+            Key::Rsa(_, true) => &[0x0809],
+            Key::Rsa(..) if is_new => &[0x0804],
+            Key::Rsa(..) => &[0x0804, 0x0401],
+            Key::P256(_) => &[0x0403],
+        }
+    }
+
+    pub fn owner(&self) -> Owner {
+        if let Key::P256(_) = self.key { Owner::Curve } else { Owner::Rsa }
+    }
+
+    /// Signs a text in one of these ways.
+    pub fn sign(&self, method: u16, text: &[u8]) -> Vec<u8> {
+        match &self.key {
+            Key::Rsa(rsa, _) if method == 0x0401 => rsa.sign_plainly(text),
+            Key::Rsa(rsa, _) => rsa.sign(text),
+            Key::P256(secret) => {
+                let (r, s) = self.curve.sign(secret, text);
+                let mut both = put_number(&r);
+                both.extend_from_slice(&put_number(&s));
+                let mut out = vec![0x30];
+                put_small(&mut out, &both);
+                out
+            }
+        }
+    }
+
+    fn read(certificate: &str, key: &[(String, Vec<u8>)]) -> Result<Identity, &'static str> {
+        let chain: Vec<Vec<u8>> = pem(certificate).into_iter().filter(|b| b.0 == "CERTIFICATE").map(|b| b.1).collect();
+        let Some(first) = chain.first() else { return Err("the file has no certificate") };
+        let Some(key) = key.iter().find_map(|(name, data)| Key::read(name, data)) else {
+            return Err("the file has no key that can be used: it has to be an RSA key of 2048 bits or more, or one on the curve P-256");
+        };
+        let curve = P256::new();
+        let public = match &key {
+            Key::Rsa(rsa, _) => rsa.modulus.clone(),
+            Key::P256(secret) => curve.public(secret),
+        };
+        if !first.windows(public.len()).any(|w| w == public) {
+            return Err("the key doesn't belong to the certificate");
+        }
+        // Their sizes are written with 24 bits, but no client takes more than this.
+        if chain.iter().map(|c| c.len() + 5).sum::<usize>() > 60_000 {
+            return Err("the certificate is too large");
+        }
+        Ok(Identity { binding: binding(first), chain, key, curve, trust: None, rules: Rules::default() })
+    }
+}
+
+static IDENTITY: OnceLock<RwLock<Option<Arc<Identity>>>> = OnceLock::new();
+
+fn slot() -> &'static RwLock<Option<Arc<Identity>>> {
+    IDENTITY.get_or_init(|| RwLock::new(None))
+}
+
+/// What the server shows of itself, or None if it has no TLS.
+pub fn identity() -> Option<Arc<Identity>> {
+    slot().read().clone()
+}
+
+/// The password of the key file, as a command that the settings have says it.
+#[unconfined]
+fn ask(folder: &str, key: &str) -> Result<String, String> {
+    let command = config::get("ssl_passphrase_command");
+    if slot().read().is_some() && config::get("ssl_passphrase_command_supports_reload") != "on" {
+        return Err(format!("private key file \"{key}\" cannot be reloaded because it requires a passphrase"));
+    }
+    if command.is_empty() {
+        return Err(format!("could not load private key file \"{key}\": it needs a password, and \"ssl_passphrase_command\" isn't set"));
+    }
+    match crate::shell::run_for(&crate::shell::fill(&command, &[('p', "Enter PEM pass phrase:")]), folder) {
+        (0, said) => Ok(said.trim_end_matches(['\r', '\n']).to_string()),
+        _ => Err(format!("command \"{command}\" failed")),
+    }
+}
+
+/// Reads the files that the settings name, which are `server.crt` and `server.key` in the data folder if they don't say.
+/// Unless `ssl` is on, there is no TLS without the first one.
+#[unconfined]
+pub fn load(folder: &str) -> Result<(), String> {
+    let place = |name: &str| match config::get(name) {
+        path if path.is_empty() => path,
+        path => std::path::Path::new(folder).join(path).to_string_lossy().into_owned(),
+    };
+    let certificate = place("ssl_cert_file");
+    let is_on = config::given("ssl").map(|v| v == "on");
+    if is_on == Some(false) || is_on.is_none() && !std::path::Path::new(&certificate).exists() {
+        *slot().write() = None;
+        return Ok(());
+    }
+    let key = place("ssl_key_file");
+    let mut made = Identity::load(&certificate, &key, &|| ask(folder, &key))?;
+    made.rules = Rules::read()?;
+    let roots = place("ssl_ca_file");
+    if !roots.is_empty() {
+        let text = std::fs::read_to_string(&roots).map_err(|e| format!("could not load root certificate file \"{roots}\": {}", os_error(&e)))?;
+        let Some(mut trust) = Trust::new(&text, None, true) else { return Err(format!("could not load root certificate file \"{roots}\": it has no certificate")) };
+        trust.add_files(&place("ssl_crl_file"), &place("ssl_crl_dir"))?;
+        made.trust = Some(trust);
+    }
+    *slot().write() = Some(Arc::new(made));
+    Ok(())
+}
+
+/// A positive number in DER.
+fn put_number(n: &[u64]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = to_bytes(n).into_iter().skip_while(|b| *b == 0).collect();
+    if bytes.first().is_none_or(|b| *b >= 128) {
+        bytes.insert(0, 0);
+    }
+    let mut out = vec![2];
+    put_small(&mut out, &bytes);
+    out
+}

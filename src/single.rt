@@ -1,0 +1,164 @@
+//! A server for one person without clients, as `postgres --single`: it reads statements from its input, writes what they
+//! give to its output, and ends with the input. Nobody else gets in, not even through a socket.
+
+use crate::control;
+use crate::db;
+use crate::link::{Link, Parts};
+use crate::safe::at;
+use crate::Socket;
+use crate::types::{Res, err};
+use std::fs::File;
+use std::io::{BufRead, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the server is one of these. Its only session may do everything.
+static IS_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn is_on() -> bool {
+    IS_ON.load(Ordering::Relaxed)
+}
+
+#[derive(Default, Drop)]
+pub struct Wants {
+    pub database: String,
+    /// Whether only a semicolon and an empty line end a statement, so that it may have several lines.
+    pub has_long: bool,
+    pub shows_text: bool,
+}
+
+/// The next statement of the input, or None at its end.
+fn next(input: &mut dyn BufRead, has_long: bool) -> std::io::Result<Option<String>> {
+    let mut text = Vec::new();
+    loop {
+        let before = text.len();
+        if input.read_until(b'\n', &mut text)? == 0 {
+            break;
+        }
+        let is_empty = text.len() == before + 1 && text.ends_with(b"\n");
+        if has_long {
+            if is_empty && text.ends_with(b";\n\n") {
+                text.pop();
+                break;
+            }
+        } else if text.ends_with(b"\\\n") {
+            text.truncate(text.len() - 2);
+        } else {
+            break;
+        }
+    }
+    Ok(if text.is_empty() { None } else { Some(String::from_utf8_lossy(&text).into_owned()) })
+}
+
+/// A column as the output shows it.
+#[derive(Drop)]
+struct Column {
+    name: String,
+    /// What comes after the value.
+    kind: String,
+}
+
+fn columns(p: &mut Parts) -> Res<Vec<Column>> {
+    let mut out = Vec::new();
+    for _ in 0..p.number(2)? {
+        let name = p.text()?.to_string();
+        p.bytes(6)?;
+        let (ty, size) = (p.number(4)? as u32, p.number(2)? as u16 as i16);
+        let typmod = p.number(4)? as u32 as i32;
+        p.bytes(2)?;
+        // Of the short ones only `macaddr8` isn't passed by value.
+        let by_value = if matches!(size, 1 | 2 | 4 | 8) && ty != 774 { 't' } else { 'f' };
+        out.push(Column { name, kind: format!("(typeid = {ty}, len = {size}, typmod = {typmod}, byval = {by_value})") });
+    }
+    Ok(out)
+}
+
+/// Runs a statement and shows what it gives. Errors are in the server's log. Fails if the session is over.
+fn show(link: &mut Link, text: &str, input: &mut dyn BufRead) -> Res<()> {
+    let mut output = std::io::stdout().lock();
+    let mut shown = Vec::new();
+    link.send_query(text)?;
+    loop {
+        let (kind, body) = link.read()?;
+        let mut p = Parts(&body);
+        let mut out = String::new();
+        match kind {
+            b'T' => {
+                shown = columns(&mut p)?;
+                for (i, c) in shown.iter().enumerate() {
+                    out += &format!("\t{:2}: {}\t{}\n", i + 1, c.name, c.kind);
+                }
+                out += "\t----\n";
+            }
+            b'D' => {
+                for i in 0..p.number(2)? as usize {
+                    let size = p.number(4)? as u32;
+                    if size != u32::MAX {
+                        let value = String::from_utf8_lossy(p.bytes(size as usize)?).into_owned();
+                        let c = at(&shown, i);
+                        out += &format!("\t{:2}: {} = \"{value}\"\t{}\n", i + 1, c.name, c.kind);
+                    }
+                }
+                out += "\t----\n";
+            }
+            // A copy goes to the output or comes from the input, where a line with a backslash and a point ends it.
+            b'd' => out += &String::from_utf8_lossy(&body),
+            b'G' => loop {
+                let mut line = Vec::new();
+                let is_end = !input.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) || line.starts_with(b"\\.");
+                if is_end {
+                    link.end_copy()?;
+                    break;
+                }
+                link.send(&line)?;
+            },
+            b'Z' => return Ok(()),
+            _ => {}
+        }
+        if output.write_all(out.as_bytes()).is_err() {
+            return err("08006", "nobody reads the output".to_string());
+        }
+    }
+}
+
+/// Runs everything that the input has, and ends the server.
+#[unconfined]
+pub fn run(folder: &str, wants: &Wants) -> Result<(), String> {
+    IS_ON.store(true, Ordering::Relaxed);
+    let Some(cluster) = db::cluster() else { return Err("there is no data".to_string()) };
+    control::keep(cluster);
+    // The path through the folder's descriptor is short, however long its own is.
+    let opened = File::open(folder).map_err(|e| e.to_string())?;
+    let place = format!("/proc/self/fd/{}", opened.as_raw_fd());
+    let path = format!("{place}/.s.PGSQL.1");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(path.as_str()).map_err(|e| format!("could not listen in the data folder: {e}"))?;
+    let superuser = db::the().role(db::FIRST_ROLE).map_or(String::new(), |r| r.name.clone());
+    let asked = [("host", place.as_str()), ("port", "1"), ("user", &superuser), ("dbname", &wants.database)].map(|(n, v)| (n.to_string(), v.to_string()));
+    let mut status = 1;
+    std::thread::scope(|s| {
+        s.spawn(|| if let Ok((socket, _)) = listener.accept() { crate::serve(Socket::Unix(socket)) });
+        // Why there is no session is in the log already.
+        let Ok(mut link) = Link::open_plain(&asked, "") else { return };
+        let _ = std::fs::remove_file(&path);
+        status = 0;
+        println!("\nPostgreSQL stand-alone backend {}", crate::SERVER_VERSION);
+        let mut input = std::io::stdin().lock();
+        loop {
+            print!("backend> ");
+            let _ = std::io::stdout().flush();
+            let Ok(Some(text)) = next(&mut input, wants.has_long) else { break };
+            if wants.shows_text {
+                println!("statement: {text}");
+            }
+            if show(&mut link, &text, &mut input).is_err() {
+                status = 1;
+                break;
+            }
+        }
+        println!();
+    });
+    let _ = std::fs::remove_file(&path);
+    control::end(cluster, "smart", status)
+}

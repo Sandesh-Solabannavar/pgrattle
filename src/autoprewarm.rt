@@ -1,0 +1,156 @@
+//! What `pg_prewarm` does when the server loads it: it notes which pages are in memory, from time to time and as the server
+//! ends, and reads those again after the next start.
+
+use crate::config;
+use crate::db;
+use crate::heap::Heap;
+use crate::inspect::each_held;
+use crate::journal;
+use crate::modules;
+use crate::peers;
+use crate::store;
+use crate::system::os_error;
+use crate::types::{PgErr, Res, err};
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const FILE: &str = "autoprewarm.blocks";
+/// The number of what runs in the background, or 0.
+static WORKER: AtomicU32 = AtomicU32::new(0);
+/// Whether the pages of the last time have been read, so that a list of those in memory is worth more.
+static IS_READY: AtomicBool = AtomicBool::new(false);
+static WRITES: Mutex<()> = Mutex::new(());
+
+fn is_wanted() -> bool {
+    config::get("pg_prewarm.autoprewarm") != "off"
+}
+
+/// Writes which pages are in memory. Gives how many.
+#[unconfined]
+pub fn dump() -> Res<i64> {
+    let cluster = db::cluster();
+    let folder = cluster.map_or("", |c| c.folder.as_str());
+    let _guard = WRITES.lock();
+    let mut count = 0;
+    let mut text = String::new();
+    each_held(&mut |h| {
+        count += 1;
+        text += &format!("{},1663,{},0,{}\n", h.database, h.relation, h.frame.number);
+        Ok(true)
+    })?;
+    let new = format!("{folder}/{FILE}.tmp");
+    let result = fs::write(&new, format!("<<{count}>>\n{text}")).and_then(|()| fs::rename(&new, format!("{folder}/{FILE}")));
+    match result {
+        Ok(()) => Ok(count),
+        Err(e) => err("58030", format!("could not write to file \"{FILE}.tmp\": {}", os_error(&e))),
+    }
+}
+
+/// Reads the pages that the list has, as far as they fit into memory.
+#[unconfined]
+fn load() -> Res<()> {
+    let folder = db::cluster().map_or("", |c| c.folder.as_str());
+    let text = match fs::read_to_string(format!("{folder}/{FILE}")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return err("58030", format!("could not read file \"{FILE}\": {}", os_error(&e))),
+    };
+    let mut lines = text.lines();
+    let count = lines.next().and_then(|l| l.strip_prefix("<<")?.strip_suffix(">>")?.parse::<usize>().ok());
+    let Some(count) = count else { return err("58030", format!("could not read from file \"{FILE}\"")) };
+    let mut all = Vec::new();
+    for i in 0..count {
+        let parts: Vec<u32> = lines.next().unwrap_or("").split(',').filter_map(|n| n.parse().ok()).collect();
+        let [database, _, relation, _, block] = parts[..] else {
+            return err("XX000", format!("autoprewarm block dump file is corrupted at line {}", i + 1));
+        };
+        all.push((database, relation, block as usize));
+    }
+    all.sort();
+    let mut heaps: HashMap<(u32, u32), Arc<Heap>> = HashMap::new();
+    for db in db::the().databases() {
+        for t in db.every_table() {
+            heaps.insert((db.id, t.id), t.heap.clone());
+            heaps.extend(t.indexes.iter().map(|i| ((db.id, i.id), i.tree.heap.clone())));
+        }
+    }
+    let mut done = 0;
+    for (database, relation, block) in all {
+        if crate::control::is_ending() {
+            return Ok(());
+        }
+        if done == store::buffers() {
+            break;
+        }
+        // It may have gone, or become shorter.
+        let page = heaps.get(&(database, relation)).and_then(|h| h.pages.read().get(block).cloned());
+        if let Some(page) = page {
+            drop(page.read());
+            done += 1;
+        }
+    }
+    journal::log(format!("autoprewarm successfully prewarmed {done} of {count} previously-loaded blocks"));
+    Ok(())
+}
+
+#[unconfined]
+fn run() {
+    peers::serve_as("autoprewarm leader");
+    WORKER.store(peers::me().pid, Ordering::Release);
+    // A standby has its tables only once it lets others see them.
+    while crate::standby::refusal().is_some() {
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !IS_READY.load(Ordering::Acquire) {
+        if let Err(e) = load() {
+            journal::report("ERROR", &e);
+        }
+        IS_READY.store(true, Ordering::Release);
+    }
+    let mut last = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        let pause = config::number("pg_prewarm.autoprewarm_interval") as u64;
+        if pause > 0 && last.elapsed() >= Duration::from_secs(pause) {
+            last = Instant::now();
+            if let Err(e) = dump() {
+                journal::report("ERROR", &e);
+            }
+        }
+    }
+}
+
+/// Starts it with the server, if that has loaded the module.
+pub fn begin() {
+    if modules::has_prewarm() && is_wanted() {
+        let _ = thread::Builder::new().stack_size(16 << 20).spawn(run);
+    }
+}
+
+/// Starts it when someone asks for that.
+pub fn start() -> Res<()> {
+    if !is_wanted() {
+        return err("55000", "autoprewarm is disabled".to_string());
+    }
+    match WORKER.load(Ordering::Acquire) {
+        0 => match thread::Builder::new().stack_size(16 << 20).spawn(run) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Box::new(PgErr::new("53000", "could not register background process".to_string()))),
+        },
+        pid => err("55000", format!("autoprewarm worker is already running under PID {pid}")),
+    }
+}
+
+/// Notes the pages for the last time, as the server ends.
+pub fn finish() {
+    if WORKER.load(Ordering::Acquire) != 0 && IS_READY.load(Ordering::Acquire) {
+        if let Err(e) = dump() {
+            journal::report("ERROR", &e);
+        }
+    }
+}

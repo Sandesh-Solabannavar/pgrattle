@@ -40,7 +40,8 @@ while IFS='|' read -r args want; do
 done <<'E'
 --locale xx_YY|invalid locale name "xx_YY"
 --locale-provider icu|locale must be specified if provider is icu
--E LATIN1|encoding mismatch
+-E SJIS|"SJIS" is not a valid server encoding name
+-E LATIN1 --locale C --locale-provider builtin --builtin-locale C.UTF-8|requires encoding "UTF-8"
 -A scram-sha-256|must specify a password
 -A peer|invalid authentication method "peer"
 -U pg_me|role names cannot begin with "pg_"
@@ -54,7 +55,7 @@ start
 is "a new folder trusts this machine" "postgres " "$(q user=postgres)"
 is "its mode" 700 "$(stat -c %a "$d/data")"
 is "a second server" "*in use by another server*" "$(timeout 5 "$bin" -D "$d/data" -p 5999 2>&1)"
-is "roles" "CREATE ROLE *" "$(q user=postgres "create role ann login password 'pass ü'; set password_encryption = md5; create role old login password 'old'; reset password_encryption;
+is "roles" "*MD5 password support is deprecated*CREATE ROLE*" "$(q user=postgres "create role ann login password 'pass ü'; set password_encryption = md5; create role old login password 'old'; reset password_encryption;
     create role nologin password 'x'; create role late login password 'x' valid until '2020-01-01'; create role ever login password 'x' valid until 'infinity';
     create role one login password 'x' connection limit 1; create role empty login; create role staff; grant staff to ann")"
 is "a database" "CREATE DATABASE " "$(q user=postgres "create database shop")"
@@ -104,6 +105,13 @@ for kind in "rsa:2048 -sha256" "rsa:3072 -sha384" "ec -pkeyopt ec_paramgen_curve
     is "$kind: bound to the certificate" "ann " "$(q "$c sslmode=require channel_binding=require")"
     is "$kind: TLS at once" "ann " "$(q "$c sslmode=require sslnegotiation=direct")"
     is "$kind: P-256" "*prime256v1, 256 bits*Verify return code: 0*" "$(echo | timeout 5 openssl s_client -starttls postgres -groups P-256 -connect 127.0.0.1:$port -CAfile "$d/data/server.crt" 2>&1 | tr '\n' ' ')"
+    # Each version, cipher and group, with the hello asked for again if it has no key for ours.
+    for how in "-tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256" "-tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384" "-tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256" \
+        "-tls1_3 -groups *P-384:P-256" "-tls1_2 -cipher AES128:!SHA1:!SHA256 -groups X25519" "-tls1_2 -cipher AES256:!SHA1:!SHA384 -groups P-256" "-tls1_2 -cipher ECDHE+AES128" "-tls1_2 -cipher ECDHE+AES256" "-tls1_2 -cipher CHACHA20 -groups P-256" \
+        "-tls1_2 -cipher ECDHE+AESGCM -no_ems" "-tls1_2 -sigalgs RSA+SHA256:ECDSA+SHA256"; do
+        is "$kind: $how" "*Verify return code: 0*" "$(echo | timeout 5 openssl s_client -starttls postgres $how -verify_return_error -connect 127.0.0.1:$port -CAfile "$d/data/server.crt" 2>&1 | tr '\n' ' ')"
+    done
+    is "$kind: TLS 1.2" "TLSv1.2|256 " "$(q "$c sslmode=verify-full channel_binding=require ssl_max_protocol_version=TLSv1.2" "select version, bits from pg_stat_ssl where pid = pg_backend_pid()")"
     is "$kind: wrong password" "*password authentication failed*" "$(q "user=ann password=no sslmode=require")"
     is "$kind: without TLS" '*pg_hba.conf rejects connection*no encryption*' "$(q "user=ann sslmode=disable")"
     stop
@@ -128,13 +136,42 @@ is "a notification" "*Asynchronous notification \"n\" with payload \"hello\"*" "
 # Keys are renewed when the client asks: K makes openssl do that.
 is "new keys" "*KEYUPDATE*" "$( (sleep 0.5; echo K; sleep 0.5; echo k; sleep 0.5; echo Q) | timeout 5 openssl s_client -connect 127.0.0.1:$port -alpn postgresql -CAfile "$d/data/server.crt" 2>&1 | tr '\n' ' ')"
 is "another protocol" "*alert*" "$(echo | timeout 5 openssl s_client -connect 127.0.0.1:$port -alpn http/1.1 2>&1 | tr '\n' ' ')"
-is "TLS 1.2 only" "*alert protocol version*" "$(echo | timeout 5 openssl s_client -starttls postgres -tls1_2 -connect 127.0.0.1:$port 2>&1 | tr '\n' ' ')"
+is "a version that is too old" "*alert protocol version*" "$(echo | timeout 5 openssl s_client -starttls postgres -tls1_1 -cipher ALL:@SECLEVEL=0 -connect 127.0.0.1:$port 2>&1 | tr '\n' ' ')"
+for how in ssl_max_protocol_version=TLSv1.2 "ssl_min_protocol_version=TLSv1.3"; do
+    PGOPTIONS= psql -X "host=127.0.0.1 port=$port $c $how" -c "copy big to stdout" | cmp - "$d/big" || failed=1
+done
+printf 'x%.0s' {1..70000} > "$d/x"
+is "a client's data in TLS 1.2" "70001 " "$(q "$c ssl_max_protocol_version=TLSv1.2" "select length('$(cat "$d/x")x')")"
 # Noise must not end the server.
 for i in $(seq 40); do
     head -c $((RANDOM % 300 + 1)) /dev/urandom | timeout 0.2 bash -c "cat > /dev/tcp/127.0.0.1/$port" 2>/dev/null
     { printf '\x16\x03\x01\x00\xc8\x01\x00\x00\xc4\x03\x03'; head -c 194 /dev/urandom; } | timeout 0.2 bash -c "cat > /dev/tcp/127.0.0.1/$port" 2>/dev/null
 done
 is "after noise" "postgres " "$(q "$c")"
+# What the settings allow.
+allow() { q "$c" "alter system set $1 = '$2'" > /dev/null; q "$c" "select pg_reload_conf()" > /dev/null; }
+allow ssl_tls13_ciphers TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256
+is "chosen suites" "TLS_AES_256_GCM_SHA384 " "$(q "$c" "select cipher from pg_stat_ssl where pid = pg_backend_pid()")"
+allow ssl_max_protocol_version TLSv1.2
+allow ssl_ciphers 'AES128:!ECDSA'
+is "chosen ciphers" "TLSv1.2|ECDHE-RSA-AES128-GCM-SHA256|128 " "$(q "$c" "select version, cipher, bits from pg_stat_ssl where pid = pg_backend_pid()")"
+is "a version that isn't allowed" "*alert protocol version*" "$(q "$c ssl_min_protocol_version=TLSv1.3")"
+allow ssl_ciphers nonsense
+is "no cipher left, so nothing changes" "TLSv1.2 " "$(q "$c" "select version from pg_stat_ssl where pid = pg_backend_pid()")"
+q "$c" "alter system reset all" > /dev/null
+stop
+# A key with a password.
+openssl pkcs8 -topk8 -v2 aes-256-cbc -passout pass:'one two' -in "$d/data/server.key" -out "$d/locked.key"
+cp "$d/data/server.key" "$d/open.key"; cp "$d/locked.key" "$d/data/server.key"
+is "a key with a password" "*needs a password*" "$(timeout 5 "$bin" -D "$d/data" -p $port 2>&1)"
+is "a wrong password" "*bad decrypt*" "$(timeout 5 "$bin" -D "$d/data" -p $port -c ssl_passphrase_command='echo one' 2>&1)"
+echo 'one two' > "$d/data/word"; cp "$d/data/postgresql.conf" "$d/conf"
+echo "ssl_passphrase_command = 'cat word'" >> "$d/data/postgresql.conf"
+start
+is "the right password" "postgres " "$(q "$c")"
+stop
+cp "$d/conf" "$d/data/postgresql.conf"; cp "$d/open.key" "$d/data/server.key"
+start
 certificate -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
 is "a new certificate without a restart" "t postgres " "$(q "$c" "select pg_reload_conf()")$(q "$c sslmode=verify-full sslrootcert=$d/data/server.crt")"
 stop

@@ -18,18 +18,21 @@ use crate::peers::{self, Peer};
 use crate::safe::{at, len16, len32, low32, part, put_at};
 use crate::publish::Decoder;
 use crate::sender::{self, Reply};
+use crate::explain::{clock, since};
 use crate::session::{Compiled, Kept, Output, Prepared, Session, client_gone, is_planned};
 use crate::statements;
 use crate::shapes::{self, Shape};
 use crate::settings::{self, Settings};
 use crate::sql;
-use crate::tls::{self, Identity, Tls};
+use crate::identity::{self, Identity};
+use crate::suites::Kind;
+use crate::tls::Tls;
 use crate::types::{PgErr, Res, Ty, Val, err, show};
 use crate::socket::Socket;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -67,6 +70,8 @@ struct Portal {
     prepared: Prepared,
     params: Vec<Val<'static>>,
     formats: Vec<u16>,
+    /// What an error is to say of the parameters.
+    told: Option<String>,
     /// The rows, how many of them the client has, and the statement's tag.
     rest: Option<(crate::shelf::Rows, usize, String)>,
 }
@@ -100,6 +105,13 @@ impl Link {
         match self {
             Link::Plain(_) => None,
             Link::Secure(tls) => tls.lock().certificate.clone(),
+        }
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        match self {
+            Link::Plain(_) => None,
+            Link::Secure(tls) => Some(tls.lock().kind),
         }
     }
 }
@@ -158,6 +170,8 @@ pub fn say(severity: &str, e: &PgErr) -> bool {
 struct Wire {
     /// Why a client isn't let in, which only the log tells.
     reason: Option<String>,
+    /// The keys of its login by SCRAM.
+    keys: Option<Arc<auth::Keys>>,
     input: BufReader<Link>,
     /// For what goes out without TLS, and to set or end the connection.
     output: Socket,
@@ -178,6 +192,8 @@ struct Client {
     wants_log: bool,
     /// Whether a statement has begun since the client was sent all there was for it.
     has_begun: bool,
+    /// Whether an error has ended the session, as `exit_on_error` wants.
+    is_over: bool,
 }
 
 fn protocol<T>(msg: &str) -> Res<T> {
@@ -249,7 +265,7 @@ fn put_error(out: &mut Vec<u8>, severity: &str, e: &PgErr, text: Option<&str>) {
 /// An error or a notice.
 fn put_report(out: &mut Vec<u8>, kind: u8, severity: &str, e: &PgErr, text: Option<&str>) {
     let at = start(out, kind);
-    let severity = if severity == "DEBUG" { "DEBUG1" } else { severity };
+    let severity = if severity.starts_with("DEBUG") { "DEBUG" } else { severity };
     let place = match text {
         Some(text) if e.at > 0 => (text.char_indices().take_while(|c| c.0 + 1 < e.at).count() + 1).to_string(),
         _ => String::new(),
@@ -338,6 +354,36 @@ fn put_row(out: &mut Vec<u8>, row: &Row, tys: &[Ty], formats: &[u16]) -> Res<()>
     }
     finish(out, at);
     Ok(())
+}
+
+/// Writes rows as for a client, only to know how long that takes and how many bytes they are.
+#[derive(Drop)]
+pub struct Measured<'a> {
+    tys: &'a [Ty],
+    formats: [u16; 1],
+    out: Vec<u8>,
+    /// Nanoseconds and bytes.
+    pub sum: (u64, u64),
+}
+
+impl<'a> Measured<'a> {
+    pub fn new(tys: &'a [Ty], is_binary: bool) -> Measured<'a> {
+        Measured { tys, formats: [u16::from(is_binary)], out: Vec::new(), sum: (0, 0) }
+    }
+}
+
+impl Output for Measured<'_> {
+    fn row(&mut self, row: &Row) -> Res<bool> {
+        let start = clock();
+        self.out.clear();
+        put_row(&mut self.out, row, self.tys, &self.formats)?;
+        self.sum = (self.sum.0 + since(start), self.sum.1 + self.out.len() as u64);
+        Ok(true)
+    }
+
+    fn restart(&mut self) {
+        self.sum = (0, 0);
+    }
 }
 
 fn complete(out: &mut Vec<u8>, tag: &str) {
@@ -451,6 +497,7 @@ impl Wire {
     }
 
     fn refuse(&mut self, e: &PgErr) -> io::Result<()> {
+        HAS_FAILED.set(true);
         match self.reason.take() {
             Some(reason) => journal::report("FATAL", &PgErr { detail: Some(reason), ..e.clone() }),
             None => journal::report("FATAL", e),
@@ -537,9 +584,21 @@ fn pause() -> Duration {
 /// Microseconds without a word from the reader, after which it is asked for one, and after twice of which it is gone.
 const PATIENCE: i64 = 30_000_000;
 
+thread_local! {
+    /// Whether this thread's client was told something that ends its session.
+    static HAS_FAILED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Serves one client until it leaves.
 #[unconfined]
-pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
+pub fn serve(stream: Socket, number: usize) {
+    journal::note_client(format!("forked new client backend, pid={number} socket={}", stream.number()));
+    let _ = attend(stream, number);
+    journal::note_client(format!("client backend (PID {number}) exited with exit code {}", HAS_FAILED.get() as u8));
+}
+
+#[unconfined]
+fn attend(stream: Socket, number: usize) -> io::Result<()> {
     let began = crate::session::now();
     let from = stream.begin()?;
     let address = from.map_or(String::new(), |(ip, port)| std::net::SocketAddr::new(ip, port).to_string());
@@ -551,11 +610,9 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     }
     let input = BufReader::with_capacity(1 << 16, Link::Plain(stream.try_clone()?));
     let stopper = stream.try_clone()?;
-    let mut wire = Wire { reason: None, input, output: stream, out: Vec::new() };
-    if !peers::arrive(number, stopper.try_clone()?) {
-        return Ok(());
-    }
-    let greeted = greet(&mut wire, from.map(|f| f.0));
+    let mut wire = Wire { reason: None, keys: None, input, output: stream, out: Vec::new() };
+    let has_room = peers::arrive(number, stopper.try_clone()?);
+    let greeted = greet(&mut wire, from.map(|f| f.0), has_room);
     peers::arrived(number);
     let Some((role, settings, mut asked)) = greeted? else { return Ok(()) };
     let is_sender = asked.iter().any(|a| a.0 == "replication");
@@ -573,7 +630,7 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     };
     crate::db::enter(content);
     let link = wire.input.get_ref();
-    let mut peer = Peer::new(pid, secret, &settings.login, &settings.database, &address, matches!(link, Link::Secure(_)), Some(stopper));
+    let mut peer = Peer::new(pid, secret, &settings.login, &settings.database, &address, link.kind(), Some(stopper));
     peer.certificate = link.certificate();
     let peer = Arc::new(peer);
     if is_sender {
@@ -582,7 +639,11 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
             return wire.fatal("53300", format!("number of requested standby connections exceeds \"max_wal_senders\" (currently {most})"));
         }
     }
-    if let Err(e) = peers::join(peer.clone(), usize::try_from(role.limit).ok().filter(|_| !role.is_super), role.is_super) {
+    if is_sender {
+        *peer.kind.lock() = "walsender";
+    }
+    let is_known = crate::roles::oid_of("pg_use_reserved_connections").is_some_and(|r| crate::roles::is_member(role.id, r));
+    if let Err(e) = peers::join(peer.clone(), usize::try_from(role.limit).ok().filter(|_| !role.is_super), role.is_super, is_known) {
         return wire.fatal(e.code, e.msg);
     }
     drop(door);
@@ -601,6 +662,11 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
         let is_for_start = catalog::setting(&name).is_some_and(|s| s.context == "backend");
         let result = if is_for_start { Ok(()) } else { crate::session::may_set(&name) }.and_then(|()| crate::session::apply(&name, Some(&value), false));
         if let Err(e) = result {
+            // Whose the setting is, isn't known until its module is loaded, and then it's too late to refuse the client.
+            if e.code == "42501" && name.split_once('.').is_some_and(|n| !crate::modules::is_reserved(n.0)) {
+                journal::report("WARNING", &e);
+                continue;
+            }
             peers::leave(&peer);
             return wire.fatal(e.code, e.msg);
         }
@@ -615,7 +681,7 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     if journal::wants_step("authorization") {
         let (what, database) = if is_sender { ("replication connection", String::new()) } else { ("connection", format!(" database={}", peer.database)) };
         let app = if told.app.is_empty() { String::new() } else { format!(" application_name={}", told.app) };
-        let tls = if peer.has_tls { format!(" SSL enabled (protocol=TLSv1.3, cipher={}, bits=256)", tls::SUITE_NAME) } else { String::new() };
+        let tls = peer.tls.map_or(String::new(), |t| format!(" SSL enabled (protocol={}, cipher={}, bits={})", t.version, t.cipher, t.bits));
         journal::log(format!("{what} authorized: user={}{database}{app}{tls}", peer.user));
     }
     let secure = match wire.input.get_ref() {
@@ -624,10 +690,7 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     };
     let voice = Voice { secure, output: wire.output.try_clone()?, peer: peer.clone(), is_open: false };
     VOICE.with(|v| *v.borrow_mut() = Some(voice));
-    let mut client = Client { wire, session: Session::new(peer, number), portals: HashMap::new(), told, values: Vec::new(), is_sender, wants_log, has_begun: false };
-    if is_sender {
-        *client.session.peer.kind.lock() = "walsender";
-    }
+    let mut client = Client { wire, session: Session::new(peer, number), portals: HashMap::new(), told, values: Vec::new(), is_sender, wants_log, has_begun: false, is_over: false };
     client.report();
     let mut key = pid.to_be_bytes().to_vec();
     key.extend_from_slice(&secret.to_be_bytes());
@@ -660,37 +723,57 @@ pub fn serve(stream: Socket, number: usize) -> io::Result<()> {
     result
 }
 
+/// Tells how a connection's encryption was agreed on.
+fn trace(text: &str) {
+    if crate::config::get("trace_connection_negotiation") == "on" {
+        journal::log(text.to_string());
+    }
+}
+
 /// Answers the client's first messages. Gives its role, its session's settings, and those that it asks for, or None if it
 /// wants no session or may have none.
 #[unconfined]
-fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>, Settings, Vec<(String, String)>)>> {
+fn greet(wire: &mut Wire, from: Option<IpAddr>, has_room: bool) -> io::Result<Option<(Arc<Role>, Settings, Vec<(String, String)>)>> {
     // As in PostgreSQL, there is no TLS through a Unix socket.
-    let me = tls::identity().filter(|_| from.is_some());
+    let me = identity::identity().filter(|_| from.is_some());
     // A client may begin with TLS at once.
     if wire.input.fill_buf()?.first() == Some(&22) {
-        let Some(me) = &me else { return Ok(None) };
+        let Some(me) = &me else {
+            trace("direct SSL connection rejected");
+            return Ok(None);
+        };
         wire.secure(true, me)?;
+        trace("direct SSL connection accepted");
     }
+    // Each kind of encryption can be asked for once.
+    let (mut asked_tls, mut asked_gss) = (matches!(wire.input.get_ref(), Link::Secure(_)), false);
     let body = loop {
         let body = wire.read_body(MAX_GREETING)?;
         let mut b = Body(&body);
         match b.i32().unwrap_or(0) {
             // A request for TLS.
-            80_877_103 => match (&me, wire.input.get_ref()) {
-                (Some(me), Link::Plain(_)) => {
+            80_877_103 if !asked_tls => match &me {
+                Some(me) => {
                     // Whatever came before TLS could be from someone in between, and must not pass for the client's.
                     if !wire.input.buffer().is_empty() {
                         wire.fatal("08P01", "received unencrypted data after SSL request".to_string())?;
                         return Ok(None);
                     }
+                    trace("SSLRequest accepted");
                     wire.output.write_all(b"S")?;
                     wire.secure(false, me)?;
+                    (asked_tls, asked_gss) = (true, true);
                 }
-                (None, _) => wire.output.write_all(b"N")?,
-                _ => return Ok(None),
+                None => {
+                    trace("SSLRequest rejected");
+                    wire.output.write_all(b"N")?;
+                    asked_tls = true;
+                }
             },
             // A request for GSSAPI.
-            80_877_104 => {
+            80_877_104 if !asked_gss => {
+                asked_gss = true;
+                trace("GSSENCRequest rejected");
                 wire.out.push(b'N');
                 wire.flush()?;
             }
@@ -705,12 +788,19 @@ fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>,
                 return Ok(None);
             }
             version if version >> 16 == 3 => break body,
-            _ => return Ok(None),
+            version => {
+                let (major, minor) = (version.cast_unsigned() >> 16, version & 0xffff);
+                wire.fatal("0A000", format!("unsupported frontend protocol {major}.{minor}: server supports 3.0 to 3.2"))?;
+                return Ok(None);
+            }
         }
     };
-    let mut b = Body(part(&body, 4, body.len()));
+    let b = Body(part(&body, 4, body.len()));
     let (mut user, mut database, mut asked) = (String::new(), String::new(), Vec::new());
-    while let (Ok(name), Ok(value)) = (b.text(), b.text()) {
+    let parts: Vec<&[u8]> = b.0.split(|b| *b == 0).collect();
+    let encoding = parts.chunks(2).find(|p| *at(p, 0) == b"client_encoding").and_then(|p| crate::rare::encoding(&String::from_utf8_lossy(p.get(1)?)));
+    let mut b = parts.into_iter().map(|p| encoding::first_name(p, encoding));
+    while let (Some(name), Some(value)) = (b.next(), b.next()) {
         match name.as_str() {
             "" => break,
             "user" => user = value,
@@ -740,6 +830,10 @@ fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>,
         wire.refuse(&PgErr { detail: Some(why.to_string()), ..PgErr::new("57P03", what.to_string()) })?;
         return Ok(None);
     }
+    if !has_room || asked.iter().all(|a| a.0 != "replication") && peers::is_full() {
+        wire.fatal("53300", "sorry, too many clients already".to_string())?;
+        return Ok(None);
+    }
     if database.is_empty() {
         database = user.clone();
     }
@@ -754,9 +848,10 @@ fn greet(wire: &mut Wire, from: Option<IpAddr>) -> io::Result<Option<(Arc<Role>,
                 wire.refuse(&PgErr { detail: Some(detail.to_string()), ..PgErr::new("42501", "permission denied to start WAL sender".to_string()) })?;
                 return Ok(None);
             }
-            Some(role) if role.can_login => {
+            Some(role) if role.can_login || crate::single::is_on() => {
                 let mut own = Settings::new(&user, &database);
                 own.proof = proof;
+                own.keys = wire.keys.take();
                 return Ok(Some((role, own, asked)));
             }
             Some(_) => ("28000", format!("role \"{user}\" is not permitted to log in")),
@@ -773,6 +868,9 @@ type Refusal = (&'static str, String);
 /// proven who it is, and who that is, if it had to.
 #[unconfined]
 fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Result<String, Refusal>> {
+    if crate::single::is_on() {
+        return Ok(Ok(String::new()));
+    }
     let is_member = |group: &str| match (role, crate::roles::oid_of(group)) {
         (Some(role), Some(group)) => crate::roles::is_linked(role.id, group),
         _ => false,
@@ -794,7 +892,7 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
     let Some(rule) = found else { return Ok(Err(("28000", format!("no pg_hba.conf entry for {place}")))) };
     let card = wire.input.get_ref().certificate().as_deref().and_then(crate::trust::Card::read);
     if rule.check != Check::No {
-        if !tls::identity().is_some_and(|me| me.asks()) {
+        if !identity::identity().is_some_and(|me| me.asks()) {
             return Ok(Err(("F0000", "client certificates can only be checked if a root certificate store is available".to_string())));
         }
         if card.is_none() {
@@ -825,11 +923,29 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
         }
         Method::Md5 | Method::Scram => prove(wire, kept.and_then(auth::read_secret))?,
     };
+    let note = |what: &str, name: &str| {
+        if journal::wants_step("authentication") {
+            journal::log(format!("connection authenticated: {what}=\"{name}\" method={} ({file}:{line})", rule.method.name()));
+        }
+    };
+    // Who someone is may be sure while it isn't yet whether that one may log in with this name.
+    if is_right && !matches!(rule.method, Method::Trust | Method::Cert) {
+        note("identity", user);
+    }
     if let Some(card) = card.as_ref().filter(|_| is_right && rule.check == Check::Full) {
         let whole = card.whole_name();
         let name = if rule.is_by_whole_name { Some(whole.as_str()) } else { card.common_name() };
         is_right = match name.filter(|n| !n.is_empty() && !n.contains('\0')) {
-            Some(name) => hba::is_mapped(&rule.map, user, name, &is_member),
+            Some(name) => {
+                if rule.method == Method::Cert {
+                    note("identity", &whole);
+                }
+                let is_mapped = hba::is_mapped(&rule.map, user, name, &is_member);
+                if !is_mapped && rule.method != Method::Cert {
+                    journal::log(format!("certificate validation (clientcert=verify-full) failed for user \"{user}\": {} mismatch", if rule.is_by_whole_name { "DN" } else { "CN" }));
+                }
+                is_mapped
+            }
             None => {
                 journal::log(format!("certificate authentication failed for user \"{user}\": client certificate contains no user name"));
                 false
@@ -837,10 +953,8 @@ fn admit(wire: &mut Wire, who: &Visitor, role: Option<&Role>) -> io::Result<Resu
         };
     }
     if is_right {
-        if journal::wants_step("authentication") {
-            let name = card.as_ref().filter(|_| rule.method == Method::Cert).map_or(user.to_string(), |c| c.whole_name());
-            let what = if rule.method == Method::Trust { "user" } else { "identity" };
-            journal::log(format!("connection authenticated: {what}=\"{name}\" method={} ({file}:{line})", rule.method.name()));
+        if rule.method == Method::Trust {
+            note("user", user);
         }
         return Ok(Ok(match (rule.method, &card) {
             (Method::Trust, _) => String::new(),
@@ -890,10 +1004,12 @@ fn prove(wire: &mut Wire, secret: Option<Secret>) -> io::Result<bool> {
     let Some(exchange) = Scram::begin(first, secret, binding.as_deref(), is_bound) else { return Ok(false) };
     let answer = wire.ask(11, exchange.first.as_bytes())?;
     let proof = std::str::from_utf8(&answer).ok().and_then(|last| exchange.finish(last));
-    if let Some(proof) = &proof {
-        wire.tell(12, proof.as_bytes());
+    let is_right = proof.is_some();
+    if let Some((answer, keys)) = proof {
+        wire.tell(12, answer.as_bytes());
+        wire.keys = Some(Arc::new(keys));
     }
-    Ok(proof.is_some())
+    Ok(is_right)
 }
 
 /// Reads settings such as `-c geqo=off --statement-timeout=5s`. A space in a value has a backslash.
@@ -989,22 +1105,24 @@ impl Client {
             self.put_notifications();
         }
         self.report();
-        if self.session.peer.is_ending() {
+        if self.session.peer.is_ending() || self.is_over {
             return;
         }
         message(&mut self.wire.out, b'Z', &[status]);
     }
 
     fn error(&mut self, e: &PgErr, text: Option<&str>) {
+        self.is_over = settings::ask(|s| s.get("exit_on_error")).as_deref() == Some("on");
+        let severity = if self.is_over { "FATAL" } else { "ERROR" };
         if !self.session.peer.is_ending() {
-            journal::report("ERROR", e);
+            journal::report(severity, e);
         }
         self.session.fail();
         crate::changes::drop_temporary(self.session.peer.pid);
         self.tell();
         // The session's end says why.
         if !self.session.peer.is_ending() {
-            put_error(&mut self.wire.out, "ERROR", e, text);
+            put_error(&mut self.wire.out, severity, e, text);
         }
     }
 
@@ -1042,6 +1160,9 @@ impl Client {
         // After an error, an extended query's messages are skipped up to the next Sync.
         let mut is_skipping = false;
         loop {
+            if self.is_over {
+                return self.wire.flush();
+            }
             // A pipeline's answers are sent once the client has nothing more to say.
             if self.wire.input.buffer().is_empty() {
                 self.wait()?;
@@ -1476,11 +1597,11 @@ impl Client {
                 (b'd', Some(b'h')) => {
                     let mut body = Body(part(&body, 9, body.len()));
                     let mut number = || body.bytes(4).map(|b| u32::from_be_bytes(b.try_into().unwrap_or([0; 4])) as u64);
-                    let (low, high) = (number()?, number()?);
+                    let (low, high, catalog) = (number()?, number()?, number()? | number()? << 32);
                     if slot.name.is_empty() {
                         self.session.hold_back(high << 32 | low);
                     } else {
-                        crate::changes::hold_back(slot, high << 32 | low);
+                        crate::changes::hold_back(slot, high << 32 | low, catalog);
                     }
                 }
                 (b'd', _) => {}
@@ -1631,6 +1752,7 @@ impl Client {
             watch.planned(plan.planned);
         }
         self.session.keep_plan(name, &plan);
+        prepared.count_run();
         let params = self.session.arguments(name, args, &plan.params)?;
         self.show_plan(&plan, params, describe, formats)
     }
@@ -1774,7 +1896,8 @@ impl Client {
     }
 
     fn on_bind(&mut self, body: &[u8]) -> Res<()> {
-        let began = if settings::ask(|s| s.logs.is_timed) { crate::session::now() } else { 0 };
+        let (is_timed, most) = settings::ask(|s| (s.logs.is_timed, s.logs.shown));
+        let began = if is_timed { crate::session::now() } else { 0 };
         let mut body = Body(body);
         let (portal, name) = (body.text()?, body.text()?);
         let prepared = self.session.prepared(&name)?;
@@ -1791,6 +1914,7 @@ impl Client {
             let needs = tys.len();
             return err("08P01", format!("bind message supplies {count} parameters, but prepared statement \"{name}\" requires {needs}"));
         }
+        let of = || if portal.is_empty() { "unnamed portal".to_string() } else { format!("portal \"{portal}\"") };
         let mut params = Vec::new();
         for (i, ty) in tys.iter().enumerate() {
             let size = body.i32()?;
@@ -1798,14 +1922,21 @@ impl Client {
                 Val::Null
             } else {
                 let bytes = body.bytes(size as usize)?;
-                if format_of(&formats, i) == 0 { read_text(bytes, *ty)? } else { read_binary(bytes, *ty)? }
+                let is_text = format_of(&formats, i) == 0;
+                let read = if is_text { read_text(bytes, *ty) } else { read_binary(bytes, *ty) };
+                read.map_err(|mut e| {
+                    let shown = if is_text { format!(" = {}", crate::modules::shown_as(&String::from_utf8_lossy(bytes), usize::try_from(most).ok())) } else { String::new() };
+                    e.inner().context.push(format!("{} parameter ${}{shown}", of(), i + 1));
+                    e
+                })?
             });
         }
+        let told = if most == 0 || params.is_empty() { None } else { Some(format!("{} with parameters: {}", of(), crate::modules::show_params(&params, tys, most))) };
         let mut formats = Vec::new();
         for _ in 0..body.u16()? {
             formats.push(body.u16()?);
         }
-        let new = Portal { name, prepared, params, formats, rest: None };
+        let new = Portal { name, prepared, params, formats, told, rest: None };
         journal::ends(began, false, || (format!("bind {}", new.shown(&portal)), new.shown_params()));
         self.portals.insert(portal, new);
         message(&mut self.wire.out, b'2', &[]);
@@ -1877,7 +2008,10 @@ impl Client {
             journal::alone(what, detail);
             was_logged = true;
         }
-        self.execute(&mut portal, most)?;
+        if let Err(mut e) = self.execute(&mut portal, most) {
+            e.inner().context.extend(portal.told.take());
+            return Err(e);
+        }
         if let Some(shown) = shown {
             journal::ends(self.session.began, was_logged, || shown);
         }
@@ -1914,6 +2048,9 @@ impl Client {
                 watch.planned(plan.planned);
                 self.session.keep_plan(&portal.name, &plan);
                 prepared.plan = Some(plan.clone());
+            }
+            if !portal.name.is_empty() {
+                prepared.count_run();
             }
             let params = std::mem::take(&mut portal.params);
             if most == 0 || !plan.has_rows {
