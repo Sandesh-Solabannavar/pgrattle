@@ -4,17 +4,20 @@
 # Meanwhile another session makes and drops tables and asks for checkpoints, so that kills hit those too.
 # usage: crash.sh SERVER_BINARY PORT [ROUNDS]
 # MEMORY=16 gives tables just that many megabytes, which is less than they need.
+# CUTS=100 cuts the power instead, as far as that can be done without: strace notes all that the server does with its
+# files, and power/replay.py makes so many folders from that as the disk could have them after a cut at some time.
 set -euo pipefail
+here=$(realpath "$(dirname "$0")")
 binary=$(realpath "$1") port=$2 rounds=${3:-3}
 data=$(mktemp -d "${TMPDIR:-/tmp}/pgrattle-crash.XXXXXX")
 server=
-trap 'kill -9 $server 2>/dev/null; rm -rf "$data"' EXIT
+trap 'kill -9 $server 2>/dev/null || true; rm -rf "$data"' EXIT
 sql() { psql -X -qAt -h 127.0.0.1 -p "$port" -U postgres postgres -c "$1"; }
 bench() {
   (cd "$data" && pgbench -h 127.0.0.1 -p "$port" -U postgres "$@" postgres)
 }
 start() {
-  "$binary" -D "$data/db" -p "$port" ${MEMORY:+-m "$MEMORY"} 2>> "$data/server.log" & server=$!
+  "$@" "$binary" -D "$data/db" -p "$port" ${MEMORY:+-m "$MEMORY"} 2>> "$data/server.log" & server=$!
   for _ in $(seq 100); do sql 'select 1' > /dev/null 2>&1 && return; sleep 0.1; done
   echo "the server didn't start"; cat "$data/server.log"; exit 1
 }
@@ -39,19 +42,12 @@ indexer() {
 bench -i -s 2 -q > "$data/init.log" 2>&1 || { cat "$data/init.log"; echo FAILED; exit 1; }
 sql 'create table whole(id int primary key, t text)'
 before=0
-for round in $(seq "$rounds"); do
-  rm -f "$data"/pgbench_log.*
-  bench -n -c 8 -j 4 -T 20 -l > /dev/null 2>&1 & client=$!
-  churn > /dev/null 2>&1 & churner=$!
-  indexer > /dev/null 2>&1 & indexer=$!
-  sleep $((RANDOM % 4 + 2)).$((RANDOM % 10))
-  kill -9 $server; wait $server 2> /dev/null || true
-  wait $client $churner $indexer || true
-  told=$(cat "$data"/pgbench_log.* | wc -l)
-  start
-  sums=$(sql "select (select sum(abalance) from pgbench_accounts) = (select sum(delta) from pgbench_history),
-    (select sum(tbalance) from pgbench_tellers) = (select sum(delta) from pgbench_history),
-    (select sum(bbalance) from pgbench_branches) = (select sum(delta) from pgbench_history),
+# Whether all is there that has to be, of which clients were told of so many commits.
+check() {
+  told=$2
+  sums=$(sql "select (select sum(abalance) from pgbench_accounts) = (select coalesce(sum(delta), 0) from pgbench_history),
+    (select sum(tbalance) from pgbench_tellers) = (select coalesce(sum(delta), 0) from pgbench_history),
+    (select sum(bbalance) from pgbench_branches) = (select coalesce(sum(delta), 0) from pgbench_history),
     (select count(*) from pgbench_accounts), (select count(*) from pgbench_history)")
   other=$(sql "select (select count(*) from whole) in (0, 5000), (select count(*) from churn) in (2000, 3000),
     (select count(*) from churn where id between 1 and 3000) = (select count(*) from churn where id + 0 between 1 and 3000)
@@ -66,8 +62,43 @@ for round in $(seq "$rounds"); do
   left=$(sql "select string_agg(relname || case when indisvalid then '' else ' (not valid)' end, ', ' order by relname) from pg_index join pg_class c on c.oid = indexrelid where indrelid = 'pgbench_accounts'::regclass")
   sql "drop index if exists by_balance" 2> /dev/null
   for i in $(sql "select indexrelid::regclass from pg_index where not indisvalid"); do sql "drop index $i"; done
-  kept=$(( ${sums##*|} - before )); before=${sums##*|}
-  echo "round $round: $sums, clients saw $told commits, $kept were kept, $other, indexes: $left"
-  [[ $sums == t\|t\|t\|200000\|* ]] && [ "$other" = 't|t|t' ] && [ "$kept" -ge "$told" ] && [ "$told" -gt 0 ] || { echo FAILED; exit 1; }
+  kept=$(( ${sums##*|} - before ))
+  echo "$1: $sums, clients saw $told commits, $kept were kept, $other, indexes: $left"
+  [[ $sums == t\|t\|t\|${accounts}\|* ]] && [ "$other" = 't|t|t' ] && [ "$kept" -ge "$told" ] || { echo FAILED; cat "$data/server.log"; [ -z "${KEEP:-}" ] || cp -a "$data" /out/; exit 1; }
+}
+accounts=$(sql 'select count(*) from pgbench_accounts')
+work() {
+  rm -f "$data"/pgbench_log.*
+  bench -n -c 8 -j 4 -T 20 -l > /dev/null 2>&1 & client=$!
+  churn > /dev/null 2>&1 & churner=$!
+  indexer > /dev/null 2>&1 & indexer=$!
+}
+if [ -n "${CUTS:-}" ]; then
+  sql "create table churn(id int primary key, t text); insert into churn select g, 'x' from generate_series(1, 3000) g"
+  kill $server; wait $server || true
+  cp -a "$data/db" "$data/before"
+  start strace -f -ttt -xx -s 100000000 -o "$data/trace" -e trace=openat,open,creat,close,write,pwrite64,writev,pwritev,fsync,fdatasync,ftruncate,truncate,fallocate,rename,renameat,renameat2,unlink,unlinkat,rmdir,mkdir,mkdirat,link,linkat,symlink,symlinkat,lseek,fcntl,dup,dup2,dup3,copy_file_range,sendfile,sync_file_range,sync,syncfs
+  work; sleep 6
+  pkill -9 -f "^$binary"; wait $server 2> /dev/null || true
+  wait $client $churner $indexer || true
+  for cut in $(seq "$CUTS"); do
+    what=$(python3 "$here/power/replay.py" "$data/trace" "$data/before" "$data/db" "$data/after" "$cut") || exit 1
+    rm -rf "$data/db"; mv "$data/after" "$data/db"; : > "$data/server.log"
+    start
+    check "cut $cut at $what" "$(cat "$data"/pgbench_log.* | awk -v t="${what%% *}" '$5 + $6 / 1000000 < t' | wc -l)"
+    kill -9 $server; wait $server 2> /dev/null || true
+  done
+  echo "power: passed"
+  exit
+fi
+for round in $(seq "$rounds"); do
+  work
+  sleep $((RANDOM % 4 + 2)).$((RANDOM % 10))
+  kill -9 $server; wait $server 2> /dev/null || true
+  wait $client $churner $indexer || true
+  start
+  check "round $round" "$(cat "$data"/pgbench_log.* | wc -l)"
+  [ "$told" -gt 0 ] || { echo FAILED; exit 1; }
+  before=${sums##*|}
 done
 echo "crash: passed"

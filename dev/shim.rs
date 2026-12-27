@@ -35,6 +35,10 @@ impl FloatCast<f32> for f64 { fn cast(self) -> f32 { self as f32 } }
 impl FloatCast<i64> for f64 { fn cast(self) -> i64 { self as i64 } }
 pub trait Join<T> { fn joined(self) -> T; }
 impl<T> Join<T> for std::thread::ScopedJoinHandle<'_, T> { fn joined(self) -> T { self.join().unwrap() } }
+pub fn umask(mode: u32) -> isize {
+    unsafe extern "C" { fn umask(mode: u32) -> u32; }
+    unsafe { umask(mode) as isize }
+}
 pub fn flock(fd: u32, how: u32) -> isize {
     unsafe extern "C" { fn flock(fd: i32, how: i32) -> i32; }
     unsafe { flock(fd as i32, how as i32) as isize }

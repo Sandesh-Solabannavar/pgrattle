@@ -101,5 +101,6 @@ a=$b; same "the other follows" "select count(*), sum(n) from log; select * from 
 is "in the new history" "$(at $c -c "select received_tli from pg_stat_wal_receiver")" 2
 stop $b; start $b; stop $c; start $c; at $b -c "insert into log(a) values ('last')"; same "after both restart" "select count(*), sum(n) from log" $c
 is "the old primary may not" "$(start 5541; at 5541 -c "insert into log(a) values ('lost')"; stop 5541; touch "$d/5541/standby.signal"; start 5541 -c "primary_conninfo=host=127.0.0.1 port=$b user=postgres"; sleep 0.7; grep -c "forked off\|differs" "$d/5541.log")" 1
-grep -a "panicked\|LOSSY\|FATAL" "$d"/*.log && failed=1
+# Whoever comes too early is told so, which is no fault.
+grep -a "panicked\|LOSSY\|FATAL" "$d"/*.log | grep -v "not yet accepting" && failed=1
 [[ $failed == 0 ]] && echo "standby: passed" || { echo FAILED; exit 1; }

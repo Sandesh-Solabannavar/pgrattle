@@ -1,7 +1,7 @@
 //! `INSERT`, `UPDATE` and `DELETE`, with the rules that a table has for its rows.
 
 use crate::txn::Snapshot;
-use crate::ast::{Act, Action, Change as ChangeStmt, Conflict, Dot, Expr, Insert, Item, Merge, Name, Pair, Returning, Set, Stmt, Strength, Subscript, Waiting};
+use crate::ast::{Act, Action, Alias, Call, Change as ChangeStmt, Conflict, Dot, Expr, From, Insert, Item, Merge, Name, Pair, Returning, Select, Set, Stmt, Strength, Subscript, Waiting};
 use crate::catalog;
 use crate::db::{self, Db, Object, Relation, Trigger};
 use crate::derive::value_key;
@@ -26,6 +26,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub struct Rules {
     /// The columns that are computed from the others.
     pub generated: Vec<(usize, X)>,
+    /// Virtual columns that can\'t be null, which so are worked out for each new row.
+    pub filled: Vec<(usize, X)>,
     pub checks: Vec<(String, X)>,
     /// What the views promise that rows were put into.
     pub promises: Vec<(String, X)>,
@@ -314,34 +316,48 @@ fn scans(plan: &Plan, id: u32) -> bool {
     found
 }
 
-/// The virtual columns of a table whose rows come without them.
+/// The virtual columns of a table and what they stand for. Rows have nulls there.
 pub fn virtuals(db: &Db, table: &Table) -> Res<Vec<(usize, X)>> {
-    if table.columns.iter().any(|c| c.is_virtual) { Ok(Rules::of(db, table)?.generated) } else { Ok(Vec::new()) }
+    computed(db, table, true)
 }
 
-/// Fills in the virtual columns, of those that are `generated`.
-pub fn fill_virtual(table: &Table, generated: &[(usize, X)], row: &mut [Val<'static>], c: &Ctx) -> Res<()> {
-    for (i, x) in generated.iter().filter(|g| at(&table.columns, g.0).is_virtual) {
-        let v = eval(x, &Row::Vals(row), c)?.owned();
-        *at_mut(row, *i) = v;
+/// The computed columns of one kind.
+fn computed(db: &Db, table: &Table, is_virtual: bool) -> Res<Vec<(usize, X)>> {
+    let mut out = Vec::new();
+    for (i, c) in table.columns.iter().enumerate().filter(|(_, c)| c.is_generated && c.is_virtual == is_virtual) {
+        if let Some(text) = &c.default {
+            let (x, from) = db.bind_over(table, &crate::db::named(&table.columns), text)?;
+            out.push((i, Binder::new(db, Vec::new()).assign(x, from, c.ty, &c.name, 0)?));
+        }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// An expression with the virtual columns of the table whose columns start at `start` written out.
+pub fn expanded(x: &X, virtuals: &[(usize, X)], start: usize) -> Res<X> {
+    if virtuals.is_empty() {
+        return Ok(x.clone());
+    }
+    rewrite(x, &mut |x| {
+        let found = if let X::Col(c) = x { virtuals.iter().find(|v| v.0 + start == *c) } else { None };
+        found.map(|(_, x)| shifted(x, start)).transpose()
+    })
+}
+
+/// An expression over columns that start elsewhere.
+pub fn shifted(x: &X, by: usize) -> Res<X> {
+    rewrite(x, &mut |x| Ok(if let X::Col(c) = x { Some(X::Col(c + by)) } else { None }))
 }
 
 impl Rules {
     pub fn of(db: &Db, table: &Table) -> Res<Rules> {
         let named = crate::db::named(&table.columns);
-        let mut rules = Rules { generated: Vec::new(), checks: Vec::new(), promises: Vec::new(), guards: Vec::new(), is_referenced: is_referenced(db, table), triggers: Vec::new(), written: Vec::new(), called: Vec::new() };
-        for (i, c) in table.columns.iter().enumerate() {
-            if let (true, Some(text)) = (c.is_generated, &c.default) {
-                let (x, from) = db.bind_over(&*table, &named, text)?;
-                let mut b = Binder::new(db, Vec::new());
-                rules.generated.push((i, b.assign(x, from, c.ty, &c.name, 0)?));
-            }
-        }
+        let virtuals = virtuals(db, table)?;
+        let mut rules = Rules { generated: computed(db, table, false)?, filled: Vec::new(), checks: Vec::new(), promises: Vec::new(), guards: Vec::new(), is_referenced: is_referenced(db, table), triggers: Vec::new(), written: Vec::new(), called: Vec::new() };
         for check in table.checks.iter().filter(|c| c.is_enforced) {
-            rules.checks.push((check.name.clone(), db.bind_over(&*table, &named, &check.text)?.0));
+            rules.checks.push((check.name.clone(), expanded(&db.bind_over(&*table, &named, &check.text)?.0, &virtuals, 0)?));
         }
+        rules.filled = virtuals.iter().filter(|v| at(&table.columns, v.0).not_null).cloned().collect();
         // PostgreSQL checks them by their names.
         rules.checks.sort_by(|a, b| a.0.cmp(&b.0));
         if db.has_routines.load(Ordering::Acquire) {
@@ -349,8 +365,23 @@ impl Rules {
             for trigger in db.triggers_of(table.id) {
                 if trigger.enabled != b'D' {
                     let when = match &trigger.when {
-                        Some(text) => Some(bind_when(db, table, text)?),
+                        Some(text) => Some(expanded(&expanded(&bind_when(db, table, text)?, &virtuals, table.columns.len())?, &virtuals, 0)?),
                         None => None,
+                    };
+                    // A change of what a generated column is made of is one of that column.
+                    let mut more = Vec::new();
+                    for (_, x) in rules.generated.iter().chain(&virtuals).filter(|g| trigger.columns.contains(&g.0)) {
+                        columns_of(x, &mut more);
+                    }
+                    let all = db.triggers_of(table.id);
+                    let trigger = if more.is_empty() {
+                        trigger
+                    } else if all.iter().any(|t| t.for_row && t.timing == b'b' && t.events & UPDATE != 0) {
+                        // Such a trigger may change any column, so PostgreSQL takes all generated ones for changed.
+                        Arc::new(Trigger { columns: Vec::new(), ..Trigger::clone(&trigger) })
+                    } else {
+                        more.extend(trigger.columns.iter());
+                        Arc::new(Trigger { columns: more, ..Trigger::clone(&trigger) })
                     };
                     rules.triggers.push(Fire { trigger, when });
                 }
@@ -402,6 +433,18 @@ pub fn when_needs(db: &Db, table: &Table, text: &str) -> Res<Vec<u32>> {
     b.keeps_calls = true;
     when_by(&mut b, table, text)?;
     Ok(b.needs())
+}
+
+/// The columns that a trigger's condition asks for.
+pub fn when_columns(db: &Db, table: &Table, text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if let Ok(x) = when_by(&mut Binder::new(db, Vec::new()), table, text) {
+        crate::expr::columns_of(&x, &mut out);
+    }
+    out.iter_mut().for_each(|c| *c %= table.columns.len().max(1));
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn when_by(b: &mut Binder, table: &Table, text: &str) -> Res<X> {
@@ -576,13 +619,38 @@ impl<'a> Binder<'a> {
         }
         // The names that it gives to queries are there for what its rules do with its rows.
         let before = self.with(with, None)?;
+        let setting = match stmt {
+            Stmt::Change(s) if matches!(self.db.relation(name), Ok(Relation::System(r)) if r.oid == 12104) => s.sets.as_ref().map(|sets| (s, sets)),
+            _ => None,
+        };
         let query = match self.ruled(stmt, name, event) {
+            Ok(None) if let Some((s, sets)) = setting => self.change_settings(s, sets),
             Ok(None) => self.modify_only(stmt),
             Ok(Some(query)) => Ok(query),
             Err(e) => Err(e),
         };
         self.forget(before);
         query
+    }
+
+    /// `UPDATE pg_settings`, whose rule calls `set_config` for each row in its place.
+    fn change_settings(&mut self, s: &ChangeStmt, sets: &[Set]) -> Res<Query> {
+        if !s.returning.items.is_empty() {
+            let hint = "You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.";
+            return crate::types::err_hint("0A000", "cannot perform UPDATE RETURNING on relation \"pg_settings\"".to_string(), hint);
+        }
+        let own = |column: &str| Expr::Col(vec![s.alias.clone().unwrap_or("pg_settings".to_string()), column.to_string()], 0);
+        let new = |column: &str| sets.iter().find(|s| matches!(s.columns.as_slice(), [c] if c == column)).map(|s| s.value.clone());
+        let mut filters: Vec<Expr> = s.filter.iter().cloned().collect();
+        if let Some(name) = new("name") {
+            filters.push(Expr::Bin("=", Box::new(name), Box::new(own("name")), 0));
+        }
+        let args = vec![own("name"), new("setting").unwrap_or_else(|| own("setting")), Expr::Lit(Val::Bool(false), Ty::Bool, 0)];
+        let call = Call { schema: Some("pg_catalog".to_string()), name: "set_config".to_string(), args, ..Call::default() };
+        let mut from = vec![From::Table(s.table.clone(), Alias { name: s.alias.clone(), ..Alias::default() })];
+        from.extend(s.from.iter().cloned());
+        let query = Select { items: vec![Item::Expr(Expr::Call(Box::new(call)), None)], from, filter: (!filters.is_empty()).then_some(Expr::And(filters)), ..Select::default() };
+        self.select(&query).map(Query::known)
     }
 
     /// The same without looking for rules, once the names of its `WITH` are known.
@@ -703,7 +771,8 @@ impl<'a> Binder<'a> {
             scope = self.target_scope(&target, alias, &[])?;
         }
         let events = if clash.as_ref().is_some_and(|c| c.update.is_some()) { INSERT | UPDATE } else { INSERT };
-        let (returning, names, tys) = self.returning(&s.returning, &target, events, &mut scope)?;
+        let excluded = From::Table(Name::plain("excluded"), Alias::default());
+        let (returning, names, tys) = self.returning(&s.returning, &target, events, &mut scope).map_err(|e| if s.conflict.is_some() { beyond(e, &excluded) } else { e })?;
         let mut used = Vec::new();
         let exprs = clash.iter().filter_map(|c| c.update.as_ref()).flat_map(|u| u.0.iter().map(|s| &s.1).chain(&u.1));
         returning.iter().chain(exprs).for_each(|x| columns_of(x, &mut used));
@@ -799,6 +868,12 @@ impl<'a> Binder<'a> {
         // Each case, with how many expressions are its own.
         let mut whens: Vec<(Case, usize)> = Vec::new();
         let (mut names, mut tys) = (Vec::new(), Vec::new());
+        if let From::Table(name, other) = &s.source {
+            if other.name.as_ref().unwrap_or(&name.name) == alias {
+                let detail = "The name is used both as MERGE target table and data source.";
+                return err_detail("42712", format!("name \"{alias}\" specified more than once"), detail.to_string());
+            }
+        }
         let (plan, filter, on, bound, moving) = self.merge_rows(&target, alias, &s.source, &s.on, (without(Pair::NoTarget), without(Pair::NoSource)), &mut |b, scope, first| {
             let mut out: Vec<X> = Vec::new();
             for when in &s.whens {
@@ -817,7 +892,8 @@ impl<'a> Binder<'a> {
                 }
                 scope.clause = "MERGE WHEN conditions";
                 let filter = match &when.filter {
-                    Some(e) => Some(b.condition(e, scope, "WHEN")?),
+                    // The source is there, but has no row for this.
+                    Some(e) => Some(b.condition(e, scope, "WHEN").map_err(|e| if when.is_for == Pair::NoSource { beyond(e, &s.source) } else { e })?),
                     None => None,
                 };
                 if let Some(x) = &filter {
@@ -1021,6 +1097,7 @@ impl<'a> Binder<'a> {
             Conflict::Nothing(target) => (target, None),
             Conflict::Update { target, sets, filter } => (target, Some((sets, filter))),
         };
+        let mut is_missing = false;
         let indexes = match target {
             None if update.is_some() => {
                 return err("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name".to_string());
@@ -1050,17 +1127,14 @@ impl<'a> Binder<'a> {
                 let fits = |i: &&Arc<Index>| {
                     let is_it = |(k, shown): (&X, &crate::heap::IndexKey), w: &(X, u32)| crate::derive::is_on(k, &w.0) && (w.1 == 0 || w.1 == shown.collation);
                     i.is_unique
-                        && i.is_valid
+                        && crate::system::is_whole(self.db, table, i.id)
                         && i.operators.is_empty()
                         && i.keys.iter().zip(&i.shown).all(|k| wanted.iter().any(|w| is_it(k, w)))
                         && wanted.iter().all(|w| i.keys.iter().zip(&i.shown).any(|k| is_it(k, w)))
                         && crate::plan::covers(i, &given)
                 };
                 let found: Vec<Arc<Index>> = table.indexes.iter().filter(fits).cloned().collect();
-                if found.is_empty() {
-                    let msg = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
-                    return err("42P10", msg.to_string());
-                }
+                is_missing = found.is_empty();
                 Some(found)
             }
         };
@@ -1087,8 +1161,9 @@ impl<'a> Binder<'a> {
                     into.show("excluded", &[], start, scope)?;
                 } else {
                     scope.tables.push(("excluded".to_string(), start, table.columns.len(), table.id + 1));
+                    scope.show_virtual(self.db, table, start)?;
                 }
-                let sets = self.sets(into, sets, scope, "update")?;
+                let sets = self.sets(into, sets, scope, "insert into")?;
                 self.uses_target_columns(into, b'w', &sets.iter().map(|s| s.0).collect::<Vec<_>>());
                 let filter = match filter {
                     Some(e) => Some(self.condition(e, scope, "WHERE")?),
@@ -1097,6 +1172,10 @@ impl<'a> Binder<'a> {
                 Some((sets, filter))
             }
         };
+        // The other errors come first.
+        if is_missing {
+            return err("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification".to_string());
+        }
         Ok(Clash { indexes, update })
     }
 
@@ -1113,7 +1192,13 @@ impl<'a> Binder<'a> {
                 scope.clause = "UPDATE";
                 let bound = self.bind(&set.value, scope)?;
                 let places = (crate::expr::place_of(&set.value), set.at);
-                self.set_part(table, find(name, set.at)?, part_of(0), bound, places, scope, &mut out, &mut partly)?;
+                let c = find(name, set.at).map_err(|mut e| {
+                    if e.code == "42703" && scope.tables.first().is_some_and(|t| t.0 == *name) {
+                        e.hint = Some("SET target columns cannot be qualified with the relation name.".to_string());
+                    }
+                    e
+                })?;
+                self.set_part(table, c, part_of(0), bound, places, scope, &mut out, &mut partly)?;
                 continue;
             }
             for (i, name) in set.columns.iter().enumerate() {
@@ -1314,7 +1399,15 @@ impl<'a> Binder<'a> {
         if is_slice && ty.elem().is_none() && crate::geo::part_type(ty).is_none() {
             ty = Ty::Array(ty.oid());
         }
-        let new = self.assign(bound.0, bound.1, ty, &column.name, places.0)?;
+        let new = self.assign(bound.0, bound.1, ty, &column.name, places.0).map_err(|mut e| {
+            if let (Some(rest), Some(last)) = (e.msg.strip_prefix(&format!("column \"{}\" is of type", column.name)), parts.last()) {
+                e.msg = match last {
+                    Dot::Field(name) => format!("subfield \"{name}\" is of type{rest}"),
+                    Dot::At(_) => format!("subscripted assignment to \"{}\" requires type{rest}", column.name),
+                };
+            }
+            e
+        })?;
         let mut all = vec![old, new, word(&column.name), X::Const(Val::text(letters))];
         all.extend(args);
         let mut all_tys = vec![whole, ty, Ty::Text, Ty::Text];
@@ -1793,7 +1886,10 @@ impl<'s> Store<'s> {
     }
 
     fn compute(&self, row: &mut [Val<'static>]) -> Res<()> {
-        for (i, x) in &self.rules.generated {
+        for (i, _) in self.table.columns.iter().enumerate().filter(|c| c.1.is_virtual) {
+            *at_mut(row, i) = Val::Null;
+        }
+        for (i, x) in self.rules.generated.iter().chain(&self.rules.filled) {
             let v = eval(x, &Row::Vals(row), self.c)?.owned();
             *at_mut(row, *i) = v;
         }
@@ -1813,6 +1909,9 @@ impl<'s> Store<'s> {
         }
         self.check_place(row)?;
         check_nulls(self.table, row, &|| self.failing(row))?;
+        for (i, _) in &self.rules.filled {
+            *at_mut(row, *i) = Val::Null;
+        }
         for (name, x) in &self.rules.checks {
             if matches!(eval(x, &Row::Vals(row), self.c)?, Val::Bool(false)) {
                 let msg = format!("new row for relation \"{}\" violates check constraint \"{name}\"", self.table.name);
@@ -1837,7 +1936,6 @@ impl<'s> Store<'s> {
 
     /// Checks a row as a foreign table's server has kept it.
     fn keep(&self, row: &mut [Val<'static>]) -> Res<()> {
-        fill_virtual(self.table, &self.rules.generated, row, self.c)?;
         self.check_all_promises(row)
     }
 
@@ -2820,7 +2918,7 @@ pub fn constraints_named(db: &'static Db, wanted: &Name) -> Res<Vec<u32>> {
     let name = &wanted.name;
     let schemas = match &wanted.schema {
         Some(schema) => vec![catalog::schema_oid(schema).unwrap_or(0)],
-        None => std::iter::once(crate::settings::current().temporary).chain(catalog::search_path()).filter(|s| *s != 0).collect(),
+        None => catalog::relation_path(),
     };
     for schema in schemas {
         let found = constraints_in(db, name, schema);
@@ -3170,9 +3268,23 @@ pub fn check_rows(c: &Ctx, table: &Table, name: &str, x: &X) -> Res<()> {
     if table.remote.is_some() {
         return Ok(());
     }
-    let not = Some(X::Not(Box::new(x.clone())));
+    let not = Some(X::Not(Box::new(expanded(x, &virtuals(crate::db::the(), table)?, 0)?)));
     Exec::new(c).scan(table, &Path::Seq, &not, false, None, &None, &mut |_, _| {
         about(err("23514", format!("check constraint \"{name}\" of relation \"{}\" is violated by some row", table.name)), table, "", name)
     })?;
     Ok(())
+}
+
+/// An error about a table that a query reads, but not where it was named.
+fn beyond(mut e: Box<PgErr>, source: &From) -> Box<PgErr> {
+    let name = match source {
+        From::Table(name, alias) => alias.name.as_ref().unwrap_or(&name.name),
+        From::Query { alias, .. } => alias.name.as_ref().map_or("", |n| n.as_str()),
+        _ => "",
+    };
+    if e.msg == format!("missing FROM-clause entry for table \"{name}\"") {
+        e.msg = format!("invalid reference to FROM-clause entry for table \"{name}\"");
+        e.detail = Some(format!("There is an entry for table \"{name}\", but it cannot be referenced from this part of the query."));
+    }
+    e
 }

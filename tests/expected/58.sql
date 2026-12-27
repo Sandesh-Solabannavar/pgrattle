@@ -1,0 +1,317 @@
+-- Databases in other encodings than UTF8. This file has bytes that aren't UTF-8.
+create database l1 encoding 'LATIN1' template template0 locale_provider libc locale 'C';
+create database l2 encoding 'WIN1251' template template0 locale_provider libc locale 'C';
+create database l3 encoding 'EUC_JP' template template0 locale_provider libc locale 'C';
+create database l4 encoding 'SQL_ASCII' template template0 locale_provider libc locale 'C';
+create database e1 encoding 'SJIS' template template0 locale_provider libc locale 'C';
+create database e1 encoding 'LATIN1' template template0 locale_provider libc locale 'en_US.utf8';
+create database e1 encoding 'LATIN1' template template0 locale_provider builtin builtin_locale 'C.UTF-8' locale 'C';
+create database e1 encoding 'LATIN1' template template0 locale_provider builtin locale 'C';
+create database e2 encoding 'SQL_ASCII' template template0 locale_provider icu icu_locale 'en' locale 'C';
+create database e3 encoding 'LATIN1' locale_provider libc locale 'C';
+create database e3 encoding 35 template template0;
+create database e3 encoding 'nix' template template0;
+create database e3 encoding 77 template template0;
+select datname, pg_encoding_to_char(encoding), datcollate, datlocprovider from pg_database where datname ~ '^[le]\d$' order by 1;
+\connect l1
+
+show client_encoding; show server_encoding; select getdatabaseencoding(), pg_client_encoding();
+set client_encoding='UTF8';
+create table t(a text, v varchar(3), n name);
+insert into t values ('né', 'äöü', 'äöü');
+insert into t values ('a€', 'x', 'y');
+insert into t values ('中', 'x', 'y');
+insert into t values ('néné', 'né', 'y');
+select *, length(a), octet_length(a), bit_length(a), upper(a), lower(a), initcap(a), md5(a), hashtext(a), ascii(a), convert_to(a,'UTF8'), a::bytea, reverse(a), left(a,2), quote_literal(a), substr(a,2,1) from t order by a;
+select convert_to(a,'LATIN1') from t;
+select convert_to(a,getdatabaseencoding()) from t;
+select convert_from('\xe9','LATIN1'), convert_from('\xe9','WIN1251');
+select convert_from('\xe9','WIN1251');
+select convert_from('\xe282ac','UTF8');
+select convert_from(convert_to(a,'UTF8'),'UTF8')=a from t;
+select chr(233), chr(65);
+select chr(256);
+select chr(0);
+select chr(-1);
+select E'\xe9', E'\351x';
+select E'\u00e9';
+select E'\u20ac';
+select unistr('\00e9');
+select '"\u00e9"'::jsonb, '"\u00e9"'::json->>0;
+select '"\u20ac"'::jsonb;
+select '{"a":"\u20ac"}'::json->>'a';
+select to_ascii(a) from t;
+select to_ascii(a,'LATIN1') from t;
+select length('\xe9'::bytea,'UTF8');
+select a like '%_', a ~ '^\w+$', a ~* upper(a), position('x' in a) from t;
+create index on t(a); create unique index on t(lower(a));
+select collation for (a) from t limit 1;
+select 'a' < 'b' collate "en_US";
+select 'a' < 'b' collate "C";
+select 'a' < 'b' collate "en-x-icu";
+select 'a' < 'b' collate "pg_c_utf8";
+select 'a' < 'b' collate nix;
+create collation c1 (locale='C'); create collation c2 (locale='en_US.utf8'); create collation c3 (provider=builtin, locale='C'); create collation c4 (provider=builtin, locale='C.UTF-8'); create collation c5 from "POSIX"; create collation c1 (locale='C');
+select collname, collencoding, collprovider from pg_collation where oid>16384 order by 1;
+copy t(a) to stdout;
+copy t(a) to stdout (encoding 'LATIN1');
+copy t(a) to stdout (encoding 'WIN1251');
+copy t(a) from stdin (encoding 'LATIN1');
+r�
+\.
+copy t(a) from stdin;
+né\351
+\x41
+\.
+select a, length(a) from t order by a collate "C", ctid;
+set client_encoding='WIN1252';
+show client_encoding;
+set client_encoding='LATIN1';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SQL_ASCII';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SJIS';
+show client_encoding;
+set client_encoding='LATIN2';
+show client_encoding;
+set client_encoding='KOI8R';
+show client_encoding;
+select a from t;
+reset client_encoding;
+show client_encoding;
+select a from t;
+select xmlelement(name a, a) from t limit 1;
+select pg_encoding_max_length(encoding) from pg_database where datname=current_database();
+select format('%s|%5s|', 'é', 'x');
+select convert('\xe9','LATIN1','UTF8'), convert('\xc3a9','UTF8','LATIN1'), convert('\xe282ac','UTF8','LATIN1');
+do $$ begin raise notice 'né'; end $$;
+\connect l2
+
+show client_encoding; show server_encoding; select getdatabaseencoding(), pg_client_encoding();
+set client_encoding='UTF8';
+create table t(a text, v varchar(3), n name);
+insert into t values ('жИ', 'жжж', 'жжж');
+insert into t values ('a€', 'x', 'y');
+insert into t values ('中', 'x', 'y');
+insert into t values ('жИжИ', 'жИ', 'y');
+select *, length(a), octet_length(a), bit_length(a), upper(a), lower(a), initcap(a), md5(a), hashtext(a), ascii(a), convert_to(a,'UTF8'), a::bytea, reverse(a), left(a,2), quote_literal(a), substr(a,2,1) from t order by a;
+select convert_to(a,'LATIN1') from t;
+select convert_to(a,getdatabaseencoding()) from t;
+select convert_from('\xe9','LATIN1'), convert_from('\xe9','WIN1251');
+select convert_from('\xe9','WIN1251');
+select convert_from('\xe282ac','UTF8');
+select convert_from(convert_to(a,'UTF8'),'UTF8')=a from t;
+select chr(233), chr(65);
+select chr(256);
+select chr(0);
+select chr(-1);
+select E'\xe9', E'\351x';
+select E'\u00e9';
+select E'\u20ac';
+select unistr('\00e9');
+select '"\u00e9"'::jsonb, '"\u00e9"'::json->>0;
+select '"\u20ac"'::jsonb;
+select '{"a":"\u20ac"}'::json->>'a';
+select to_ascii(a) from t;
+select to_ascii(a,'LATIN1') from t;
+select length('\xe9'::bytea,'UTF8');
+select a like '%_', a ~ '^\w+$', a ~* upper(a), position('x' in a) from t;
+create index on t(a); create unique index on t(lower(a));
+select collation for (a) from t limit 1;
+select 'a' < 'b' collate "en_US";
+select 'a' < 'b' collate "C";
+select 'a' < 'b' collate "en-x-icu";
+select 'a' < 'b' collate "pg_c_utf8";
+select 'a' < 'b' collate nix;
+create collation c1 (locale='C'); create collation c2 (locale='en_US.utf8'); create collation c3 (provider=builtin, locale='C'); create collation c4 (provider=builtin, locale='C.UTF-8'); create collation c5 from "POSIX"; create collation c1 (locale='C');
+select collname, collencoding, collprovider from pg_collation where oid>16384 order by 1;
+copy t(a) to stdout;
+copy t(a) to stdout (encoding 'LATIN1');
+copy t(a) to stdout (encoding 'WIN1251');
+copy t(a) from stdin (encoding 'LATIN1');
+r�
+\.
+copy t(a) from stdin;
+жИ\351
+\x41
+\.
+select a, length(a) from t order by a collate "C", ctid;
+set client_encoding='WIN1252';
+show client_encoding;
+set client_encoding='LATIN1';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SQL_ASCII';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SJIS';
+show client_encoding;
+set client_encoding='LATIN2';
+show client_encoding;
+set client_encoding='KOI8R';
+show client_encoding;
+select a from t;
+reset client_encoding;
+show client_encoding;
+select a from t;
+select xmlelement(name a, a) from t limit 1;
+select pg_encoding_max_length(encoding) from pg_database where datname=current_database();
+select format('%s|%5s|', 'é', 'x');
+select convert('\xe9','LATIN1','UTF8'), convert('\xc3a9','UTF8','LATIN1'), convert('\xe282ac','UTF8','LATIN1');
+do $$ begin raise notice 'жИ'; end $$;
+\connect l3
+
+show client_encoding; show server_encoding; select getdatabaseencoding(), pg_client_encoding();
+set client_encoding='UTF8';
+create table t(a text, v varchar(3), n name);
+insert into t values ('日本', '日ｶ', '日ｶ');
+insert into t values ('a€', 'x', 'y');
+insert into t values ('中', 'x', 'y');
+insert into t values ('日本日本', '日本', 'y');
+select *, length(a), octet_length(a), bit_length(a), upper(a), lower(a), initcap(a), md5(a), hashtext(a), ascii(a), convert_to(a,'UTF8'), a::bytea, reverse(a), left(a,2), quote_literal(a), substr(a,2,1) from t order by a;
+select convert_to(a,'LATIN1') from t;
+select convert_to(a,getdatabaseencoding()) from t;
+select convert_from('\xe9','LATIN1'), convert_from('\xe9','WIN1251');
+select convert_from('\xe9','WIN1251');
+select convert_from('\xe282ac','UTF8');
+select convert_from(convert_to(a,'UTF8'),'UTF8')=a from t;
+select chr(233), chr(65);
+select chr(256);
+select chr(0);
+select chr(-1);
+select E'\xe9', E'\351x';
+select E'\u00e9';
+select E'\u20ac';
+select unistr('\00e9');
+select '"\u00e9"'::jsonb, '"\u00e9"'::json->>0;
+select '"\u20ac"'::jsonb;
+select '{"a":"\u20ac"}'::json->>'a';
+select to_ascii(a) from t;
+select to_ascii(a,'LATIN1') from t;
+select length('\xe9'::bytea,'UTF8');
+select a like '%_', a ~ '^\w+$', a ~* upper(a), position('x' in a) from t;
+create index on t(a); create unique index on t(lower(a));
+select collation for (a) from t limit 1;
+select 'a' < 'b' collate "en_US";
+select 'a' < 'b' collate "C";
+select 'a' < 'b' collate "en-x-icu";
+select 'a' < 'b' collate "pg_c_utf8";
+select 'a' < 'b' collate nix;
+create collation c1 (locale='C'); create collation c2 (locale='en_US.utf8'); create collation c3 (provider=builtin, locale='C'); create collation c4 (provider=builtin, locale='C.UTF-8'); create collation c5 from "POSIX"; create collation c1 (locale='C');
+select collname, collencoding, collprovider from pg_collation where oid>16384 order by 1;
+copy t(a) to stdout;
+copy t(a) to stdout (encoding 'LATIN1');
+copy t(a) to stdout (encoding 'WIN1251');
+copy t(a) from stdin (encoding 'LATIN1');
+r�
+\.
+copy t(a) from stdin;
+\x41
+\.
+select a, length(a) from t order by a collate "C", ctid;
+set client_encoding='WIN1252';
+show client_encoding;
+set client_encoding='LATIN1';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SQL_ASCII';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SJIS';
+show client_encoding;
+set client_encoding='LATIN2';
+show client_encoding;
+set client_encoding='KOI8R';
+show client_encoding;
+select a from t;
+reset client_encoding;
+show client_encoding;
+select a from t;
+select xmlelement(name a, a) from t limit 1;
+select pg_encoding_max_length(encoding) from pg_database where datname=current_database();
+select format('%s|%5s|', 'é', 'x');
+select convert('\xe9','LATIN1','UTF8'), convert('\xc3a9','UTF8','LATIN1'), convert('\xe282ac','UTF8','LATIN1');
+do $$ begin raise notice '日本'; end $$;
+\connect l4
+
+show client_encoding; show server_encoding; select getdatabaseencoding(), pg_client_encoding();
+set client_encoding='UTF8';
+create table t(a text, v varchar(3), n name);
+insert into t values ('né', 'ä', 'ä');
+insert into t values ('a€', 'x', 'y');
+insert into t values ('中', 'x', 'y');
+insert into t values ('néné', 'né', 'y');
+select *, length(a), octet_length(a), bit_length(a), upper(a), lower(a), initcap(a), md5(a), hashtext(a), ascii(a), convert_to(a,'UTF8'), a::bytea, reverse(a), left(a,2), quote_literal(a), substr(a,2,1) from t order by a;
+select convert_to(a,'LATIN1') from t;
+select convert_to(a,getdatabaseencoding()) from t;
+select convert_from('\xe9','LATIN1'), convert_from('\xe9','WIN1251');
+select convert_from('\xe9','WIN1251');
+select convert_from('\xe282ac','UTF8');
+select convert_from(convert_to(a,'UTF8'),'UTF8')=a from t;
+select chr(233), chr(65);
+select chr(256);
+select chr(0);
+select chr(-1);
+select E'\xe9', E'\351x';
+select E'\u00e9';
+select E'\u20ac';
+select unistr('\00e9');
+select '"\u00e9"'::jsonb, '"\u00e9"'::json->>0;
+select '"\u20ac"'::jsonb;
+select '{"a":"\u20ac"}'::json->>'a';
+select to_ascii(a) from t;
+select to_ascii(a,'LATIN1') from t;
+select length('\xe9'::bytea,'UTF8');
+select a like '%_', a ~ '^\w+$', a ~* upper(a), position('x' in a) from t;
+create index on t(a); create unique index on t(lower(a));
+select collation for (a) from t limit 1;
+select 'a' < 'b' collate "en_US";
+select 'a' < 'b' collate "C";
+select 'a' < 'b' collate "en-x-icu";
+select 'a' < 'b' collate "pg_c_utf8";
+select 'a' < 'b' collate nix;
+create collation c1 (locale='C'); create collation c2 (locale='en_US.utf8'); create collation c3 (provider=builtin, locale='C'); create collation c4 (provider=builtin, locale='C.UTF-8'); create collation c5 from "POSIX"; create collation c1 (locale='C');
+select collname, collencoding, collprovider from pg_collation where oid>16384 order by 1;
+copy t(a) to stdout;
+copy t(a) to stdout (encoding 'LATIN1');
+copy t(a) to stdout (encoding 'WIN1251');
+copy t(a) from stdin (encoding 'LATIN1');
+r�
+\.
+copy t(a) from stdin;
+né\351
+\x41
+\.
+select a, length(a) from t order by a collate "C", ctid;
+set client_encoding='WIN1252';
+show client_encoding;
+set client_encoding='LATIN1';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SQL_ASCII';
+select a from t;
+select '�', length('�'), '�'::bytea;
+set client_encoding='SJIS';
+show client_encoding;
+set client_encoding='LATIN2';
+show client_encoding;
+set client_encoding='KOI8R';
+show client_encoding;
+select a from t;
+reset client_encoding;
+show client_encoding;
+select a from t;
+select xmlelement(name a, a) from t limit 1;
+select pg_encoding_max_length(encoding) from pg_database where datname=current_database();
+select format('%s|%5s|', 'é', 'x');
+select convert('\xe9','LATIN1','UTF8'), convert('\xc3a9','UTF8','LATIN1'), convert('\xe282ac','UTF8','LATIN1');
+do $$ begin raise notice 'né'; end $$;
+
+\connect postgres
+drop database l1;
+drop database l2;
+drop database l3;
+drop database l4;
+drop database e1;

@@ -38,6 +38,16 @@ insert into often values (1, 'y');
 vacuum often;
 E
 is "select 'emptied ' || v from often" "emptied y"
+# How many rows fulfil a condition that no statistics are about is asked of some rows, and not guessed.
+psql -h 127.0.0.1 -p "$PORT" -U postgres -d postgres -XAtq > /dev/null 2>&1 <<'E'
+create table asked as select i a, jsonb_build_object('c', i % 4) j, repeat('x', 100) || i t from generate_series(1, 20000) i;
+analyze asked;
+create function guess(q text) returns int language plpgsql as $$ declare l text; begin for l in execute 'explain select * from asked where ' || q loop return substring(l from 'rows=(\d+)'); end loop; end $$;
+E
+for x in "j->>'c' = '1'" "a % 2 = 0" "t like '%7'" "j->>'c' = '1' and j @> '{\"c\":1}'"; do
+    is "select 'about right: ' || (guess(\$q\$$x\$q\$) / count(*)::float between 0.6 and 1.6) from asked where $x" "about right: true"
+done
+is "select 'few: ' || (guess('j->>''c'' = ''1'' and j @> ''{\"c\":2}''') < 400)" "few: true"
 is "select 'still here'" "still here"
 [ $failed = 0 ] && echo "limits: passed"
 exit $failed

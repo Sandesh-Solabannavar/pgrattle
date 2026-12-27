@@ -27,7 +27,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::locks::{Guard, Tag, Wait, Want, bit};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,6 +55,8 @@ pub struct Worker {
     pub id: u32,
     /// The table that it copies, or 0.
     pub table: u32,
+    /// The number of the session that it helps by applying one transaction, or 0.
+    pub leader: u32,
     pub peer: Arc<Peer>,
     /// Whether the table is copied, and up to where in the publisher's log its changes are to be applied then, or 0.
     is_copied: AtomicBool,
@@ -72,7 +75,7 @@ static WORKERS: Mutex<Vec<Arc<Worker>>> = Mutex::new(Vec::new());
 static BARRED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 pub fn worker(id: u32) -> Option<Arc<Worker>> {
-    all(id).into_iter().find(|w| w.table == 0)
+    all(id).into_iter().find(|w| w.table == 0 && w.leader == 0)
 }
 
 /// A subscription's threads.
@@ -142,13 +145,13 @@ pub fn launch(cluster: &'static Cluster) {
                 }
                 if worker(sub.id).is_none() && !begun.contains_key(&(sub.id, 0)) {
                     begun.insert((sub.id, 0), Instant::now());
-                    start(db, sub.clone(), 0);
+                    _ = start(db, sub.clone(), 0, 0, work);
                 }
                 left.retain(|t| !begun.contains_key(&(sub.id, *t)));
                 for table in left.into_iter().take(most.saturating_sub(running)) {
                     is_copying = true;
                     begun.insert((sub.id, table), Instant::now());
-                    start(db, sub.clone(), table);
+                    _ = start(db, sub.clone(), table, 0, work);
                 }
             }
         }
@@ -174,21 +177,21 @@ pub fn next_number() -> u32 {
 }
 
 #[unconfined]
-fn start(db: &'static Db, sub: Arc<Thing>, table: u32) {
-    let Some(owner) = db.role(sub.owner) else { return };
+fn start(db: &'static Db, sub: Arc<Thing>, table: u32, leader: u32, work: impl FnOnce(&mut Session, &Worker, &Arc<Thing>) + Send + Drop + 'static) -> Option<Arc<Worker>> {
+    let owner = db.role(sub.owner)?;
     let number = next_number();
     let name = match db.object(db.id) {
         Some(Object::Database(d)) => d.name.clone(),
-        _ => return,
+        _ => return None,
     };
-    let peer = Arc::new(Peer::new(number, 0, &owner.name, &name, "", false, None));
-    *peer.kind.lock() = if table == 0 { "logical replication apply worker" } else { "logical replication tablesync worker" };
-    let new = Arc::new(Worker { id: sub.id, table, peer: peer.clone(), is_copied: AtomicBool::new(false), until: AtomicU64::new(0), received: AtomicU64::new(0), sent: AtomicI64::new(0), heard: AtomicI64::new(0), has_ended: AtomicBool::new(false), is_renewed: AtomicBool::new(false) });
+    let peer = Arc::new(Peer::new(number, 0, &owner.name, &name, "", None, None));
+    *peer.kind.lock() = if leader != 0 { "logical replication parallel apply worker" } else if table == 0 { "logical replication apply worker" } else { "logical replication tablesync worker" };
+    let new = Arc::new(Worker { id: sub.id, table, leader, peer: peer.clone(), is_copied: AtomicBool::new(false), until: AtomicU64::new(0), received: AtomicU64::new(0), sent: AtomicI64::new(0), heard: AtomicI64::new(0), has_ended: AtomicBool::new(false), is_renewed: AtomicBool::new(false) });
     WORKERS.lock().push(new.clone());
     let me = new.clone();
     let started = thread::Builder::new().stack_size(64 << 20).spawn(move || {
         db::enter(db);
-        if peers::join(peer.clone(), None, true).is_ok() {
+        if peers::join(peer.clone(), None, true, true).is_ok() {
             let mut own = Settings::new(&owner.name, &name);
             let given = [("session_replication_role", "replica"), ("synchronous_commit", sub.part("subsynccommit")), ("search_path", ""), ("application_name", sub.name.as_str())];
             given.iter().for_each(|(name, value)| drop(own.set(name, Some(value))));
@@ -202,7 +205,9 @@ fn start(db: &'static Db, sub: Arc<Thing>, table: u32) {
     });
     if started.is_err() {
         new.has_ended.store(true, Ordering::Release);
+        return None;
     }
+    Some(new)
 }
 
 fn work(s: &mut Session, me: &Worker, sub: &Arc<Thing>) {
@@ -213,6 +218,16 @@ fn work(s: &mut Session, me: &Worker, sub: &Arc<Thing>) {
     }
     crate::journal::log(format!("{what} has started"));
     let result = if me.table == 0 { follow(s, me, sub) } else { copy_table(s, me, sub) };
+    // Those that help wait for this one, or for a row that it has locked.
+    let mut helpers = all(sub.id);
+    helpers.retain(|w| w.leader == me.peer.pid);
+    if !helpers.is_empty() {
+        s.fail();
+        helpers.iter().for_each(|w| w.peer.stop.store(2, Ordering::Relaxed));
+        while helpers.iter().any(|w| !w.has_ended.load(Ordering::Acquire)) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     me.is_renewed.store(me.table == 0 && result.is_ok(), Ordering::Release);
     let e = match result {
         // It has said why.
@@ -276,7 +291,10 @@ pub fn tables(db: &Db, id: u32) -> Vec<Arc<Thing>> {
 
 fn connect(sub: &Thing, app: &str) -> Res<Link> {
     subscribe::check_connection(sub)?;
-    Link::open(&read_connection(sub.part("subconninfo"))?, app)
+    let mut link = Link::open(&read_connection(sub.part("subconninfo"))?, app)?;
+    // Nothing that the publisher runs for it is to find someone's own objects.
+    link.query("SELECT pg_catalog.set_config('search_path', '', false)", "could not clear search path")?;
+    Ok(link)
 }
 
 /// `'a', 'b'`, of the names of the subscription's publications.
@@ -545,6 +563,101 @@ struct Applier<'a> {
     /// The transactions that come in pieces, and which of them does now.
     spools: HashMap<u64, Spool>,
     streamed: Option<u64>,
+    /// Those of them that a thread of their own applies as they come.
+    helpers: HashMap<u64, Helper>,
+    /// Whether this is such a thread, and the parts between savepoints that it has begun.
+    is_helper: bool,
+    parts: Vec<u64>,
+}
+
+/// How many bytes may wait for a helper before the rest of its transaction is kept until the end.
+const MOST_WAITING: usize = 16 << 20;
+
+/// A thread that applies a transaction while that still comes.
+#[derive(Drop)]
+struct Helper {
+    line: Arc<Line>,
+    /// What came once it had too much to do.
+    rest: Option<Spool>,
+}
+
+/// What such a thread is to do, and what has become of it.
+#[derive(Default, Drop)]
+struct Line {
+    pieces: Mutex<VecDeque<Piece>>,
+    size: AtomicUsize,
+    /// Held in the leader's name while there is nothing to do, and by the helper as long as it runs. With them a deadlock
+    /// between the two is found as any other.
+    turn: Arc<Guard>,
+    whole: Arc<Guard>,
+    has_failed: AtomicBool,
+    done: Mutex<Option<(u64, u64)>>,
+}
+
+#[derive(Drop)]
+enum Piece {
+    Message(Vec<u8>),
+    Rest(Spool),
+}
+
+impl Line {
+    /// Adds something to do, as the leader.
+    fn give(&self, piece: Piece, pid: u32) {
+        if let Piece::Message(m) = &piece {
+            self.size.fetch_add(m.len(), Ordering::Relaxed);
+        }
+        self.pieces.lock().push_back(piece);
+        self.turn.leave(pid);
+    }
+
+    /// Waits for the next thing to do, as the helper.
+    #[unconfined]
+    fn next(&self, me: &Arc<Peer>, leader: u32, tag: Tag) -> Res<Piece> {
+        let mut wait = Wait::new(me);
+        loop {
+            self.turn.take(leader, bit(crate::heap::ALONE));
+            if let Some(piece) = self.pieces.lock().pop_front() {
+                self.turn.leave(leader);
+                wait.end();
+                if let Piece::Message(m) = &piece {
+                    self.size.fetch_sub(m.len(), Ordering::Relaxed);
+                }
+                return Ok(piece);
+            }
+            wait.a_bit(|| Want::Lock(self.turn.clone(), crate::locks::SHARED, tag))?;
+        }
+    }
+
+    /// Fails if the helper has.
+    fn check(&self) -> Res<()> {
+        if self.has_failed.load(Ordering::Acquire) { err("55000", "logical replication parallel apply worker exited due to error".to_string()) } else { Ok(()) }
+    }
+}
+
+/// Applies one transaction, for the thread that gets it.
+fn help(s: &mut Session, leader: u32, sub: &Thing, xid: u64, line: &Line) -> Res<()> {
+    let (me, tag) = (s.peer.clone(), Tag::Remote(s.db.id, sub.id, xid as u32));
+    let mut a = Applier::new(s, sub, None);
+    a.is_helper = true;
+    // Where it ends isn't known yet, but that is after all copies of tables.
+    a.begin(u64::MAX, xid);
+    let (mut count, mut is_over) = (0, false);
+    while !is_over {
+        settings::catch_up();
+        let mut each = |body: &[u8]| -> Res<()> {
+            let done = a.assist(body, &mut count).map_err(|e| a.explained(e))?;
+            if let Some(done) = done {
+                *line.done.lock() = Some(done);
+                is_over = true;
+            }
+            Ok(())
+        };
+        match line.next(&me, leader, tag)? {
+            Piece::Message(m) => each(&m)?,
+            Piece::Rest(spool) => spool.each(&mut each)?,
+        }
+    }
+    Ok(())
 }
 
 /// The messages of a transaction that hasn't ended yet, each after its length.
@@ -663,6 +776,7 @@ fn follow(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<bool> {
     loop {
         me.peer.check()?;
         settings::catch_up();
+        a.helpers.values().try_for_each(|h| h.line.check())?;
         if !in_transaction && version != db.version.load(Ordering::Acquire) {
             version = db.version.load(Ordering::Acquire);
             if !is_same(db, sub) {
@@ -737,7 +851,115 @@ fn follow(s: &mut Session, me: &Worker, sub: &Arc<Thing>) -> Res<bool> {
 
 impl<'a> Applier<'a> {
     fn new(s: &'a mut Session, sub: &'a Thing, only: Option<u32>) -> Self {
-        Applier { s, sub, relations: HashMap::new(), ready: HashMap::new(), commit: 0, skips: false, xid: 0, doing: ("", 0), only, spools: HashMap::new(), streamed: None }
+        Applier { s, sub, relations: HashMap::new(), ready: HashMap::new(), commit: 0, skips: false, xid: 0, doing: ("", 0), only, spools: HashMap::new(), streamed: None, helpers: HashMap::new(), is_helper: false, parts: Vec::new() }
+    }
+
+    /// Whether a transaction that begins to come in pieces can be applied as it does.
+    fn may_help(&self) -> bool {
+        let most = settings::read_amount(&crate::config::get("max_parallel_apply_workers_per_subscription"), "").unwrap_or(2.0) as usize;
+        let db = self.s.db;
+        // Whether it is to be left out is only known at its end.
+        let skips = db.thing(self.sub.id).is_none_or(|t| !matches!(t.part("subskiplsn"), "" | "0/0"));
+        self.sub.part("substream") == "p" && self.helpers.len() < most && !skips && tables(db, self.sub.id).iter().all(|t| t.part("srsubstate") == "r")
+    }
+
+    /// Starts a thread for a transaction.
+    fn start_helper(&mut self, xid: u64) {
+        let Some(sub) = self.s.db.thing(self.sub.id) else { return };
+        let (line, leader) = (Arc::new(Line::default()), self.s.peer.pid);
+        let theirs = line.clone();
+        let work = move |s: &mut Session, _: &Worker, sub: &Arc<Thing>| {
+            theirs.whole.take(s.peer.pid, bit(crate::heap::ALONE));
+            let result = help(s, leader, sub, xid, &theirs);
+            s.fail();
+            if let Err(e) = result {
+                if s.peer.stop.load(Ordering::Relaxed) != 2 {
+                    crate::journal::report("ERROR", &e);
+                }
+                theirs.has_failed.store(true, Ordering::Release);
+            }
+            theirs.whole.leave(s.peer.pid);
+        };
+        if start(self.s.db, sub, 0, leader, work).is_some() {
+            self.helpers.insert(xid, Helper { line, rest: None });
+        }
+    }
+
+    /// Passes a message on to the thread that applies its transaction.
+    fn pass(&mut self, xid: u64, message: &[u8]) -> Res<()> {
+        let Some(h) = self.helpers.get_mut(&xid) else { return Ok(()) };
+        h.line.check()?;
+        if h.rest.is_none() && h.line.size.load(Ordering::Relaxed) > MOST_WAITING {
+            h.rest = Some(Spool { room: 1 << 20, ..Spool::default() });
+            tell_serialized(xid);
+        }
+        match &mut h.rest {
+            Some(rest) => drop(rest.add(0, message.first().copied().unwrap_or(0), message.get(1..).unwrap_or_default())?),
+            None => h.line.give(Piece::Message(message.to_vec()), self.s.peer.pid),
+        }
+        Ok(())
+    }
+
+    /// Passes the last message of a transaction on, and waits until it is applied. Transactions end in the order they had there.
+    fn pass_last(&mut self, xid: u64, message: &[u8]) -> Res<Option<(u64, u64)>> {
+        let Some(mut h) = self.helpers.remove(&xid) else { return Ok(None) };
+        let me = self.s.peer.clone();
+        if let Some(rest) = h.rest.take() {
+            h.line.give(Piece::Rest(rest), me.pid);
+        }
+        h.line.give(Piece::Message(message.to_vec()), me.pid);
+        let tag = Tag::Remote(self.s.db.id, self.sub.id, xid as u32);
+        let mut wait = Wait::new(&me);
+        loop {
+            let done = *h.line.done.lock();
+            if done.is_some() {
+                wait.end();
+                return Ok(done.filter(|d| d.0 != 0));
+            }
+            if let Err(e) = h.line.check() {
+                wait.end();
+                return Err(e);
+            }
+            wait.a_bit(|| Want::Lock(h.line.whole.clone(), crate::locks::SHARED, tag))?;
+        }
+    }
+
+    /// Does what a message of the transaction says that this thread applies. Gives where that ended, there and here, or zeros
+    /// if it is rolled back.
+    fn assist(&mut self, message: &[u8], count: &mut u32) -> Res<Option<(u64, u64)>> {
+        let mut p = Parts(message);
+        let kind = p.number(1)? as u8;
+        match kind {
+            b'E' => {
+                crate::session::explain(format!("applied {} changes in the streaming chunk", std::mem::take(count)));
+                return Ok(None);
+            }
+            b'A' => {
+                self.doing = ("STREAM ABORT", 0);
+                let (xid, part) = (p.number(4)?, p.number(4)?);
+                if xid == part {
+                    self.s.end(false)?;
+                    self.s.end_statement();
+                } else if let Some(i) = self.parts.iter().position(|p| *p == part) {
+                    self.parts.truncate(i);
+                    self.s.go_back(i);
+                    self.s.unmark(i);
+                }
+                tell("ABORT");
+                return Ok((xid == part).then_some((0, 0)));
+            }
+            b'c' | b'p' => return self.apply(Parts(message)),
+            _ => {}
+        }
+        let part = p.number(4)?;
+        if part != self.xid && !self.parts.contains(&part) {
+            self.s.mark(&format!("pg_sp_{}_{part}", self.sub.id));
+            self.parts.push(part);
+        }
+        *count += 1;
+        let mut body = vec![kind];
+        body.extend_from_slice(p.0);
+        self.apply(Parts(&body))
     }
 
     fn begin(&mut self, commit: u64, xid: u64) {
@@ -799,20 +1021,32 @@ impl<'a> Applier<'a> {
         Ok(Some((end, self.owed())))
     }
 
-    /// Does all that has come of a transaction in pieces.
-    fn play(&mut self, commit: u64, xid: u64) -> Res<()> {
+    /// Does all that has come of a transaction in pieces, unless this thread has done so already.
+    fn play_rest(&mut self, commit: u64, xid: u64) -> Res<()> {
+        if self.is_helper {
+            self.commit = commit;
+            return Ok(());
+        }
         self.begin(commit, xid);
         self.spools.remove(&xid).unwrap_or_default().each(&mut |body| self.apply(Parts(body)).map(|_| ()))
     }
 
     /// Does what a message says. Gives where a transaction ended, there and here.
     fn apply(&mut self, mut p: Parts) -> Res<Option<(u64, u64)>> {
+        let message = p.0;
         let kind = p.number(1)? as u8;
-        if let Some(spool) = self.streamed.filter(|_| kind != b'E').and_then(|xid| self.spools.get_mut(&xid)) {
+        if let Some(xid) = self.streamed.filter(|xid| kind != b'E' && self.helpers.contains_key(xid)) {
+            self.pass(xid, message)?;
+            if kind != b'R' {
+                return Ok(None);
+            }
+            // What a table looks like isn't said again after the transaction.
+            p.bytes(4)?;
+        } else if let Some(spool) = self.streamed.filter(|_| kind != b'E').and_then(|xid| self.spools.get_mut(&xid)) {
             if kind != b'O' {
                 let part = p.number(4)?;
                 if spool.add(part, kind, p.0)? && self.sub.part("substream") == "p" {
-                    crate::journal::log(format!("logical replication apply worker will serialize the remaining changes of remote transaction {} to a file", self.streamed.unwrap_or(0)));
+                    tell_serialized(self.streamed.unwrap_or(0));
                 }
             }
             return Ok(None);
@@ -865,7 +1099,10 @@ impl<'a> Applier<'a> {
                     return self.resolve(&gid, kind == b'K', end, time);
                 }
                 if kind == b'p' {
-                    self.play(commit, xid)?;
+                    if self.helpers.contains_key(&xid) {
+                        return self.pass_last(xid, message);
+                    }
+                    self.play_rest(commit, xid)?;
                     self.doing = (name, 0);
                 }
                 let done = self.finish(end, time, Some(&gid))?;
@@ -876,16 +1113,34 @@ impl<'a> Applier<'a> {
             }
             b'S' => {
                 let xid = p.number(4)?;
+                let is_kept = crate::config::get("debug_logical_replication_streaming") != "immediate";
+                self.streamed = Some(xid);
                 if p.number(1)? == 1 {
+                    if is_kept && self.may_help() {
+                        self.start_helper(xid);
+                    }
                     self.spools.insert(xid, Spool::default());
                 }
-                let is_kept = crate::config::get("debug_logical_replication_streaming") != "immediate";
+                if self.helpers.contains_key(&xid) {
+                    self.spools.remove(&xid);
+                    return Ok(None);
+                }
                 self.spools.entry(xid).or_default().room = if is_kept { 1 << 20 } else { 0 };
-                self.streamed = Some(xid);
             }
-            b'E' => self.streamed = None,
+            b'E' => {
+                if let Some(xid) = self.streamed.take() {
+                    self.pass(xid, message)?;
+                }
+            }
             b'A' => {
                 let (xid, part) = (p.number(4)?, p.number(4)?);
+                if self.helpers.contains_key(&xid) {
+                    if xid == part {
+                        return self.pass_last(xid, message);
+                    }
+                    self.pass(xid, message)?;
+                    return Ok(None);
+                }
                 if xid == part {
                     self.spools.remove(&xid);
                 } else if let Some(spool) = self.spools.get_mut(&xid) {
@@ -898,7 +1153,10 @@ impl<'a> Applier<'a> {
                 p.bytes(1)?;
                 let commit = p.number(8)?;
                 let end = p.number(8)?;
-                self.play(commit, xid)?;
+                if self.helpers.contains_key(&xid) {
+                    return self.pass_last(xid, message);
+                }
+                self.play_rest(commit, xid)?;
                 self.doing = (name, 0);
                 let done = self.finish(end, p.number(8)?.cast_signed(), None)?;
                 tell("COMMIT");
@@ -963,7 +1221,9 @@ impl<'a> Applier<'a> {
         if let Some(r) = self.relations.get(&id) {
             text.push_str(&format!(" for replication target relation \"{}.{}\"", r.schema, r.name));
         }
-        if self.commit != 0 && !matches!(what, "RELATION" | "TYPE") {
+        if self.commit == u64::MAX {
+            text.push_str(&format!(" in transaction {}", self.xid));
+        } else if self.commit != 0 && !matches!(what, "RELATION" | "TYPE") {
             text.push_str(&format!(" in transaction {}, finished at {}", self.xid, show_place(self.commit)));
         }
         e.inner().context.push(text);
@@ -1134,6 +1394,10 @@ impl<'a> Applier<'a> {
         }
         Ok(())
     }
+}
+
+fn tell_serialized(xid: u64) {
+    crate::journal::log(format!("logical replication apply worker will serialize the remaining changes of remote transaction {xid} to a file"));
 }
 
 fn tell(what: &str) {

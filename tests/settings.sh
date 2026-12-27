@@ -37,7 +37,7 @@ at -c "alter system set autovacuum_naptime = '1s'" -c "select pg_reload_conf()" 
 for _ in $(seq 250); do [[ $(at -c "select count(*) from pg_stats where tablename = 'worn'") == 1 ]] && break; sleep 0.1; done
 is "ANALYZE by itself" "$(at -c "select relname, autovacuum_count > 0, autoanalyze_count > 0, analyze_count, n_mod_since_analyze from pg_stat_user_tables order by 1")" $'left_alone|f|f|0|1000\nworn|t|t|0|0'
 for _ in $(seq 9); do at -c 'select pg_sleep(1)' > /dev/null & done; sleep 0.5
-is "too many" "$(psql -X -qAt -h "$d" -p $port -U joe postgres -c 'select 1' 2>&1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  sorry, too many clients already'
+is "too many" "$(psql -X -qAt -h "$d" -p $port -U joe postgres -c 'select 1' 2>&1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  remaining connection slots are reserved for roles with the SUPERUSER attribute'
 is "room for one that helps" "$(at -c 'select 1')" 1
 sed -i 's/^local .*/local all joe reject/' "$d/data/pg_hba.conf"; is "pg_hba.conf" "$(psql -X -h "$d" -p $port -U joe postgres 2>&1 | sed 's/.*FATAL/FATAL/')" 'FATAL:  pg_hba.conf rejects connection for host "[local]", user "joe", database "postgres", no encryption'
 echo 'local all all trust' > "$d/data/pg_hba.conf"; stop; start -c shared_preload_libraries=nothing; is "an unknown library stops a start" "$(tail -n 1 "$d/log" | sed 's/.*FATAL/FATAL/')" 'FATAL:  could not access file "nothing": No such file or directory'
@@ -87,4 +87,12 @@ stop; start -c logging_collector=on -c log_destination=stderr,csvlog,jsonlog -c 
 is "its files" "$(at -c "select pg_current_logfile(), pg_current_logfile('jsonlog'), pg_rotate_logfile()" -c "select 'a,\"b', nope"; cat "$d/data/current_logfiles"; grep -c 'nope' "$d/data/log/a.log")" \
   $'log/a.log|log/a.json|t\nERROR:  column "nope" does not exist\nLINE 1: select \'a,"b\', nope\n                       ^\nstderr log/a.log\ncsvlog log/a.csv\njsonlog log/a.json\n2'
 is "their forms" "$(grep -c ',ERROR,42703,"column ""nope"" does not exist",,,,,,"select '"'a,\"\"b'"', nope",16,,"psql","client backend",,0$' "$d/data/log/a.csv"; grep -c '"message":"column \\"nope\\" does not exist","statement":"select '"'a,\\\\\"b'"', nope","cursor_position":16' "$d/data/log/a.json")" $'1\n1'
+stop; start -c shared_preload_libraries=pg_prewarm -c exit_on_error=on -c log_statement_stats=on -c logging_collector=off; : > "$d/log"
+is "an error ends a session" "$(at -c "select 1/0" -c "select 2" | head -3)" $'FATAL:  division by zero\nserver closed the connection unexpectedly\n\tThis probably means the server terminated abnormally'
+is "what a statement took" "$(at -c "select 3"; grep -c 'QUERY STATISTICS' "$d/log")" $'3\n1'
+at -c "create extension pg_prewarm schema public" -c "select count(*) from public.worn" > /dev/null; is "what is in memory" "$(at -c "select public.autoprewarm_dump_now() > 0"; head -c 2 "$d/data/autoprewarm.blocks")" $'t\n<<'
+stop; start -c shared_preload_libraries=pg_prewarm; is "it is read again" "$(for _ in $(seq 50); do grep -q 'autoprewarm successfully prewarmed' "$d/log" && break; sleep 0.1; done; grep -c 'autoprewarm successfully prewarmed' "$d/log")" 1
+stop; is "without a server" "$(printf 'select 1 as a, null as b;\nselect nope\n;' | "$binary" --single -D "$d/data" postgres 2> /dev/null | tr '\t' ' ' | grep -v stand-alone)" \
+  $'\nbackend>   1: a (typeid = 23, len = 4, typmod = -1, byval = t)\n  2: b (typeid = 25, len = -1, typmod = -1, byval = f)\n ----\n  1: a = "1" (typeid = 23, len = 4, typmod = -1, byval = t)\n ----\nbackend> backend> backend> '
+chmod 755 "$d/data"; is "a folder open to others" "$("$binary" -D "$d/data" -p $port 2>&1 | grep -o 'FATAL.*' | sed 's/".*"/THIS/')" 'FATAL:  data directory THIS has invalid permissions'; chmod 700 "$d/data"
 [[ $failed == 0 ]] && echo "settings: passed" || { echo "settings: FAILED"; exit 1; }

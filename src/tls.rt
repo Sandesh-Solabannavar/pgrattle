@@ -1,18 +1,21 @@
-//! TLS 1.3 for both sides, as RFC 8446 has it, with one cipher suite: ChaCha20-Poly1305 and SHA-256.
+//! TLS 1.3 for both sides, as RFC 8446 has it, and TLS 1.2 (RFC 5246) for clients that don't know the newer one yet.
 //!
-//! The clients of PostgreSQL that use OpenSSL, Java, Go or rustls all know it. There are no tickets and no early data.
-// shortcut: no AES, since Rattle has no instruction for it, and AES by tables leaks the key through the cache.
+//! Of the suites of TLS 1.2 only those are there that are still seen as safe: with new keys for each connection, and
+//! ciphers that protect what they hide. There are no tickets and no early data.
+// shortcut: as a client it only speaks TLS 1.3. The older version needs its messages read the other way around.
 
-use crate::bignum::{P256, Rsa, from_bytes, to_bytes, x25519};
-use crate::config;
-use crate::crypto::{from_base64, hmac_sha256, sha256, sha384, sha512};
+use crate::bignum::x25519;
+use crate::chacha;
+use crate::crypto::sha256;
+use crate::gcm::Gcm;
+use crate::identity::{Identity, binding, put_small};
 use crate::math::secret_bytes;
-use crate::safe::{at, at_mut, len16, len32, low64, part};
+use crate::safe::{at, at_mut, len16, len32, part};
 use crate::socket::Socket;
-use crate::system::os_error;
+use crate::suites::{ALL, Kind, NEW, OLD, PRIME, Suite, X25519, version_name};
 use crate::trust::Trust;
+use crate::types::PgErr;
 use std::io::{self, Read, Write};
-use std::sync::{Arc, OnceLock, RwLock};
 
 /// The most plain text in a record.
 const FULL: usize = 1 << 14;
@@ -21,179 +24,37 @@ const ALERT: u8 = 21;
 const HANDSHAKE: u8 = 22;
 const DATA: u8 = 23;
 
-pub const VERSION_NAME: &str = "TLSv1.3";
-pub const SUITE_NAME: &str = "TLS_CHACHA20_POLY1305_SHA256";
-const SUITE: u16 = 0x1303;
-const VERSION: u16 = 0x0304;
-/// How those that vouch for a certificate may have signed it.
-const SIGNED_BY: &[u8] = &[0, 8, 4, 1, 5, 1, 6, 1, 4, 3];
-
-// ChaCha20 and Poly1305, as RFC 8439 has them.
-
-type Lanes = [u32; 8];
-
-fn quarter(s: &mut [Lanes; 16], a: usize, b: usize, c: usize, d: usize) {
-    let (mut x, mut y, mut z, mut w) = (*at(s, a), *at(s, b), *at(s, c), *at(s, d));
-    let mix = |to: &mut Lanes, from: &Lanes, turned: &mut Lanes, by: u32| {
-        for ((to, from), turned) in to.iter_mut().zip(from).zip(turned.iter_mut()) {
-            *to = to.wrapping_add(*from);
-            *turned = (*turned ^ *to).rotate_left(by);
-        }
-    };
-    mix(&mut x, &y, &mut w, 16);
-    mix(&mut z, &w, &mut y, 12);
-    mix(&mut x, &y, &mut w, 8);
-    mix(&mut z, &w, &mut y, 7);
-    *at_mut(s, a) = x;
-    *at_mut(s, b) = y;
-    *at_mut(s, c) = z;
-    *at_mut(s, d) = w;
-}
-
-fn word(bytes: &[u8], i: usize) -> u32 {
-    part(bytes, 4 * i, 4 * i + 4).iter().rev().fold(0, |n, b| n << 8 | *b as u32)
-}
-
-/// Eight blocks of the key stream.
-fn blocks(key: &[u8], nonce: &[u8], count: u32) -> [u8; 512] {
-    let mut start = [[0u32; 8]; 16];
-    for (i, lanes) in start.iter_mut().enumerate() {
-        *lanes = match i {
-            0 => [0x6170_7865; 8],
-            1 => [0x3320_646e; 8],
-            2 => [0x7962_2d32; 8],
-            3 => [0x6b20_6574; 8],
-            4..12 => [word(key, i - 4); 8],
-            12 => [0, 1, 2, 3, 4, 5, 6, 7].map(|n: u32| count.wrapping_add(n)),
-            _ => [word(nonce, i - 13); 8],
-        };
-    }
-    let mut s = start;
-    for _ in 0..10 {
-        quarter(&mut s, 0, 4, 8, 12);
-        quarter(&mut s, 1, 5, 9, 13);
-        quarter(&mut s, 2, 6, 10, 14);
-        quarter(&mut s, 3, 7, 11, 15);
-        quarter(&mut s, 0, 5, 10, 15);
-        quarter(&mut s, 1, 6, 11, 12);
-        quarter(&mut s, 2, 7, 8, 13);
-        quarter(&mut s, 3, 4, 9, 14);
-    }
-    let mut out = [0; 512];
-    for (i, (lanes, first)) in s.iter().zip(&start).enumerate() {
-        for (j, (a, b)) in lanes.iter().zip(first).enumerate() {
-            crate::safe::put_at(&mut out, 64 * j + 4 * i, &a.wrapping_add(*b).to_le_bytes());
-        }
-    }
-    out
-}
-
-/// Turns plain text into cipher text or back.
-fn stream(key: &[u8], nonce: &[u8], data: &mut [u8]) {
-    let mut count = 1u32;
-    for chunk in data.chunks_mut(512) {
-        for (d, k) in chunk.iter_mut().zip(&blocks(key, nonce, count)) {
-            *d ^= *k;
-        }
-        count = count.wrapping_add(8);
-    }
-}
-
-#[derive(Drop)]
-struct Poly {
-    r: [u64; 3],
-    h: [u64; 3],
-}
-
-const LOW44: u64 = (1 << 44) - 1;
-const LOW42: u64 = (1 << 42) - 1;
-
-impl Poly {
-    fn new(key: &[u8]) -> Poly {
-        let (a, b) = (long(key, 0), long(key, 1));
-        Poly { r: [a & 0xffc_0fff_ffff, (a >> 44 | b << 20) & 0xfff_ffc0_ffff, b >> 24 & 0xf_ffff_fc0f], h: [0; 3] }
-    }
-
-    /// Adds data, filled up with zeros to whole blocks of 16 bytes.
-    fn add(&mut self, data: &[u8]) {
-        let [r0, r1, r2] = self.r;
-        let (s1, s2) = (r1 * 20, r2 * 20);
-        let [mut h0, mut h1, mut h2] = self.h;
-        for block in data.chunks(16) {
-            let mut full = [0; 16];
-            crate::safe::put_at(&mut full, 0, block);
-            let (a, b) = (long(&full, 0), long(&full, 1));
-            h0 += a & LOW44;
-            h1 += (a >> 44 | b << 20) & LOW44;
-            h2 += b >> 24 | 1 << 40;
-            let times = |x: u64, y: u64| x as u128 * y as u128;
-            let d0 = times(h0, r0) + times(h1, s2) + times(h2, s1);
-            let d1 = times(h0, r1) + times(h1, r0) + times(h2, s2) + (d0 >> 44);
-            let d2 = times(h0, r2) + times(h1, r1) + times(h2, r0) + (d1 >> 44);
-            h0 = (low64(d0) & LOW44) + (d2 >> 42) as u64 * 5;
-            h1 = (low64(d1) & LOW44) + (h0 >> 44);
-            h0 &= LOW44;
-            h2 = low64(d2) & LOW42;
-        }
-        self.h = [h0, h1, h2];
-    }
-
-    fn finish(self, key: &[u8]) -> [u8; 16] {
-        let [mut h0, mut h1, mut h2] = self.h;
-        for _ in 0..2 {
-            h1 += h0 >> 44;
-            h2 += h1 >> 44;
-            h0 = (h0 & LOW44) + (h2 >> 42) * 5;
-            h1 &= LOW44;
-            h2 &= LOW42;
-        }
-        h1 += h0 >> 44;
-        h0 &= LOW44;
-        // Takes 2^130 - 5 away if there is that much.
-        let g0 = h0 + 5;
-        let g1 = h1 + (g0 >> 44);
-        let g2 = (h2 + (g1 >> 44)).wrapping_sub(1 << 42);
-        let mask = (g2 >> 63).wrapping_sub(1);
-        let choose = |g: u64, h: u64| h ^ (mask & (g ^ h));
-        let (h0, h1, h2) = (choose(g0 & LOW44, h0), choose(g1 & LOW44, h1), choose(g2 & LOW42, h2));
-        let whole = h0 as u128 | (h1 as u128) << 44 | (h2 as u128) << 88;
-        let last = long(key, 2) as u128 | (long(key, 3) as u128) << 64;
-        whole.wrapping_add(last).to_le_bytes()
-    }
-}
-
-fn long(bytes: &[u8], i: usize) -> u64 {
-    part(bytes, 8 * i, 8 * i + 8).iter().rev().fold(0, |n, b| n << 8 | *b as u64)
-}
-
-fn tag(key: &[u8], nonce: &[u8], extra: &[u8], text: &[u8]) -> [u8; 16] {
-    let first = blocks(key, nonce, 0);
-    let mut poly = Poly::new(&first);
-    poly.add(extra);
-    poly.add(text);
-    let mut sizes = (extra.len() as u64).to_le_bytes().to_vec();
-    sizes.extend_from_slice(&(text.len() as u64).to_le_bytes());
-    poly.add(&sizes);
-    poly.finish(&first)
-}
+/// How those that vouch for a certificate may have signed it, and how someone may show to have a key.
+const SIGNED_BY: &[u8] = &[0, 10, 8, 4, 4, 1, 5, 1, 6, 1, 4, 3];
+const PROVEN_BY: &[u8] = &[0, 6, 8, 4, 4, 3, 8, 9];
+/// A server's hello with this in the place of its random bytes asks for another one from the client.
+const AGAIN: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
 
 // Keys.
 
-fn expand(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
+fn expand(suite: &Suite, secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
     let mut info = len16(len).to_be_bytes().to_vec();
     put_small(&mut info, format!("tls13 {label}").as_bytes());
     put_small(&mut info, context);
     // All that is needed fits in the first block of the hash.
     info.push(1);
-    let mut out = hmac_sha256(secret, &info);
+    let mut out = suite.sign(secret, &info);
     out.truncate(len);
     out
 }
 
-/// Puts data of up to 255 bytes with its length before it.
-fn put_small(out: &mut Vec<u8>, data: &[u8]) {
-    out.push(len16(data.len()).to_be_bytes()[1]);
-    out.extend_from_slice(data);
+/// What TLS 1.2 makes keys of a secret with.
+fn stretch(suite: &Suite, secret: &[u8], label: &str, seed: &[u8], len: usize) -> Vec<u8> {
+    let seed = [label.as_bytes(), seed].concat();
+    let (mut last, mut out) = (suite.sign(secret, &seed), Vec::new());
+    while out.len() < len {
+        out.extend(suite.sign(secret, &[last.as_slice(), &seed].concat()));
+        last = suite.sign(secret, &last);
+    }
+    out.truncate(len);
+    out
 }
 
 fn put_long(out: &mut Vec<u8>, data: &[u8]) {
@@ -201,63 +62,120 @@ fn put_long(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// Whether two texts are the same, in a time that doesn't tell where they differ.
+fn is_same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |sum, (a, b)| sum | (a ^ b)) == 0
+}
+
+#[derive(Drop)]
+enum Cipher {
+    ChaCha(Vec<u8>),
+    Aes(Box<Gcm>),
+}
+
 /// The keys of one direction.
 #[derive(Drop)]
 struct Side {
+    suite: &'static Suite,
+    /// What the next keys are made of. TLS 1.2 has none.
     secret: Vec<u8>,
-    key: Vec<u8>,
+    cipher: Cipher,
     iv: Vec<u8>,
     count: u64,
 }
 
 impl Side {
-    fn new(secret: Vec<u8>) -> Side {
-        Side { key: expand(&secret, "key", &[], 32), iv: expand(&secret, "iv", &[], 12), count: 0, secret }
+    fn new(suite: &'static Suite, secret: Vec<u8>) -> Side {
+        Side { iv: expand(suite, &secret, "iv", &[], 12), ..Side::with(suite, &expand(suite, &secret, "key", &[], suite.size), Vec::new(), secret) }
+    }
+
+    fn with(suite: &'static Suite, key: &[u8], iv: Vec<u8>, secret: Vec<u8>) -> Side {
+        let cipher = if suite.is_aes { Cipher::Aes(Box::new(Gcm::new(key))) } else { Cipher::ChaCha(key.to_vec()) };
+        Side { suite, secret, cipher, iv, count: 0 }
     }
 
     fn renew(&mut self) {
-        *self = Side::new(expand(&self.secret, "traffic upd", &[], 32));
+        *self = Side::new(self.suite, expand(self.suite, &self.secret, "traffic upd", &[], self.suite.width()));
+    }
+
+    /// Whether the count is written in each record.
+    fn shows_count(&self) -> bool {
+        !self.suite.is_new() && self.suite.is_aes
     }
 
     /// The nonce of the next record.
     fn nonce(&mut self) -> Vec<u8> {
         let count = (self.count as u128).to_be_bytes();
         self.count += 1;
+        if self.shows_count() {
+            return [self.iv.as_slice(), part(&count, 8, 16)].concat();
+        }
         self.iv.iter().zip(part(&count, 4, 16)).map(|(a, b)| a ^ b).collect()
+    }
+
+    /// What is protected together with a record: its head, and in TLS 1.2 also its number.
+    fn extra(&self, kind: u8, len: usize) -> Vec<u8> {
+        if self.suite.is_new() {
+            return record_head(DATA, len + 16).to_vec();
+        }
+        [&self.count.to_be_bytes()[..], &record_head(kind, len)].concat()
     }
 
     /// Appends records with the data.
     fn seal(&mut self, kind: u8, data: &[u8], out: &mut Vec<u8>) {
+        let is_new = self.suite.is_new();
         for data in data.chunks(FULL) {
-            let head = record_head(DATA, data.len() + 17);
-            out.extend_from_slice(&head);
+            let size = data.len() + is_new as usize;
+            let extra = self.extra(kind, size);
+            let count = self.count.to_be_bytes();
+            let shown = if self.shows_count() { &count[..] } else { &[] };
+            out.extend_from_slice(&record_head(if is_new { DATA } else { kind }, shown.len() + size + 16));
+            out.extend_from_slice(shown);
             let from = out.len();
             out.extend_from_slice(data);
-            out.push(kind);
-            let nonce = self.nonce();
-            if let Some(text) = out.get_mut(from..) {
-                stream(&self.key, &nonce, text);
+            if is_new {
+                out.push(kind);
             }
-            let tag = tag(&self.key, &nonce, &head, part(out, from, out.len()));
+            let nonce = self.nonce();
+            let tag = match (&self.cipher, out.get_mut(from..).unwrap_or_default()) {
+                (Cipher::ChaCha(key), text) => {
+                    chacha::stream(key, &nonce, text);
+                    chacha::tag(key, &nonce, &extra, text)
+                }
+                (Cipher::Aes(gcm), text) => gcm.seal(&nonce, &extra, text),
+            };
             out.extend_from_slice(&tag);
         }
     }
 
     /// Reads a record without its head. Gives the kind and the data.
-    fn open(&mut self, record: &[u8]) -> Option<(u8, Vec<u8>)> {
+    fn open(&mut self, kind: u8, record: &[u8]) -> Option<(u8, Vec<u8>)> {
         let (text, given) = record.split_at_checked(record.len().checked_sub(16)?)?;
-        let nonce = self.nonce();
-        let tag = tag(&self.key, &nonce, &record_head(DATA, record.len()), text);
-        if tag.iter().zip(given).fold(0, |sum, (a, b)| sum | (a ^ b)) != 0 {
+        let (shown, text) = text.split_at_checked(if self.shows_count() { 8 } else { 0 })?;
+        let extra = self.extra(kind, text.len());
+        let mut nonce = self.nonce();
+        if !shown.is_empty() {
+            nonce = [self.iv.as_slice(), shown].concat();
+        }
+        let mut plain = text.to_vec();
+        let tag = match &self.cipher {
+            Cipher::ChaCha(key) => chacha::tag(key, &nonce, &extra, text),
+            Cipher::Aes(gcm) => gcm.open(&nonce, &extra, &mut plain),
+        };
+        if !is_same(&tag, given) {
             return None;
         }
-        let mut text = text.to_vec();
-        stream(&self.key, &nonce, &mut text);
+        if let Cipher::ChaCha(key) = &self.cipher {
+            chacha::stream(key, &nonce, &mut plain);
+        }
+        if !self.suite.is_new() {
+            return Some((kind, plain));
+        }
         // Zeros may follow the kind.
-        let end = text.iter().rposition(|b| *b != 0)?;
-        let kind = *text.get(end)?;
-        text.truncate(end);
-        Some((kind, text))
+        let end = plain.iter().rposition(|b| *b != 0)?;
+        let kind = *plain.get(end)?;
+        plain.truncate(end);
+        Some((kind, plain))
     }
 }
 
@@ -266,250 +184,24 @@ fn record_head(kind: u8, len: usize) -> [u8; 5] {
     [kind, 3, 3, high, low]
 }
 
-// A certificate and its key.
-
-#[derive(Drop)]
-enum Key {
-    Rsa(Rsa),
-    P256(Vec<u64>),
-}
-
-#[derive(Drop)]
-pub struct Identity {
-    /// The certificate, and those that vouch for it.
-    chain: Vec<Vec<u8>>,
-    key: Key,
-    /// What a client binds a password's proof to. None if the certificate's signature has no digest of its own.
-    pub binding: Option<Vec<u8>>,
-    curve: P256,
-    /// Whose certificates are taken from clients. Without it, they aren't asked for any.
-    trust: Option<Trust>,
-}
-
-/// Takes the first item of DER data: its tag, what it holds, and the rest.
-pub fn der(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (tag, first, rest) = (*data.first()?, *data.get(1)?, data.get(2..)?);
-    let (len, rest) = if first < 128 {
-        (first as usize, rest)
-    } else {
-        let (size, rest) = rest.split_at_checked(first as usize - 128)?;
-        if size.len() > 4 {
-            return None;
-        }
-        (size.iter().fold(0, |n, b| n << 8 | *b as usize), rest)
-    };
-    let (held, rest) = rest.split_at_checked(len)?;
-    Some((tag, held, rest))
-}
-
-/// The parts of a sequence.
-fn parts(data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
-    let (0x30, data, _) = der(data)? else { return None };
-    items(data)
-}
-
-/// All items, each with its tag.
-pub fn items(mut data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
-    let mut out = Vec::new();
-    while !data.is_empty() {
-        let (tag, held, rest) = der(data)?;
-        out.push((tag, held));
-        data = rest;
-    }
-    Some(out)
-}
-
-pub const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
-pub const PRIME256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
-
-impl Key {
-    fn rsa(data: &[u8]) -> Option<Key> {
-        let all = parts(data)?;
-        Some(Key::Rsa(Rsa::new(all.get(1)?.1, all.get(3)?.1)?))
-    }
-
-    fn curve(data: &[u8]) -> Option<Key> {
-        let all = parts(data)?;
-        let secret = all.get(1)?.1;
-        // Another curve may be named after the key.
-        let is_other = all.iter().any(|(tag, held)| *tag == 0xa0 && !held.ends_with(PRIME256));
-        let key = from_bytes(secret, 4);
-        if secret.len() > 32 || is_other || !P256::new().is_key(&key) { None } else { Some(Key::P256(key)) }
-    }
-
-    fn read(name: &str, data: &[u8]) -> Option<Key> {
-        match name {
-            "RSA PRIVATE KEY" => Key::rsa(data),
-            "EC PRIVATE KEY" => Key::curve(data),
-            "PRIVATE KEY" => {
-                let all = parts(data)?;
-                let (how, held) = (all.get(1)?.1, all.get(2)?.1);
-                let (_, method, rest) = der(how)?;
-                if method == RSA {
-                    Key::rsa(held)
-                } else if der(rest)?.1 == PRIME256 {
-                    Key::curve(held)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-}
-
-/// The blocks of a PEM file, with their names.
-pub fn pem(text: &str) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::new();
-    for block in text.split("-----BEGIN ").skip(1) {
-        if let Some((name, rest)) = block.split_once("-----") {
-            let body = rest.split("-----END").next().unwrap_or("");
-            if let Some(data) = from_base64(body) {
-                out.push((name.to_string(), data));
-            }
-        }
-    }
-    out
-}
-
-/// The hash of a certificate by the digest that its own signature uses, as RFC 5929 says.
-fn binding(certificate: &[u8]) -> Option<Vec<u8>> {
-    let all = parts(certificate)?;
-    let method = der(all.get(1)?.1)?.1;
-    let sha: fn(&[u8]) -> Vec<u8> = match method {
-        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 4 | 5 | 11] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 1] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2] => sha256,
-        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 12] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 3] => sha384,
-        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 13] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 4] => sha512,
-        _ => return None,
-    };
-    Some(sha(certificate))
-}
-
-impl Identity {
-    /// Reads two PEM files, the second of which nobody else may read.
-    #[unconfined]
-    pub fn load(certificate: &str, key: &str) -> Result<Identity, String> {
-        use std::os::unix::fs::PermissionsExt;
-        let text = std::fs::read_to_string(certificate).map_err(|e| format!("could not load certificate file \"{certificate}\": {}", os_error(&e)))?;
-        let own = std::fs::metadata(key).map_err(|e| format!("could not access private key file \"{key}\": {}", os_error(&e)))?;
-        if own.permissions().mode() & 0o077 != 0 {
-            return Err(format!("private key file \"{key}\" has group or world access"));
-        }
-        let secret = std::fs::read_to_string(key).map_err(|e| format!("could not load private key file \"{key}\": {}", os_error(&e)))?;
-        Identity::read(&text, &secret).map_err(|e| format!("{e}: \"{certificate}\", \"{key}\""))
-    }
-
-    /// Whether it wants to see certificates of clients.
-    pub fn asks(&self) -> bool {
-        self.trust.is_some()
-    }
-
-    /// The number of the way that its key signs.
-    fn method(&self) -> u16 {
-        if let Key::Rsa(_) = self.key { 0x0804 } else { 0x0403 }
-    }
-
-    /// Shows its certificate, and proves to have the key by signing what was said until now.
-    fn show(&self, side: &str, context: &[u8], talk: &mut Vec<u8>) {
-        let mut list = Vec::new();
-        for certificate in &self.chain {
-            list.extend_from_slice(part(&len32(certificate.len()).to_be_bytes(), 1, 4));
-            list.extend_from_slice(certificate);
-            list.extend_from_slice(&[0, 0]);
-        }
-        let mut body = Vec::new();
-        put_small(&mut body, context);
-        body.extend_from_slice(part(&len32(list.len()).to_be_bytes(), 1, 4));
-        body.extend_from_slice(&list);
-        talk.extend_from_slice(&message(11, &body));
-        let text = claim(side, talk);
-        let signature = match &self.key {
-            Key::Rsa(rsa) => rsa.sign(&text),
-            Key::P256(secret) => {
-                let (r, s) = self.curve.sign(secret, &text);
-                let mut both = put_number(&r);
-                both.extend_from_slice(&put_number(&s));
-                let mut out = vec![0x30];
-                put_small(&mut out, &both);
-                out
-            }
-        };
-        let mut body = self.method().to_be_bytes().to_vec();
-        put_long(&mut body, &signature);
-        talk.extend_from_slice(&message(15, &body));
-    }
-
-    fn read(certificate: &str, key: &str) -> Result<Identity, &'static str> {
-        let chain: Vec<Vec<u8>> = pem(certificate).into_iter().filter(|b| b.0 == "CERTIFICATE").map(|b| b.1).collect();
-        let Some(first) = chain.first() else { return Err("the file has no certificate") };
-        let Some(key) = pem(key).iter().find_map(|(name, data)| Key::read(name, data)) else {
-            return Err("the file has no key that can be used: it has to be an RSA key of 2048 bits or more, or one on the curve P-256, without a password");
-        };
-        let curve = P256::new();
-        let public = match &key {
-            Key::Rsa(rsa) => rsa.modulus.clone(),
-            Key::P256(secret) => curve.public(secret),
-        };
-        if !first.windows(public.len()).any(|w| w == public) {
-            return Err("the key doesn't belong to the certificate");
-        }
-        // Their sizes are written with 24 bits, but no client takes more than this.
-        if chain.iter().map(|c| c.len() + 5).sum::<usize>() > 60_000 {
-            return Err("the certificate is too large");
-        }
-        Ok(Identity { binding: binding(first), chain, key, curve, trust: None })
-    }
-}
-
-static IDENTITY: OnceLock<RwLock<Option<Arc<Identity>>>> = OnceLock::new();
-
-fn slot() -> &'static RwLock<Option<Arc<Identity>>> {
-    IDENTITY.get_or_init(|| RwLock::new(None))
-}
-
-/// What the server shows of itself, or None if it has no TLS.
-pub fn identity() -> Option<Arc<Identity>> {
-    slot().read().clone()
-}
-
-/// Reads the files that the settings name, which are `server.crt` and `server.key` in the data folder if they don't say.
-/// Unless `ssl` is on, there is no TLS without the first one.
-#[unconfined]
-pub fn load(folder: &str) -> Result<(), String> {
-    let place = |name: &str| match config::get(name) {
-        path if path.is_empty() => path,
-        path => std::path::Path::new(folder).join(path).to_string_lossy().into_owned(),
-    };
-    let certificate = place("ssl_cert_file");
-    let is_on = config::given("ssl").map(|v| v == "on");
-    if is_on == Some(false) || is_on.is_none() && !std::path::Path::new(&certificate).exists() {
-        *slot().write() = None;
-        return Ok(());
-    }
-    let mut made = Identity::load(&certificate, &place("ssl_key_file"))?;
-    let roots = place("ssl_ca_file");
-    if !roots.is_empty() {
-        let text = std::fs::read_to_string(&roots).map_err(|e| format!("could not load root certificate file \"{roots}\": {}", os_error(&e)))?;
-        let Some(mut trust) = Trust::new(&text, None, true) else { return Err(format!("could not load root certificate file \"{roots}\": it has no certificate")) };
-        trust.add_files(&place("ssl_crl_file"), &place("ssl_crl_dir"))?;
-        made.trust = Some(trust);
-    }
-    *slot().write() = Some(Arc::new(made));
-    Ok(())
-}
-
 // The connection.
 
 /// What the client says at first, as far as it matters here.
 #[derive(Default, Drop)]
 struct Hello {
+    random: Vec<u8>,
     session: Vec<u8>,
-    has_suite: bool,
-    has_version: bool,
+    suites: Vec<u16>,
+    versions: Vec<u16>,
     methods: Vec<u16>,
+    groups: Vec<u16>,
     shares: Vec<(u16, Vec<u8>)>,
     /// Whether it names protocols, and whether PostgreSQL's is one of them.
     protocols: Option<bool>,
+    /// Extensions of TLS 1.2 that need an answer: the longer secret, the forms of points, and safe renegotiation.
+    extends: bool,
+    names_forms: bool,
+    renegotiates: bool,
 }
 
 /// Takes parts off the front of a message.
@@ -542,18 +234,26 @@ impl<'a> Cut<'a> {
 impl Hello {
     fn read(body: &[u8]) -> Option<Hello> {
         let mut body = Cut(body);
-        body.bytes(34)?;
+        let version = body.number(2)? as u16;
+        let random = body.bytes(32)?.to_vec();
         let session = body.sized(1)?.0.to_vec();
         if session.len() > 32 {
             return None;
         }
-        let mut out = Hello { session, has_suite: body.sized(2)?.pairs().contains(&SUITE), ..Hello::default() };
+        let suites = body.sized(2)?.pairs();
+        // Without the extension for it, a client takes all versions up to the one it says.
+        let versions = if version >= OLD { vec![OLD] } else { vec![version] };
+        let mut out = Hello { random, session, renegotiates: suites.contains(&0xff), suites, versions, ..Hello::default() };
         body.sized(1)?;
-        let mut all = body.sized(2)?;
+        let mut all = if body.0.is_empty() { Cut(&[]) } else { body.sized(2)? };
         while !all.0.is_empty() {
             let kind = all.number(2)?;
             let mut held = all.sized(2)?;
             match kind {
+                10 => out.groups = held.sized(2)?.pairs(),
+                11 => out.names_forms = true,
+                23 => out.extends = true,
+                0xff01 => out.renegotiates = true,
                 13 => out.methods = held.sized(2)?.pairs(),
                 16 => {
                     let mut names = held.sized(2)?;
@@ -563,7 +263,7 @@ impl Hello {
                     }
                     out.protocols = Some(is_ours);
                 }
-                43 => out.has_version = held.sized(1)?.pairs().contains(&VERSION),
+                43 => out.versions = held.sized(1)?.pairs(),
                 51 => {
                     let mut shares = held.sized(2)?;
                     while !shares.0.is_empty() {
@@ -578,37 +278,97 @@ impl Hello {
     }
 }
 
-/// The key that a server's hello has. None unless it took what was offered.
-fn read_answer(body: &[u8]) -> Option<Vec<u8>> {
+/// The suite, the group and the key that a server's hello has. None unless it took what was offered.
+fn read_answer(body: &[u8]) -> Option<(&'static Suite, u16, Vec<u8>)> {
     let mut body = Cut(body);
     body.bytes(34)?;
     body.sized(1)?;
     let (suite, _) = (body.number(2)?, body.number(1)?);
+    let suite = ALL.iter().find(|s| s.is_new() && s.id as usize == suite)?;
     let (mut all, mut has_version, mut key) = (body.sized(2)?, false, None);
     while !all.0.is_empty() {
         let kind = all.number(2)?;
         let mut held = all.sized(2)?;
         match kind {
-            43 => has_version = held.number(2)? == VERSION as usize,
-            51 if held.number(2)? == 29 => key = Some(held.sized(2)?.0.to_vec()),
+            43 => has_version = held.number(2)? == NEW as usize,
+            51 => key = Some((suite, held.number(2)? as u16, held.sized(2)?.0.to_vec())),
             _ => {}
         }
     }
-    key.filter(|k| has_version && suite == SUITE as usize && k.len() == 32)
+    key.filter(|_| has_version)
 }
 
 /// What one side signs to prove that it has a certificate's key.
-fn claim(side: &str, talk: &[u8]) -> Vec<u8> {
+fn claim(suite: &Suite, side: &str, talk: &[u8]) -> Vec<u8> {
     let mut text = vec![32; 64];
     text.extend_from_slice(format!("TLS 1.3, {side} CertificateVerify\0").as_bytes());
-    text.extend_from_slice(&sha256(talk));
+    text.extend_from_slice(&suite.hash(talk));
     text
 }
 
 /// Whether a message proves that.
-fn is_proven(certificate: &[u8], text: &[u8], proof: &[u8]) -> bool {
+fn is_proven(certificate: &[u8], text: &[u8], proof: &[u8], is_new: bool) -> bool {
     let mut cut = Cut(part(proof, 4, proof.len()));
-    cut.number(2).zip(cut.sized(2)).is_some_and(|(method, signature)| crate::trust::has_key(certificate, method, text, signature.0))
+    // The older way to sign with RSA isn't good enough for TLS 1.3.
+    cut.number(2).zip(cut.sized(2)).is_some_and(|(method, signature)| !(is_new && method == 0x0401) && crate::trust::has_key(certificate, method, text, signature.0))
+}
+
+/// Our half of a key exchange, and what both sides make of the halves. None if theirs can't be right.
+fn exchange(group: u16, theirs: &[u8], me: &Identity) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (mine, shared) = if group == X25519 {
+        let secret = secret_bytes(32);
+        if theirs.len() != 32 {
+            return None;
+        }
+        (x25519(&secret, &BASE), x25519(&secret, theirs))
+    } else {
+        let secret = me.curve.secret();
+        (me.curve.public(&secret), me.curve.share(&secret, theirs)?)
+    };
+    if shared.iter().all(|b| *b == 0) { None } else { Some((mine, shared)) }
+}
+
+/// Where X25519 begins.
+const BASE: [u8; 32] = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// A server's hello.
+fn greeting(random: &[u8], session: &[u8], suite: &Suite, more: &[u8]) -> Vec<u8> {
+    let mut body = OLD.to_be_bytes().to_vec();
+    body.extend_from_slice(random);
+    put_small(&mut body, session);
+    body.extend_from_slice(&suite.id.to_be_bytes());
+    body.push(0);
+    put_long(&mut body, more);
+    message(2, &body)
+}
+
+/// Appends a record that nobody protects.
+fn put_record(out: &mut Vec<u8>, kind: u8, data: &[u8]) {
+    for data in data.chunks(FULL) {
+        out.extend_from_slice(&record_head(kind, data.len()));
+        out.extend_from_slice(data);
+    }
+}
+
+fn put_three(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(part(&len32(data.len()).to_be_bytes(), 1, 4));
+    out.extend_from_slice(data);
+}
+
+/// Shows a certificate, and proves to have its key by signing what was said until now.
+fn show(me: &Identity, suite: &Suite, method: u16, side: &str, context: &[u8], talk: &mut Vec<u8>) {
+    let mut list = Vec::new();
+    for certificate in &me.chain {
+        put_three(&mut list, certificate);
+        list.extend_from_slice(&[0, 0]);
+    }
+    let mut body = Vec::new();
+    put_small(&mut body, context);
+    put_three(&mut body, &list);
+    talk.extend_from_slice(&message(11, &body));
+    let mut body = method.to_be_bytes().to_vec();
+    put_long(&mut body, &me.sign(method, &claim(suite, side, talk)));
+    talk.extend_from_slice(&message(15, &body));
 }
 
 /// The time as the digits that certificates have.
@@ -617,13 +377,17 @@ fn digits_now() -> String {
 }
 
 /// The certificates that the other side shows, its own first.
-fn read_chain(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+fn read_chain(body: &[u8], is_new: bool) -> Option<Vec<Vec<u8>>> {
     let mut body = Cut(body);
-    body.sized(1)?;
+    if is_new {
+        body.sized(1)?;
+    }
     let (mut list, mut out) = (body.sized(3)?, Vec::new());
     while !list.0.is_empty() {
         out.push(list.sized(3)?.0.to_vec());
-        list.sized(2)?;
+        if is_new {
+            list.sized(2)?;
+        }
     }
     Some(out)
 }
@@ -644,6 +408,7 @@ pub struct Tls {
     has_ended: bool,
     /// Whether this server is the client.
     is_client: bool,
+    pub kind: Kind,
     pub binding: Option<Vec<u8>>,
     /// The client's certificate, if it has shown one, which then is one that is trusted.
     pub certificate: Option<Vec<u8>>,
@@ -660,6 +425,7 @@ impl Tls {
     #[unconfined]
     pub fn accept(socket: Socket, raw: Vec<u8>, is_direct: bool, me: &Identity) -> io::Result<Tls> {
         let mut tls = Tls {
+            kind: Kind::of(&ALL[0]),
             socket,
             raw,
             plain: Vec::new(),
@@ -673,70 +439,78 @@ impl Tls {
             certificate: None,
         };
         let first = tls.message(&[1])?;
-        let Some(hello) = Hello::read(part(&first, 4, first.len())) else { return tls.fail(UNREADABLE) };
-        if !hello.has_version {
-            return tls.fail(70);
-        }
+        let Some(mut hello) = Hello::read(part(&first, 4, first.len())) else { return tls.fail(UNREADABLE) };
+        let (least, most) = me.rules.versions;
+        let Some(version) = [NEW, OLD].into_iter().find(|v| (least..=most).contains(v) && hello.versions.contains(v)) else {
+            let hint = format!("This may indicate that the client does not support any SSL protocol version between {} and {}.", version_name(least), version_name(most));
+            return tls.refuse(70, "unsupported protocol", None, Some(hint));
+        };
         // Whoever starts with TLS has to name the protocol, or else another protocol's client could be made to talk to us.
         match hello.protocols {
             Some(false) => return tls.fail(120),
             None if is_direct => return tls.fail(120),
             _ => {}
         }
-        if !hello.has_suite || !hello.methods.contains(&me.method()) {
-            return tls.fail(FAILED);
+        let is_new = version == NEW;
+        // It tried a newer version before, which it says to keep others from talking it into an older one.
+        if !is_new && most >= NEW && hello.suites.contains(&0x5600) {
+            return tls.refuse(86, "inappropriate fallback", None, None);
         }
-        // shortcut: a client that names one of these curves without sending a key for it is turned away.
-        let mut found = None;
-        for (group, theirs) in &hello.shares {
-            if *group == 29 && theirs.len() == 32 {
-                let secret = secret_bytes(32);
-                let mut base = [0; 32];
-                *at_mut(&mut base, 0) = 9;
-                found = Some((*group, x25519(&secret, &base), x25519(&secret, theirs)));
-                break;
-            }
-            if *group == 23 {
-                let secret = me.curve.secret();
-                if let Some(shared) = me.curve.share(&secret, theirs) {
-                    found = Some((*group, me.curve.public(&secret), shared));
-                    break;
-                }
-            }
-        }
-        let Some((group, mine, shared)) = found else { return tls.fail(FAILED) };
-        if shared.iter().all(|b| *b == 0) {
-            return tls.fail(47);
+        let method = me.methods(is_new).iter().copied().find(|m| hello.methods.contains(m));
+        let suite = me.rules.suite(&hello.suites, &|s| s.is_new() == is_new && (is_new || s.owner == me.owner()));
+        let (Some(method), Some(suite)) = (method, suite) else { return tls.refuse(FAILED, "no shared cipher", None, None) };
+        tls.kind = Kind::of(suite);
+        if !is_new {
+            return tls.accept_old(first, &hello, suite, method, me);
         }
 
-        let mut body = vec![3, 3];
-        body.extend_from_slice(&secret_bytes(32));
-        put_small(&mut body, &hello.session);
-        body.extend_from_slice(&SUITE.to_be_bytes());
-        body.push(0);
+        let mut talk = first;
+        let mut out = Vec::new();
+        let offered = |hello: &Hello| me.rules.groups.iter().find_map(|g| hello.shares.iter().find(|s| s.0 == *g).cloned());
+        let mut found = offered(&hello);
+        if found.is_none() {
+            // It knows a group of ours, but didn't guess that we want it.
+            let Some(group) = me.rules.groups.iter().find(|g| hello.groups.contains(g)) else { return tls.refuse(FAILED, "no suitable key share", None, None) };
+            let mut more = Vec::new();
+            put_extension(&mut more, 43, &NEW.to_be_bytes());
+            put_extension(&mut more, 51, &group.to_be_bytes());
+            let again = greeting(&AGAIN, &hello.session, suite, &more);
+            talk = message(254, &suite.hash(&talk));
+            talk.extend_from_slice(&again);
+            put_record(&mut out, HANDSHAKE, &again);
+            put_record(&mut out, 20, &[1]);
+            tls.socket.write_all(&out)?;
+            out.clear();
+            let second = tls.message(&[1])?;
+            let Some(new) = Hello::read(part(&second, 4, second.len())) else { return tls.fail(UNREADABLE) };
+            hello = new;
+            talk.extend_from_slice(&second);
+            found = offered(&hello).filter(|s| s.0 == *group && hello.suites.contains(&suite.id));
+        }
+        let Some((group, theirs)) = found else { return tls.fail(47) };
+        let Some((mine, shared)) = exchange(group, &theirs, me) else { return tls.fail(47) };
+
         let mut share = group.to_be_bytes().to_vec();
         put_long(&mut share, &mine);
         let mut more = Vec::new();
-        put_extension(&mut more, 43, &VERSION.to_be_bytes());
+        put_extension(&mut more, 43, &NEW.to_be_bytes());
         put_extension(&mut more, 51, &share);
-        put_long(&mut body, &more);
-        let answer = message(2, &body);
-        let mut out = record_head(HANDSHAKE, answer.len()).to_vec();
-        out.extend_from_slice(&answer);
+        let answer = greeting(&secret_bytes(32), &hello.session, suite, &more);
+        put_record(&mut out, HANDSHAKE, &answer);
         // Some boxes on the way expect this from older versions.
-        out.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
-
-        let mut talk = first;
+        put_record(&mut out, 20, &[1]);
         talk.extend_from_slice(&answer);
-        let none = sha256(&[]);
-        let zeros = [0; 32];
-        let early = hmac_sha256(&zeros, &zeros);
-        let secret = hmac_sha256(&expand(&early, "derived", &none, 32), &shared);
-        let hash = sha256(&talk);
-        let (theirs, ours) = (expand(&secret, "c hs traffic", &hash, 32), expand(&secret, "s hs traffic", &hash, 32));
-        let (their_end, our_end) = (expand(&theirs, "finished", &[], 32), expand(&ours, "finished", &[], 32));
-        let mut side = Side::new(ours);
-        tls.theirs = Some(Side::new(theirs));
+
+        let width = suite.width();
+        let zeros = vec![0; width];
+        let none = suite.hash(&[]);
+        let early = suite.sign(&zeros, &zeros);
+        let secret = suite.sign(&expand(suite, &early, "derived", &none, width), &shared);
+        let hash = suite.hash(&talk);
+        let (theirs, ours) = (expand(suite, &secret, "c hs traffic", &hash, width), expand(suite, &secret, "s hs traffic", &hash, width));
+        let (their_end, our_end) = (expand(suite, &theirs, "finished", &[], width), expand(suite, &ours, "finished", &[], width));
+        let mut side = Side::new(suite, ours);
+        tls.theirs = Some(Side::new(suite, theirs));
 
         let from = talk.len();
         let mut more = Vec::new();
@@ -748,72 +522,182 @@ impl Tls {
         talk.extend_from_slice(&message(8, &body));
         if me.trust.is_some() {
             let mut more = Vec::new();
-            put_extension(&mut more, 13, &[0, 4, 8, 4, 4, 3]);
+            put_extension(&mut more, 13, PROVEN_BY);
             put_extension(&mut more, 50, SIGNED_BY);
             let mut body = vec![0];
             put_long(&mut body, &more);
             talk.extend_from_slice(&message(13, &body));
         }
-        me.show("server", &[], &mut talk);
-        talk.extend_from_slice(&message(20, &hmac_sha256(&our_end, &sha256(&talk))));
+        show(me, suite, method, "server", &[], &mut talk);
+        talk.extend_from_slice(&message(20, &suite.sign(&our_end, &suite.hash(&talk))));
         side.seal(HANDSHAKE, part(&talk, from, talk.len()), &mut out);
 
-        let secret = hmac_sha256(&expand(&secret, "derived", &none, 32), &zeros);
-        let hash = sha256(&talk);
-        tls.ours = Some(Side::new(expand(&secret, "s ap traffic", &hash, 32)));
+        let secret = suite.sign(&expand(suite, &secret, "derived", &none, width), &zeros);
+        let hash = suite.hash(&talk);
+        tls.ours = Some(Side::new(suite, expand(suite, &secret, "s ap traffic", &hash, width)));
         tls.socket.write_all(&out)?;
 
         let mut chain = Vec::new();
         if me.trust.is_some() {
             let shown = tls.message(&[11])?;
             talk.extend_from_slice(&shown);
-            let Some(all) = read_chain(part(&shown, 4, shown.len())) else { return tls.fail(UNREADABLE) };
+            let Some(all) = read_chain(part(&shown, 4, shown.len()), true) else { return tls.fail(UNREADABLE) };
             chain = all;
             if let Some(certificate) = chain.first() {
-                let text = claim("client", &talk);
+                let text = claim(suite, "client", &talk);
                 let proof = tls.message(&[15])?;
-                if !is_proven(certificate, &text, &proof) {
+                if !is_proven(certificate, &text, &proof, true) {
                     return tls.fail(51);
                 }
                 talk.extend_from_slice(&proof);
             }
         }
         let end = tls.message(&[20])?;
-        let wanted = hmac_sha256(&their_end, &sha256(&talk));
-        let given = part(&end, 4, end.len());
-        if given.len() != 32 || given.iter().zip(&wanted).fold(0, |sum, (a, b)| sum | (a ^ b)) != 0 {
+        if !is_same(part(&end, 4, end.len()), &suite.sign(&their_end, &suite.hash(&talk))) {
             return tls.fail(51);
         }
         // Nothing may follow a message after which the keys change.
         if !tls.talk.is_empty() {
             return tls.fail(UNEXPECTED);
         }
-        tls.theirs = Some(Side::new(expand(&secret, "c ap traffic", &hash, 32)));
-        // Only now, as whatever the client has said has to be read before the connection ends, or it won't learn why.
+        tls.theirs = Some(Side::new(suite, expand(suite, &secret, "c ap traffic", &hash, width)));
+        tls.admit(chain, me)?;
+        Ok(tls)
+    }
+
+    /// Checks the client's certificate, if it has shown one. That is only done at the end, as whatever the client has said has
+    /// to be read before the connection ends, or it won't learn why.
+    #[unconfined]
+    fn admit(&mut self, chain: Vec<Vec<u8>>, me: &Identity) -> io::Result<()> {
         if let Some(trust) = me.trust.as_ref().filter(|_| !chain.is_empty()) {
             if let Err(e) = trust.check(&chain, &digits_now()) {
-                crate::journal::log(format!("could not accept SSL connection: {}", e.trim_start_matches("SSL error: ")));
-                let alert = [("expired", 45), ("revoked", 44), ("issuer", 48)].into_iter().find(|a| e.contains(a.0));
-                return tls.fail(alert.map_or(42, |a| a.1));
+                return self.refuse(e.alert, "certificate verify failed", Some(e.detail), None);
             }
-            tls.certificate = chain.into_iter().next();
+            self.certificate = chain.into_iter().next();
         }
-        Ok(tls)
+        Ok(())
+    }
+
+    /// The rest of a greeting in TLS 1.2.
+    #[unconfined]
+    fn accept_old(mut self, first: Vec<u8>, hello: &Hello, suite: &'static Suite, method: u16, me: &Identity) -> io::Result<Tls> {
+        let wanted = |g: &&u16| hello.groups.contains(g) || hello.groups.is_empty() && **g == PRIME;
+        let Some(group) = me.rules.groups.iter().find(wanted) else { return self.refuse(FAILED, "no shared cipher", None, None) };
+        let mut random = secret_bytes(32);
+        if me.rules.versions.1 >= NEW {
+            // Tells a client that knows the newer version that someone has changed what it said.
+            random.truncate(24);
+            random.extend_from_slice(b"DOWNGRD\x01");
+        }
+        let mut more = Vec::new();
+        if hello.renegotiates {
+            put_extension(&mut more, 0xff01, &[0]);
+        }
+        if hello.extends {
+            put_extension(&mut more, 23, &[]);
+        }
+        if hello.names_forms {
+            put_extension(&mut more, 11, &[1, 0]);
+        }
+        if hello.protocols.is_some() {
+            put_extension(&mut more, 16, b"\0\x0b\x0apostgresql");
+        }
+        let mut talk = first;
+        let from = talk.len();
+        talk.extend_from_slice(&greeting(&random, &[], suite, &more));
+        let (mut list, mut body) = (Vec::new(), Vec::new());
+        for certificate in &me.chain {
+            put_three(&mut list, certificate);
+        }
+        put_three(&mut body, &list);
+        talk.extend_from_slice(&message(11, &body));
+
+        // Here the server's half of the key exchange goes first.
+        let secret = if *group == X25519 { secret_bytes(32) } else { Vec::new() };
+        let number = me.curve.secret();
+        let mine = if *group == X25519 { x25519(&secret, &BASE) } else { me.curve.public(&number) };
+        let mut body = vec![3];
+        body.extend_from_slice(&group.to_be_bytes());
+        put_small(&mut body, &mine);
+        let signature = me.sign(method, &[&hello.random, &random, &body].map(|b| b.as_slice()).concat());
+        body.extend_from_slice(&method.to_be_bytes());
+        put_long(&mut body, &signature);
+        talk.extend_from_slice(&message(12, &body));
+        if me.trust.is_some() {
+            // Certificates with RSA keys and others, signed in some ways, by whomever.
+            let mut body = vec![2, 1, 64];
+            put_long(&mut body, &[8, 4, 4, 3, 8, 9, 4, 1, 5, 1, 6, 1]);
+            body.extend_from_slice(&[0, 0]);
+            talk.extend_from_slice(&message(13, &body));
+        }
+        talk.extend_from_slice(&message(14, &[]));
+        let mut out = Vec::new();
+        put_record(&mut out, HANDSHAKE, part(&talk, from, talk.len()));
+        self.socket.write_all(&out)?;
+
+        let mut chain = Vec::new();
+        if me.trust.is_some() {
+            let shown = self.message(&[11])?;
+            let Some(all) = read_chain(part(&shown, 4, shown.len()), false) else { return self.fail(UNREADABLE) };
+            chain = all;
+            talk.extend_from_slice(&shown);
+        }
+        let half = self.message(&[16])?;
+        talk.extend_from_slice(&half);
+        let Some(theirs) = Cut(part(&half, 4, half.len())).sized(1) else { return self.fail(UNREADABLE) };
+        let shared = if *group == X25519 { Some(x25519(&secret, theirs.0)).filter(|_| theirs.0.len() == 32) } else { me.curve.share(&number, theirs.0) };
+        let Some(shared) = shared.filter(|s| s.iter().any(|b| *b != 0)) else { return self.fail(47) };
+        let master = if hello.extends {
+            stretch(suite, &shared, "extended master secret", &suite.hash(&talk), 48)
+        } else {
+            stretch(suite, &shared, "master secret", &[&hello.random[..], &random].concat(), 48)
+        };
+        if let Some(certificate) = chain.first() {
+            let proof = self.message(&[15])?;
+            if !is_proven(certificate, &talk, &proof, false) {
+                return self.fail(51);
+            }
+            talk.extend_from_slice(&proof);
+        }
+        // The keys change now.
+        if !self.talk.is_empty() {
+            return self.fail(UNEXPECTED);
+        }
+        let (size, iv) = (suite.size, if suite.is_aes { 4 } else { 12 });
+        let keys = stretch(suite, &master, "key expansion", &[&random[..], &hello.random].concat(), 2 * (size + iv));
+        let side = |i: usize| Side::with(suite, part(&keys, i * size, (i + 1) * size), part(&keys, 2 * size + i * iv, 2 * size + (i + 1) * iv).to_vec(), Vec::new());
+        self.theirs = Some(side(0));
+        let end = self.message(&[20])?;
+        if !is_same(part(&end, 4, end.len()), &stretch(suite, &master, "client finished", &suite.hash(&talk), 12)) {
+            return self.fail(51);
+        }
+        if !self.talk.is_empty() {
+            return self.fail(UNEXPECTED);
+        }
+        talk.extend_from_slice(&end);
+        let mut ours = side(1);
+        let mut out = Vec::new();
+        put_record(&mut out, 20, &[1]);
+        // The client learns of a bad certificate before it may believe that all is well.
+        self.admit(chain, me)?;
+        ours.seal(HANDSHAKE, &message(20, &stretch(suite, &master, "server finished", &suite.hash(&talk), 12)), &mut out);
+        self.ours = Some(ours);
+        self.socket.write_all(&out)?;
+        Ok(self)
     }
 
     /// Greets a server. `host` is what it was called, and `trust` says how to check its certificate. `me` is what to show if
     /// it wants to see a certificate too.
-    /// shortcut: it only offers X25519 and ChaCha20-Poly1305, which any server with TLS 1.3 has unless it was told not to.
     #[unconfined]
     pub fn connect(socket: Socket, host: &str, trust: Option<&Trust>, me: Option<&Identity>) -> io::Result<Tls> {
-        let mut tls = Tls { socket, raw: Vec::new(), plain: Vec::new(), used: 0, talk: Vec::new(), theirs: None, ours: None, has_ended: false, is_client: true, binding: None, certificate: None };
+        let mut tls = Tls { kind: Kind::of(&ALL[0]), socket, raw: Vec::new(), plain: Vec::new(), used: 0, talk: Vec::new(), theirs: None, ours: None, has_ended: false, is_client: true, binding: None, certificate: None };
         let secret = secret_bytes(32);
-        let mut base = [0; 32];
-        *at_mut(&mut base, 0) = 9;
+        let curve = crate::bignum::P256::new();
+        let number = curve.secret();
         let mut body = vec![3, 3];
         body.extend_from_slice(&secret_bytes(32));
         put_small(&mut body, &secret_bytes(32));
-        put_long(&mut body, &SUITE.to_be_bytes());
+        put_long(&mut body, &ALL.iter().filter(|s| s.is_new()).flat_map(|s| s.id.to_be_bytes()).collect::<Vec<u8>>());
         body.extend_from_slice(&[1, 0]);
         let mut more = Vec::new();
         if host.parse::<std::net::IpAddr>().is_err() {
@@ -823,16 +707,19 @@ impl Tls {
             put_long(&mut list, &name);
             put_extension(&mut more, 0, &list);
         }
-        put_extension(&mut more, 10, &[0, 2, 0, 29]);
-        put_extension(&mut more, 13, &[0, 4, 8, 4, 4, 3]);
+        put_extension(&mut more, 10, &[0, 4, 0, 29, 0, 23]);
+        put_extension(&mut more, 13, PROVEN_BY);
         // What may be in the certificates of those that vouch for it.
         put_extension(&mut more, 50, SIGNED_BY);
         put_extension(&mut more, 16, b"\0\x0b\x0apostgresql");
         put_extension(&mut more, 43, &[2, 3, 4]);
-        let mut share = vec![0, 29];
-        put_long(&mut share, &x25519(&secret, &base));
+        let mut shares = Vec::new();
+        for (group, mine) in [(X25519, x25519(&secret, &BASE)), (PRIME, curve.public(&number))] {
+            shares.extend_from_slice(&group.to_be_bytes());
+            put_long(&mut shares, &mine);
+        }
         let mut list = Vec::new();
-        put_long(&mut list, &share);
+        put_long(&mut list, &shares);
         put_extension(&mut more, 51, &list);
         put_long(&mut body, &more);
         let mut talk = message(1, &body);
@@ -841,21 +728,21 @@ impl Tls {
         tls.socket.write_all(&out)?;
 
         let answer = tls.message(&[2])?;
-        let Some(theirs) = read_answer(part(&answer, 4, answer.len())) else { return tls.fail(FAILED) };
-        let shared = x25519(&secret, &theirs);
-        if shared.iter().all(|b| *b == 0) || !tls.talk.is_empty() {
-            return tls.fail(47);
-        }
+        let Some((suite, group, theirs)) = read_answer(part(&answer, 4, answer.len())) else { return tls.fail(FAILED) };
+        let shared = if group == PRIME { curve.share(&number, &theirs) } else { Some(x25519(&secret, &theirs)).filter(|_| group == X25519 && theirs.len() == 32) };
+        let Some(shared) = shared.filter(|s| s.iter().any(|b| *b != 0) && tls.talk.is_empty()) else { return tls.fail(47) };
+        tls.kind = Kind::of(suite);
         talk.extend_from_slice(&answer);
-        let none = sha256(&[]);
-        let zeros = [0; 32];
-        let early = hmac_sha256(&zeros, &zeros);
-        let secret = hmac_sha256(&expand(&early, "derived", &none, 32), &shared);
-        let hash = sha256(&talk);
-        let (ours, theirs) = (expand(&secret, "c hs traffic", &hash, 32), expand(&secret, "s hs traffic", &hash, 32));
-        let (our_end, their_end) = (expand(&ours, "finished", &[], 32), expand(&theirs, "finished", &[], 32));
-        tls.theirs = Some(Side::new(theirs));
-        let mut side = Side::new(ours);
+        let width = suite.width();
+        let zeros = vec![0; width];
+        let none = suite.hash(&[]);
+        let early = suite.sign(&zeros, &zeros);
+        let secret = suite.sign(&expand(suite, &early, "derived", &none, width), &shared);
+        let hash = suite.hash(&talk);
+        let (ours, theirs) = (expand(suite, &secret, "c hs traffic", &hash, width), expand(suite, &secret, "s hs traffic", &hash, width));
+        let (our_end, their_end) = (expand(suite, &ours, "finished", &[], width), expand(suite, &theirs, "finished", &[], width));
+        tls.theirs = Some(Side::new(suite, theirs));
+        let mut side = Side::new(suite, ours);
 
         talk.extend_from_slice(&tls.message(&[8])?);
         let mut next = tls.message(&[13, 11])?;
@@ -869,33 +756,34 @@ impl Tls {
             None
         };
         talk.extend_from_slice(&next);
-        let chain = read_chain(part(&next, 4, next.len())).unwrap_or_default();
+        let chain = read_chain(part(&next, 4, next.len()), true).unwrap_or_default();
         let Some(certificate) = chain.first() else { return tls.fail(UNREADABLE) };
-        let text = claim("server", &talk);
+        let text = claim(suite, "server", &talk);
         let proof = tls.message(&[15])?;
-        if !is_proven(certificate, &text, &proof) {
+        if !is_proven(certificate, &text, &proof, true) {
             return tls.fail(51);
         }
         if let Some(trust) = trust {
             if let Err(e) = trust.check(&chain, &digits_now()) {
-                let _ = tls.alert(2, 42);
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, e));
+                let _ = tls.alert(2, e.alert);
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, e.text));
             }
         }
         talk.extend_from_slice(&proof);
         let end = tls.message(&[20])?;
-        if part(&end, 4, end.len()) != hmac_sha256(&their_end, &sha256(&talk)) || !tls.talk.is_empty() {
+        if part(&end, 4, end.len()) != suite.sign(&their_end, &suite.hash(&talk)) || !tls.talk.is_empty() {
             return tls.fail(51);
         }
         talk.extend_from_slice(&end);
 
-        let secret = hmac_sha256(&expand(&secret, "derived", &none, 32), &zeros);
-        let hash = sha256(&talk);
-        let mut out = vec![20, 3, 3, 0, 1, 1];
+        let secret = suite.sign(&expand(suite, &secret, "derived", &none, width), &zeros);
+        let hash = suite.hash(&talk);
+        let mut out = Vec::new();
+        put_record(&mut out, 20, &[1]);
         if let Some(context) = asked {
             let from = talk.len();
             match me {
-                Some(me) => me.show("client", &context, &mut talk),
+                Some(me) => show(me, suite, *at(me.methods(true), 0), "client", &context, &mut talk),
                 None => {
                     let mut body = Vec::new();
                     put_small(&mut body, &context);
@@ -905,9 +793,9 @@ impl Tls {
             }
             side.seal(HANDSHAKE, part(&talk, from, talk.len()), &mut out);
         }
-        side.seal(HANDSHAKE, &message(20, &hmac_sha256(&our_end, &sha256(&talk))), &mut out);
-        tls.ours = Some(Side::new(expand(&secret, "c ap traffic", &hash, 32)));
-        tls.theirs = Some(Side::new(expand(&secret, "s ap traffic", &hash, 32)));
+        side.seal(HANDSHAKE, &message(20, &suite.sign(&our_end, &suite.hash(&talk))), &mut out);
+        tls.ours = Some(Side::new(suite, expand(suite, &secret, "c ap traffic", &hash, width)));
+        tls.theirs = Some(Side::new(suite, expand(suite, &secret, "s ap traffic", &hash, width)));
         tls.binding = binding(certificate);
         tls.socket.write_all(&out)?;
         Ok(tls)
@@ -921,14 +809,20 @@ impl Tls {
         Err(io::Error::new(io::ErrorKind::InvalidData, "TLS failed"))
     }
 
+    /// The same for a server that has something to write in its log.
+    #[unconfined]
+    fn refuse<T>(&mut self, alert: u8, why: &str, detail: Option<String>, hint: Option<String>) -> io::Result<T> {
+        crate::journal::report("LOG", &PgErr { detail, hint, ..PgErr::new("08P01", format!("could not accept SSL connection: {why}")) });
+        self.fail(alert)
+    }
+
     #[unconfined]
     fn alert(&mut self, level: u8, what: u8) -> io::Result<()> {
         let mut out = Vec::new();
         match &mut self.ours {
             Some(side) => side.seal(ALERT, &[level, what], &mut out),
             None => {
-                out.extend_from_slice(&record_head(ALERT, 2));
-                out.extend_from_slice(&[level, what]);
+                put_record(&mut out, ALERT, &[level, what]);
             }
         }
         self.socket.write_all(&out)
@@ -953,7 +847,7 @@ impl Tls {
                     let read = match (&mut self.theirs, kind) {
                         // It means nothing now.
                         (_, 20) if record == [1] => None,
-                        (Some(side), DATA) => match side.open(record) {
+                        (Some(side), _) if kind == DATA || !side.suite.is_new() => match side.open(kind, record) {
                             Some(r) if r.1.len() <= FULL => Some(r),
                             _ => return self.fail(BAD_RECORD),
                         },
@@ -1055,7 +949,7 @@ impl Read for Tls {
                     self.talk.extend_from_slice(&data);
                     while let Some(m) = self.whole() {
                         match m.first() {
-                            Some(&24) => self.renew(part(&m, 4, m.len()))?,
+                            Some(&24) if self.theirs.as_ref().is_some_and(|s| s.suite.is_new()) => self.renew(part(&m, 4, m.len()))?,
                             // A ticket for a later connection, which starts anew instead.
                             Some(&4) if self.is_client => {}
                             _ => return self.fail(UNEXPECTED),
@@ -1085,72 +979,31 @@ fn put_extension(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
     put_long(out, body);
 }
 
-/// A positive number in DER.
-fn put_number(n: &[u64]) -> Vec<u8> {
-    let mut bytes: Vec<u8> = to_bytes(n).into_iter().skip_while(|b| *b == 0).collect();
-    if bytes.first().is_none_or(|b| *b >= 128) {
-        bytes.insert(0, 0);
-    }
-    let mut out = vec![2];
-    put_small(&mut out, &bytes);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::to_hex;
 
     #[test]
     fn seals() {
-        // RFC 8439, section 2.8.2, but with TLS's kind of a record in the place of its extra data: so only the stream.
-        let key: Vec<u8> = (0x80..0xa0).collect();
-        let nonce = [7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47];
-        let mut text = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".to_vec();
-        stream(&key, &nonce, &mut text);
-        assert_eq!(to_hex(&text[..16]), "d31a8d34648e60db7b86afbc53ef7ec2");
-        let extra = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7];
-        assert_eq!(to_hex(&tag(&key, &nonce, &extra, &text)), "1ae10b594f09e26a7e902ecbd0600691");
-
-        let (mut a, mut b) = (Side::new(vec![1; 32]), Side::new(vec![1; 32]));
-        let data: Vec<u8> = (0..40_000u32).map(|i| i as u8).collect();
-        let mut out = Vec::new();
-        a.seal(DATA, &data, &mut out);
-        let mut got = Vec::new();
-        let mut rest: &[u8] = &out;
-        while !rest.is_empty() {
-            let len = 5 + ((rest[3] as usize) << 8 | rest[4] as usize);
-            got.extend_from_slice(&b.open(&rest[5..len]).unwrap_or_default().1);
-            rest = &rest[len..];
+        for suite in &ALL {
+            let side = || Side::with(suite, &vec![1; suite.size], vec![2; if suite.is_aes && !suite.is_new() { 4 } else { 12 }], Vec::new());
+            let (mut a, mut b) = (side(), side());
+            let data: Vec<u8> = (0..40_000u32).map(|i| i as u8).collect();
+            let mut out = Vec::new();
+            a.seal(DATA, &data, &mut out);
+            let mut got = Vec::new();
+            let mut rest: &[u8] = &out;
+            while !rest.is_empty() {
+                let len = 5 + ((rest[3] as usize) << 8 | rest[4] as usize);
+                got.extend_from_slice(&b.open(rest[0], &rest[5..len]).unwrap_or_default().1);
+                rest = &rest[len..];
+            }
+            assert!(got == data);
+            out.clear();
+            a.seal(DATA, b"x", &mut out);
+            let last = out.len() - 1;
+            out[last] ^= 1;
+            assert!(b.open(DATA, &out[5..]).is_none());
         }
-        assert!(got == data);
-        a.seal(DATA, b"x", &mut out);
-        let from = out.len() - 18;
-        out[from] ^= 1;
-        assert!(b.open(&out[from..]).is_none());
-    }
-
-    #[test]
-    fn poly_edges() {
-        // RFC 8439, appendix A.3, tests 7 to 9: sums at the edge of the prime.
-        let mut key = [0; 32];
-        key[0] = 1;
-        let tag = |key: &[u8], text: &[u8]| {
-            let mut p = Poly::new(key);
-            p.add(text);
-            to_hex(&p.finish(key))
-        };
-        let mut text = vec![0xff; 32];
-        text[16] = 0xf0;
-        text.extend_from_slice(&[0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(tag(&key, &text), "05000000000000000000000000000000");
-        let mut text = vec![0xff; 16];
-        text.extend_from_slice(&[0xfb, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe]);
-        text.extend_from_slice(&[1; 16]);
-        assert_eq!(tag(&key, &text), "00000000000000000000000000000000");
-        key[0] = 2;
-        let mut text = vec![0xff; 16];
-        text[0] = 0xfd;
-        assert_eq!(tag(&key, &text), "faffffffffffffffffffffffffffffff");
     }
 }
