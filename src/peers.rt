@@ -8,9 +8,9 @@ use crate::socket::Socket;
 use crate::suites::Kind;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::net::Shutdown;
+use std::net::{IpAddr, Shutdown};
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// What a session does now, for others to see.
@@ -47,16 +47,31 @@ pub fn progress(numbers: &[(usize, i64)]) {
     }
 }
 
+/// Notifications that a session hasn't sent yet. While its client says nothing, a thread of their own sends them.
+#[derive(Default, Drop)]
+pub struct Inbox {
+    /// Who sent them, the channel and the text.
+    pub all: Vec<(u32, String, String)>,
+    /// Whether the session does nothing but wait for its client.
+    pub is_idle: bool,
+    /// Whether there is that thread, and whether it sends now.
+    pub has_sender: bool,
+    pub is_sending: bool,
+    pub is_over: bool,
+}
+
 #[derive(Drop)]
 pub struct Peer {
     pub pid: u32,
-    /// What a client has to know to cancel its statement.
-    pub secret: u32,
+    /// What a client has to know to cancel its statement. Without it, no one can.
+    pub secret: Vec<u8>,
     pub user: String,
     pub database: String,
     /// The database that its threads work in.
     db: Option<&'static Db>,
     pub address: String,
+    /// Where on this server it is connected, if through the network.
+    pub local: Option<(IpAddr, u16)>,
     /// How the connection is protected, if it is.
     pub tls: Option<Kind>,
     /// The certificate that the client has shown.
@@ -70,6 +85,9 @@ pub struct Peer {
     pub last: Mutex<Option<Box<PgErr>>>,
     /// When the statement has run for too long, or 0.
     pub deadline: AtomicI64,
+    /// When its client has said nothing for too long, and when its transaction has lasted too long, or 0.
+    pub idle_end: AtomicI64,
+    pub transaction_end: AtomicI64,
     /// When it has waited too long for a lock, or 0.
     patience: AtomicI64,
     /// Since when it waits for a lock, or 0, and less than that once the log knows.
@@ -87,8 +105,9 @@ pub struct Peer {
     pub doing: Mutex<Doing>,
     /// Which channels it listens to.
     pub channels: Mutex<Vec<String>>,
-    /// Notifications that it hasn't sent yet: who sent them, the channel and the text.
-    pub inbox: Mutex<Vec<(u32, String, String)>>,
+    pub inbox: Mutex<Inbox>,
+    /// Tells of a change of that.
+    pub news: Condvar,
     /// What it waits for other than a lock, by its type and name.
     event: Mutex<Option<(&'static str, &'static str)>>,
     /// How far its command is.
@@ -97,19 +116,22 @@ pub struct Peer {
     pub kind: Mutex<&'static str>,
     /// What it has done.
     pub numbers: Arc<Numbers>,
+    /// Its thread while that sleeps.
+    pub sleeper: Mutex<Option<std::thread::Thread>>,
     /// Its connection, to end it with.
     stream: Option<Socket>,
 }
 
 impl Peer {
-    pub fn new(pid: u32, secret: u32, user: &str, database: &str, address: &str, tls: Option<Kind>, stream: Option<Socket>) -> Peer {
+    pub fn new(pid: u32, user: &str, database: &str, address: &str, tls: Option<Kind>, stream: Option<Socket>) -> Peer {
         Peer {
             pid,
-            secret,
+            secret: Vec::new(),
             user: user.to_string(),
             database: database.to_string(),
             db: crate::db::get(),
             address: address.to_string(),
+            local: None,
             tls,
             certificate: None,
             started: crate::session::now(),
@@ -120,6 +142,8 @@ impl Peer {
             progress: Mutex::new(None),
             kind: Mutex::new("client backend"),
             deadline: AtomicI64::new(0),
+            idle_end: AtomicI64::new(0),
+            transaction_end: AtomicI64::new(0),
             doing: Mutex::new(Doing { state: "active", ..Doing::default() }),
             channels: Mutex::new(Vec::new()),
             patience: AtomicI64::new(0),
@@ -129,15 +153,17 @@ impl Peer {
             want: Mutex::new(None),
             awaited: Mutex::new(None),
             tables: Mutex::new(Vec::new()),
-            inbox: Mutex::new(Vec::new()),
+            inbox: Mutex::default(),
+            news: Condvar::new(),
             numbers: Arc::new(Numbers::new()),
+            sleeper: Mutex::new(None),
             stream,
         }
     }
 
     /// The same session for a thread of its own, which can be stopped by itself.
     pub fn aide(&self) -> Peer {
-        Peer { db: self.db, numbers: self.numbers.clone(), certificate: self.certificate.clone(), ..Peer::new(self.pid, self.secret, &self.user, &self.database, &self.address, self.tls, None) }
+        Peer { db: self.db, local: self.local, numbers: self.numbers.clone(), certificate: self.certificate.clone(), ..Peer::new(self.pid, &self.user, &self.database, &self.address, self.tls, None) }
     }
 
     pub fn is_in(&self, database: u32) -> bool {
@@ -268,6 +294,25 @@ impl Peer {
         }
     }
 
+    /// Ends the session if one of its times is up.
+    fn end_in_time(&self, now: i64) {
+        let is_up = |end: &AtomicI64| {
+            let at = end.load(Ordering::Relaxed);
+            (1..=now).contains(&at) && end.compare_exchange(at, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        };
+        let (code, what) = if is_up(&self.transaction_end) {
+            ("25P04", "transaction timeout")
+        } else if !is_up(&self.idle_end) {
+            return;
+        } else if self.doing.lock().state == "idle" {
+            ("57P05", "idle-session timeout")
+        } else {
+            ("25P03", "idle-in-transaction timeout")
+        };
+        *self.last.lock() = Some(Box::new(PgErr::new(code, format!("terminating connection due to {what}"))));
+        stop(self.pid, 2);
+    }
+
     pub fn is_ending(&self) -> bool {
         self.stop.load(Ordering::Relaxed) == 2
     }
@@ -333,7 +378,7 @@ pub fn me() -> Arc<Peer> {
     if let Some(me) = ME.with(|m| m.borrow().clone()) {
         return me;
     }
-    let me = Arc::new(Peer::new(0, 0, "postgres", "postgres", "", None, None));
+    let me = Arc::new(Peer::new(0, "postgres", "postgres", "", None, None));
     adopt(me.clone());
     me
 }
@@ -400,7 +445,7 @@ pub fn while_waiting<T: Drop>(kind: &'static str, name: &'static str, f: impl Fn
 
 /// Shows this thread among the sessions as one of the server's own processes.
 pub fn serve_as(kind: &'static str) {
-    let me = Arc::new(Peer::new(crate::subscriber::next_number(), 0, "", "", "", None, None));
+    let me = Arc::new(Peer::new(crate::subscriber::next_number(), "", "", "", None, None));
     *me.kind.lock() = kind;
     let _ = join(me, None, true, true);
 }
@@ -425,11 +470,21 @@ pub fn arrived(number: usize) {
 }
 
 pub fn leave(peer: &Peer) {
+    peer.inbox.lock().is_over = true;
+    peer.news.notify_all();
     tally::count(tally::CONNECTED, (crate::session::now() - peer.started).max(0).cast_unsigned());
     tally::flush();
     tally::retire(peer.database_id(), *peer.kind.lock(), &peer.numbers);
     list().lock().retain(|p| p.pid != peer.pid);
     crate::locks::unlock_all(peer.pid, false);
+}
+
+/// Cancels a session's statement for a client that knows how.
+pub fn cancel(pid: u32, secret: &[u8]) {
+    let is_right = |p: &Peer| p.pid == pid && !secret.is_empty() && p.secret.len() == secret.len() && p.secret.iter().zip(secret).fold(0, |n, (a, b)| n | (a ^ b)) == 0;
+    if all().iter().any(|p| is_right(p)) {
+        stop(pid, 1);
+    }
 }
 
 /// Stops another session's statement, or the session. Gives whether there is one.
@@ -440,6 +495,9 @@ pub fn stop(pid: u32, how: u8) -> bool {
         Some(p) if how == 1 && p.doing.lock().state.starts_with("idle") => true,
         Some(p) => {
             p.stop.store(how, Ordering::Relaxed);
+            if let Some(sleeper) = &*p.sleeper.lock() {
+                sleeper.unpark();
+            }
             if let (2, Some(stream)) = (how, &p.stream) {
                 // It may be waiting for its client. This ends that, and leaves it able to say why.
                 let _ = stream.shutdown(Shutdown::Read);
@@ -459,12 +517,13 @@ pub fn notify(channel: &str, text: &str) {
     let from = me.pid;
     for peer in all().iter().filter(|p| p.is_in(me.database_id())) {
         if peer.channels.lock().iter().any(|c| c == channel) {
-            peer.inbox.lock().push((from, channel.to_string(), text.to_string()));
+            peer.inbox.lock().all.push((from, channel.to_string(), text.to_string()));
+            peer.news.notify_all();
         }
     }
 }
 
-/// Ends connections that take too long to come in, and wakes those that wait for a transaction when their time is up, since native condition variables have no timeout.
+/// Ends connections that take too long to come in and sessions whose time is up, and wakes those that wait for a transaction when their time is up, since native condition variables have no timeout.
 #[unconfined]
 pub fn watch() {
     let _ = std::thread::Builder::new().spawn(|| loop {
@@ -476,6 +535,7 @@ pub fn watch() {
             }
         }
         for peer in all().iter() {
+            peer.end_in_time(now);
             let since = peer.waits.load(Ordering::Relaxed);
             // shortcut: the server's own deadlock_timeout counts, not one that the session has set.
             if since > 0 && now - since >= crate::settings::in_unit(&crate::config::get("deadlock_timeout"), "ms").parse::<i64>().unwrap_or(1000) * 1000 {

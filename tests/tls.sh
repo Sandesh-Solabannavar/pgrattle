@@ -60,6 +60,9 @@ try() { # try OPTIONS: whether a subscription can be made
     q $b "drop subscription if exists s" > /dev/null
 }
 yes="*CREATE SUBSCRIPTION *"
+# Clients take an end without TLS's own last word for an attack, also after a request to cancel.
+hangs_up() { printf '\0\0\0\20\4\322\26\56\0\0\0\1\0\0\0\1' | timeout 5 openssl s_client -starttls postgres -connect 127.0.0.1:$a -quiet 2>&1 | grep -c 'unexpected eof'; }
+is "a cancel's end" 0 "$(hangs_up)"
 h="host=localhost"; ip="host=127.0.0.1"; r="sslrootcert=$d/root.crt"
 is "prefer" "$yes" "$(try "$h")"
 is "require" "$yes" "$(try "$h sslmode=require")"

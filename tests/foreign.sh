@@ -10,7 +10,7 @@ start() { # start NAME PORT
 stop() { local p=pid_$1; kill ${!p}; wait ${!p} 2>/dev/null; }
 q() { local port=$1; shift; PGCONNECT_TIMEOUT=5 psql -X -w "host=127.0.0.1 port=$port user=${user:-postgres} dbname=postgres" -At "$@" 2>&1; }
 is() { # is NAME WANTED GOT
-    [[ $3 == $2 ]] || { echo "$1: wanted $2"; echo "  got ${3:0:600}"; failed=1; }
+    [[ $3 == "$2" || $3 == $2 ]] || { echo "$1: wanted $2"; echo "  got ${3:0:600}"; failed=1; }
 }
 start a $a; start b $b
 q $a -c "create schema s" -c "create table s.t (id int primary key, name text not null, at timestamptz, n numeric(10,2), tags text[])" \
@@ -43,10 +43,42 @@ same "select * from v order by id limit 3 offset 2"
 same "select id from t where id = (select max(id) from v)"
 same "select name from t where id < 0"
 same "table parts"
-is "what is asked" '*Foreign Scan on public.t *Filter: (upper(t.name) = *Remote SQL: SELECT id, name, at, n, tags FROM s.t WHERE ((id > 5))*' "$(q $b -c "explain (verbose, costs off) select id from t where id > 5 and upper(name) = 'N7'" | tr '\n' ' ' | tr -s ' ')"
+# Whole joins, groups and orders are done there, with the same answers.
+sent() { # sent COUNT QUERY: how many questions it takes, and that they give the same
+    is "$2" "$1" "$(q $b -c "explain (verbose, costs off) $2" | grep -c 'Remote SQL')"; same "$2"
+}
+sent 1 "select a.id, b.name from t a join t b on a.id = b.id + 990 order by 1"
+sent 1 "select a.id, o.v from t a left join other o on o.k = a.id where a.id < 5 order by a.id"
+sent 1 "select o.k, a.id from other o full join t a on o.k = a.id and a.id < 3 where a.id < 5 or a.id is null order by 2, 1"
+sent 1 "select id % 3, count(*), sum(n), max(name) filter (where id > 500) from t where n > 7 group by 1 having count(*) > 5 order by 1"
+sent 1 "select id from t where exists (select 1 from v where v.id = t.id - 1) order by id desc limit 3"
+sent 1 "select id from t where id in (select id * 2 from v) order by id offset 2"
+sent 1 "select count(distinct tags[1]), string_agg(name, '-' order by id desc) from t where id < 9"
+sent 1 "select a.id, a.n + b.n from t a join t b using (id) where a.at < '2024-01-01 05:00+00' order by 2 desc nulls last"
+sent 1 "select id from t where (name collate \"C\") > 'n998' order by id"
+is "a parameter in a join" "8 9" "$(q $b -c "prepare p (int) as select b.id from t a join t b on b.id = a.id + 1 where a.id = \$1; execute p(7); execute p(8)" | grep -v PREPARE | tr '\n' ' ' | sed 's/ $//')"
+is "what is asked" '*Foreign Scan on public.t *Filter: (*Remote SQL: SELECT id FROM s.t WHERE ((id > 5))*' "$(q $b -c "explain (verbose, costs off) select id from t where id > 5 and id > random() * 0" | tr '\n' ' ' | tr -s ' ')"
 is "a prepared one" "n8 n9" "$(q $b -c "prepare p (int) as select name from t where id = \$1; execute p(8); execute p(9)" | grep -v PREPARE | tr '\n' ' ' | sed 's/ $//')"
 is "two cursors at once" "1 1 2 1 2" "$(q $b <<< "begin; declare c cursor for select id from t order by id; declare e cursor for select id from t where id < 4 order by id; fetch c; fetch e; fetch 1 from c; close c; begin; select 1; fetch e;commit" 2>&1 | grep '^[0-9]' | tr '\n' ' ' | sed 's/ $//')"
-# Changes.
+# Changes, which are one statement there if nothing of them has to be done here.
+both() { # both COUNT TABLE CHANGE: how many questions it takes, and that it does and gives the same
+    local rest="select md5(string_agg(x::text, '|' order by x::text)) from $2 x"
+    is "$3" "$1" "$(q $b -c "explain (verbose, costs off) $3" | grep -c 'Remote SQL: [UD]')"
+    is "$3" "$(q $a -c 'set search_path = s' -c begin -c "$3" -c "$rest" | sort)" "$(q $b -c begin -c "$3" -c "$rest" | sed '1i SET' | sort)"
+}
+q $a -c "create table s.fixed (id int primary key, c char(5), b bit(3), v varchar(4), w char(3)[])" -c "insert into s.fixed select g, 'x' || g, g::bit(3), g, array['a', 'bc'] from generate_series(1, 7) g" > /dev/null
+q $b -c "import foreign schema s limit to (fixed) from server far into public" > /dev/null
+both 1 t "update t set n = n * 2, name = name || '''\\' where id % 10 = 3 returning id, n, name"
+both 1 t "delete from t where at > '2024-01-20 00:00+00'"
+both 1 t "delete from t where id < 4 returning t, n + 1"
+both 1 t "update t set name = v.name || 'v' from v where v.id = t.id returning t.id, v.name, t.name"
+both 1 t "delete from t using v a left join v b on b.id = a.id + 5 where a.id = t.id returning t.id, a.id, b.name"
+both 1 t "update t set n = null where exists (select 1 from v where v.id = t.id) returning id"
+both 1 fixed "update fixed set c = 'abc', b = '101', v = 'wxyz' where c <> 'x2' returning *"
+both 0 fixed "update fixed set w = '{abc,d}' where b <> '011' and w = '{a,bc}' returning *"
+both 0 t "update t set n = 5 where random() < 2"
+is "a parameter in a change" "7|n7? 8|n8? " "$(q $b -c "begin; prepare p (int, text) as update t set name = name || \$2 where id = \$1 returning id, name; execute p(7, '?'); execute p(8, '?')" -c "rollback" | grep n | tr '\n' ' ')"
+is "a change in WITH" "BEGIN 10 990" "$(q $b -c "begin; with gone as (delete from t where id <= 10 returning id) select count(*) from gone" -c "select count(*) from t" -c rollback | grep -v ROLLBACK | tr '\n' ' ' | sed 's/ $//')"
 is "insert" "1|x 2|two INSERT 0 2" "$(q $b -c "insert into other values (1, 'x'), (2, 'two') returning *" | tr '\n' ' ' | sed 's/ $//')"
 is "update" "2|two! UPDATE 1" "$(q $b -c "update other set v = v || '!' where k = 2 returning *" | tr '\n' ' ' | sed 's/ $//')"
 is "the old row too" "2|two!|2|two!! UPDATE 1" "$(q $b -c "update other set v = v || '!' where k = 2 returning old.*, new.*" | tr '\n' ' ' | sed 's/ $//')"

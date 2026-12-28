@@ -73,6 +73,17 @@ is 'only the rows that differ are written' "$(db -c 'select count(*), count(*) f
 is 'two equal rows are refused' "$(db -c 'create table wd as select 1 as a' -c 'create materialized view we as select * from wd' -c 'create unique index on we (a)' -c 'insert into wd values (1)' -c 'refresh materialized view concurrently we' 2>&1 | paste -sd' ')" \
   'ERROR:  new data for materialized view "we" contains duplicate rows without any null columns DETAIL:  Row: (1)'
 db -c 'drop materialized view wm, we' -c 'drop table wk, wd, ws'
+# Rows that another session changes while a query waits to lock them are looked at again, and no others are.
+db -c 'drop table if exists ra, rb' 2> /dev/null; db -c 'create table ra (id int primary key, n int)' -c 'create table rb (id int primary key, n int)' -c 'insert into ra select i, 0 from generate_series(1, 4) i' -c 'insert into rb select i, 0 from generate_series(1, 4) i'
+locked() { # What a query gives that waits for these changes.
+  (printf '%s\n' 'begin;' "$1" '\! sleep 0.6' 'commit;' | db > /dev/null) & sleep 0.3
+  db -c "$2" | paste -sd' '; wait
+}
+is 'a changed row keeps its place, beside others as they were' "$(locked 'update ra set n = 7 where id = 2; update rb set n = 9;' 'select a.id, a.n, b.n from ra a join rb b using (id) order by id for update of a')" '1|0|0 2|7|0 3|0|0 4|0|0'
+is 'one that fits no more is left out, and so is one that is gone' "$(locked 'update ra set n = 8 where id = 1; delete from ra where id = 3;' 'select id, n from ra where n < 8 order by id for update')" '2|7 4|0'
+is 'an outer join finds no partner for a new value' "$(locked 'update ra set n = 2 where id = 4;' 'select a.id, a.n, b.id from ra a left join rb b on b.id = a.id and a.n = 0 order by 1 for update of a')" '1|8| 2|7| 4|2|'
+is 'a limit goes on behind a row that fits no more' "$(locked 'update ra set n = 50 where id = 1;' 'select id, n from ra where n < 10 order by id limit 1 for update')" '2|7'
+db -c 'drop table ra, rb'
 # Indexes made and made again while others write have all rows in the end.
 db -c 'drop table if exists ci' 2> /dev/null; db -c 'create table ci (id int primary key, a int, b text, u int)' -c "insert into ci select i, i % 1000, repeat('x', i % 50), i from generate_series(1, 60000) i"
 write() {

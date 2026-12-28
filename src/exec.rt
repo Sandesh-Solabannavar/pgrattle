@@ -16,7 +16,7 @@ use crate::spill::{Best, MOST_LEVELS, Parts, Sorter, room, sort_by_all, sort_key
 use crate::invert::{self, Need};
 use crate::only::Only;
 use crate::estimate;
-use crate::plan::{Apply, FromCall, IndexJoin, Join, LockTarget, Path, Plan, Query, SYSTEM_COLUMNS, Search, SortKey, Wanted, gives_nothing, guess, is_tiny, runs_queries};
+use crate::plan::{Apply, Checked, FromCall, IndexJoin, Join, LockTarget, Path, Plan, Query, Recheck, SYSTEM_COLUMNS, Search, SortKey, Wanted, gives_nothing, guess, is_tiny, runs_queries};
 use crate::settings;
 use crate::shelf::Shelf;
 use crate::walk::{Known, Walk, ends_of, inner_index, is_few, walk_all, walk_for};
@@ -51,6 +51,9 @@ pub struct Exec<'a> {
     pub constants: &'a Ctx<'a>,
     pub given: Given<'a>,
 }
+
+/// The rows to lock, and how to check changed ones again.
+type Locks<'p> = (&'p [LockTarget], &'p Option<Arc<Recheck>>);
 
 /// What a plan gives in place of its own rows, so that those above it can run on a part of them.
 #[derive(Clone, Copy)]
@@ -1359,15 +1362,22 @@ impl<'a> Exec<'a> {
                 // How a text starts is a range of its order.
                 let Some((Need::Some(_, list), _)) = self.needs(index, wanted) else { return Ok(None) };
                 // Of several ones it's what they share.
-                let mut both: Option<(&Vec<u8>, &Vec<u8>)> = None;
-                for need in &list {
-                    let Need::Between(from, to) = need else { return Ok(None) };
-                    both = Some(both.map_or((from, to), |(a, b)| (a.max(from), b.min(to))));
+                let mut both: Option<(Vec<u8>, Vec<u8>)> = None;
+                for need in list {
+                    let (from, to) = match need {
+                        Need::Between(from, to) => (from, to),
+                        Need::One(key) => (key.clone(), invert::after(&key)),
+                        _ => return Ok(None),
+                    };
+                    both = Some(match both {
+                        Some((a, b)) => (a.max(from), b.min(to)),
+                        None => (from, to),
+                    });
                 }
                 let Some((from, to)) = both else { return Ok(None) };
                 self.note_search(index);
                 self.note_searched(place(search));
-                let mut found = if from < to { index.search(Range::Bytes(from.clone(), to.clone())) } else { Vec::new() };
+                let mut found = if from < to { index.search(Range::Bytes(from, to)) } else { Vec::new() };
                 found.sort_unstable();
                 found.dedup();
                 Some((found, false))
@@ -1982,8 +1992,8 @@ impl<'a> Exec<'a> {
                             take(&Row::Vals(&out))
                         })?
                     }
-                    Plan::Lock { input: sorted, targets, width } if matches!(&**sorted, Plan::Sort { .. }) && end <= 100_000 => {
-                        self.lock_first(sorted, targets, *width, end, take)?
+                    Plan::Lock { input: sorted, targets, width, recheck } if matches!(&**sorted, Plan::Sort { .. }) && end <= 100_000 => {
+                        self.lock_first(sorted, (targets, recheck), *width, end, take)?
                     }
                     // The first ones may come early.
                     Plan::Distinct(input, columns) => distinct(&mut |sink| me.run(input, sink), columns.as_deref(), 0, take)?,
@@ -2050,7 +2060,7 @@ impl<'a> Exec<'a> {
                     if is_wanted { sink(row) } else { Ok(true) }
                 })
             }
-            Plan::Lock { input, targets, width } => self.lock_rows(input, targets, *width, sink),
+            Plan::Lock { input, targets, width, recheck } => self.lock_rows(input, (targets, recheck), *width, sink),
             Plan::Modify(m) => self.modify(m, sink),
         }
     }
@@ -2353,24 +2363,29 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn lock_rows(&self, input: &Plan, targets: &[LockTarget], width: usize, sink: Sink) -> Res<bool> {
+    fn lock_rows(&self, input: &Plan, targets: Locks, width: usize, sink: Sink) -> Res<bool> {
         self.run(input, &mut |row| self.lock_row(row, targets, width, sink))
     }
 
     /// The same if only the first `most` rows in an order are likely to be needed. More are if others hold some.
-    fn lock_first(&self, sorted: &Plan, targets: &[LockTarget], width: usize, mut most: usize, sink: Sink) -> Res<bool> {
+    fn lock_first(&self, sorted: &Plan, targets: Locks, width: usize, mut most: usize, sink: Sink) -> Res<bool> {
         let Plan::Sort { input, keys, .. } = sorted else { return self.lock_rows(sorted, targets, width, sink) };
-        let mut tried: HashSet<Vec<u8>> = HashSet::new();
+        // How often each row was tried, as one of a join may come several times, and each round meets those of the last one again.
+        let mut tried: HashMap<Vec<u8>, usize> = HashMap::new();
         loop {
             let rows = self.top(input, keys, most, true)?;
+            let mut met: HashMap<Vec<u8>, usize> = HashMap::new();
             for row in &rows {
-                let row = Row::Vals(row);
-                let mut place = Vec::new();
-                for target in targets {
-                    target.family.iter().map(|f| f.1).chain([target.column]).for_each(|c| row.get(c).sort_key(&mut place));
-                }
-                if tried.insert(place) && !self.lock_row(&row, targets, width, sink)? {
-                    return Ok(false);
+                let mut whole = Vec::new();
+                row.iter().for_each(|v| v.sort_key(&mut whole));
+                let times = met.entry(whole.clone()).or_insert(0);
+                *times += 1;
+                let before = tried.entry(whole).or_insert(0);
+                if *times > *before {
+                    *before = *times;
+                    if !self.lock_row(&Row::Vals(row), targets, width, sink)? {
+                        return Ok(false);
+                    }
                 }
             }
             if rows.len() < most {
@@ -2380,8 +2395,10 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn lock_row(&self, row: &Row, targets: &[LockTarget], width: usize, sink: Sink) -> Res<bool> {
+    fn lock_row(&self, row: &Row, (targets, recheck): Locks, width: usize, sink: Sink) -> Res<bool> {
         let writer = self.writer()?;
+        // The columns with the places of rows that are changed, and where their new versions are.
+        let mut moved: Vec<(usize, u64)> = Vec::new();
         {
             for target in targets {
                 let Val::Int(place) = row.get(target.column) else { continue };
@@ -2397,7 +2414,21 @@ impl<'a> Exec<'a> {
                     }
                     continue;
                 }
-                match table.heap.lock_row(&self.db.storage, writer, place.cast_unsigned(), target.strength, target.waiting, false)? {
+                let mut at = place.cast_unsigned();
+                let locked = loop {
+                    let locked = table.heap.lock_row(&self.db.storage, writer, at, target.strength, target.waiting, false)?;
+                    if !matches!(locked, Locked::Changed) || recheck.is_none() {
+                        break locked;
+                    }
+                    at = table.heap.next(at);
+                    match at {
+                        heap::NONE => return Ok(true),
+                        heap::MOVED => return err("40001", heap::MOVED_AWAY.to_string()),
+                        _ => {}
+                    }
+                };
+                match locked {
+                    Locked::Yes if at != place.cast_unsigned() => moved.push((target.column, at)),
                     Locked::Yes => {}
                     Locked::Busy if target.waiting == Waiting::Skip => return Ok(true),
                     Locked::Busy => {
@@ -2408,9 +2439,54 @@ impl<'a> Exec<'a> {
                     }
                 }
             }
+            if let (Some(recheck), false) = (recheck, moved.is_empty()) {
+                return self.recheck(recheck, row, &moved, sink);
+            }
             let out: Vec<Val> = (0..width).map(|i| row.get(i)).collect();
             sink(&Row::Vals(&out))
         }
+    }
+
+    /// Gives what a query gives for the new versions of some rows together with the others that it has found.
+    fn recheck(&self, recheck: &Recheck, row: &Row, moved: &[(usize, u64)], sink: Sink) -> Res<bool> {
+        let mut vars = self.constants.vars.to_vec();
+        vars.resize(recheck.first + recheck.columns, Val::Null);
+        for part in &recheck.parts {
+            let is_there = match part {
+                Checked::Table { start, table, family, column } => {
+                    let place = match (moved.iter().find(|m| m.0 == *column), row.get(*column)) {
+                        (Some(m), _) => Some(m.1),
+                        (None, Val::Int(place)) => Some(place.cast_unsigned()),
+                        _ => None,
+                    };
+                    let member = match (family, place) {
+                        (Some((family, column)), Some(_)) => if let Val::Int(id) = row.get(*column) { Some(family.member(low32(id.cast_unsigned()))?) } else { None },
+                        _ => None,
+                    };
+                    let table = member.map_or(table, |m| &m.table);
+                    let found = place.and_then(|at| Some((at, table.heap.version(at)?)));
+                    if let Some((at, (bytes, xmin, xmax))) = &found {
+                        let mut own = whole_row(table, &Row::Stored(&table.tys, bytes), *at, *xmin, *xmax);
+                        if let Some(m) = member {
+                            let system = own.split_off(table.tys.len());
+                            own = m.to_root(own);
+                            own.extend(system);
+                        }
+                        vars.iter_mut().skip(recheck.first + start).zip(own).for_each(|(to, v)| *to = v.owned());
+                    }
+                    found.is_some()
+                }
+                Checked::Values(list) => {
+                    for (c, from) in list {
+                        *at_mut(&mut vars, recheck.first + c) = row.get(*from).owned();
+                    }
+                    true
+                }
+            };
+            vars.push(Val::Bool(is_there));
+        }
+        let inner = Ctx { env: self.constants.env, vars: &vars };
+        Exec { constants: &inner, ..*self }.run(&recheck.plan, sink)
     }
 
     /// An aggregate whose direct arguments have nulls for the groups' values that aren't in a set.
