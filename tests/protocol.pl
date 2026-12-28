@@ -86,6 +86,11 @@ scene 'All up to a Sync is one transaction, unless it has its own.';
 say_(parse('', 'insert into t values (10)'), bind_('', '', [], [], []), execute(''), parse('', 'insert into t values (10)'), bind_('', '', [], [], []), execute(''), sync()); hear; say_(query('select count(*) from t where a = 10')); hear;
 say_(parse('', 'begin'), bind_('', '', [], [], []), execute(''), parse('', 'insert into t values (11)'), bind_('', '', [], [], []), execute(''), parse('', 'commit'), bind_('', '', [], [], []), execute(''), parse('', 'select 1/(a - a) from t'), bind_('', '', [], [], []), execute(''), sync()); hear; say_(query('delete from t where a >= 10')); hear;
 
+scene 'After an error, all up to the next Sync is left out.';
+quietly(query('begin'), query('savepoint a')); hear 1, 0.3; say_(parse('', 'select 1/count(*) from t where false'), bind_('', '', [], [], []), execute(''), query('release a'), main::m('H'), main::m('F', pack('N n n n', 1, 0, 0, 0)), main::m('d', 'x'), main::m('c'), sync()); hear; say_(query('rollback to a; release a')); hear; quietly(query('commit'));
+say_(parse('', 'select 1/count(*) from t where false'), bind_('', '', [], [], []), execute(''), query('select 1'), parse('', 'select 2'), sync(), query('select 3')); hear 2;
+say_(parse('', 'select $1::cidr'), bind_('', '', [1], [pack('CCCCC4', 2, 4, 1, 4, 127, 0, 0, 1)], []), sync()); hear; say_(bind_('', '', [1], [pack('CCCCC4', 2, 40, 1, 4, 127, 0, 0, 1)], []), sync()); hear; say_(bind_('', '', [1], [pack('CCCCC4', 5, 4, 1, 4, 127, 0, 0, 1)], []), sync()); hear; say_(bind_('', '', [1], [pack('CCCCC2', 2, 4, 1, 2, 127, 0)], []), sync()); hear;
+
 scene 'A cursor with binary forms gives those that are asked for, and by a query its own.';
 quietly(query('begin')); quietly(query('declare c binary cursor for select 258 union all select 1 union all select 2')); say_(parse('', 'fetch 1 from c'), bind_('', '', [], [], []), describe('P', ''), execute(''), sync()); hear;
 say_(parse('', 'fetch 1 from c'), bind_('', '', [], [], [1]), execute(''), sync(), query('fetch 1 from c'), query('commit')); hear 3;
@@ -117,6 +122,9 @@ cancel($key); sleep 0.2; say_(query('select 2')); hear; say_(parse('', 'select 1
 scene 'Timeouts.';
 quietly(query(q{set statement_timeout = '200ms'})); say_(query('select pg_sleep(5)')); hear; say_(query('select 1')); hear;
 say_(parse('', 'select pg_sleep(0.05)'), (bind_('', '', [], [], []), execute('')) x 30, sync()); { my %seen; while (1) { my @got = next_(5); last if $got[0] eq '' or $got[0] eq 'end'; print '  ', show(@got), "\n" if $got[0] eq 'E'; last if $got[0] eq 'Z' } }
+say_(parse('', 'select g from generate_series(1, 2) g, pg_sleep(0.15)'), bind_('p', '', [], [], []), execute('p', 1), parse('', 'select pg_sleep(0.15)'), bind_('', '', [], [], []), execute(''), sync()); hear;
+say_(parse('', 'select g from generate_series(1, 2) g, pg_sleep(0.12)'), bind_('p', '', [], [], []), execute('p'), parse('', 'select pg_sleep(0.12)'), bind_('', '', [], [], []), execute(''), sync()); hear;
+say_(parse('', 'select g from generate_series(1, 2) g'), bind_('p', '', [], [], []), execute('p', 1), main::m('H')); sleep 0.4; say_(execute('p', 1), sync()); hear;
 quietly(query('reset statement_timeout')); quietly(query(q{set idle_in_transaction_session_timeout = '200ms'})); sleep 0.4; say_(query('begin')); hear 2, 1;
 connect_(196608, 0); quietly(query(q{set idle_session_timeout = '200ms'})); hear 1, 1; connect_(196608, 0); quietly(query(q{set transaction_timeout = '200ms'})); sleep 0.4; say_(query('select 1')); hear; say_(query('select pg_sleep(5)')); hear;
 

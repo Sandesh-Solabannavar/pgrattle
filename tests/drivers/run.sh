@@ -35,6 +35,13 @@ P
         roles md5_user password pass_user scram_user; psql -qX -c 'create role ssl_user login' -c 'create extension hstore' -c 'create extension citext' -c 'create extension ltree'
         unset PGHOST PGUSER; cd /rust-postgres && cargo test --offline --all --no-fail-fast ;;
     rails) createuser -s root; createdb -T template0 activerecord_unittest; createdb -T template0 activerecord_unittest2; cd /rails/activerecord && bundle exec rake test:postgresql ;;
+    npgsql)
+        make npgsql_tests; psql -qX -c "set password_encryption = 'md5'" -c "create role npgsql_tests superuser login password 'npgsql_tests'" -c "create role npgsql_tests_ssl superuser login password 'npgsql_tests_ssl'" -c "create role npgsql_tests_nossl superuser login password 'npgsql_tests_nossl'" -c "set password_encryption = 'scram-sha-256'" -c "create role npgsql_tests_scram superuser login password 'npgsql_tests_scram'"
+        psql -qX -c "alter system set logical_decoding_work_mem = '64kB'" -c "alter system set wal_sender_timeout = '3s'" -c "alter system set synchronous_standby_names = 'npgsql_test_sync_standby'" -c "alter system set synchronous_commit = local" -c 'select pg_reload_conf()'
+        unset PGHOST PGUSER; cd /npgsql && dotnet test -c Release --no-build test/Npgsql.Tests --logger "console;verbosity=normal" --blame-hang-timeout 60s ;;
+    postgrex) make postgrex_test; cd /postgrex && mix test --no-deps-check ;;
+    ecto) cd /ecto_sql && ECTO_ADAPTER=pg POOL_COUNT=1 PG_URL=postgres:postgres@127.0.0.1 mix test --no-deps-check ;;
+    laravel) make laravel; cd /laravel && DB_CONNECTION=pgsql DB_HOST=127.0.0.1 DB_USERNAME=postgres DB_PASSWORD=password DB_DATABASE=laravel vendor/bin/phpunit --colors=never --no-progress tests/Integration/Database ;;
     pgjdbc)
         psql -qX -c "create user test password 'test'"; createdb -O test test; createdb -O test test_2; psql -qX test -c 'create extension hstore'
         unset PGHOST PGUSER; cd /pgjdbc && ./gradlew --no-daemon --offline --continue :postgresql:test
