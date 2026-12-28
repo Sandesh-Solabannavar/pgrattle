@@ -1,0 +1,1875 @@
+//! What another server can do of a query on its foreign tables: whole joins, groups, orders and limits. Such a part of a
+//! plan becomes the scan of a table that isn't kept anywhere and whose rows are those of a query there.
+//!
+//! As in PostgreSQL, only what can't mean something else there goes: functions and types of the system's own that always
+//! give the same, and texts that are compared as the database does it.
+
+use crate::ast::{self, Expr, Op, Select, Stmt, Strength, Waiting};
+use crate::catalog::{self, quote_name};
+use crate::derive;
+use crate::eval::{Ctx, NO_ROW, eval};
+use crate::expr::{Agg, AggFunc, Part, SubKind, SubPlan, X, as_rows, is_constant, is_same, is_volatile, rewrite, split, walk};
+use crate::funcs::AggF;
+use crate::heap::{Column, Table};
+use crate::plan::{Join, LockTarget, Path, Plan, Query, SYSTEM_COLUMNS};
+use crate::remote;
+use crate::safe::{at, at_mut};
+use crate::settings;
+use crate::types::{BARE, NUMERIC, PgErr, Res, Ty, Val, parse, show_string};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// A column's number is that of its relation times this, and its own.
+pub const WIDE: usize = 1 << 12;
+/// In place of what a join can make null and that isn't just a column.
+const LOST: usize = usize::MAX;
+/// With the number of a column that isn't read, for its place.
+const UNREAD: usize = 1 << 40;
+/// Where a table's rows are, after its own columns.
+const PLACE: usize = SYSTEM_COLUMNS.len() - 1;
+const OWN: u32 = crate::db::FIRST_OID;
+
+/// A query for another server. Expressions are over the columns of its relations.
+#[derive(Clone, Debug, Drop)]
+pub struct Ask {
+    server: u32,
+    /// Whose user mapping it goes by, or 0 for the current user's.
+    role: u32,
+    /// The number of its first relation.
+    first: usize,
+    pub rels: Vec<Rel>,
+    from: From,
+    tests: Vec<Test>,
+    pub groups: Option<Groups>,
+    /// What it gives.
+    pub outs: Vec<X>,
+    /// Conditions that have to be checked here.
+    local: Vec<X>,
+    order: Vec<(X, bool, bool)>,
+    limit: Option<X>,
+    offset: Option<X>,
+    /// The relations whose rows it locks.
+    locks: Vec<(usize, Strength)>,
+    /// What it does with the rows of a relation instead of reading them.
+    change: Option<Change>,
+    known: Arc<Known>,
+}
+
+/// The new values of a relation's columns, or None if its rows are deleted.
+#[derive(Clone, Debug, Drop)]
+struct Change {
+    rel: usize,
+    sets: Option<Vec<(usize, X)>>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Rel {
+    pub table: Arc<Table>,
+    pub name: Arc<str>,
+    /// What the query calls it, after an `r`.
+    number: usize,
+}
+
+/// What is the same for all of a statement.
+#[derive(Default, Debug, Drop)]
+pub struct Known {
+    /// The types of its parameters.
+    params: Vec<Ty>,
+    /// The numbers of its relations, by where the names in their scans are.
+    numbers: BTreeMap<usize, usize>,
+    last: usize,
+}
+
+/// `X::Set` stands for one of the values that it groups by, and `X::Agg` for an aggregate.
+#[derive(Clone, Debug, Drop)]
+pub struct Groups {
+    pub by: Vec<X>,
+    pub aggs: Vec<Agg>,
+    having: Vec<X>,
+}
+
+#[derive(Clone, Debug, Drop)]
+enum From {
+    Rel(usize),
+    Join(&'static str, Box<From>, Box<From>, Vec<X>),
+    /// One in parentheses, as it has conditions of its own that a join may not come before.
+    Sub(Box<Side>),
+}
+
+#[derive(Clone, Debug, Drop)]
+struct Side {
+    first: usize,
+    count: usize,
+    from: From,
+    tests: Vec<Test>,
+}
+
+#[derive(Clone, Debug, Drop)]
+enum Test {
+    Is(X),
+    Exists(Side),
+}
+
+/// Lets other servers do what they can of a query.
+pub fn ship(query: Query, params: &[Ty], stmt: &Stmt) -> Query {
+    let mut names = Vec::new();
+    list_stmt(stmt, &mut names);
+    let mut known = Known { params: params.to_vec(), last: names.len(), ..Known::default() };
+    number(&query.plan, &mut names, &mut known);
+    ship_query(query, &Arc::new(known))
+}
+
+fn ship_query(query: Query, known: &Arc<Known>) -> Query {
+    Query { plan: shipped(query.plan, known), ..query }
+}
+
+/// Lists a statement's relations as PostgreSQL numbers them: each has its name, and what isn't a table has none.
+fn list_stmt(stmt: &Stmt, names: &mut Vec<String>) {
+    let shown = |name: &ast::Name, alias: &Option<String>| alias.clone().unwrap_or_else(|| name.name.clone());
+    match stmt {
+        Stmt::Explain(inner, _) => list_stmt(inner, names),
+        Stmt::Select(s) => list(s, names),
+        Stmt::Declare { query, .. } => list(query, names),
+        Stmt::Insert(i) => {
+            names.push(shown(&i.table, &i.alias));
+            if let Some(s) = &i.source {
+                names.push(String::new());
+                list(s, names);
+            }
+        }
+        Stmt::Change(c) => {
+            names.push(shown(&c.table, &c.alias));
+            list_parts(&c.from, c.filter.as_ref(), false, names);
+        }
+        _ => {}
+    }
+}
+
+fn list(s: &Select, names: &mut Vec<String>) {
+    list_parts(&s.from, s.filter.as_ref(), !s.groups.is_empty(), names);
+}
+
+fn list_parts(from: &[ast::From], filter: Option<&Expr>, is_grouped: bool, names: &mut Vec<String>) {
+    fn one<'s>(from: &'s ast::From, names: &mut Vec<String>, inside: &mut Vec<&'s Select>) {
+        match from {
+            ast::From::Table(name, alias) => names.push(alias.name.clone().unwrap_or_else(|| name.name.clone())),
+            ast::From::Sample { table, .. } => one(table, names, inside),
+            ast::From::Query { query, .. } => {
+                names.push(String::new());
+                inside.push(query);
+            }
+            ast::From::Function { .. } => names.push(String::new()),
+            ast::From::Join { left, right, .. } => {
+                one(left, names, inside);
+                one(right, names, inside);
+                names.push(String::new());
+            }
+        }
+    }
+    // Subqueries that become joins come first, and then those in `FROM`.
+    fn tests<'s>(x: &'s Expr, names: &mut Vec<String>, inside: &mut Vec<&'s Select>) {
+        match x {
+            Expr::And(all) => {
+                for x in all {
+                    tests(x, names, inside);
+                }
+            }
+            Expr::Exists(query) => list(query, names),
+            Expr::InQuery(_, query, false, _) => {
+                names.push(String::new());
+                inside.push(query);
+            }
+            _ => {}
+        }
+    }
+    let mut inside = Vec::new();
+    from.iter().for_each(|f| one(f, names, &mut inside));
+    if is_grouped {
+        names.push(String::new());
+    }
+    if let Some(x) = filter {
+        tests(x, names, &mut inside);
+    }
+    for query in inside {
+        list(query, names);
+    }
+}
+
+/// Numbers the tables that a plan reads.
+fn number(plan: &Plan, names: &mut [String], known: &mut Known) {
+    if let Plan::Scan { table, name, .. } = plan {
+        let shown = if name.is_empty() { &table.name } else { &**name };
+        let found = match names.iter_mut().enumerate().find(|(_, n)| !n.is_empty() && *n == shown) {
+            Some((i, n)) => {
+                n.clear();
+                i + 1
+            }
+            None => {
+                known.last += 1;
+                known.last
+            }
+        };
+        let _old = known.numbers.insert(name.as_bytes().as_ptr() as usize, found);
+    }
+    plan.each_input(&mut |p| number(p, names, known));
+    plan.each_x(&mut |x| walk(x, &mut |x| if let X::Sub(sub, _, _) = x { number(&sub.query.plan, names, known) }));
+}
+
+fn shipped(plan: Plan, known: &Arc<Known>) -> Plan {
+    if !reads_far(&plan) {
+        return plan;
+    }
+    if let Some(new) = ask_of(&plan, 0, known).and_then(|a| a.settled()) {
+        return within(new, known);
+    }
+    let one = |p: Box<Plan>| Box::new(shipped(*p, known));
+    let plan = match plan {
+        Plan::Filter(input, x, label) => Plan::Filter(one(input), x, label),
+        Plan::Gate(input, x) => Plan::Gate(one(input), x),
+        Plan::Project(input, list) => Plan::Project(one(input), list),
+        Plan::Distinct(input, columns) => Plan::Distinct(one(input), columns),
+        Plan::Agg { input, groups, aggs, sets } => Plan::Agg { input: one(input), groups, aggs, sets },
+        Plan::Window { input, overs, first, stages } => Plan::Window { input: one(input), overs, first, stages },
+        Plan::Expand { input, sets } => Plan::Expand { input: one(input), sets },
+        Plan::Sort { input, keys, width, keeps } => Plan::Sort { input: one(input), keys, width, keeps },
+        Plan::Limit { input, limit, offset, ties } => Plan::Limit { input: one(input), limit, offset, ties },
+        Plan::Lock { input, mut targets, width, recheck } => {
+            let mut input = one(input);
+            targets.retain(|t| !lock_in(&mut input, t.column, t));
+            if targets.is_empty() { Plan::Project(input, (0..width).map(X::Col).collect()) } else { Plan::Lock { input, targets, width, recheck } }
+        }
+        Plan::Append(list) => Plan::Append(list.into_iter().map(|p| shipped(p, known)).collect()),
+        Plan::SetOp(op, is_all, by, a, b) => Plan::SetOp(op, is_all, by, one(a), one(b)),
+        Plan::Cte { id, query, args, label } => Plan::Cte { id, query: Arc::new(ship_query(Query::clone(&query), known)), args, label },
+        Plan::Recursive { id, end, base, step, is_all, by } => Plan::Recursive { id, end, base: one(base), step: one(step), is_all, by },
+        Plan::Join(j) => {
+            let j = *j;
+            Plan::Join(Box::new(Join { outer: shipped(j.outer, known), inner: shipped(j.inner, known), ..j }))
+        }
+        Plan::IndexJoin(j) => {
+            let j = *j;
+            Plan::IndexJoin(Box::new(crate::plan::IndexJoin { outer: shipped(j.outer, known), ..j }))
+        }
+        Plan::Apply(a) => {
+            let a = *a;
+            Plan::Apply(Box::new(crate::plan::Apply { outer: shipped(a.outer, known), inner: shipped(a.inner, known), ..a }))
+        }
+        Plan::Modify(m) => Plan::Modify(Box::new(m.sent(known).with_source(&mut |p| shipped(p, known)))),
+        plan => plan,
+    };
+    within(plan, known)
+}
+
+/// Has a scan lock a table's rows as it reads them. False if it can't.
+fn lock_in(plan: &mut Plan, column: usize, target: &LockTarget) -> bool {
+    match plan {
+        Plan::Project(input, list) => matches!(list.get(column), Some(X::Col(c)) if lock_in(input, *c, target)),
+        Plan::Sort { input, .. } | Plan::Filter(input, _, _) => lock_in(input, column, target),
+        Plan::Join(j) => match column.checked_sub(j.outer_columns.len()) {
+            None => j.outer_columns.get(column).copied().is_some_and(|c| lock_in(&mut j.outer, c, target)),
+            Some(c) => j.inner_columns.get(c).copied().is_some_and(|c| lock_in(&mut j.inner, c, target)),
+        },
+        Plan::Scan { table, .. } => {
+            let Some(remote) = &table.remote else { return false };
+            let Some(ask) = &remote.ask else { return false };
+            let Some(X::Col(c)) = ask.outs.get(column) else { return false };
+            let rel = c / WIDE;
+            if !ask.is_place(column) || !ask.is_plain() || target.waiting != Waiting::Wait || ask.table(rel).is_none_or(|t| t.id != target.table.id) || !ask.can_lock(rel) {
+                return false;
+            }
+            let mut new = Ask::clone(ask);
+            new.locks.push((rel, target.strength));
+            let remote = crate::foreign::Remote { ask: Some(Arc::new(new)), ..remote.clone() };
+            let _old = std::mem::replace(table, Arc::new(Table { remote: Some(remote), ..Table::clone(table) }));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Does the same for the subqueries in a plan's own expressions.
+fn within(plan: Plan, known: &Arc<Known>) -> Plan {
+    let change = |x: X| -> X {
+        let new = rewrite(&x, &mut |x| {
+            let X::Sub(sub, args, left) = x else { return Ok(None) };
+            if !reads_far(&sub.query.plan) {
+                return Ok(None);
+            }
+            let query = ship_query(sub.query.clone(), known);
+            Ok(Some(X::Sub(Arc::new(SubPlan { query, ..SubPlan::clone(sub) }), args.clone(), left.clone())))
+        });
+        new.unwrap_or(x)
+    };
+    match plan {
+        Plan::Scan { table, name, path, filter, is_whole, reads, only } => Plan::Scan { table, name, path, filter: filter.map(change), is_whole, reads, only },
+        Plan::Filter(input, x, label) => Plan::Filter(input, change(x), label),
+        Plan::Gate(input, x) => Plan::Gate(input, change(x)),
+        Plan::Project(input, list) => {
+            let input = Box::new(within(*input, known));
+            Plan::Project(input, list.into_iter().map(change).collect())
+        }
+        plan => plan,
+    }
+}
+
+/// Whether a plan reads foreign tables, or an expression in it does.
+fn reads_far(plan: &Plan) -> bool {
+    if matches!(plan, Plan::Modify(m) if m.table.remote.is_some()) {
+        return true;
+    }
+    if let Plan::Scan { table, .. } = plan {
+        if table.remote.is_some() {
+            return true;
+        }
+    }
+    let mut found = false;
+    plan.each_input(&mut |p| found = found || reads_far(p));
+    if !found {
+        plan.each_x(&mut |x| walk(x, &mut |x| if let X::Sub(sub, _, _) = x { found = found || reads_far(&sub.query.plan) }));
+    }
+    found
+}
+
+/// An expression over a plan's columns, with what these are.
+fn over(x: &X, outs: &[X]) -> Option<X> {
+    let mut is_known = true;
+    let new = rewrite(x, &mut |x| Ok(match x {
+        X::Col(c) => match outs.get(*c) {
+            Some(x) => Some(x.clone()),
+            None => {
+                is_known = false;
+                None
+            }
+        },
+        _ => None,
+    }));
+    new.ok().filter(|_| is_known)
+}
+
+/// The query that gives a plan's rows, if there can be one. Its relations have numbers from `first`.
+fn ask_of(plan: &Plan, first: usize, known: &Arc<Known>) -> Option<Ask> {
+    match plan {
+        Plan::Scan { table, name, filter, is_whole, path: Path::Seq | Path::Keyed { .. }, reads, .. } => {
+            let remote = table.remote.as_ref().filter(|r| r.ask.is_none())?;
+            if !matches!(crate::foreign::kind(table), Ok(crate::foreign::Kind::Postgres)) {
+                return None;
+            }
+            let width = table.columns.len();
+            let number = known.numbers.get(&(name.as_bytes().as_ptr() as usize)).copied().unwrap_or(known.last + first + 1);
+            let rels = vec![Rel { table: table.clone(), name: name.clone(), number }];
+            let mut ask = Ask { server: remote.server, role: remote.role, rels, ..Ask::of(table, name, first, known) };
+            if *is_whole {
+                ask.outs.push(X::Const(Val::Int(table.id as i64)));
+                ask.outs.extend((1..SYSTEM_COLUMNS.len()).map(|c| X::Col(first * WIDE + width + c)));
+            }
+            if let Some(x) = filter {
+                ask = ask.filtered(x)?;
+            }
+            for (i, x) in ask.outs.iter_mut().enumerate() {
+                if let (X::Col(c), true) = (&mut *x, reads.as_ref().is_some_and(|r| !r.contains(&i))) {
+                    *c += UNREAD;
+                }
+            }
+            Some(ask)
+        }
+        Plan::Filter(input, x, _) => ask_of(input, first, known)?.filtered(x),
+        Plan::Project(input, list) => {
+            let mut ask = ask_of(input, first, known)?;
+            ask.outs = list.iter().map(|x| over(x, &ask.outs)).collect::<Option<_>>()?;
+            Some(ask)
+        }
+        Plan::Sort { input, keys, width, keeps: false } => {
+            let mut ask = ask_of(input, first, known)?;
+            if ask.limit.is_some() || ask.offset.is_some() || !ask.locks.is_empty() {
+                return None;
+            }
+            let mut order: Vec<(X, bool, bool)> = Vec::new();
+            for k in keys {
+                let mut x = ask.outs.get(k.column)?;
+                if let (X::Set(i), Some(g)) = (x, &ask.groups) {
+                    x = g.by.get(*i).filter(|x| is_constant(x)).unwrap_or(x);
+                }
+                if is_constant(x) && !is_volatile(x) || order.iter().any(|o| is_same(&o.0, x)) {
+                    continue;
+                }
+                if is_volatile(x) || !ask.can(x) || !ask.sorts_alike(x) {
+                    return None;
+                }
+                order.push((x.clone(), k.desc, k.nulls_first));
+            }
+            ask.order = order;
+            ask.outs.truncate(*width);
+            Some(ask)
+        }
+        Plan::Limit { input, limit, offset, ties } if ties.is_empty() => {
+            let mut ask = ask_of(input, first, known)?;
+            let is_fine = |x: &Option<X>| x.as_ref().is_none_or(|x| is_constant(x) && ask.can(x));
+            if ask.limit.is_some() || ask.offset.is_some() || !ask.local.is_empty() || !is_fine(limit) || !is_fine(offset) {
+                return None;
+            }
+            (ask.limit, ask.offset) = (limit.clone(), offset.clone());
+            Some(ask)
+        }
+        Plan::Lock { input, targets, width, .. } => ask_of(input, first, known)?.locked(targets, *width),
+        Plan::Agg { input, groups, aggs, sets } if sets.is_empty() => ask_of(input, first, known)?.grouped(groups, aggs),
+        Plan::Join(j) => joined(j, first, known),
+        _ => None,
+    }
+}
+
+/// The rows that a plan gives once, if a join with them only tells which rows of the other side have a partner.
+fn once_of(plan: &Plan) -> Option<&Plan> {
+    if let Plan::Distinct(input, None) = plan { Some(input) } else { None }
+}
+
+/// Whether equal values of a type can't be told apart.
+fn is_exact(ty: Ty) -> bool {
+    matches!(ty.base(), Ty::Bool | Ty::Int2 | Ty::Int4 | Ty::Int8 | Ty::Oid | Ty::Text | Ty::Varchar(_) | Ty::Date | Ty::Timestamp(_))
+}
+
+fn joined(j: &Join, first: usize, known: &Arc<Known>) -> Option<Ask> {
+    if j.is_anti {
+        return None;
+    }
+    let is_inner = !j.is_left && !j.is_full;
+    // One that is there for its rows comes first.
+    let is_swapped = is_inner && once_of(&j.outer).is_some() && once_of(&j.inner).is_none();
+    let (a, b) = if is_swapped { (&j.inner, &j.outer) } else { (&j.outer, &j.inner) };
+    let once = once_of(b).filter(|_| is_inner);
+    let left = ask_of(a, first, known).filter(|l| l.is_plain() && (l.local.is_empty() || !j.is_full))?;
+    let right = ask_of(once.unwrap_or(b), first + left.rels.len(), known)?;
+    if !right.is_plain() || (right.server, right.role) != (left.server, left.role) || !right.local.is_empty() && (!is_inner || once.is_some()) {
+        return None;
+    }
+    let (outer, inner) = if is_swapped { (&right.outs, &left.outs) } else { (&left.outs, &right.outs) };
+    let mut on: Vec<X> = Vec::new();
+    for (a, b) in j.outer_keys.iter().zip(&j.inner_keys) {
+        on.push(X::Cmp(Op::Eq, Box::new(over(a, outer)?), Box::new(over(b, inner)?)));
+    }
+    let mut ask = Ask { rels: left.rels.iter().chain(&right.rels).cloned().collect(), local: left.local.iter().chain(&right.local).cloned().collect(), ..left.clone() };
+    let mut outs: Vec<X> = Vec::new();
+    for (columns, from) in [(&j.outer_columns, outer), (&j.inner_columns, inner)] {
+        for c in columns {
+            outs.push(from.get(*c)?.clone());
+        }
+    }
+    if once.is_some() {
+        // Each of its columns has to equal something, or a row could have several partners.
+        let mut partners: Vec<(X, X)> = Vec::new();
+        for x in &on {
+            if let X::Cmp(_, a, b) = x {
+                let (own, other) = if is_swapped { (a, b) } else { (b, a) };
+                partners.push((X::clone(own), X::clone(other)));
+            }
+        }
+        if !right.outs.iter().all(|x| partners.iter().any(|p| is_same(&p.0, x))) {
+            return None;
+        }
+        let ours = |x: &X| {
+            let mut used = Vec::new();
+            crate::expr::columns_of(x, &mut used);
+            used.iter().all(|c| *c < UNREAD && c / WIDE < right.first)
+        };
+        for x in &mut outs {
+            if !ours(x) {
+                let partner = partners.iter().find(|p| is_same(&p.0, x)).map(|p| p.1.clone())?;
+                if ask.type_of(x) != ask.type_of(&partner) || !is_exact(ask.type_of(x)?) || !ours(&partner) {
+                    return None;
+                }
+                *x = partner;
+            }
+        }
+    }
+    if let Some(x) = &j.on {
+        split(over(x, &outs)?, &mut on);
+    }
+    if j.is_left || j.is_full {
+        let may_lack = |i: usize| j.is_full || i >= j.outer_columns.len();
+        for (i, x) in outs.iter_mut().enumerate().filter(|(i, _)| may_lack(*i)) {
+            if !matches!(x, X::Col(_)) {
+                let _expression = std::mem::replace(x, X::Col(LOST - i));
+            }
+        }
+    }
+    ask.outs = outs;
+    let (mut on, others): (Vec<X>, Vec<X>) = on.into_iter().partition(|x| !is_volatile(x) && ask.can(x));
+    if !others.is_empty() {
+        // What an inner join has to check here it can check after the join, if there is something else to join by.
+        if !is_inner || once.is_some() || on.is_empty() {
+            return None;
+        }
+        ask.local.extend(others);
+    }
+    let is_simple = |tests: &[Test]| tests.iter().all(|t| matches!(t, Test::Is(_)));
+    let (count, tests) = (right.rels.len(), right.tests);
+    if once.is_some() {
+        let mut inside = tests;
+        inside.extend(on.into_iter().map(Test::Is));
+        ask.tests.push(Test::Exists(Side { first: right.first, count, from: right.from, tests: inside }));
+        return Some(ask);
+    }
+    // One side of an outer join, which has to be there by itself if it has conditions.
+    let side = |first: usize, count: usize, from: From, tests: Vec<Test>| if tests.is_empty() { from } else { From::Sub(Box::new(Side { first, count, from, tests })) };
+    let (word, from_left, from_right) = if j.is_full {
+        let own = std::mem::take(&mut ask.tests);
+        ("FULL", side(first, left.rels.len(), left.from, own), side(right.first, count, right.from, tests))
+    } else if j.is_left && !is_simple(&tests) {
+        ("LEFT", left.from, side(right.first, count, right.from, tests))
+    } else {
+        let (theirs, subqueries): (Vec<Test>, Vec<Test>) = tests.into_iter().partition(|t| matches!(t, Test::Is(_)));
+        on.extend(theirs.into_iter().filter_map(|t| if let Test::Is(x) = t { Some(x) } else { None }));
+        if !j.is_left {
+            let (own, others): (Vec<Test>, Vec<Test>) = std::mem::take(&mut ask.tests).into_iter().partition(|t| matches!(t, Test::Is(_)));
+            on.extend(own.into_iter().filter_map(|t| if let Test::Is(x) = t { Some(x) } else { None }));
+            ask.tests = others.into_iter().chain(subqueries).collect();
+        }
+        (if j.is_left { "LEFT" } else { "INNER" }, left.from, right.from)
+    };
+    ask.from = From::Join(word, Box::new(from_left), Box::new(from_right), on);
+    Some(ask)
+}
+
+fn changed_test(test: Test, change: &dyn Fn(&X) -> X) -> Test {
+    match test {
+        Test::Is(x) => Test::Is(change(&x)),
+        Test::Exists(side) => Test::Exists(changed_side(side, change)),
+    }
+}
+
+fn changed_from(from: From, change: &dyn Fn(&X) -> X) -> From {
+    match from {
+        From::Rel(r) => From::Rel(r),
+        From::Join(word, a, b, on) => From::Join(word, Box::new(changed_from(*a, change)), Box::new(changed_from(*b, change)), on.iter().map(change).collect()),
+        From::Sub(side) => From::Sub(Box::new(changed_side(*side, change))),
+    }
+}
+
+/// The same with other expressions.
+fn changed_side(side: Side, change: &dyn Fn(&X) -> X) -> Side {
+    let Side { first, count, from, tests } = side;
+    Side { first, count, from: changed_from(from, change), tests: tests.into_iter().map(|t| changed_test(t, change)).collect() }
+}
+
+/// All conditions in a test.
+fn conditions_of(test: &Test, out: &mut Vec<X>) {
+    fn of_from(from: &From, out: &mut Vec<X>) {
+        match from {
+            From::Rel(_) => {}
+            From::Join(_, a, b, on) => {
+                out.extend(on.iter().cloned());
+                of_from(a, out);
+                of_from(b, out);
+            }
+            From::Sub(side) => of_side(side, out),
+        }
+    }
+    fn of_side(side: &Side, out: &mut Vec<X>) {
+        of_from(&side.from, out);
+        side.tests.iter().for_each(|t| conditions_of(t, out));
+    }
+    match test {
+        Test::Is(x) => out.push(x.clone()),
+        Test::Exists(side) => of_side(side, out),
+    }
+}
+
+/// Whether a join there has no condition, so that it gives more rows than both sides have.
+fn is_cross(from: &From) -> bool {
+    match from {
+        From::Rel(_) => false,
+        From::Join(_, a, b, on) => on.is_empty() || is_cross(a) || is_cross(b),
+        From::Sub(side) => is_cross(&side.from),
+    }
+}
+
+impl Ask {
+    /// All rows and columns of a table.
+    fn of(table: &Arc<Table>, name: &str, first: usize, known: &Arc<Known>) -> Ask {
+        Ask {
+            server: 0,
+            role: 0,
+            first,
+            rels: vec![Rel { table: table.clone(), name: name.into(), number: first + 1 }],
+            from: From::Rel(first),
+            tests: Vec::new(),
+            groups: None,
+            outs: (0..table.columns.len()).map(|c| X::Col(first * WIDE + c)).collect(),
+            local: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+            locks: Vec::new(),
+            change: None,
+            known: known.clone(),
+        }
+    }
+
+    /// Whether it just picks rows and joins them.
+    fn is_plain(&self) -> bool {
+        self.groups.is_none() && self.limit.is_none() && self.offset.is_none() && self.locks.is_empty()
+    }
+
+    /// Whether an object belongs to an extension that its server's options say is the same there.
+    fn has(&self, id: u32) -> bool {
+        let Some(server) = crate::db::the().thing(self.server) else { return false };
+        let options = crate::foreign::read(server.part("srvoptions"));
+        let Some((_, list)) = options.iter().find(|o| o.0 == "extensions") else { return false };
+        crate::ext::owner_of(id).is_some_and(|e| list.split(',').any(|n| n.trim().trim_matches('"') == e.name))
+    }
+
+    /// Whether an expression means the same there.
+    fn can(&self, x: &X) -> bool {
+        Writer::new(self, None).show(x, None, true).is_some()
+    }
+
+    fn filtered(mut self, x: &X) -> Option<Ask> {
+        if self.limit.is_some() || self.offset.is_some() || !self.locks.is_empty() {
+            return None;
+        }
+        let mut all = Vec::new();
+        split(over(x, &self.outs)?, &mut all);
+        for x in all {
+            if let (X::Sub(sub, args, left), true) = (&x, self.groups.is_none()) {
+                if let Some(test) = self.exists(sub, args, left.as_deref()) {
+                    self.tests.push(test);
+                    continue;
+                }
+            }
+            let can = !is_volatile(&x) && self.can(&x);
+            match &mut self.groups {
+                Some(g) if can => g.having.push(x),
+                None if can => self.tests.push(Test::Is(x)),
+                None => self.local.push(x),
+                _ => return None,
+            }
+        }
+        Some(self)
+    }
+
+    /// A subquery that tells which rows there are.
+    fn exists(&mut self, sub: &SubPlan, args: &[X], left: Option<&X>) -> Option<Test> {
+        if !matches!((&sub.kind, left), (SubKind::Exists, None) | (SubKind::Set(false), Some(_))) {
+            return None;
+        }
+        let mut plan = &sub.query.plan;
+        while let (Plan::Limit { input, limit: Some(X::Const(Val::Int(1..))), offset: None, .. } | Plan::Sort { input, .. }, None) = (plan, left) {
+            plan = input;
+        }
+        let inner = ask_of(plan, self.first + self.rels.len(), &self.known).filter(|i| i.is_plain() && i.local.is_empty() && (i.server, i.role) == (self.server, self.role))?;
+        let mut side = Side { first: inner.first, count: inner.rels.len(), from: inner.from, tests: inner.tests };
+        if let Some(x) = left {
+            side.tests.push(Test::Is(X::Cmp(Op::Eq, Box::new(x.clone()), Box::new(inner.outs.first()?.clone()))));
+        }
+        // What it needs from the row outside is just a column now.
+        let known = |x: &X| rewrite(x, &mut |x| Ok(if let X::Var(i) = x { args.get(*i).cloned() } else { None })).unwrap_or_else(|_| x.clone());
+        let test = Test::Exists(changed_side(side, &known));
+        let count = self.rels.len();
+        self.rels.extend(inner.rels);
+        let mut all = Vec::new();
+        conditions_of(&test, &mut all);
+        if all.iter().any(|x| is_volatile(x) || !self.can(x)) {
+            self.rels.truncate(count);
+            return None;
+        }
+        Some(test)
+    }
+
+    fn grouped(mut self, groups: &[X], aggs: &[Agg]) -> Option<Ask> {
+        if !self.is_plain() || !self.local.is_empty() || !self.order.is_empty() {
+            return None;
+        }
+        let by: Vec<X> = groups.iter().map(|x| over(x, &self.outs)).collect::<Option<_>>()?;
+        if by.iter().any(|x| is_volatile(x) || !self.can(x)) {
+            return None;
+        }
+        let mut all = Vec::new();
+        for a in aggs {
+            let one = |x: &X| over(x, &self.outs);
+            let order = a.order.iter().map(|o| Some((one(&o.0)?, o.1, o.2))).collect::<Option<_>>()?;
+            let arg = match &a.arg {
+                Some(x) => Some(one(x)?),
+                None => None,
+            };
+            let filter = match &a.filter {
+                Some(x) => Some(one(x)?),
+                None => None,
+            };
+            all.push(Agg { arg, filter, order, more: a.more.iter().map(one).collect::<Option<_>>()?, ..a.clone() });
+        }
+        self.outs = (0..by.len()).map(X::Set).chain((0..all.len()).map(X::Agg)).collect();
+        self.groups = Some(Groups { by, aggs: all, having: Vec::new() });
+        if self.outs.iter().all(|x| self.can(x)) { Some(self) } else { None }
+    }
+
+    /// Whether a relation's rows can be locked there, which those can't be that an outer join may lack.
+    fn can_lock(&self, rel: usize) -> bool {
+        fn is_whole(from: &From, rel: usize) -> bool {
+            match from {
+                From::Rel(r) => *r == rel,
+                From::Join(word, a, b, _) => match *word {
+                    "INNER" => is_whole(a, rel) || is_whole(b, rel),
+                    "LEFT" => is_whole(a, rel),
+                    _ => false,
+                },
+                From::Sub(_) => false,
+            }
+        }
+        is_whole(&self.from, rel)
+    }
+
+    fn locked(mut self, targets: &[LockTarget], width: usize) -> Option<Ask> {
+        if self.groups.is_some() || !self.local.is_empty() || !self.locks.is_empty() || self.limit.is_some() || self.offset.is_some() {
+            return None;
+        }
+        for t in targets {
+            let Some(X::Col(c)) = self.outs.get(t.column) else { return None };
+            let rel = c / WIDE;
+            let own = self.table(rel)?;
+            if own.id != t.table.id || !self.can_lock(rel) || c % WIDE != own.columns.len() + PLACE || t.family.is_some() || t.waiting != Waiting::Wait {
+                return None;
+            }
+            self.locks.push((rel, t.strength));
+        }
+        self.outs.truncate(width);
+        Some(self)
+    }
+
+    fn table(&self, rel: usize) -> Option<&Arc<Table>> {
+        rel.checked_sub(self.first).and_then(|r| self.rels.get(r)).map(|r| &r.table)
+    }
+
+    /// The type of a value.
+    pub fn type_of(&self, x: &X) -> Option<Ty> {
+        Some(match x {
+            X::Col(c) => {
+                let c = if *c < LOST / 2 { *c % UNREAD } else { *c };
+                let t = self.table(c / WIDE)?;
+                let c = c % WIDE;
+                match c.checked_sub(t.columns.len()) {
+                    None => at(&t.columns, c).ty,
+                    Some(1) => at(&SYSTEM_COLUMNS, 1).1,
+                    Some(PLACE) => Ty::Int8,
+                    _ => return None,
+                }
+            }
+            X::Set(i) => return self.type_of(self.groups.as_ref()?.by.get(*i)?),
+            X::Agg(i) => {
+                let a = self.groups.as_ref()?.aggs.get(*i)?;
+                match (&a.info, a.func) {
+                    (Some(info), _) => info.ret,
+                    (_, AggFunc::Count) => Ty::Int8,
+                    (_, AggFunc::Min | AggFunc::Max) => a.arg_ty,
+                    (_, AggFunc::Sum) => match a.arg_ty {
+                        Ty::Int2 | Ty::Int4 => Ty::Int8,
+                        Ty::Int8 | Ty::Numeric(..) => NUMERIC,
+                        ty => ty,
+                    },
+                    (_, AggFunc::Avg) => match a.arg_ty {
+                        Ty::Float4 | Ty::Float8 => Ty::Float8,
+                        ty if ty.is_number() => NUMERIC,
+                        ty => ty,
+                    },
+                    _ => return None,
+                }
+            }
+            X::Param(i) => *self.known.params.get(*i)?,
+            X::Call(info, list) if derive::is_only_shown(info) => return self.type_of(list.first()?),
+            X::Cast(a, _, BARE, _) => return self.type_of(a),
+            X::Index(a, parts) => {
+                let of = self.type_of(a)?.base();
+                if parts.iter().all(|p| matches!(p, Part::One(_))) { of.elem()? } else { of }
+            }
+            X::Case(arms, other) => return arms.iter().map(|a| &a.1).chain(other.iter().map(|o| &**o)).find_map(|x| self.type_of(x)),
+            x => return crate::deparse::type_of(x, &[]),
+        })
+    }
+
+    /// Whether sorting by a value there surely sorts as it does here.
+    fn sorts_alike(&self, x: &X) -> bool {
+        let Some(ty) = self.type_of(x) else { return false };
+        if !derive::is_collatable(ty) {
+            return true;
+        }
+        // Without a key it is sorted by its bytes, which is what the database does or else what the query asks for.
+        matches!(x, X::Call(info, _) if derive::is_only_shown(info)) || crate::collation::is_bytes(0)
+    }
+
+    /// The query's text. None if something can't be said. Without a context, values that aren't known yet are numbered.
+    pub fn text(&self, c: Option<&Ctx>) -> Option<String> {
+        Writer::new(self, c).query()
+    }
+
+    /// The scan of its rows. None if that is of no use.
+    fn settled(self) -> Option<Plan> {
+        if self.groups.is_none() && self.limit.is_none() && is_cross(&self.from) {
+            return None;
+        }
+        let mut ask = self;
+        let from = std::mem::replace(&mut ask.from, From::Rel(0));
+        ask.from = ask.ordered(from);
+        // What has to come from there for what is wanted here.
+        let mut fetched: Vec<X> = Vec::new();
+        let mut list = Vec::new();
+        if ask.is_simple() && !ask.outs.iter().all(|x| matches!(x, X::Col(_))) {
+            // As they are in the table.
+            let mut columns = Vec::new();
+            ask.outs.iter().chain(&ask.local).for_each(|x| crate::expr::columns_of(x, &mut columns));
+            columns.sort_unstable();
+            columns.dedup();
+            fetched = columns.into_iter().filter(|c| *c < UNREAD).map(X::Col).collect();
+        }
+        for x in &ask.outs {
+            let is_whole = ask.groups.is_some() && !is_constant(x) && ask.can(x);
+            list.push(taken(x, is_whole, &mut fetched));
+        }
+        let local: Vec<X> = ask.local.iter().map(|x| taken(x, false, &mut fetched)).collect();
+        if let Some(g) = &ask.groups {
+            for i in 0..g.by.len() {
+                let _place = taken(&X::Set(i), true, &mut fetched);
+            }
+        }
+        let is_same_list = list.len() == fetched.len() && list.iter().enumerate().all(|(i, x)| matches!(x, X::Col(c) if *c == i));
+        ask.outs = fetched;
+        let mut local = local;
+        let filter = if local.len() > 1 { Some(X::And(local)) } else { local.pop() };
+        let scan = ask.scan(filter)?;
+        Some(if is_same_list { scan } else { Plan::Project(Box::new(scan), list) })
+    }
+
+    /// The scan of a table that has what it gives.
+    fn scan(self, filter: Option<X>) -> Option<Plan> {
+        let ask = self;
+        let columns = ask.outs.iter().map(|x| Some(Column::new(String::new(), ask.type_of(x)?))).collect::<Option<Vec<Column>>>()?;
+        let _text = ask.text(None)?;
+        let (server, role) = (ask.server, ask.role);
+        let name = if ask.is_simple() { at(&ask.rels, 0).name.clone() } else { "".into() };
+        let options = ask.rels.iter().filter_map(|r| r.table.remote.as_ref()).flat_map(|r| r.options.iter().filter(|o| o.0 == "fetch_size").cloned()).take(1).collect();
+        let table = Table {
+            id: 0,
+            schema: 0,
+            name: String::new(),
+            owner: 0,
+            rights: None,
+            tys: columns.iter().map(|c| c.ty).collect(),
+            columns,
+            heap: crate::db::the().new_heap(false),
+            indexes: Vec::new(),
+            checks: Vec::new(),
+            foreigns: Vec::new(),
+            view: None,
+            is_temporary: false,
+            is_unlogged: false,
+            options: Vec::new(),
+            on_commit: 0,
+            row_security: false,
+            force_row_security: false,
+            skips_foreigns: false,
+            clustered: 0,
+            replica: (b'n', 0),
+            kin: Default::default(),
+            of: 0,
+            remote: Some(crate::foreign::Remote { server, role, options, ask: Some(Arc::new(ask)) }),
+            guard: Arc::default(),
+        };
+        Some(Plan::Scan { table: Arc::new(table), name, path: Path::Seq, filter, is_whole: false, reads: None, only: None })
+    }
+
+    pub fn is_change(&self) -> bool {
+        self.change.is_some()
+    }
+
+    pub fn deletes(&self) -> bool {
+        self.change.as_ref().is_some_and(|c| c.sets.is_none())
+    }
+}
+
+/// A part of a query without one of its relations, which others are only joined to, and the conditions of these joins.
+fn without(from: &From, rel: usize) -> Option<(Option<From>, Vec<X>)> {
+    match from {
+        From::Rel(r) if *r == rel => Some((None, Vec::new())),
+        From::Join("INNER", a, b, on) => {
+            let is_first = rels_of(a).contains(&rel);
+            let (rest, more) = without(if is_first { a } else { b }, rel)?;
+            let other = From::clone(if is_first { b } else { a });
+            let from = match rest {
+                None => other,
+                Some(rest) if is_first => From::Join("INNER", Box::new(rest), Box::new(other), Vec::new()),
+                Some(rest) => From::Join("INNER", Box::new(other), Box::new(rest), Vec::new()),
+            };
+            Some((Some(from), on.iter().cloned().chain(more).collect()))
+        }
+        // What is joined to that relation can as well be joined to what may lack the other side.
+        From::Join("LEFT", a, b, on) if rels_of(a).contains(&rel) && !on.iter().any(|x| reads(x, rel)) => {
+            let (rest, more) = without(a, rel)?;
+            Some((Some(From::Join("LEFT", Box::new(rest?), b.clone(), on.clone())), more))
+        }
+        _ => None,
+    }
+}
+
+fn reads(x: &X, rel: usize) -> bool {
+    let mut used = Vec::new();
+    crate::expr::columns_of(x, &mut used);
+    used.iter().any(|c| c / WIDE == rel)
+}
+
+/// The scan that changes a table's rows as it reads them from its server, and gives what `returning` needs, which then is
+/// over just that. `plan` gives all of the table's columns, or if `is_joined` the place of its rows and then other
+/// columns. The expressions are over the table's columns and then the others. None if something of it has to be done here.
+#[allow(clippy::type_complexity)]
+pub fn changed(plan: &Plan, is_joined: bool, own: usize, sets: Option<&[(usize, X)]>, returning: &[X], known: &Arc<Known>) -> Option<(Plan, Vec<X>)> {
+    let mut ask = ask_of(plan, 0, known)?;
+    if !ask.is_plain() || !ask.local.is_empty() || !ask.order.is_empty() {
+        return None;
+    }
+    let rel = match ask.outs.first()? {
+        X::Col(c) if is_joined && ask.is_place(0) => c / WIDE,
+        _ if !is_joined => 0,
+        _ => return None,
+    };
+    let mut outs = ask.outs.clone();
+    if is_joined {
+        outs.splice(..1, (0..own).map(|c| X::Col(rel * WIDE + c)));
+    }
+    if sets.iter().any(|s| s.iter().any(|s| is_volatile(&s.1))) {
+        return None;
+    }
+    let sets = match sets {
+        Some(sets) => Some(sets.iter().map(|(c, x)| Some((*c, over(x, &outs)?))).collect::<Option<Vec<_>>>()?),
+        None => None,
+    };
+    let from = std::mem::replace(&mut ask.from, From::Rel(0));
+    ask.from = ask.ordered(from);
+    without(&ask.from, rel)?;
+    let returning: Vec<X> = returning.iter().map(|x| over(x, &outs)).collect::<Option<_>>()?;
+    let mut fetched = Vec::new();
+    if ask.is_simple() {
+        let mut columns = Vec::new();
+        returning.iter().for_each(|x| crate::expr::columns_of(x, &mut columns));
+        columns.sort_unstable();
+        columns.dedup();
+        fetched = columns.into_iter().map(X::Col).collect();
+    }
+    let list = returning.iter().map(|x| taken(x, false, &mut fetched)).collect();
+    ask.outs = fetched;
+    ask.change = Some(Change { rel, sets });
+    Some((ask.scan(None)?, list))
+}
+
+/// Notes what an expression needs from there, and gives it over just that.
+fn taken(x: &X, is_whole: bool, fetched: &mut Vec<X>) -> X {
+    let mut take = |x: &X| {
+        let known = fetched.iter().position(|f| is_same(f, x) || matches!((f, x), (X::Set(a), X::Set(b)) if a == b));
+        let place = known.unwrap_or_else(|| {
+            // One that only a condition reads has a place already.
+            let unread = if let X::Col(c) = x { fetched.iter().position(|f| matches!(f, X::Col(u) if *u == c.saturating_add(UNREAD))) } else { None };
+            match unread {
+                Some(i) => *at_mut(fetched, i) = x.clone(),
+                None => fetched.push(x.clone()),
+            }
+            unread.unwrap_or(fetched.len() - 1)
+        });
+        X::Col(place)
+    };
+    if is_whole {
+        return take(x);
+    }
+    let new = rewrite(x, &mut |x| Ok(if matches!(x, X::Col(_) | X::Set(_) | X::Agg(_)) { Some(take(x)) } else { None }));
+    new.unwrap_or_else(|_| x.clone())
+}
+
+/// Writes a query as the other server gets it.
+#[derive(Drop)]
+struct Writer<'a> {
+    ask: &'a Ask,
+    /// None if this is only to be shown.
+    c: Option<&'a Ctx<'a>>,
+    /// How many parameters are shown so far.
+    params: usize,
+    /// Those in parentheses: their first relation, how many they have, their number, and the columns that they give.
+    sides: Vec<(usize, usize, usize, Vec<usize>)>,
+    /// How many of these have no name yet, as this is inside of them.
+    inside: Vec<usize>,
+    has_many: bool,
+    /// Why a value couldn't be computed.
+    failed: Option<Box<PgErr>>,
+}
+
+type Said = Option<(String, Option<Ty>)>;
+
+/// Whether a type is the same everywhere.
+fn is_common(ty: Ty) -> bool {
+    ty.oid() < OWN && ty != Ty::Unknown && !matches!(ty, Ty::Reg(_) | Ty::Record(_))
+}
+
+fn conditions(list: Vec<String>) -> String {
+    list.into_iter().map(|t| format!("({t})")).collect::<Vec<_>>().join(" AND ")
+}
+
+fn order_word(desc: bool, nulls_first: bool) -> String {
+    format!(" {} NULLS {}", if desc { "DESC" } else { "ASC" }, if nulls_first { "FIRST" } else { "LAST" })
+}
+
+impl<'a> Writer<'a> {
+    fn new(ask: &'a Ask, c: Option<&'a Ctx<'a>>) -> Writer<'a> {
+        Writer { ask, c, params: 0, sides: Vec::new(), inside: Vec::new(), has_many: ask.rels.len() > 1, failed: None }
+    }
+
+    fn change(&mut self, change: &Change) -> Option<String> {
+        let ask = self.ask;
+        let (from, on) = without(&ask.from, change.rel)?;
+        let tests: Vec<Test> = on.into_iter().map(Test::Is).chain(ask.tests.iter().cloned()).collect();
+        let mut used = Vec::new();
+        ask.outs.iter().chain(change.sets.iter().flatten().map(|s| &s.1)).for_each(|x| crate::expr::columns_of(x, &mut used));
+        columns_in(&tests, &mut used);
+        if let Some(from) = &from {
+            self.find_sides(from, used, &mut 0);
+        }
+        let name = self.from(&From::Rel(change.rel))?;
+        let table = ask.table(change.rel)?;
+        let mut text = match &change.sets {
+            Some(sets) => {
+                let mut texts = Vec::new();
+                for (c, x) in sets {
+                    texts.push(format!("{} = {}", remote::column(table, *c), self.show(x, Some(at(&table.columns, *c).ty), true)?.0));
+                }
+                format!("UPDATE {name} SET {}", texts.join(", "))
+            }
+            None => format!("DELETE FROM {name}"),
+        };
+        if let Some(from) = &from {
+            text.push_str(&format!(" {} {}", if change.sets.is_some() { "FROM" } else { "USING" }, self.from(from)?));
+        }
+        self.tests(&tests, &mut text)?;
+        let mut outs = Vec::new();
+        for x in &ask.outs {
+            outs.push(self.show(x, None, true)?.0);
+        }
+        if !outs.is_empty() {
+            text.push_str(&format!(" RETURNING {}", outs.join(", ")));
+        }
+        Some(text)
+    }
+
+    fn query(&mut self) -> Option<String> {
+        let ask = self.ask;
+        if let Some(change) = &ask.change {
+            return self.change(change);
+        }
+        let mut used = Vec::new();
+        let mut all = |x: &X| crate::expr::columns_of(x, &mut used);
+        ask.outs.iter().for_each(|x| all(x));
+        if let Some(g) = &ask.groups {
+            g.by.iter().chain(&g.having).for_each(|x| all(x));
+            for a in &g.aggs {
+                a.arg.iter().chain(&a.filter).chain(&a.more).chain(a.order.iter().map(|o| &o.0)).for_each(|x| all(x));
+            }
+        }
+        ask.order.iter().for_each(|o| all(&o.0));
+        columns_in(&ask.tests, &mut used);
+        self.find_sides(&ask.from, used, &mut 0);
+        let mut outs = Vec::new();
+        for x in ask.outs.iter().filter(|x| !is_unread(x)) {
+            outs.push(self.show(x, None, true)?.0);
+        }
+        let mut text = format!("SELECT {} FROM {}", if outs.is_empty() { "NULL".to_string() } else { outs.join(", ") }, self.from(&ask.from)?);
+        self.tests(&ask.tests, &mut text)?;
+        if let Some(g) = &ask.groups {
+            let mut by: Vec<String> = Vec::new();
+            for i in 0..g.by.len() {
+                by.push((ask.outs.iter().position(|x| matches!(x, X::Set(n) if *n == i))? + 1).to_string());
+            }
+            if !by.is_empty() {
+                text.push_str(&format!(" GROUP BY {}", by.join(", ")));
+            }
+            let mut having = Vec::new();
+            for x in &g.having {
+                having.push(self.show(x, Some(Ty::Bool), true)?.0);
+            }
+            if !having.is_empty() {
+                text.push_str(&format!(" HAVING {}", conditions(having)));
+            }
+        }
+        let mut order = Vec::new();
+        for (x, desc, nulls_first) in &ask.order {
+            order.push(format!("{}{}", self.show(x, None, true)?.0, order_word(*desc, *nulls_first)));
+        }
+        if !order.is_empty() {
+            text.push_str(&format!(" ORDER BY {}", order.join(", ")));
+        }
+        for (word, x) in [("LIMIT", &ask.limit), ("OFFSET", &ask.offset)] {
+            if let Some(x) = x {
+                text.push_str(&format!(" {word} {}", self.show(x, Some(Ty::Int8), true)?.0));
+            }
+        }
+        for (rel, strength) in &ask.locks {
+            text.push_str(if matches!(strength, Strength::KeyShare | Strength::Share) { " FOR SHARE" } else { " FOR UPDATE" });
+            if self.has_many {
+                text.push_str(&format!(" OF r{}", ask.number(*rel)));
+            }
+        }
+        Some(text)
+    }
+
+    /// Finds the sides in parentheses, and which of their columns are needed outside.
+    fn find_sides(&mut self, from: &From, mut above: Vec<usize>, count: &mut usize) {
+        match from {
+            From::Rel(_) => {}
+            From::Join(_, a, b, on) => {
+                on.iter().for_each(|x| crate::expr::columns_of(x, &mut above));
+                self.find_sides(a, above.clone(), count);
+                self.find_sides(b, above, count);
+            }
+            From::Sub(side) => {
+                let is_in = |c: &usize| *c / WIDE >= side.first && *c / WIDE < side.first + side.count;
+                let needed: Vec<usize> = above.into_iter().filter(is_in).collect();
+                let number = if side.count == 1 {
+                    self.ask.number(side.first)
+                } else {
+                    *count += 1;
+                    self.ask.known.last + *count
+                };
+                let mut above = needed.clone();
+                self.sides.push((side.first, side.count, number, needed));
+                columns_in(&side.tests, &mut above);
+                self.find_sides(&side.from, above, count);
+            }
+        }
+    }
+
+    fn from(&mut self, from: &From) -> Option<String> {
+        Some(match from {
+            From::Rel(r) => {
+                let name = remote::name_of(self.ask.table(*r)?);
+                if self.has_many { format!("{name} r{}", self.ask.number(*r)) } else { name }
+            }
+            From::Join(word, a, b, on) => {
+                let (a, b) = (self.from(a)?, self.from(b)?);
+                let mut texts = Vec::new();
+                for x in on {
+                    texts.push(self.show(x, Some(Ty::Bool), true)?.0);
+                }
+                format!("({a} {word} JOIN {b} ON ({}))", if texts.is_empty() { "TRUE".to_string() } else { conditions(texts) })
+            }
+            From::Sub(side) => {
+                let i = self.sides.iter().position(|s| s.0 == side.first && s.1 == side.count && !self.inside.contains(&s.2))?;
+                let (_, count, number, columns) = at(&self.sides, i).clone();
+                self.inside.push(number);
+                let has_many = std::mem::replace(&mut self.has_many, count > 1);
+                let mut texts = Vec::new();
+                for c in &columns {
+                    texts.push(self.column(*c)?.0);
+                }
+                let list = if texts.is_empty() { "NULL".to_string() } else { texts.join(", ") };
+                let mut text = format!("SELECT {list} FROM {}", self.from(&side.from)?);
+                self.tests(&side.tests, &mut text)?;
+                self.has_many = has_many;
+                let _number = self.inside.pop();
+                let names: Vec<String> = (1..=columns.len()).map(|i| format!("c{i}")).collect();
+                format!("({text}) s{number}{}", if names.is_empty() { String::new() } else { format!("({})", names.join(", ")) })
+            }
+        })
+    }
+
+    fn tests(&mut self, tests: &[Test], text: &mut String) -> Option<()> {
+        for (i, test) in tests.iter().enumerate() {
+            text.push_str(if i == 0 { " WHERE " } else { " AND " });
+            match test {
+                Test::Is(x) => {
+                    let shown = self.show(x, Some(Ty::Bool), true)?.0;
+                    text.push_str(&format!("({shown})"));
+                }
+                Test::Exists(side) => {
+                    text.push_str(&format!("EXISTS (SELECT NULL FROM {}", self.from(&side.from)?));
+                    self.tests(&side.tests, text)?;
+                    text.push(')');
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn column(&self, c: usize) -> Said {
+        let ty = self.ask.type_of(&X::Col(c));
+        for (first, count, number, columns) in &self.sides {
+            if c / WIDE >= *first && c / WIDE < first + count && !self.inside.contains(number) {
+                return Some((format!("s{number}.c{}", columns.iter().position(|n| *n == c)? + 1), ty));
+            }
+        }
+        let t = self.ask.table(c / WIDE)?;
+        let own = c % WIDE;
+        let name = match own.checked_sub(t.columns.len()) {
+            None if at(&t.columns, own).is_virtual => return None,
+            None => remote::column(t, own),
+            Some(1 | PLACE) => "ctid".to_string(),
+            _ => return None,
+        };
+        Some((if self.has_many { format!("r{}.{name}", self.ask.number(c / WIDE)) } else { name }, ty))
+    }
+
+    /// Whether something is a column by itself, whose type a value next to it takes on.
+    fn is_column(&self, x: &X) -> bool {
+        match x {
+            X::Col(_) => true,
+            X::Set(i) => self.ask.groups.as_ref().and_then(|g| g.by.get(*i)).is_some_and(|x| self.is_column(x)),
+            X::Call(info, list) if derive::is_only_shown(info) => list.first().is_some_and(|x| self.is_column(x)),
+            X::Cast(a, _, BARE, _) => self.is_column(a),
+            X::Cast(a, from, to, false) => is_text(*from) && is_text(*to) && self.is_column(a),
+            _ => false,
+        }
+    }
+
+    /// Whether texts among some values are of a table there, and none has a collation of its own.
+    fn collates(&self, list: &[&X]) -> bool {
+        let is_text = |x: &X| self.ask.type_of(x).is_some_and(derive::is_collatable);
+        if !list.iter().any(|x| is_text(x)) {
+            return true;
+        }
+        let mut has_own = false;
+        for x in list {
+            walk(x, &mut |x| has_own |= matches!(x, X::Col(_) | X::Set(_) | X::Agg(_)) && is_text(x));
+        }
+        has_own
+    }
+
+    fn value(&mut self, x: &X, want: Option<Ty>, has_label: bool) -> Said {
+        if let X::Const(v) = x {
+            let ty = kind_of(v, want);
+            return Some((literal(v, ty, has_label)?, Some(ty)));
+        }
+        let ty = self.ask.type_of(x).or(want)?.base();
+        if !is_common(ty) {
+            return None;
+        }
+        match self.c {
+            Some(c) => {
+                let v = match eval(x, &NO_ROW, c) {
+                    Ok(v) => v.owned(),
+                    Err(e) => {
+                        self.failed = Some(e);
+                        return None;
+                    }
+                };
+                let ty = kind_of(&v, Some(ty));
+                Some((literal(&v, ty, true)?, Some(ty)))
+            }
+            None => {
+                self.params += 1;
+                Some((format!("${}::{}", self.params, label(ty)), Some(ty)))
+            }
+        }
+    }
+
+    /// The two sides of an operator, which tell each other their types.
+    fn sides_of(&mut self, a: &X, b: &X, of: Option<Ty>) -> Option<(String, String)> {
+        let (ta, tb) = (self.ask.type_of(a), self.ask.type_of(b));
+        let is_value = |x: &X| is_constant(x);
+        let want = |own: Option<Ty>, other: Option<Ty>| of.or(other).or(own);
+        let (wa, wb) = (if is_value(a) { want(ta, tb) } else { ta }, if is_value(b) { want(tb, ta) } else { tb });
+        for ty in [ta, tb].into_iter().flatten() {
+            // Values of an enum's type are only the same if they come from there.
+            if !is_common(ty.base()) && (is_value(a) || is_value(b) || ta != tb || !matches!(ty.base(), Ty::Enum(_))) {
+                return None;
+            }
+        }
+        let left = self.show(a, wa, !self.is_column(b))?.0;
+        let right = self.show(b, wb, !self.is_column(a))?.0;
+        Some((left, right))
+    }
+
+    fn all(&mut self, list: &[X], want: Option<Ty>) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for x in list {
+            out.push(self.show(x, want, true)?.0);
+        }
+        Some(out)
+    }
+
+    fn agg(&mut self, a: &Agg, groups: &Groups) -> Said {
+        if a.own.is_some() || a.direct > 0 {
+            return None;
+        }
+        // One of a group's texts that are equal is the group's.
+        if a.info.as_ref().is_some_and(|i| i.name.is_empty()) {
+            let x = a.arg.as_ref()?;
+            let own = groups.by.iter().find(|g| is_same(derive::unkeyed(g), x))?;
+            return self.show(own, None, true);
+        }
+        let name = match (&a.info, a.func) {
+            (Some(info), _) => {
+                let p = catalog::proc(info.proc)?;
+                if p.oid >= OWN || p.volatile != b'i' || p.variadic != 0 || matches!(a.func, AggFunc::Other(AggF::Own)) {
+                    return None;
+                }
+                p.name
+            }
+            (_, AggFunc::Count) => "count",
+            (_, AggFunc::Sum) => "sum",
+            (_, AggFunc::Avg) => "avg",
+            (_, AggFunc::Min) => "min",
+            (_, AggFunc::Max) => "max",
+            _ => return None,
+        };
+        if matches!(name, "mode" | "percentile_cont" | "percentile_disc" | "rank" | "dense_rank" | "percent_rank" | "cume_dist") || a.info.as_ref().is_some_and(|i| !matches!(i.coll, 0 | crate::collation::DEFAULT)) {
+            return None;
+        }
+        let list: Vec<&X> = a.arg.iter().chain(&a.more).collect();
+        // Their keys would be needed here.
+        if matches!(name, "min" | "max") && list.iter().any(|x| self.ask.type_of(x).is_some_and(derive::is_collatable) && !self.ask.sorts_alike(x) || matches!(x, X::Call(info, _) if derive::is_only_shown(info))) {
+            return None;
+        }
+        if name != "count" && !self.collates(&list) {
+            return None;
+        }
+        let mut args = Vec::new();
+        for (i, x) in list.iter().enumerate() {
+            let want = if i == 0 { Some(a.arg_ty).filter(|t| *t != Ty::Unknown) } else { a.info.as_ref().and_then(|f| f.args.get(i)).copied() };
+            args.push(self.show(x, want, true)?.0);
+        }
+        let mut text = format!("{}({}{}", quote_name(name), if a.distinct { "DISTINCT " } else { "" }, if args.is_empty() { "*".to_string() } else { args.join(", ") });
+        let mut keys = Vec::new();
+        for (x, desc, nulls_first) in &a.order {
+            if !self.ask.sorts_alike(x) {
+                return None;
+            }
+            let shown = self.show(x, None, true)?.0;
+            keys.push(format!("{}{}", if self.is_column(x) { shown } else { format!("({shown})") }, order_word(*desc, *nulls_first)));
+        }
+        if !keys.is_empty() {
+            text.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+        }
+        text.push(')');
+        if let Some(x) = &a.filter {
+            text.push_str(&format!(" FILTER (WHERE {})", self.show(x, Some(Ty::Bool), true)?.0));
+        }
+        let ty = a.info.as_ref().map(|i| i.ret);
+        Some((text, ty))
+    }
+
+    /// An expression as the other server understands it, and its type if that is known. None if it may mean something
+    /// else there.
+    fn show(&mut self, x: &X, want: Option<Ty>, has_label: bool) -> Said {
+        let is_true = Some(Ty::Bool);
+        match x {
+            X::Call(info, list) if derive::is_only_shown(info) => {
+                if !matches!(info.coll, 0 | crate::collation::DEFAULT | derive::JSON) || matches!(info.name, "collate" | "collated" | "clash") {
+                    return None;
+                }
+                return self.show(list.first()?, want, has_label);
+            }
+            X::Cast(a, _, BARE, _) => return self.show(a, want, has_label),
+            X::Const(_) => return self.value(x, want, has_label),
+            x if is_constant(x) => return self.value(x, want, has_label),
+            _ => {}
+        }
+        Some(match x {
+            X::Col(c) => return self.column(*c),
+            X::Set(i) => {
+                let x = self.ask.groups.as_ref()?.by.get(*i)?;
+                return self.show(x, want, has_label);
+            }
+            X::Agg(i) => {
+                let groups = self.ask.groups.as_ref()?;
+                return self.agg(groups.aggs.get(*i)?, groups).map(|s| (s.0, self.ask.type_of(x)));
+            }
+            x if as_rows(x).is_some() => return None,
+            X::Cmp(op, a, b) => {
+                let orders = !matches!(op, Op::Eq | Op::Ne);
+                if !self.collates(&[&**a, &**b]) || orders && ![a, b].iter().all(|x| is_constant(x) || self.ask.sorts_alike(x)) {
+                    return None;
+                }
+                let (a, b) = self.sides_of(a, b, None)?;
+                (format!("({a} {} {b})", crate::deparse::op_name(*op)), is_true)
+            }
+            X::Arith(op, ty, a, b) => {
+                let (ta, tb) = (self.ask.type_of(a), self.ask.type_of(b));
+                // A number that makes the result a larger one has to say so.
+                let grown = |own: Option<Ty>| if own == Some(*ty) || !ty.is_number() { None } else { Some(*ty) };
+                let of = if is_constant(a) { grown(tb) } else if is_constant(b) { grown(ta) } else { None };
+                let (a, b) = self.sides_of(a, b, of)?;
+                (format!("({a} {} {b})", crate::deparse::op_name(*op)), Some(*ty))
+            }
+            X::Neg(ty, a) => (format!("(- {})", self.show(a, Some(*ty), true)?.0), Some(*ty)),
+            X::And(list) | X::Or(list) => {
+                let texts = self.all(list, is_true)?;
+                (format!("({})", texts.join(if matches!(x, X::And(_)) { " AND " } else { " OR " })), is_true)
+            }
+            X::Not(a) => (format!("(NOT {})", self.show(a, is_true, true)?.0), is_true),
+            X::IsNull(a, is_not) => {
+                // A row is null if all its fields are.
+                if matches!(self.ask.type_of(a), Some(Ty::Record(_))) {
+                    return None;
+                }
+                (format!("({} IS {}NULL)", self.show(a, None, true)?.0, if *is_not { "NOT " } else { "" }), is_true)
+            }
+            X::IsBool(a, value, is_not) => {
+                let word = value.map_or("UNKNOWN", |v| if v { "TRUE" } else { "FALSE" });
+                (format!("({} IS {}{word})", self.show(a, is_true, true)?.0, if *is_not { "NOT " } else { "" }), is_true)
+            }
+            X::IsDistinct(a, b, is_not) => {
+                if !self.collates(&[&**a, &**b]) {
+                    return None;
+                }
+                let (a, b) = self.sides_of(a, b, None)?;
+                (format!("({a} IS {}DISTINCT FROM {b})", if *is_not { "NOT " } else { "" }), is_true)
+            }
+            X::In(a, list, is_not) if list.len() == 1 => {
+                let one = X::Cmp(if *is_not { Op::Ne } else { Op::Eq }, a.clone(), Box::new(at(list, 0).clone()));
+                return self.show(&one, want, true);
+            }
+            X::In(a, list, is_not) => {
+                let ty = self.ask.type_of(a)?.base();
+                if !is_common(ty) || !self.collates(&[&**a]) {
+                    return None;
+                }
+                let items = self.items(list, ty)?;
+                let (op, word) = if *is_not { ("<>", "ALL") } else { ("=", "ANY") };
+                (format!("({} {op} {word} ({items}))", self.show(a, Some(ty), true)?.0), is_true)
+            }
+            X::AnyOf(a, list, test, is_all) => {
+                let X::Cmp(op, left, right) = &**test else { return None };
+                let ty = self.ask.type_of(a)?.base();
+                if !matches!((derive::unkeyed(left), derive::unkeyed(right)), (X::Col(0), X::Col(1))) || !is_common(ty) || !self.collates(&[&**a]) || !matches!(op, Op::Eq | Op::Ne) && derive::is_collatable(ty) {
+                    return None;
+                }
+                let list = match &**list {
+                    X::Array(_, items, false) => self.items(items, ty)?,
+                    x => self.show(x, Some(Ty::Array(ty.plain().oid())), true)?.0,
+                };
+                (format!("({} {} {} ({list}))", self.show(a, Some(ty), true)?.0, crate::deparse::op_name(*op), if *is_all { "ALL" } else { "ANY" }), is_true)
+            }
+            X::Like(a, b, is_not, folds) => {
+                if !self.collates(&[&**a, &**b]) {
+                    return None;
+                }
+                let op = match (is_not, folds) {
+                    (false, false) => "~~",
+                    (true, false) => "!~~",
+                    (false, true) => "~~*",
+                    _ => "!~~*",
+                };
+                let (a, b) = (self.show(a, Some(Ty::Text), true)?.0, self.show(b, Some(Ty::Text), !self.is_column(a))?.0);
+                (format!("({a} {op} {b})"), is_true)
+            }
+            X::Case(arms, other) => {
+                let ty = self.ask.type_of(x).or(want);
+                let mut text = "(CASE".to_string();
+                for (test, value) in arms {
+                    let (test, value) = (self.show(test, is_true, true)?.0, self.show(value, ty, true)?.0);
+                    text.push_str(&format!(" WHEN {test} THEN {value}"));
+                }
+                let other = match other {
+                    Some(x) => self.show(x, ty, true)?.0,
+                    None => literal(&Val::Null, ty?.base(), true)?,
+                };
+                (format!("{text} ELSE {other} END)"), ty)
+            }
+            X::Cast(a, from, to, is_explicit) => {
+                if !casts_alike(from.base(), to.base()) {
+                    return None;
+                }
+                let text = self.show(a, Some(*from), true)?.0;
+                (if *is_explicit { format!("({text})::{}", if to.full_name() == to.name() { label(*to) } else { to.full_name() }) } else { text }, Some(*to))
+            }
+            X::Index(a, parts) => {
+                let of = self.show(a, None, true)?.0;
+                let mut text = if self.is_column(a) { of } else { format!("({of})") };
+                for part in parts {
+                    let mut end = |x: &Option<X>| match x {
+                        Some(x) => self.show(x, Some(Ty::Int4), true).map(|s| s.0),
+                        None => Some(String::new()),
+                    };
+                    text.push_str(&match part {
+                        Part::One(x) => format!("[{}]", self.show(x, Some(Ty::Int4), true)?.0),
+                        Part::Slice(a, b) => format!("[{}:{}]", end(a)?, end(b)?),
+                    });
+                }
+                (format!("({text})"), self.ask.type_of(x))
+            }
+            X::Array(elem, list, false) if is_common(*elem) => {
+                let texts = self.all(list, Some(*elem))?;
+                let text = format!("ARRAY[{}]", texts.join(", "));
+                (if texts.is_empty() { format!("{text}::{}[]", label(*elem)) } else { text }, Some(Ty::Array(elem.oid())))
+            }
+            X::Call(info, list) => {
+                let p = catalog::proc(info.proc)?;
+                if p.oid == 0 || p.oid >= OWN && !self.ask.has(p.oid) || p.volatile != b'i' || p.variadic != 0 || p.gives_set || info.is_spread || info.coll != 0 && info.coll != crate::collation::DEFAULT || !is_common(info.ret.base()) {
+                    return None;
+                }
+                let refs: Vec<&X> = list.iter().collect();
+                if !self.collates(&refs) {
+                    return None;
+                }
+                if let (Some(op), [a, b]) = (catalog::operator_of(p.oid), list.as_slice()) {
+                    let (a, b) = (self.show(a, info.args.first().copied(), !self.is_column(b))?.0, self.show(b, info.args.get(1).copied(), !self.is_column(a))?.0);
+                    return Some((format!("({a} {} {b})", op.name), Some(info.ret)));
+                }
+                let mut args = Vec::new();
+                for (i, x) in list.iter().enumerate() {
+                    let (text, ty) = self.show(x, info.args.get(i).copied(), true)?;
+                    if ty.is_none_or(|t| !is_common(t.base())) {
+                        return None;
+                    }
+                    args.push(text);
+                }
+                match (catalog::operator_of(p.oid), args.as_slice()) {
+                    (Some(op), [a]) => (format!("({} {a})", op.name), Some(info.ret)),
+                    _ if p.oid >= OWN => (format!("{}.{}({})", quote_name(&crate::catalog::schema_name(p.schema)?), quote_name(p.name), args.join(", ")), Some(info.ret)),
+                    _ => (format!("{}({})", quote_name(p.name), args.join(", ")), Some(info.ret)),
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The items of a list as an array.
+    fn items(&mut self, list: &[X], ty: Ty) -> Option<String> {
+        let mut vals = Vec::new();
+        for x in list {
+            if let X::Const(v) = x {
+                vals.push(v.clone());
+            }
+        }
+        if vals.len() == list.len() {
+            let ty = if vals.iter().any(|v| kind_of(v, Some(ty)) != ty) { return None } else { ty.plain() };
+            return literal(&crate::types::List::array(ty, vals), Ty::Array(ty.oid()), true);
+        }
+        Some(format!("ARRAY[{}]", self.all(list, Some(ty))?.join(", ")))
+    }
+}
+
+fn columns_in(tests: &[Test], out: &mut Vec<usize>) {
+    for test in tests {
+        match test {
+            Test::Is(x) => crate::expr::columns_of(x, out),
+            Test::Exists(side) => {
+                columns_in(&side.tests, out);
+                columns_of(&side.from, out);
+            }
+        }
+    }
+}
+
+fn columns_of(from: &From, out: &mut Vec<usize>) {
+    match from {
+        From::Rel(_) => {}
+        From::Join(_, a, b, on) => {
+            on.iter().for_each(|x| crate::expr::columns_of(x, out));
+            columns_of(a, out);
+            columns_of(b, out);
+        }
+        From::Sub(side) => columns_in(&side.tests, out),
+    }
+}
+
+fn is_text(ty: Ty) -> bool {
+    matches!(ty.base(), Ty::Text | Ty::Varchar(_))
+}
+
+/// Whether a cast doesn't depend on settings, nor on anything else that may differ there.
+fn casts_alike(from: Ty, to: Ty) -> bool {
+    let is_plain = |t: Ty| t.is_number() || is_text(t) || matches!(t, Ty::Bool | Ty::Char(_));
+    let is_day = |t: Ty| matches!(t, Ty::Date | Ty::Timestamp(_));
+    is_plain(from) && is_plain(to) || is_day(from) && is_day(to) || from == to && is_common(from)
+}
+
+/// The type that a value has where some other is wanted, if it can't be of that one.
+fn kind_of(v: &Val<'static>, want: Option<Ty>) -> Ty {
+    let want = want.map(|t| t.base());
+    match v {
+        Val::Int(n) => {
+            let is_large = i32::try_from(*n).is_err();
+            match want {
+                Some(Ty::Int2 | Ty::Int4) | None if is_large => Ty::Int8,
+                // Next to such a column, PostgreSQL has it as an integer.
+                Some(Ty::Int2) | None => Ty::Int4,
+                Some(ty) => ty,
+            }
+        }
+        Val::Num(_) | Val::Big(_) => match want {
+            Some(Ty::Numeric(..)) | None => NUMERIC,
+            Some(Ty::Int2 | Ty::Int4 | Ty::Int8 | Ty::Float4 | Ty::Float8) => NUMERIC,
+            Some(ty) => ty,
+        },
+        Val::Float(_) => match want {
+            Some(Ty::Float4) if matches!(v, Val::Float(f) if f64::from(crate::types::to_f32(*f)) == *f) => Ty::Float4,
+            Some(Ty::Float4) | None => Ty::Float8,
+            Some(ty) if ty.is_number() => Ty::Float8,
+            Some(ty) => ty,
+        },
+        v => want.or_else(|| crate::deparse::type_of(&X::Const(v.clone()), &[])).unwrap_or(Ty::Text),
+    }
+}
+
+/// The name of a type in a cast that leaves a value as it is. By some names, only its first letter or bit would stay.
+fn label(ty: Ty) -> String {
+    match ty {
+        Ty::Char(1..) if ty != BARE => ty.full_name(),
+        ty => match ty.oid() {
+            1042 => "bpchar".to_string(),
+            1014 => "bpchar[]".to_string(),
+            1560 => "\"bit\"".to_string(),
+            1561 => "\"bit\"[]".to_string(),
+            _ => ty.name(),
+        },
+    }
+}
+
+/// A value as SQL, if it is one of the type and the same is read again. As in PostgreSQL, some types go without saying.
+fn literal(v: &Val<'static>, ty: Ty, has_label: bool) -> Option<String> {
+    if !is_common(ty) || matches!(ty, Ty::Array(of) if of >= OWN) {
+        return None;
+    }
+    if v.is_null() {
+        return Some(if has_label { format!("NULL::{}", label(ty)) } else { "NULL".to_string() });
+    }
+    let mut text = settings::in_iso(|| show_string(v, ty));
+    if matches!(ty, Ty::Char(0) | BARE) {
+        // Blanks at its end mean nothing.
+        text.truncate(text.trim_end_matches(' ').len());
+    }
+    if !parse(&text, ty).is_ok_and(|w| settings::in_iso(|| show_string(&w, ty)).trim_end_matches(' ') == text.trim_end_matches(' ')) {
+        return None;
+    }
+    let is_plain_number = text.bytes().all(|b| b.is_ascii_digit() || b"+-eE.".contains(&b));
+    let (shown, needs_label) = match ty {
+        Ty::Bool => return Some(if matches!(v, Val::Bool(true)) { "true" } else { "false" }.to_string()),
+        Ty::Int2 | Ty::Int4 | Ty::Int8 | Ty::Oid | Ty::Float4 | Ty::Float8 | Ty::Numeric(..) if is_plain_number => {
+            let has_point = text.contains(['.', 'e', 'E']);
+            let shown = if text.starts_with('-') { format!("({text})") } else { text };
+            (shown, !matches!(ty, Ty::Int4) && !(matches!(ty, Ty::Numeric(..)) && has_point))
+        }
+        _ if text.contains('\\') => (format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''")), true),
+        _ => (catalog::quote_text(&text), true),
+    };
+    Some(if needs_label && has_label { format!("{shown}::{}", label(ty)) } else { shown })
+}
+
+/// The conditions on a table's rows that mean the same there, as texts, and the others.
+pub fn sent(t: &Table, list: &[X], c: Option<&Ctx>) -> (Vec<String>, Vec<X>) {
+    let Some(table) = crate::db::the().table_by_id(t.id) else { return (Vec::new(), list.to_vec()) };
+    let ask = Ask::of(&table, "", 0, &Arc::default());
+    let mut writer = Writer::new(&ask, c);
+    let (mut texts, mut left) = (Vec::new(), Vec::new());
+    for x in list {
+        match if is_volatile(x) { None } else { writer.show(x, Some(Ty::Bool), true) } {
+            Some((text, _)) => texts.push(format!("({text})")),
+            None => left.push(x.clone()),
+        }
+    }
+    (texts, left)
+}
+
+fn is_unread(x: &X) -> bool {
+    matches!(x, X::Col(c) if *c >= UNREAD && *c < LOST / 2)
+}
+
+/// What a query reads, for `EXPLAIN`. `name` gives what one of its relations is called, by its place among them.
+pub fn relations(ask: &Ask, name: &dyn Fn(usize) -> String) -> String {
+    fn shown(from: &From, name: &dyn Fn(usize) -> String) -> String {
+        match from {
+            From::Rel(r) => name(*r),
+            From::Join(word, a, b, _) => format!("({}) {word} JOIN ({})", shown(a, name), shown(b, name)),
+            From::Sub(side) => with_tests(&side.from, &side.tests, name),
+        }
+    }
+    fn with_tests(from: &From, tests: &[Test], name: &dyn Fn(usize) -> String) -> String {
+        let mut text = shown(from, name);
+        for test in tests {
+            if let Test::Exists(side) = test {
+                text = format!("({text}) SEMI JOIN ({})", with_tests(&side.from, &side.tests, name));
+            }
+        }
+        text
+    }
+    let text = with_tests(&ask.from, &ask.tests, &|r| name(r - ask.first));
+    if ask.groups.is_some() { format!("Aggregate on ({text})") } else { text }
+}
+
+/// What a query is made of, for `EXPLAIN`. The columns of all its relations are counted through, each with its system
+/// columns.
+#[derive(Drop)]
+pub struct Seen {
+    pub outs: Vec<X>,
+    pub groups: Option<(Vec<X>, Vec<Agg>)>,
+    /// All conditions there are on rows, wherever they are checked.
+    pub tests: Vec<X>,
+    pub limit: Option<i64>,
+}
+
+fn rels_of(from: &From) -> Vec<usize> {
+    match from {
+        From::Rel(r) => vec![*r],
+        From::Join(_, a, b, _) => [rels_of(a), rels_of(b)].concat(),
+        From::Sub(side) => (side.first..side.first + side.count).collect(),
+    }
+}
+
+/// Whether a condition surely isn't met by a row that lacks some relations.
+fn is_strict_on(x: &X, rels: &[usize]) -> bool {
+    matches!(x, X::Cmp(_, a, b) if [a, b].iter().any(|x| matches!(***x, X::Col(c) if rels.contains(&(c / WIDE)))))
+}
+
+fn tests_in(from: &From, tests: &[Test], out: &mut Vec<X>) {
+    match from {
+        From::Rel(_) => {}
+        From::Join(_, a, b, on) => {
+            out.extend(on.iter().cloned());
+            tests_in(a, &[], out);
+            tests_in(b, &[], out);
+        }
+        From::Sub(side) => tests_in(&side.from, &side.tests, out),
+    }
+    out.extend(tests.iter().filter_map(|t| if let Test::Is(x) = t { Some(x.clone()) } else { None }));
+}
+
+impl Ask {
+    /// Whether it reads the rows of one table, so that `EXPLAIN` shows which on its line.
+    pub fn is_simple(&self) -> bool {
+        self.rels.len() == 1 && self.groups.is_none()
+    }
+
+    pub fn seen(&self) -> Seen {
+        let starts: Vec<usize> = self.rels.iter().scan(0, |at, r| Some(std::mem::replace(at, *at + r.table.columns.len() + SYSTEM_COLUMNS.len()))).collect();
+        let place = |x: &X| -> X {
+            let new = rewrite(x, &mut |x| Ok(match x {
+                X::Col(c) => (c / WIDE).checked_sub(self.first).and_then(|r| starts.get(r)).map(|s| X::Col(s + c % WIDE)),
+                _ => None,
+            }));
+            new.unwrap_or_else(|_| x.clone())
+        };
+        let all = |list: &[X]| list.iter().map(place).collect::<Vec<X>>();
+        let mut tests = Vec::new();
+        tests_in(&self.from, &self.tests, &mut tests);
+        let groups = self.groups.as_ref().map(|g| {
+            let aggs = g.aggs.iter().map(|a| Agg {
+                arg: a.arg.as_ref().map(place),
+                filter: a.filter.as_ref().map(place),
+                order: a.order.iter().map(|o| (place(&o.0), o.1, o.2)).collect(),
+                more: all(&a.more),
+                ..a.clone()
+            });
+            (all(&g.by), aggs.collect())
+        });
+        let limit = if let Some(X::Const(Val::Int(n))) = &self.limit { Some(*n) } else { None };
+        Seen { outs: all(&self.outs), groups, tests: all(&tests), limit }
+    }
+
+    fn number(&self, rel: usize) -> usize {
+        rel.checked_sub(self.first).and_then(|r| self.rels.get(r)).map_or(0, |r| r.number)
+    }
+
+    /// Joins in the order that the query names the tables in, where that makes no difference.
+    fn ordered(&self, from: From) -> From {
+        fn apart(from: From, parts: &mut Vec<From>, on: &mut Vec<X>) {
+            match from {
+                From::Join("INNER", a, b, own) => {
+                    apart(*a, parts, on);
+                    apart(*b, parts, on);
+                    on.extend(own);
+                }
+                other => parts.push(other),
+            }
+        }
+        let is_over = |x: &X, rels: &[usize]| {
+            let mut used = Vec::new();
+            crate::expr::columns_of(x, &mut used);
+            used.iter().all(|c| rels.contains(&(c / WIDE)))
+        };
+        match from {
+            From::Join("INNER", a, b, on) => {
+                let (mut parts, mut all) = (Vec::new(), Vec::new());
+                apart(From::Join("INNER", a, b, on), &mut parts, &mut all);
+                let mut parts: Vec<From> = parts.into_iter().map(|p| self.ordered(p)).collect();
+                parts.sort_by_key(|p| rels_of(p).into_iter().map(|r| self.number(r)).min());
+                let mut from = parts.remove(0);
+                while !parts.is_empty() {
+                    let with = |p: &From| [rels_of(&from), rels_of(p)].concat();
+                    // One without a condition comes last.
+                    let next = parts.iter().position(|p| all.iter().any(|x| is_over(x, &with(p)) && !is_over(x, &rels_of(p)) && !is_over(x, &rels_of(&from)))).unwrap_or(0);
+                    let part = parts.remove(next);
+                    let both = with(&part);
+                    let (own, others): (Vec<X>, Vec<X>) = std::mem::take(&mut all).into_iter().partition(|x| is_over(x, &both));
+                    all = others;
+                    from = From::Join("INNER", Box::new(from), Box::new(part), own.into_iter().map(|x| self.turned(x)).collect());
+                }
+                from
+            }
+            From::Join("LEFT", a, b, on) => {
+                let (a, b) = (self.ordered(*a), self.ordered(*b));
+                match b {
+                    // What the last needs is of the one before it, so that it finds nothing where that is missing.
+                    From::Join("LEFT", b, c, inner) if on.iter().all(|x| is_over(x, &[rels_of(&a), rels_of(&b)].concat())) && inner.iter().any(|x| is_strict_on(x, &rels_of(&b))) => {
+                        let first = From::Join("LEFT", Box::new(a), b, on.into_iter().map(|x| self.turned(x)).collect());
+                        From::Join("LEFT", Box::new(first), c, inner)
+                    }
+                    b => From::Join("LEFT", Box::new(a), Box::new(b), on.into_iter().map(|x| self.turned(x)).collect()),
+                }
+            }
+            From::Join(word, a, b, on) => From::Join(word, Box::new(self.ordered(*a)), Box::new(self.ordered(*b)), on.into_iter().map(|x| self.turned(x)).collect()),
+            From::Sub(side) => {
+                let Side { first, count, from, tests } = *side;
+                From::Sub(Box::new(Side { first, count, from: self.ordered(from), tests }))
+            }
+            from => from,
+        }
+    }
+
+    /// Two equal columns, with that of the earlier table first.
+    fn turned(&self, x: X) -> X {
+        match x {
+            X::Cmp(Op::Eq, a, b) if matches!((&*a, &*b), (X::Col(a), X::Col(b)) if self.number(a / WIDE) > self.number(b / WIDE)) => X::Cmp(Op::Eq, b, a),
+            x => x,
+        }
+    }
+
+    /// Whether one of the values it gives isn't, as nothing reads it.
+    pub fn is_unread(&self, i: usize) -> bool {
+        self.outs.get(i).is_some_and(is_unread)
+    }
+
+    /// Whether one of the values it gives is where a row is.
+    pub fn is_place(&self, i: usize) -> bool {
+        matches!(self.outs.get(i), Some(X::Col(c)) if self.table(c / WIDE).is_some_and(|t| c % WIDE == t.columns.len() + PLACE))
+    }
+
+    /// What an error in reading one of its values is about.
+    pub fn told(&self, i: usize) -> String {
+        match self.outs.get(i) {
+            Some(X::Col(c)) if let Some(t) = self.table(c / WIDE) => {
+                let name = t.columns.get(c % WIDE).map_or("ctid", |c| c.name.as_str());
+                format!("column \"{name}\" of foreign table \"{}\"", at(&self.rels, c / WIDE - self.first).name)
+            }
+            _ => format!("processing expression at position {} in select list", i + 1),
+        }
+    }
+}
+
+/// Fails where a text can't be made for values that turned out to be strange.
+pub fn text_of(ask: &Ask, c: &Ctx) -> Res<String> {
+    let mut writer = Writer::new(ask, Some(c));
+    match (writer.query(), writer.failed.take()) {
+        (Some(text), _) => Ok(text),
+        (_, Some(e)) => Err(e),
+        _ => crate::types::err("0A000", "a value can't be given to the foreign server".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals() {
+        let shown = |v: Val<'static>, ty: Ty| literal(&v, ty, true).unwrap_or_default();
+        assert_eq!(shown(Val::Int(5), Ty::Int4), "5");
+        assert_eq!(shown(Val::Int(-5), Ty::Int8), "(-5)::bigint");
+        assert_eq!(shown(Val::text("it's".to_string()), Ty::Text), "'it''s'::text");
+        assert_eq!(shown(Val::text("a\\b".to_string()), Ty::Text), "E'a\\\\b'::text");
+        assert_eq!(shown(Val::Null, Ty::Text), "NULL::text");
+        assert_eq!(shown(Val::Float(500.0), Ty::Float8), "500::double precision");
+        // What a column of the type can't have is of another one.
+        assert_eq!(kind_of(&Val::Int(1 << 40), Some(Ty::Int4)), Ty::Int8);
+        assert_eq!(kind_of(&Val::Float(1.1), Some(Ty::Float4)), Ty::Float8);
+    }
+}

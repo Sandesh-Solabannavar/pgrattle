@@ -48,7 +48,7 @@ is "with a slot" "$(base -D "$d/four" -X stream -S keeper -c fast)" ""
 "$bin/pg_receivewal" -h 127.0.0.1 -p $port -U postgres -D "$d/wal" -S keeper --synchronous 2> "$d/receive" & receiver=$!
 sleep 2; touch "$d/stop"; wait $writer; least=$(at $port -c "insert into log(a) values (0); select max(n) from log"); sleep 1
 for _ in $(seq 50); do [[ $(at $port -c "select state, flush_lsn = sent_lsn from pg_stat_replication") == 'streaming|t' ]] && break; sleep 0.1; done
-is "a receiver" "$(at $port -c "select application_name, state, replay_lsn is null, flush_lsn = sent_lsn from pg_stat_replication; select slot_type, active, plugin, database from pg_replication_slots")" $'pg_receivewal|streaming|f|t\nphysical|t||'
+is "a receiver" "$(at $port -c "select application_name, state, replay_lsn is null, flush_lsn = sent_lsn from pg_stat_replication; select slot_type, active, plugin, database from pg_replication_slots")" $'pg_receivewal|streaming|t|t\nphysical|t||'
 kill -INT $receiver; wait $receiver; is "a receiver's end" "$(grep -vc 'not renaming.*segment is not complete' "$d/receive")" 0
 for f in "$d"/wal/*; do cp "$f" "$d/four/pg_wal/$(basename "$f" .partial)"; done  # The backup has the start of that segment itself.
  check "a backup with a later log" "$d/four" "$least"

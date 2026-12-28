@@ -15,7 +15,7 @@ dev/fetch.sh        # Rattle, a compiler, PostgreSQL 18.6's source and pgrust, 1
 dev/build.sh && sha256sum -c results/pgrattle.sha256      # 25 seconds
 ```
 
-Builds are deterministic, so you get the file of our release, bit for bit. Our benchmark ran with 0.9, whose source only lacks a fix. You can also use the release for the other steps: unpack it and give its path instead of `run/pgrattle`.
+Builds are deterministic, so you get the file of our release, bit for bit. It is what our benchmark ran. You can also use the release for the other steps: unpack it and give its path instead of `run/pgrattle`.
 
 **The compiler is the weak spot.** Anthropic publishes Rattle's source but no binary, and building it takes hours. We used [another person's build](https://github.com/psiloceyeben/rattle-compiler/actions/runs/51012593138) of commit `3237c14`, made by GitHub's machines, with the hash `f33002fb…`. We didn't check that it is that source, and a bad compiler could put anything into our binary. GitHub keeps it until 2027-03-22. To leave it out, [build your own](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source) and run `COMPILER=/path/to/rattle dev/build.sh`. We haven't done that, so we can't say whether you will get the same file.
 
@@ -30,14 +30,14 @@ tests/isolation.sh run/pgrattle          # 4 minutes
 tests/programs.sh run/pgrattle           # 5 minutes, and some for an image with Perl the first time
 ```
 
-At the end: `51761 of 53936 statements (96.0%), 100 of 231 tests whole` and `7619 of 8246 statements (92.4%), 85 of 149 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
+At the end: `51764 of 53936 statements (96.0%), 101 of 231 tests whole` and `7839 of 8246 statements (95.1%), 99 of 149 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
 
-- **Sessions that work at the same time.** PostgreSQL has specifications that say which session does what and when, and lists all orders of those steps with what each prints. [isolation.sh](tests/isolation.sh) runs them with PostgreSQL's own program, and counts an order if all of it is the same: `1487 of 1648 orders (90.2%), 100 of 122 tests whole`. [isolation.txt](results/isolation.txt) has each test.
-- **Programs, standbys and logins.** PostgreSQL has more tests in Perl, which start servers and use its programs with them. [programs.sh](tests/programs.sh) runs those for `pg_dump`, `psql`, `pg_basebackup`, `pgbench`, recovery, subscriptions, passwords, TLS, some extensions and a few more, with small scripts that call our server in the place of `initdb` and `pg_ctl`: `19010 of 19090 checks, 129 of 183 files whole`. A file that stops early leaves out the checks after that, and some need Windows or a special build of PostgreSQL and are skipped, so read [programs.txt](results/programs.txt) and not only the sum.
-- **How we count.** PostgreSQL itself counts whole tests, by which we pass 100 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
+- **Sessions that work at the same time.** PostgreSQL has specifications that say which session does what and when, and lists all orders of those steps with what each prints. [isolation.sh](tests/isolation.sh) runs them with PostgreSQL's own program, and counts an order if all of it is the same: `1497 of 1648 orders (90.8%), 101 of 122 tests whole`. [isolation.txt](results/isolation.txt) has each test.
+- **Programs, standbys and logins.** PostgreSQL has more tests in Perl, which start servers and use its programs with them. [programs.sh](tests/programs.sh) runs those for `pg_dump`, `psql`, `pg_basebackup`, `pgbench`, recovery, subscriptions, passwords, TLS, some extensions and a few more, with small scripts that call our server in the place of `initdb` and `pg_ctl`: `19020 of 19100 checks, 129 of 183 files whole`. A file that stops early leaves out the checks after that, and some need Windows or a special build of PostgreSQL and are skipped, so read [programs.txt](results/programs.txt) and not only the sum.
+- **How we count.** PostgreSQL itself counts whole tests, by which we pass 101 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
 - PostgreSQL has other expected files for servers that lack something, and we take the one that fits best. So `collate.windows.win1252`, which is for Windows, counts as a whole: like PostgreSQL on Linux, we skip it.
 - Many statements print nothing, and count if they give no error.
-- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 51,783. A slow machine may need that too.
+- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 51,786. A slow machine may need that too.
 - The tests are 18.6's, though we compare with 18.7 elsewhere.
 
 ## 3. Our own tests
@@ -71,7 +71,7 @@ tests/run.sh run/pgrattle                # 3 minutes, or name some suites
 
 - `dev/expected.sh && git diff` makes the expected output again with PostgreSQL 18.7, in a minute. It shows that we didn't change it in our favour.
 - `ROUNDS=20 tests/run.sh run/pgrattle crash` kills it more often. **A kill isn't a power cut.** The suite `power` simulates those: it notes each write and sync of a server that works, and starts another on what a disk could have after some of them, where writes that weren't synced may be lost, or only their first part is there. A real disk can do worse.
-- `dev/rustcheck.sh test` runs 124 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported only two casts in `squeeze.rt`, which drop the higher bits on purpose. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
+- `dev/rustcheck.sh test` runs 127 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported only two casts in `squeeze.rt`, which drop the higher bits on purpose. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
 
 ## 4. Clients
 
@@ -82,10 +82,16 @@ tests/clients.sh run/pgrattle            # 3 minutes the first time, for an imag
 Django with its admin, SQLAlchemy with Alembic, asyncpg, Sequelize, Knex, TypeORM, `pg_dump` and psql's `\d` commands do the same with PostgreSQL 18.7 and with pgrattle. The versions are in [requirements.txt](tests/clients/requirements.txt) and [package.json](tests/clients/package.json). Three steps of Sequelize and one of TypeORM fail with both. `run/out/clients` has all that each step gave.
 
 ```sh
-tests/apps.sh run/pgrattle               # 10 minutes. This one needs a network, and 17 GB for the images.
+tests/drivers.sh run/pgrattle            # 3 hours, and 20 GB for the images, which it builds with a network. The tests have none.
 ```
 
-This starts 15 applications one after the other, each with an empty database: Miniflux, Gitea, Grafana, n8n, PostgREST, Directus, Mattermost, Hasura, Metabase, Keycloak, Odoo, Nextcloud, Umami, Listmonk and Vikunja. An application passes if it has made its tables and then answers a request. `tests/apps.sh postgres` does the same with PostgreSQL, and `tests/apps.sh run/pgrattle odoo` takes only one of them. The script names each image by its hash, so you get the versions that we had.
+This runs the tests that Django, SQLAlchemy, psycopg, asyncpg, pgx, lib/pq, node-postgres, postgres.js, Knex, rust-postgres, Rails' ActiveRecord and pgjdbc have of their own, each with PostgreSQL 18.7 and then with pgrattle, and prints the names of those that fail only with pgrattle. Some fail with both, mostly because they want TLS with certain keys, several servers, a network or a server that asks everyone for a password. `tests/drivers.sh run/pgrattle pgx` takes only one of them.
+
+```sh
+tests/apps.sh run/pgrattle               # 20 minutes. This one needs a network, and 37 GB for the images.
+```
+
+This starts 28 applications one after the other, each with an empty database: Miniflux, Gitea, Grafana, n8n, PostgREST, Directus, Mattermost, Hasura, Metabase, Keycloak, Odoo, Nextcloud, Umami, Listmonk, Vikunja, Wiki.js, Kong, Synapse, Temporal, SonarQube, authentik, NocoDB, Zitadel, Langfuse, Prefect, Airflow, Mastodon and Paperless-ngx. An application passes if it has made its tables and then answers a request. `tests/apps.sh postgres` does the same with PostgreSQL, and `tests/apps.sh run/pgrattle odoo` takes only one of them. The script names each image by its hash, so you get the versions that we had.
 
 ## 5. Speed
 
