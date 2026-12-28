@@ -33,9 +33,29 @@ cross 'two that change one table' 'select from d' 'alter table d add a int' 'sel
 cross 'a table and a row' 'update d set n = 1' 'lock table e' 'lock table e' 'update d set n = 2'
 cross 'advisory locks' 'select from pg_advisory_xact_lock(1)' 'select from pg_advisory_xact_lock(2)' 'select from pg_advisory_xact_lock(2)' 'select from pg_advisory_xact_lock(1)'
 cross 'an advisory lock and a row' 'select from pg_advisory_xact_lock(1)' 'update d set n = 3' 'update d set n = 4' 'select from pg_advisory_xact_lock(1)'
+# Many sessions look for deadlocks at once, and each has to end.
+printf '%s\n' 'begin; lock table d in access exclusive mode; lock table e in access exclusive mode; commit;' > /tmp/dl.1.$$
+printf '%s\n' 'begin; lock table e in share mode; lock table d in share mode; commit;' > /tmp/dl.2.$$
+printf '%s\n' 'begin; select pg_advisory_xact_lock(1); lock table d in share mode; select pg_advisory_xact_lock_shared(2); commit;' > /tmp/dl.3.$$
+got=$(PGOPTIONS='-c deadlock_timeout=1ms' timeout 30 pgbench -n -h 127.0.0.1 -p "$port" -U postgres -c 16 -j 16 -T 5 --max-tries=0 -f /tmp/dl.1.$$ -f /tmp/dl.2.$$ -f /tmp/dl.3.$$ postgres 2>&1 | grep -cE '^number of failed transactions: 0 |^latency average' || true)
+is 'sixteen that keep running into deadlocks get done' "$got" 2
+rm -f /tmp/dl.?.$$
 (db -c 'begin; lock table d; select pg_sleep(2.5); commit' > /dev/null) & sleep 0.3
 is 'a long wait is no deadlock' "$(db -c 'select count(*) from d')" 1; wait
 db -c 'drop table d, e'
+
+# Two that want the same name at once: the second waits, and gets it if the first gives it back.
+db -c 'drop schema if exists n cascade' 2> /dev/null; db -c 'create schema n'
+for what in "type n.t as enum ('a')" 'domain n.t as int' "function n.t() returns int language sql return 1" 'table n.t ()' 'schema nn' 'role nr' 'extension citext schema n' 'collation n.t from "C"' 'publication np'; do
+  for end in commit rollback; do
+    (printf '%s\n' 'begin;' "create $what;" '\! sleep 0.6' "$end;" | db > /dev/null 2>&1) & sleep 0.2
+    got=$(db -v VERBOSITY=sqlstate -c "create $what" 2>&1 | grep -oE '23505|42P07|4....$' || true); got=${got:-made}; wait
+    db -c "drop $(cut -d' ' -f1,2 <<< "${what/()/}")" > /dev/null
+    case $end:$got in commit:23505 | commit:42P07 | rollback:made) ;; *) is "create $what after a $end" "$got" '';; esac
+  done
+done
+echo 'ok: a name goes to one of two'
+db -c 'drop schema n cascade' 2> /dev/null
 
 # Which of the eight table locks keep which others out.
 db -c 'drop table if exists w, w2' 2> /dev/null; db -c 'create table w (a int)' -c 'insert into w values (1)' -c 'create table w2 (a int)'
