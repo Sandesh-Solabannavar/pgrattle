@@ -25,7 +25,7 @@ sub next_ {
 sub shown { my $v = shift; defined $v ? $v =~ /^[\x20-\x7e]*$/ ? $v : 'x' . unpack('H*', $v) : 'null' }
 sub show {
     my ($kind, $body) = @_;
-    if ($kind =~ /^[EN]$/) { my %f = map { /^(.)(.*)$/s ? ($1, $2) : () } split /\0/, $body; $f{M} =~ s/\d{4,}/N/g; return "$kind $f{S} $f{C} $f{M}" . ($f{R} && $f{R} =~ /^(RevalidateCachedQuery|FetchPreparedStatement|transformAssignedExpr)$/ ? " [$f{R}]" : '') . (defined $f{P} ? " at $f{P}" : '') . ($f{W} ? " in $f{W}" : '') }
+    if ($kind =~ /^[EN]$/) { my %f = map { /^(.)(.*)$/s ? ($1, $2) : () } split /\0/, $body; $f{M} =~ s/\d{4,}/N/g; return "$kind $f{S} $f{C} $f{M}" . ($kind eq 'E' && $f{C} !~ /^(22012|34000|XX000)$/ ? ' [' . ($f{R} // '') . ']' : '') . (defined $f{P} ? " at $f{P}" : '') . ($f{W} ? " in $f{W}" : '') }
     if ($kind eq 'T') { my ($n, $rest) = unpack('n a*', $body); my @c; for (1 .. $n) { (my ($name, $table, $column, $ty, $size, $mod, $form), $rest) = unpack('Z* N n N s> l> n a*', $rest); push @c, join(' ', $name, $table ? "column $column" : '-', $ty < 16384 ? $ty : 'own', $size, $mod, $form) } return 'T ' . join(', ', @c) }
     if ($kind eq 'D') { my ($n, $rest) = unpack('n a*', $body); my @v; for (1 .. $n) { my $l = unpack('l>', $rest); push @v, $l < 0 ? undef : substr($rest, 4, $l); $rest = substr($rest, 4 + ($l < 0 ? 0 : $l)) } return 'D ' . join('|', map { shown($_) } @v) }
     if ($kind eq 't') { my ($n, @t) = unpack('n N*', $body); return "t $n: " . join(' ', map { $_ < 16384 ? $_ : 'own' } @t) }
@@ -110,6 +110,9 @@ say_(query('copy t(a, b) from stdin'), query('select 1')); hear; connect_(196608
 
 scene 'A function call.';
 say_(main::m('F', pack('N n n n N a4 N a4 n', 141, 1, 1, 2, 4, pack('N', 6), 4, pack('N', 7), 1))); hear; say_(main::m('F', pack('N n n n', 141, 0, 0, 0))); hear; say_(main::m('F', pack('N n n n', 1, 0, 0, 0))); hear;
+
+scene 'A call whose argument is declared as void, as JDBC does for results.';
+quietly(query('create procedure twice(a int, inout b int) language plpgsql as $$begin b := a * 2; end$$')); say_(parse('', 'call twice($1, $2)', 23, 2278), describe('S', ''), bind_('', '', [], [4, undef], []), execute(''), sync()); hear; say_(query('drop procedure twice')); hear;
 
 scene 'Notifications come at once, but not in a transaction.';
 quietly(query('listen news')); my @first = ($s, $in); connect_(196608, 0); quietly(query(q{notify news, 'one'})); my @other = ($s, $in); ($s, $in) = @first; hear 1, 0.3;

@@ -18,4 +18,19 @@ for wait in .02 .1 .2 .4 .8; do
     dropdb -h 127.0.0.1 -p 5521 -U postgres half
   fi
 done
+# Rows over 1 MB have room of their own in the data file.
+q -qf large.sql | grep -E 'ERROR|FATAL'
+for r in $(seq 0 15); do q -qc "call change($r)" -c 'vacuum large' -c checkpoint -c checkpoint; done
+whole() { q -XAtq -c "select count(*), count(*) filter (where sha256(data) = sum) from large" -c "select count(*), sum(length(t)) from small" \
+    -c "select count(bt_index_check(indexrelid, true)) from pg_index where indexrelid >= 16384 and indrelid::regclass::text ~ '^(s[0-9]|small|large)'" \
+    $(for r in $(seq 0 15); do echo "-c select(count(*))from(s$r)"; done); }
+q -qc 'alter table large alter data set storage external' -c "insert into large select -1, sha256(b), b from bytes(70000000, 'x') b" -c checkpoint | grep ERROR
+q -qc 'create extension if not exists amcheck'; want=$(whole); down; up "$1"; [[ $(whole) == "$want" && $want == *'|'* && $want != *ERROR* ]] || { echo "large rows: FAILED"; whole | head -5; bad=1; }
+# A damaged page of an index is made again, and one of a table is only given up if that is asked for.
+q -qc 'create table hurt as select g, case g when 500 then md5($$x$$) || $$ is here$$ end t from generate_series(1, 100000) g; create index on hurt (g); create index on hurt (t)' -c checkpoint
+down; perl -0777 -i -pe '$n = s/9dd4e461268c8034f5c8564e155c67a6 is here/"z" x 40/ge; print STDERR "$n places\n"' $d/data/pages 2> $d/places
+"$1" -D $d/data -p 5521 -c zero_damaged_pages=on 2>> $d/log & s=$!; for i in $(seq 100); do q -c 'select 1' > /dev/null && break; sleep .1; done
+got=$(q -XAtqc "set enable_seqscan = off; select count(*) from hurt where g > 0; set enable_seqscan = on; select count(*) from hurt; select count(bt_index_check(i::regclass)) from unnest(array['hurt_g_idx', 'hurt_t_idx']) i" | tr '\n' ' ')
+read -r by_index by_scan checked <<< "$got"
+[[ $by_index == "$by_scan" && $by_scan -gt 99000 && $by_scan -lt 100000 && $checked == 2 ]] && grep -q 'given up: table "hurt"' $d/log || { echo "damaged pages: FAILED: $got, $(< $d/places)"; bad=1; }
 [[ $bad == 0 ]] && echo "again: passed, $(wc -l < $d/before) lines" || exit 1
