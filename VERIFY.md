@@ -30,14 +30,14 @@ tests/isolation.sh run/pgrattle          # 4 minutes
 tests/programs.sh run/pgrattle           # 5 minutes, and some for an image with Perl the first time
 ```
 
-At the end: `51767 of 53936 statements (96.0%), 101 of 231 tests whole` and `7839 of 8246 statements (95.1%), 99 of 149 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
+At the end: `51779 of 53936 statements (96.0%), 104 of 231 tests whole` and `7839 of 8246 statements (95.1%), 99 of 149 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
 
 - **Sessions that work at the same time.** PostgreSQL has specifications that say which session does what and when, and lists all orders of those steps with what each prints. [isolation.sh](tests/isolation.sh) runs them with PostgreSQL's own program, and counts an order if all of it is the same: `1497 of 1648 orders (90.8%), 101 of 122 tests whole`. [isolation.txt](results/isolation.txt) has each test.
 - **Programs, standbys and logins.** PostgreSQL has more tests in Perl, which start servers and use its programs with them. [programs.sh](tests/programs.sh) runs those for `pg_dump`, `psql`, `pg_basebackup`, `pgbench`, recovery, subscriptions, passwords, TLS, some extensions and a few more, with small scripts that call our server in the place of `initdb` and `pg_ctl`: `19020 of 19100 checks, 129 of 183 files whole`. A file that stops early leaves out the checks after that, and some need Windows or a special build of PostgreSQL and are skipped, so read [programs.txt](results/programs.txt) and not only the sum.
-- **How we count.** PostgreSQL itself counts whole tests, by which we pass 101 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
+- **How we count.** PostgreSQL itself counts whole tests, by which we pass 104 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
 - PostgreSQL has other expected files for servers that lack something, and we take the one that fits best. So `collate.windows.win1252`, which is for Windows, counts as a whole: like PostgreSQL on Linux, we skip it.
 - Many statements print nothing, and count if they give no error.
-- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 51,789. A slow machine may need that too.
+- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 51,801. A slow machine may need that too.
 - The tests are 18.6's, though we compare with 18.7 elsewhere.
 
 ## 3. Our own tests
@@ -48,9 +48,9 @@ tests/run.sh run/pgrattle                # 3 minutes, or name some suites
 
 | Suite | What it checks |
 |---|---|
-| `expected`, `compat` | 60 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
+| `expected`, `compat` | 62 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
 | `fuzz` | 906 statements made at random. None gives other rows than PostgreSQL. It refuses 10 that PostgreSQL runs, for a division by zero or a number out of range, and runs 1 or 2 that PostgreSQL refuses. |
-| `changes` | 400 statements made at random that change rows, for each of a few seeds, with subqueries, `WITH`, `MERGE`, foreign keys and triggers. All tables have the same rows afterwards as with PostgreSQL. |
+| `changes` | For each of a few seeds, all made at random: 400 statements that change rows, with subqueries, `WITH`, `MERGE`, foreign keys and triggers. 250 tables whose columns, types, keys and views change or go away. 150 partitioned tables whose partitions come and go, in transactions and savepoints. 150 tables with many nulls and all kinds of btree indexes. All have the same rows and definitions afterwards as with PostgreSQL, and refuse the same statements. They are also the same after a restart and after a kill. |
 | `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change |
 | `crash`, `crash-16mb` | The server is killed with `kill -9` during transfers, three times each. No commit that a client was told of is lost, and the sums are right. |
 | `again` | All kinds of objects are the same after a restart from the log and from a base file |
@@ -86,7 +86,7 @@ Django with its admin, SQLAlchemy with Alembic, asyncpg, Sequelize, Knex, TypeOR
 tests/drivers.sh run/pgrattle            # 3 hours, and 20 GB for the images, which it builds with a network. The tests have none.
 ```
 
-This runs the tests that Django, SQLAlchemy, psycopg, asyncpg, pgx, lib/pq, node-postgres, postgres.js, Knex, rust-postgres, Rails' ActiveRecord, pgjdbc, Npgsql, Postgrex, Ecto and Laravel have of their own, each with PostgreSQL 18.7 and then with pgrattle, and prints the names of those that fail only with pgrattle. Some fail with both, mostly because they want TLS with certain keys, several servers, a network or a server that asks everyone for a password. `tests/drivers.sh run/pgrattle pgx` takes only one of them.
+This runs the tests that Django, SQLAlchemy, psycopg, asyncpg, pgx, lib/pq, node-postgres, postgres.js, Knex, rust-postgres, Rails' ActiveRecord, pgjdbc, Npgsql, Postgrex, Ecto, Laravel, Entity Framework Core, GORM and Doctrine DBAL have of their own, each with PostgreSQL 18.7 and then with pgrattle, and prints the names of those that fail only with pgrattle. Some fail with both, mostly because they want TLS with certain keys, several servers, a network or a server that asks everyone for a password. Two tests depend on timing and don't fail in each run: "Connection destroyed" of postgres.js, and those of Npgsql in which two sessions create the same extension at once. There pgrattle's error names another constraint than PostgreSQL's. `tests/drivers.sh run/pgrattle pgx` takes only one of them.
 
 ```sh
 tests/apps.sh run/pgrattle               # 20 minutes. This one needs a network, and 37 GB for the images.

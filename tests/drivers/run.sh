@@ -39,6 +39,9 @@ P
         make npgsql_tests; psql -qX -c "set password_encryption = 'md5'" -c "create role npgsql_tests superuser login password 'npgsql_tests'" -c "create role npgsql_tests_ssl superuser login password 'npgsql_tests_ssl'" -c "create role npgsql_tests_nossl superuser login password 'npgsql_tests_nossl'" -c "set password_encryption = 'scram-sha-256'" -c "create role npgsql_tests_scram superuser login password 'npgsql_tests_scram'"
         psql -qX -c "alter system set logical_decoding_work_mem = '64kB'" -c "alter system set wal_sender_timeout = '3s'" -c "alter system set synchronous_standby_names = 'npgsql_test_sync_standby'" -c "alter system set synchronous_commit = local" -c 'select pg_reload_conf()'
         unset PGHOST PGUSER; cd /npgsql && dotnet test -c Release --no-build test/Npgsql.Tests --logger "console;verbosity=normal" --blame-hang-timeout 60s ;;
+    efcore) unset PGHOST PGUSER; cd /efcore/test/EFCore.PG.FunctionalTests/bin/Release/net11.0 && Test__Npgsql__DefaultConnection='Server=127.0.0.1;Username=postgres;Password=password' dotnet exec Npgsql.EntityFrameworkCore.PostgreSQL.FunctionalTests.dll ;;
+    gorm) make gorm; cd /gorm/tests && GORM_DIALECT=postgres GORM_DSN='host=127.0.0.1 user=postgres dbname=gorm sslmode=disable TimeZone=Asia/Shanghai' ./gorm.test -test.v ;;
+    dbal) make doctrine_tests; cd /dbal && for d in pdo_pgsql pgsql; do vendor/bin/phpunit -c ci/github/phpunit/$d.xml --colors=never --no-progress; done ;;
     postgrex) make postgrex_test; cd /postgrex && mix test --no-deps-check ;;
     ecto) cd /ecto_sql && ECTO_ADAPTER=pg POOL_COUNT=1 PG_URL=postgres:postgres@127.0.0.1 mix test --no-deps-check ;;
     laravel) make laravel; cd /laravel && DB_CONNECTION=pgsql DB_HOST=127.0.0.1 DB_USERNAME=postgres DB_PASSWORD=password DB_DATABASE=laravel vendor/bin/phpunit --colors=never --no-progress tests/Integration/Database ;;

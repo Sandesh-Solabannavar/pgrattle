@@ -5,8 +5,8 @@
 cd "$(dirname "$0")/.."; bin=$1; shift; o=run/out/drivers; mkdir -p $o; n=drivers-$$; bad=0
 clean() { docker rm -fv $n-db $n; docker volume rm $n; }
 trap 'clean > /dev/null 2>&1' EXIT
-all=(${*:-django sqlalchemy psycopg asyncpg pgx pq node-postgres postgres.js knex rust-postgres rails pgjdbc npgsql postgrex ecto laravel})
-declare -A image=([django]=python [sqlalchemy]=python [psycopg]=python [asyncpg]=python [pgx]=go [pq]=go [node-postgres]=js [postgres.js]=js [knex]=js [rust-postgres]=rust [rails]=ruby [pgjdbc]=java [npgsql]=net [postgrex]=elixir [ecto]=elixir [laravel]=php)
+all=(${*:-django sqlalchemy psycopg asyncpg pgx pq node-postgres postgres.js knex rust-postgres rails pgjdbc npgsql postgrex ecto laravel efcore gorm dbal})
+declare -A image=([django]=python [sqlalchemy]=python [psycopg]=python [asyncpg]=python [pgx]=go [pq]=go [node-postgres]=js [postgres.js]=js [knex]=js [rust-postgres]=rust [rails]=ruby [pgjdbc]=java [npgsql]=net [postgrex]=elixir [ecto]=elixir [laravel]=php [efcore]=net [gorm]=go [dbal]=php)
 settings="listen_addresses=* max_connections=200 fsync=off wal_level=logical max_prepared_transactions=20 unix_socket_directories=/tmp ssl=on"
 # Users that are asked for a password, by their names in the tests.
 logins='local all all trust\nhost replication all all trust\nhost all pgx_md5,md5_user,postgres_js_test_md5,npgsql_tests,postgrex_md5_pw all md5\nhostssl all npgsql_tests_ssl all md5\nhostnossl all npgsql_tests_nossl all md5\nhost all npgsql_tests_ssl,npgsql_tests_nossl all reject\nhost all pgx_pw,pass_user,postgrex_cleartext_pw all password\nhost all pgx_scram,scram_user,scram_test,scram_unicode_test,postgres_js_test_scram,npgsql_tests_scram,postgrex_scram_pw all scram-sha-256\nhost all all all trust'
@@ -22,12 +22,12 @@ run() {
 }
 # The names of the tests that failed, in the forms of all these tools. Those of SQLAlchemy have the server's version in them.
 failed() {
-    { sed -nE 's/^(FAILED|ERROR) (tests?\/.*)/\2/p; s/^(ERROR|FAIL): (.*\))$/\2/p; s/^ *--- FAIL: ([^ ]*).*/\1/p; s/^not ok [0-9]+ (.*)/\1/p; s/^⛔️ (.*) at .*/\1/p; s/^test (.*) \.\.\. FAILED$/\1/p; s/^ *[0-9]+\) (test .*\)|[A-Za-z0-9_\\]+::.*)$/\1/p; s/^ *Failed (.*) \[.*\]$/\1/p' "$1" | sed -E 's/ - .*//; s/ \[<object.*//; s/18_[0-9]/18/'
+    { sed -nE 's/^(FAILED|ERROR) (tests?\/.*)/\2/p; s/^(ERROR|FAIL): (.*\))$/\2/p; s/^ *--- FAIL: ([^ ]*).*/\1/p; s/^not ok [0-9]+ (.*)/\1/p; s/^⛔️ (.*) at .*/\1/p; s/^test (.*) \.\.\. FAILED$/\1/p; s/^ *[0-9]+\) (test .*\)|[A-Za-z0-9_\\]+::.*)$/\1/p; s/^ *Failed (.*) \[.*\]$/\1/p; s/^failed (.*) \([0-9][0-9a-z .]*\)$/\1/p' "$1" | sed -E 's/ - .*//; s/ \[<object.*//; s/18_[0-9]/18/'
       grep -aE -A1 '^(Error|Failure):$' "$1" | grep -aE '#' | sed -E 's/( \[.*)?:?$//'; } | sort -u
 }
 # How many tests ran, by the sums that the tools print or by counting.
 count() {
-    perl -ne '$n += $1 if /^Ran (\d+) tests/ or /^(\d+) runs, / or /^(\d+) tests completed/ or / \d+ of (\d+) failed$/ or /^(?:\d+ doctests?, )?(\d+) tests, \d+ failures?/ or /^Tests: (\d+), / or /^OK \((\d+) tests/ or /^Total tests: (\d+)/; if (/^[= ]*(?=\d+ (failed|passed)).* in [\d.]+/ or /^test result/) { $n += $1 while /(\d+) (?:passed|failed)/g } $n++ if /^(?:not )?ok \d+ / or /^ *--- (?:PASS|FAIL)/; END { print $n // 0 }' "$1"
+    perl -ne '$n += $1 if /^Ran (\d+) tests/ or /^(\d+) runs, / or /^(\d+) tests completed/ or / \d+ of (\d+) failed$/ or /^(?:\d+ doctests?, )?(\d+) tests, \d+ failures?/ or /^Tests: (\d+), / or /^OK \((\d+) tests/ or /^Total tests: (\d+)/ or /^  total: (\d+)$/; if (/^[= ]*(?=\d+ (failed|passed)).* in [\d.]+/ or /^test result/) { $n += $1 while /(\d+) (?:passed|failed)/g } $n++ if /^(?:not )?ok \d+ / or /^ *--- (?:PASS|FAIL)/; END { print $n // 0 }' "$1"
 }
 for i in $(printf '%s\n' "${all[@]}" | while read -r a; do echo "${image[$a]:-none}"; done | sort -u); do
     docker build -q -t pgrattle-drivers-$i -f tests/drivers/$i.Dockerfile tests/drivers > /dev/null || exit 1
