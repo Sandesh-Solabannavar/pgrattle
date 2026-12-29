@@ -217,6 +217,11 @@ for i in $(seq 8); do (for j in $(seq 50); do echo 'merge into c2 using (values 
 is 'no merge is lost' "$(db -c 'select n from c2')" 400
 db -c 'drop table x, u, k, s, c2'
 
+# Drivers know by the constraint's name that somebody else was faster to create an extension.
+(printf '%s\n' 'begin;' 'create extension citext;' '\! sleep 1' 'commit;' | db) &
+sleep 0.4; got=$(db -v VERBOSITY=verbose -c 'create extension if not exists citext' 2>&1 | grep -c 'CONSTRAINT NAME:  pg_extension_name_index' || true); wait
+is 'the second to create an extension fails for its name' "$got $(db -c "select 'A'::citext = 'a'" -c 'drop extension citext' | paste -sd' ')" '1 t'
+
 # Rows are locked through views and subqueries, but only those that are asked for.
 db -c "drop table if exists l cascade" 2> /dev/null
 db -c 'create table l (id int primary key, n int)' -c 'insert into l select i, i from generate_series(1, 5) i' -c 'create view lv as select id as i, n from l where n < 5' -c 'create view lw as select * from lv'

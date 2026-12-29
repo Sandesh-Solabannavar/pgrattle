@@ -1,0 +1,313 @@
+//! The order in which PostgreSQL's hash tables give rows that nothing else orders. SQL leaves it open, but programs and
+//! their tests come to rely on it. Only few rows are put in it, as the order of many rows is seldom looked at.
+
+use crate::expr::{Agg, X};
+use crate::heap::Table;
+use crate::plan::Plan;
+use crate::size;
+use crate::types::{Ty, Val};
+use std::cmp::Reverse;
+
+/// How many rows are put in order at most. PostgreSQL's tables for joins have at least as many buckets.
+pub const MOST: usize = 1024;
+
+/// The table that a plan's column is of, with its name there, and the column's number.
+pub fn origin<'a>(plan: &'a Plan, c: usize) -> Option<(&'a Table, &'a str, usize)> {
+    match plan {
+        Plan::Scan { table, name, .. } => (c < table.columns.len()).then_some((table, name, c)),
+        Plan::Project(input, list) => if let X::Col(c) = list.get(c)? { origin(input, *c) } else { None },
+        Plan::Filter(input, _, _) | Plan::Gate(input, _) | Plan::Limit { input, .. } | Plan::Sort { input, .. } | Plan::Distinct(input, _) | Plan::Lock { input, .. } => origin(input, c),
+        Plan::Join(j) => match j.outer_columns.get(c) {
+            Some(c) => origin(&j.outer, *c),
+            None => origin(&j.inner, *j.inner_columns.get(c - j.outer_columns.len())?),
+        },
+        Plan::IndexJoin(j) => match j.outer_columns.get(c) {
+            Some(c) => origin(&j.outer, *c),
+            None => {
+                let c = *j.inner_columns.get(c - j.outer_columns.len())?;
+                (c < j.table.columns.len()).then_some((&j.table, &j.name, c))
+            }
+        },
+        Plan::Apply(a) => match a.outer_columns.get(c) {
+            Some(c) => origin(&a.outer, *c),
+            None => origin(&a.inner, *a.inner_columns.get(c - a.outer_columns.len())?),
+        },
+        Plan::Agg { input, groups, .. } => if let X::Col(c) = groups.get(c)? { origin(input, *c) } else { None },
+        _ => None,
+    }
+}
+
+/// The type of a value over a plan's rows, if that is easy to say.
+fn type_of(plan: &Plan, x: &X) -> Option<Ty> {
+    match (plan, x) {
+        (_, X::Cast(_, _, to, _)) => Some(*to),
+        (_, X::Call(info, _)) => Some(info.ret),
+        (_, X::Arith(_, ty, _, _) | X::Neg(ty, _)) => Some(*ty),
+        (Plan::Project(input, list), X::Col(c)) => type_of(input, list.get(*c)?),
+        (Plan::Append(list), X::Col(_)) => type_of(list.first()?, x),
+        (Plan::Cte { query, .. }, X::Col(c)) => query.tys.get(*c).copied(),
+        (Plan::Filter(input, _, _) | Plan::Limit { input, .. } | Plan::Sort { input, .. } | Plan::Distinct(input, _), X::Col(_)) => type_of(input, x),
+        (_, X::Col(c)) => origin(plan, *c).and_then(|(table, _, c)| table.columns.get(c)).map(|c| c.ty),
+        _ => None,
+    }
+}
+
+/// The first of the plans whose rows a plan has.
+pub fn first(plan: &Plan) -> &Plan {
+    match plan {
+        Plan::Append(list) => list.first().map_or(plan, first),
+        plan => plan,
+    }
+}
+
+/// The types of some values, by which PostgreSQL hashes them.
+pub fn types_of(plan: &Plan, list: &[X]) -> Option<Vec<Ty>> {
+    list.iter().map(|x| type_of(plan, x)).collect()
+}
+
+/// The hash of several values.
+pub fn hash(values: &[Val], tys: &[Ty]) -> Option<u32> {
+    let mut all = 0u32;
+    for (v, ty) in values.iter().zip(tys) {
+        all = all.rotate_left(1);
+        if !v.is_null() {
+            all ^= crate::safe::low32(crate::builtin::hash(v, *ty, 0).ok()?);
+        }
+    }
+    Some(all)
+}
+
+/// How PostgreSQL goes through the rows of a join's hash table, given their hashes, in the end: from bucket to bucket, and
+/// in each from the last one that came to the first. It has room for so many rows from the start.
+pub fn of_join(hashes: &[u32], room: f64) -> Vec<usize> {
+    let mask = room.clamp(MOST as f64, (1u32 << 30) as f64).ceil() as u32;
+    let mask = mask.next_power_of_two() - 1;
+    let mut all: Vec<(u32, Reverse<usize>)> = hashes.iter().enumerate().map(|(i, h)| (h & mask, Reverse(i))).collect();
+    all.sort_unstable();
+    all.into_iter().map(|a| a.1.0).collect()
+}
+
+/// PostgreSQL's hash table for groups: an entry has the number of its group and its hash.
+#[derive(Drop)]
+struct Cells {
+    cells: Vec<Option<(usize, u32)>>,
+    count: usize,
+}
+
+impl Cells {
+    fn new(size: usize) -> Cells {
+        Cells { cells: vec![None; size], count: 0 }
+    }
+
+    fn cell(&self, i: usize) -> Option<(usize, u32)> {
+        self.cells.get(i & (self.cells.len() - 1)).copied().flatten()
+    }
+
+    fn set(&mut self, i: usize, to: (usize, u32)) {
+        let mask = self.cells.len() - 1;
+        if let Some(cell) = self.cells.get_mut(i & mask) {
+            *cell = Some(to);
+        }
+    }
+
+    /// How far an entry is from where it would like to be.
+    fn distance(&self, hash: u32, i: usize) -> usize {
+        i.wrapping_sub(hash as usize) & (self.cells.len() - 1)
+    }
+
+    fn is_full(&self) -> bool {
+        self.count >= self.cells.len() * 9 / 10
+    }
+
+    fn grow(&mut self) {
+        let old = std::mem::replace(self, Cells::new(self.cells.len() * 2));
+        let size = old.cells.len();
+        let first = (0..size).find(|i| old.cell(*i).is_none_or(|e| old.distance(e.1, *i) == 0)).unwrap_or(0);
+        for i in first..first + size {
+            let Some(e) = old.cell(i) else { continue };
+            let place = (e.1 as usize..).find(|i| self.cell(*i).is_none()).unwrap_or(0);
+            self.set(place, e);
+        }
+        self.count = old.count;
+    }
+
+    fn put(&mut self, group: usize, hash: u32) {
+        'again: loop {
+            if self.is_full() {
+                self.grow();
+            }
+            let is_used = self.count * 10 >= self.cells.len();
+            let start = hash as usize & (self.cells.len() - 1);
+            let mut far = 0;
+            loop {
+                let i = start + far;
+                let Some(other) = self.cell(i) else {
+                    self.set(i, (group, hash));
+                    break;
+                };
+                if far > self.distance(other.1, i) {
+                    // Those from here to the next empty place move on by one.
+                    let empty = (i + 1..).find(|i| self.cell(*i).is_none()).unwrap_or(i);
+                    if empty - i > 150 && is_used {
+                        self.grow();
+                        continue 'again;
+                    }
+                    for at in (i..empty).rev() {
+                        if let Some(e) = self.cell(at) {
+                            self.set(at + 1, e);
+                        }
+                    }
+                    self.set(i, (group, hash));
+                    break;
+                }
+                far += 1;
+                if far > 25 && is_used {
+                    self.grow();
+                    continue 'again;
+                }
+            }
+            self.count += 1;
+            return;
+        }
+    }
+}
+
+/// How PostgreSQL finds the different rows of one side of `INTERSECT` or `EXCEPT`.
+#[derive(Drop)]
+pub struct Hashing {
+    columns: Vec<usize>,
+    tys: Vec<Ty>,
+    /// How many it expects.
+    room: f64,
+    is_sorted: bool,
+}
+
+impl Hashing {
+    /// The order in which it gives them, given whether others like them came after the last new one.
+    pub fn order<'a>(&self, rows: impl Iterator<Item = &'a [Val<'static>]> + Drop, more: bool) -> Option<Vec<usize>> {
+        let keys: Vec<Vec<Val<'static>>> = rows.map(|row| self.columns.iter().filter_map(|c| row.get(*c).cloned()).collect()).collect();
+        if self.is_sorted {
+            return Some(sorted(&keys, self.columns.len()));
+        }
+        let hashes = keys.iter().map(|k| hash(k, &self.tys)).collect::<Option<Vec<u32>>>()?;
+        Some(of_groups(&hashes, self.room, more))
+    }
+}
+
+/// For two small tables, or what else is known to be small, by some columns or by all. Also gives whether PostgreSQL looks
+/// at the second one first, as it has fewer rows.
+pub fn of_setop(a: &Plan, b: &Plan, is_except: bool, by: &[usize]) -> Option<(bool, Hashing)> {
+    let width = if let Plan::Project(_, list) = first(a) { list.len() } else { return None };
+    let columns: Vec<usize> = if by.is_empty() { (0..width).collect() } else { by.to_vec() };
+    let keys: Vec<X> = columns.iter().map(|c| X::Col(*c)).collect();
+    let (left, right) = (size::seeming(a)?, size::seeming(b)?);
+    if left.rows.max(right.rows) > 10_000.0 {
+        return None;
+    }
+    let count = |plan: &Plan| size::as_guessed(|| size::groups(plan, &keys));
+    let (own, other) = (count(a), count(b));
+    let is_swapped = !is_except && own > other;
+    let tys = types_of(if is_swapped { b } else { a }, &keys)?;
+    let room = if is_swapped { other } else { own };
+    // What all ways have to do counts as well where PostgreSQL finds them to cost the same.
+    let work = left.total + right.total + (left.rows + right.rows) * 0.0025 * columns.len() as f64;
+    let sorting = |g: size::Guess| g.rows * 0.0025 * (2.0 * g.rows.max(2.0).log2() + 1.0);
+    let is_sorted = work + sorting(left) + sorting(right) + room * 0.01 <= (work + room * 0.01) * 1.01;
+    Some((is_swapped, Hashing { columns, tys, room, is_sorted }))
+}
+
+/// How PostgreSQL goes through groups that it hashed, given their hashes in the order in which they came. It has room for
+/// so many from the start, and more rows of them came in the end if there are any `more`.
+pub fn of_groups(hashes: &[u32], room: f64, more: bool) -> Vec<usize> {
+    let room = (room.clamp(1.0, 1e9) / 0.9).ceil() as usize;
+    let mut table = Cells::new(room.max(2).next_power_of_two());
+    for (group, h) in hashes.iter().enumerate() {
+        // The table spreads them once more.
+        let mut h = *h;
+        h = (h ^ h >> 16).wrapping_mul(0x85eb_ca6b);
+        h = (h ^ h >> 13).wrapping_mul(0xc2b2_ae35);
+        table.put(group, h ^ h >> 16);
+    }
+    // It also grows before it looks for a group that is there.
+    if more && table.is_full() {
+        table.grow();
+    }
+    let size = table.cells.len();
+    let first = (0..size).find(|i| table.cell(*i).is_none()).unwrap_or(0);
+    (0..size).filter_map(|i| table.cell(first + size - i)).map(|e| e.0).collect()
+}
+
+/// What PostgreSQL groups by: without the columns that a key of their table decides, which is there too.
+fn needed(input: &Plan, groups: &[X]) -> Vec<usize> {
+    let from: Vec<_> = groups.iter().map(|x| if let X::Col(c) = x { origin(input, *c) } else { None }).collect();
+    let is_spare = |i: usize| {
+        let Some(Some((table, name, c))) = from.get(i) else { return false };
+        let has = |c: usize| from.iter().flatten().any(|f| f.0.id == table.id && f.1 == *name && f.2 == c);
+        let keys = table.indexes.iter().filter(|i| i.is_unique && i.is_valid && !i.is_deferrable && i.filter.is_none());
+        let keys = keys.filter_map(|i| i.keys.iter().map(|k| if let X::Col(c) = k { Some(*c) } else { None }).collect::<Option<Vec<usize>>>());
+        let fits = keys.filter(|k| k.iter().all(|c| has(*c) && table.columns.get(*c).is_some_and(|c| c.not_null)));
+        fits.min_by_key(|k| k.len()).is_some_and(|k| !k.contains(c))
+    };
+    (0..groups.len()).filter(|i| !is_spare(*i)).collect()
+}
+
+/// The order of rows by their first so many columns.
+fn sorted(rows: &[Vec<Val<'static>>], width: usize) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..rows.len()).collect();
+    let compare = |a: usize, b: usize| {
+        let (a, b) = (rows.get(a)?, rows.get(b)?);
+        a.iter().zip(b).take(width).map(|(a, b)| crate::exec::compare_by(a, b, false, false)).find(|o| o.is_ne())
+    };
+    all.sort_by(|a, b| compare(*a, *b).unwrap_or(std::cmp::Ordering::Equal));
+    all
+}
+
+/// Whether a table is so small that its rows should come in the same order as PostgreSQL would give them.
+pub fn is_small(table: &Table) -> bool {
+    table.heap.page_count() < 50
+}
+
+/// Whether rows come in an order that begins with one of the groups.
+fn comes_sorted(input: &Plan, groups: &[X]) -> bool {
+    let has = |c: usize| groups.iter().any(|x| matches!(x, X::Col(g) if *g == c));
+    match input {
+        Plan::Sort { keys, .. } => keys.first().is_some_and(|k| has(k.column)),
+        Plan::Filter(input, _, _) | Plan::Gate(input, _) => comes_sorted(input, groups),
+        Plan::Project(input, list) => {
+            let below: Vec<X> = groups.iter().filter_map(|x| if let X::Col(c) = x { list.get(*c).cloned() } else { None }).collect();
+            comes_sorted(input, &below)
+        }
+        // PostgreSQL would read a small table as a whole.
+        Plan::Scan { table, path, .. } => !is_small(table) && path.index().is_some_and(|i| matches!(i.keys.first(), Some(X::Col(c)) if has(*c))),
+        _ => false,
+    }
+}
+
+/// Whether PostgreSQL would sort the rows of a small table by so many columns to find so many groups of them.
+fn is_sorted(input: &Plan, columns: usize, aggs: usize, groups: f64) -> bool {
+    let Some(from) = size::seeming(input) else { return false };
+    let steps = from.rows * 0.0025;
+    let (sorting, work) = (from.total + steps * 2.0 * from.rows.max(2.0).log2(), steps * (columns + aggs) as f64);
+    let given = groups * 0.01;
+    let sort = (sorting, sorting + steps + work + if aggs > 0 { given } else { 0.0 });
+    let hash = (from.total + work, from.total + work + given);
+    // Of ways that cost the same it takes the one with an order.
+    let is_same = |a: f64, b: f64| a <= b * 1.01 && b <= a * 1.01;
+    is_same(sort.0, hash.0) && is_same(sort.1, hash.1) || sort.1 <= hash.1
+}
+
+/// How PostgreSQL would give some groups, each of whose rows begins with what it was grouped by. None if that isn't known.
+pub fn order(input: &Plan, groups: &[X], aggs: &[Agg], rows: &[Vec<Val<'static>>]) -> Option<Vec<usize>> {
+    if comes_sorted(input, groups) {
+        return None;
+    }
+    let needed = needed(input, groups);
+    let keys: Vec<X> = needed.iter().filter_map(|i| groups.get(*i).cloned()).collect();
+    let room = size::as_guessed(|| if let Plan::Append(_) = input { size::rows(input) } else { size::groups(input, &keys) });
+    if aggs.iter().any(|a| a.distinct || !a.order.is_empty()) || is_sorted(input, keys.len(), aggs.len(), room) {
+        return Some(sorted(rows, groups.len()));
+    }
+    let tys = types_of(input, &keys)?;
+    let hashes = rows.iter().map(|row| hash(&needed.iter().filter_map(|i| row.get(*i).cloned()).collect::<Vec<Val>>(), &tys)).collect::<Option<Vec<u32>>>()?;
+    Some(of_groups(&hashes, room, size::rows(input) > rows.len() as f64))
+}

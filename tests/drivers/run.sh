@@ -1,6 +1,8 @@
 # run.sh NAME: runs the tests of a driver in its image, against the server on port 5432 of this container. Prints what they print.
 make() { for d in "$@"; do createdb "$d"; done; }
 roles() { psql -qX -c "set password_encryption = 'md5'" -c "create role $1 login password '$2'" -c "set password_encryption = 'scram-sha-256'" -c "create role $3 login password '$2'" -c "create role $4 login password '$2'"; }
+# Of what failed, the XML of the Java tests has the names in one form.
+failures() { cat "$1"/*.xml | sed -nE 's/.*<testcase name="([^"]*)" classname="([^"]*)".*/\2 \1/; /^org/h; /<(failure|error)/{x; s/^/FAILED test\//p; x}'; }
 case $1 in
     django)
         cat > /django/tests/test_pg.py <<'P'
@@ -45,9 +47,39 @@ P
     postgrex) make postgrex_test; cd /postgrex && mix test --no-deps-check ;;
     ecto) cd /ecto_sql && ECTO_ADAPTER=pg POOL_COUNT=1 PG_URL=postgres:postgres@127.0.0.1 mix test --no-deps-check ;;
     laravel) make laravel; cd /laravel && DB_CONNECTION=pgsql DB_HOST=127.0.0.1 DB_USERNAME=postgres DB_PASSWORD=password DB_DATABASE=laravel vendor/bin/phpunit --colors=never --no-progress tests/Integration/Database ;;
+    sequel) make sequel_test; cd /sequel && SEQUEL_POSTGRES_URL='postgres://127.0.0.1/sequel_test?user=postgres' rake spec_postgres ;;
+    typeorm) make typeorm; cd /typeorm/packages/typeorm && PATH=$PATH:/typeorm/node_modules/.bin:node_modules/.bin mocha --reporter tap ;;
+    mikro-orm) cd /mikro-orm && npx vitest run --project legacy --reporter=tap-flat $(grep -rlE '@mikro-orm/postgresql|PostgreSqlDriver' tests --include='*.test.ts') ;;
+    diesel) make diesel_test; cd /diesel/diesel_tests && DATABASE_URL=postgres://postgres:x@localhost/diesel_test PG_DATABASE_URL=postgres://postgres:x@localhost/diesel_test RUST_TEST_THREADS=1 cargo test --offline --no-fail-fast --no-default-features --features postgres ;;
+    sqlx)
+        make sqlx; cd /sqlx && psql -qX sqlx -f tests/postgres/setup.sql; export DATABASE_URL=postgres://postgres:x@localhost/sqlx
+        for t in '' -types -describe -macros -derives -error -test-attr -migrate -query-builder; do cargo test --offline --no-fail-fast --no-default-features --features any,postgres,macros,migrate,_unstable-all-types,runtime-tokio --test postgres$t; done ;;
+    peewee) make peewee_test; psql -qX peewee_test -c 'create extension hstore'; cd /peewee && for e in postgres psycopg3; do python runtests.py -e $e -v 2; done ;;
+    hibernate)
+        psql -qX -c "create role hibernate_orm_test superuser login password 'hibernate_orm_test'"; for k in '' _{1..8}; do createdb -O hibernate_orm_test hibernate_orm_test$k; done
+        unset PGHOST PGUSER; cd /hibernate && ./gradlew --offline --no-daemon --continue -Pdb=pgsql :hibernate-core:test
+        failures hibernate-core/target/test-results/test ;;
+    kysely)
+        psql -qX -c "create role kysely superuser login password 'kysely'" -c 'create database kysely_test owner kysely'; socat TCP-LISTEN:5434,fork,reuseaddr,nodelay TCP:127.0.0.1:5432,nodelay &
+        cd /kysely && DIALECTS=postgres npx mocha --exit --timeout 15000 --reporter tap 'test/node/dist/**/*.test.js' ;;
+    sequelize)
+        for e in citext hstore btree_gist uuid-ossp pgcrypto; do psql -qX template1 -c "create extension \"$e\""; done; make sequelize_test
+        cd /sequelize/packages/core && DIALECT=postgres SEQ_PG_HOST=127.0.0.1 SEQ_PG_PORT=5432 SEQ_PG_USER=postgres SEQ_PG_PW=x SEQ_PG_DB=sequelize_test yarn mocha --reporter tap 'test/integration/**/*.test.[tj]s' ;;
+    drizzle)
+        make drizzle; cd /drizzle/integration-tests && for k in PG_CONNECTION_STRING PG_POSTGIS_CONNECTION_STRING PG_VECTOR_CONNECTION_STRING; do export $k=postgres://postgres:x@127.0.0.1:5432/drizzle; done
+        npx vitest run --no-file-parallelism --reporter=tap-flat tests/pg/{node-postgres,postgres-js,pg-custom,pg-proxy}.test.ts tests/relational/pg.test.ts tests/relational/pg.postgresjs.test.ts tests/replicas/postgres.test.ts ;;
+    postgraphile)
+        cd /postgraphile && ./scripts/pretest > /dev/null 2>&1; export CI=1 NODE_ENV=test GRAPHILE_ENV=test TEST_DATABASE_URL=postgres://graphilecrystaltest:test@127.0.0.1:5432/graphilecrystaltest
+        for d in grafast/dataplan-pg graphile-build/graphile-build-pg graphile-build/graphile-utils postgraphile/postgraphile; do (cd $d && npx jest --ci --verbose -w 2); done ;;
+    bun) make test; unset PGHOST PGUSER; cd /bun/internal/dbtest && PG='postgres://postgres:x@127.0.0.1:5432/test?sslmode=disable' ./dbtest.test -test.v ;;
+    doctrine-orm) make doctrine_tests; cd /orm && for d in pdo_pgsql pgsql; do php -d memory_limit=-1 vendor/bin/phpunit -c ci/github/phpunit/$d.xml --colors=never --no-progress; done ;;
+    tortoise) cd /tortoise && for d in asyncpg psycopg; do TORTOISE_TEST_DB="$d://postgres:x@127.0.0.1:5432/test_{}" python -m pytest tests -q -n 2 --tb=short -m 'not benchmark' -p no:cacheprovider; done ;;
+    piccolo) make piccolo; cd /piccolo && PICCOLO_CONF=tests.postgres_conf PG_HOST=127.0.0.1 PG_USER=postgres venv/bin/python -m pytest tests -q --tb=short -p no:cacheprovider ;;
+    sea-orm)
+        export DATABASE_URL=postgres://postgres:x@127.0.0.1; cd /sea-orm && cargo test --offline --no-fail-fast --test '*' --features tests-features,sqlx-postgres,runtime-tokio-native-tls -- --test-threads=1
+        cargo test --offline --no-fail-fast --manifest-path sea-orm-migration/Cargo.toml --test '*' --features sqlx-postgres,runtime-tokio-native-tls -- --test-threads=1 ;;
     pgjdbc)
         psql -qX -c "create user test password 'test'"; createdb -O test test; createdb -O test test_2; psql -qX test -c 'create extension hstore'
         unset PGHOST PGUSER; cd /pgjdbc && ./gradlew --no-daemon --offline --continue :postgresql:test
-        # Of what failed, the XML has the names in one form.
-        cat pgjdbc/build/test-results/test/*.xml | sed -nE 's/.*<testcase name="([^"]*)" classname="([^"]*)".*/\2 \1/; /^org/h; /<(failure|error)/{x; s/^/FAILED test\//p; x}' ;;
+        failures pgjdbc/build/test-results/test ;;
 esac 2>&1

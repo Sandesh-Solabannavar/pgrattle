@@ -1,6 +1,6 @@
 //! How many rows a plan gives and has to read, as far as that can be foreseen, and whether it gives each value once.
 
-use crate::estimate::{Rel, Rels, whole};
+use crate::estimate::{Keyed, Rel, Rels, whole};
 use crate::ast::Op;
 use crate::expr::{X, columns_of, rewrite, split};
 use crate::heap::Table;
@@ -228,38 +228,325 @@ pub fn read(plan: &Plan) -> f64 {
     }
 }
 
-/// How many rows PostgreSQL would expect of small tables that nobody has counted: what fits on their pages by the widths of
-/// their columns' types. That only says which side of a join is hashed, and so the order of rows that are alike.
-/// None for all others.
-pub fn seeming(plan: &Plan) -> Option<f64> {
+thread_local! {
+    static GUESSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Does something with the numbers of rows that PostgreSQL would guess for small tables that nobody has counted. Those only
+/// say in what order rows come that nothing else orders.
+pub fn as_guessed<T>(f: impl FnOnce() -> T) -> T {
+    let before = GUESSES.with(|g| g.replace(true));
+    let out = f();
+    GUESSES.with(|g| g.set(before));
+    out
+}
+
+/// How many bytes PostgreSQL takes the values of a type for.
+pub fn width(ty: Ty) -> usize {
+    let most = match (ty.base(), usize::try_from(ty.size())) {
+        (_, Ok(size)) => return size,
+        (Ty::Char(n), _) if n > 0 => return n as usize * 4 + 4,
+        (Ty::Varchar(n), _) if n > 0 => n as usize * 4 + 4,
+        (Ty::Numeric(n, _), _) if n > 0 => (n as usize + 6) / 4 * 2 + 8,
+        _ => 32,
+    };
+    if most <= 32 { most } else { 32 + (most.min(1000) - 32) / 2 }
+}
+
+/// What fits on the pages of such a table by the widths of its columns' types, within `as_guessed`.
+pub fn guessed(db: &crate::db::Db, table: &Table) -> Option<f64> {
+    if GUESSES.with(|g| g.get()) { fitting(db, table) } else { None }
+}
+
+fn fitting(db: &crate::db::Db, table: &Table) -> Option<f64> {
+    if table.remote.is_some() || table.kin.split.is_some() || !crate::bucket::is_small(table) {
+        return None;
+    }
+    let pages = db.guessed_pages(table)?;
+    let row = table.columns.iter().map(|c| width(c.ty)).sum::<usize>() + 28;
+    Some((8168 / row).max(1) as f64 * pages as f64)
+}
+
+/// What PostgreSQL expects of a plan: how many rows, and what it costs until the first one and until the last.
+#[derive(Clone, Copy, Debug, Drop)]
+pub struct Guess {
+    pub rows: f64,
+    pub start: f64,
+    pub total: f64,
+}
+
+/// What PostgreSQL would expect of a plan, if it only joins small tables.
+pub fn seeming(plan: &Plan) -> Option<Guess> {
     match plan {
-        Plan::Scan { table, .. } => {
-            let count = table.heap.row_count();
-            if table.remote.is_some() || table.kin.split.is_some() || table.heap.page_count() >= 50 {
+        Plan::Scan { table, filter, .. } => {
+            if table.remote.is_some() || table.kin.split.is_some() || !crate::bucket::is_small(table) {
                 return None;
             }
-            let pages = crate::db::the().guessed_pages(table)?;
-            let width = |ty: Ty| match (ty.base(), usize::try_from(ty.size())) {
-                (_, Ok(size)) => size,
-                (Ty::Char(n), _) if n > 0 => n as usize * 4 + 4,
-                (Ty::Varchar(n), _) if n > 0 => {
-                    let most = n as usize * 4 + 4;
-                    if most <= 32 { most } else { 32 + (most.min(1000) - 32) / 2 }
-                }
-                _ => 32,
-            };
-            let row = table.columns.iter().map(|c| width(c.ty)).sum::<usize>().next_multiple_of(8) + 28;
-            Some((8168 * pages / row) as f64 * (rows(plan) / count.max(1) as f64).min(1.0))
+            let known = as_guessed(|| crate::estimate::keyed(table, &X::Col(usize::MAX)));
+            Some(Guess { rows: as_guessed(|| rows(plan)), start: 0.0, total: known.pages + known.tuples * (0.01 + 0.0025 * conditions(filter).len() as f64) })
         }
-        Plan::Project(input, _) => seeming(input),
-        Plan::Join(j) => Some(seeming(&j.outer)?.max(seeming(&j.inner)?)),
+        Plan::Project(input, _) | Plan::Gate(input, _) => seeming(input),
+        Plan::Filter(input, _, _) => {
+            let from = seeming(input)?;
+            Some(Guess { rows: as_guessed(|| rows(plan)).min(from.rows), total: from.total + from.rows * 0.0025, ..from })
+        }
+        Plan::Limit { input, limit: Some(X::Const(Val::Int(n))), offset: None, .. } => {
+            let from = seeming(input)?;
+            let rows = (*n as f64).clamp(1.0, from.rows);
+            Some(Guess { rows, total: from.start + (from.total - from.start) * rows / from.rows.max(1.0), ..from })
+        }
+        Plan::Sort { input, .. } => {
+            let from = seeming(input)?;
+            let start = from.total + from.rows * 0.005 * from.rows.max(2.0).log2();
+            Some(Guess { rows: from.rows, start, total: start + from.rows * 0.0025 })
+        }
+        Plan::Agg { input, groups: list, sets, .. } if sets.is_empty() && !list.is_empty() => grouped(seeming(input)?, as_guessed(|| groups(input, list)), list.len()),
+        Plan::Distinct(input, None) => {
+            let width = if let Plan::Project(_, list) = &**input { list.len() } else { return None };
+            grouped(seeming(input)?, as_guessed(|| groups(input, &(0..width).map(X::Col).collect::<Vec<_>>())), width)
+        }
+        Plan::Join(j) if !j.is_anti && !j.is_full && j.on.is_none() => {
+            let (a, b) = (side(&j.outer, &j.outer_keys, 0.0), side(&j.inner, &j.inner_keys, 0.0));
+            let (left, right) = (a.guess?, b.guess?);
+            let (start, total) = if j.is_turned && j.is_left { hashing((a, left), (b, right), None) } else if j.is_turned { joining((a, left), (b, right), None) } else { joining((b, right), (a, left), None) };
+            let all = joined(a, b)?;
+            Some(Guess { rows: if j.is_left { all.max(left.rows) } else { all }, start, total })
+        }
         _ => None,
     }
 }
 
-/// Whether the first of two sides of a join has fewer rows.
-pub fn is_fewer((a, rows_a): (Option<f64>, f64), (b, rows_b): (Option<f64>, f64)) -> bool {
-    if let (Some(a), Some(b)) = (a, b) { a < b } else { rows_a < rows_b }
+/// The groups of some rows by so many columns, from a hash table.
+fn grouped(from: Guess, count: f64, columns: usize) -> Option<Guess> {
+    let start = from.total + from.rows * 0.0025 * columns as f64;
+    Some(Guess { rows: count, start, total: start + count * 0.01 })
+}
+
+/// One side of a join by some keys, which has so many rows.
+pub fn side(plan: &Plan, keys: &[X], rows: f64) -> Side {
+    let columns: Vec<usize> = keys.iter().filter_map(|x| if let X::Col(c) = x { Some(*c) } else { None }).collect();
+    let is_unique = columns.len() == keys.len() && !keys.is_empty() && is_unique(plan, &columns);
+    let key = if let [c] = columns[..] { crate::bucket::origin(plan, c).filter(|_| keys.len() == 1) } else { None };
+    Side { rows, guess: seeming(plan), is_table: matches!(plan, Plan::Scan { .. }), is_unique, key: key.map(|(t, _, c)| crate::estimate::keyed(t, &X::Col(c))) }
+}
+
+/// How many groups a plan's rows are likely to have.
+pub fn groups(input: &Plan, list: &[X]) -> f64 {
+    let (rows, from) = look(input);
+    groups_of(&from, list, rows)
+}
+
+/// One side of a join: its rows, what PostgreSQL would expect by `seeming`, whether no two have the same keys, and what is
+/// known of these if it is one column.
+#[derive(Clone, Copy, Drop)]
+pub struct Side {
+    pub rows: f64,
+    pub guess: Option<Guess>,
+    pub is_unique: bool,
+    pub key: Option<Keyed>,
+    /// Whether it is a table, whose indexes could be asked.
+    pub is_table: bool,
+}
+
+impl Side {
+    /// What it takes to be known of so many rows.
+    fn key(self, rows: f64) -> Keyed {
+        let distinct = if self.is_unique || rows < 200.0 { rows } else { 200.0 };
+        self.key.unwrap_or(Keyed { tuples: rows, pages: 10.0, distinct, is_known: distinct == rows, nulls: 0.0, most: 0.0, place: (0, 0), refers: None, index: None })
+    }
+}
+
+/// The share of all pairs that PostgreSQL expects to have the same key.
+fn share_of(a: Keyed, b: Keyed) -> f64 {
+    (1.0 - a.nulls) * (1.0 - b.nulls) / a.distinct.max(b.distinct).max(1.0)
+}
+
+/// The share of so many rows that PostgreSQL expects in the bucket of any key.
+fn bucket_of(key: Keyed, rows: f64) -> f64 {
+    if !key.is_known {
+        return key.most.max(0.1);
+    }
+    let bucket = 1.0 / whole(key.distinct * rows / key.tuples.max(1.0));
+    let usual = (1.0 - key.nulls) / key.distinct.max(1.0);
+    if usual > 0.0 && key.most > usual { (bucket * key.most / usual).min(1.0) } else { bucket }
+}
+
+/// What PostgreSQL thinks that it costs until a hash table is there for the rows of one of two sides, and until the end. `has` is the
+/// share of the asking rows with a partner, if that is known better than for any join.
+fn hashing((inner, kept): (Side, Guess), (outer, asking): (Side, Guess), has: Option<f64>) -> (f64, f64) {
+    let (key, other) = (inner.key(kept.rows), outer.key(asking.rows));
+    let share = share_of(key, other);
+    let start = asking.start + kept.total + kept.rows * 0.0125;
+    let found = if inner.is_unique {
+        // It takes the share of the pairs for that of the rows.
+        let found = (asking.rows * has.unwrap_or(share)).round_ties_even();
+        found * 0.01125 + (asking.rows - found) * 0.000125
+    } else {
+        asking.rows * whole(kept.rows * bucket_of(key, kept.rows)) * 0.00125 + whole(asking.rows * kept.rows * share) * 0.01
+    };
+    (start, start + asking.total - asking.start + asking.rows * 0.0025 + found)
+}
+
+/// How many pages are read when so many rows of a table with so many pages are asked for one after another.
+fn pages_read(rows: f64, pages: f64) -> f64 {
+    (2.0 * pages * rows / (2.0 * pages + rows)).min(pages).ceil()
+}
+
+/// What PostgreSQL thinks that it costs to look at the rows of one side for each of the other one, by an index if it has
+/// one, until the first row and until the end. `once` is given if it stops at the first partner: the share of the rows with
+/// one, and how much of the other side it goes through for those.
+fn looping((inner, there): (Side, Guess), (outer, asking): (Side, Guess), once: Option<(f64, f64)>) -> (f64, f64) {
+    let times = asking.rows.max(1.0);
+    let whole_side = there.total + there.rows * 0.005 + (times - 1.0) * there.rows * 0.0025 + times * there.rows * 0.0125 * once.map_or(1.0, |(has, tried)| 1.0 - has + has * tried);
+    let mut best = (asking.start + there.start, asking.total + whole_side);
+    let key = inner.key(there.rows);
+    if let Some(index) = key.index.filter(|_| inner.is_table) {
+        let found = whole(key.tuples * share_of(key, outer.key(asking.rows)));
+        let leaves = (found * index / key.tuples.max(1.0)).ceil().max(1.0);
+        let is_many = times > 1.0;
+        let read = |rows: f64, pages: f64| if is_many { pages_read(rows * times, pages) / times } else { pages_read(rows, pages) };
+        let levels = if index > 2.0 { 2.0 } else { 1.0 };
+        let start = key.tuples.max(1.0).log2().ceil() * 0.0025 + levels * 0.125;
+        let asked = start + if is_many { read(leaves, index) } else { leaves } * 4.0 + found * 0.0075;
+        let pages = read(found, key.pages.max(1.0));
+        // Many pages are cheaper in their order.
+        let page = if pages >= 2.0 { 4.0 - 3.0 * (pages / key.pages.max(1.0)).sqrt() } else { 4.0 };
+        let each = pages * page + found * 0.02;
+        let total = asking.total + times * match once {
+            Some((has, tried)) => asked + has * tried * each + (1.0 - has) * each / found.max(1.0),
+            None => asked + each,
+        };
+        if total < best.1 {
+            best = (asking.start + start, total);
+        }
+    }
+    best
+}
+
+/// Whether PostgreSQL would look at all rows of the second side for each of the first one, which has them come in their
+/// order, not backwards as from a hash table.
+pub fn is_looped(a: Side, b: Side) -> bool {
+    let (Some(left), Some(right)) = (a.guess, b.guess) else { return false };
+    !is_better(hashing((b, right), (a, left), None), looping((b, right), (a, left), None))
+}
+
+/// The cheaper way of these two to go through the second side with the rows of the first one at hand.
+fn joining(inner: (Side, Guess), outer: (Side, Guess), has: Option<f64>) -> (f64, f64) {
+    let (hash, loops) = (hashing(inner, outer, has), looping(inner, outer, None));
+    if is_better(hash, loops) { hash } else { loops }
+}
+
+/// How PostgreSQL finds the rows of one side that have a partner on the other, or have none.
+#[derive(Clone, Copy, PartialEq, Debug, Drop)]
+pub enum Once {
+    /// It goes through the first side, with the other one in a hash table.
+    Asked,
+    /// It goes through the other side and gives those of the first one, which are in the table, when it first finds them.
+    Turned,
+    /// It goes through the different values of the other side, as a hash table has them.
+    Grouped,
+}
+
+/// Which way PostgreSQL takes for that, and what it expects.
+pub fn once(a: Side, b: Side, is_anti: bool) -> Option<(Once, Guess)> {
+    let (left, right) = (a.guess?, b.guess?);
+    let (key, other) = (a.key(left.rows), b.key(right.rows));
+    let partners = other.distinct.min(right.rows);
+    let has = (1.0 - key.nulls) * if !key.is_known || !(other.is_known || other.distinct >= right.rows) { 0.5 } else { (partners / key.distinct.max(1.0)).min(1.0) };
+    let share = share_of(key, other);
+    let rows = whole(left.rows * if is_anti { 1.0 - has } else { has });
+    let bucket = bucket_of(other, right.rows);
+    let found = (left.rows * has).round_ties_even();
+    let tried = 2.0 / ((share * right.rows / has.max(1e-9)).max(1.0) + 1.0);
+    let start = left.start + right.total + right.rows * 0.0125;
+    let mut run = left.total - left.start + left.rows * 0.0025 + found * whole(right.rows * bucket * tried) * 0.00125 + (left.rows - found) * 0.000125;
+    run += if is_anti { left.rows - found } else { found } * 0.01;
+    let mut best = (Once::Asked, (start, start + run));
+    let loops = looping((b, right), (a, left), Some((has, tried)));
+    if is_better(loops, best.1) {
+        best.1 = loops;
+    }
+    let start = right.start + left.total + left.rows * 0.0125;
+    let mut run = right.total - right.start + right.rows * 0.0025;
+    run += if a.is_unique {
+        let found = (right.rows * has).round_ties_even();
+        found * 0.01125 + (right.rows - found) * 0.000125
+    } else {
+        right.rows * whole(left.rows * bucket_of(key, left.rows)) * 0.00125 + whole(right.rows * left.rows * share) * 0.01
+    };
+    if is_better((start, start + run), best.1) {
+        best = (Once::Turned, (start, start + run));
+    }
+    if !is_anti {
+        // The groups are a relation of their own, of which no two have the same key.
+        let count = whole(other.distinct.min(right.rows));
+        let first = right.total + right.rows * 0.0025;
+        let groups = Side { guess: Some(Guess { rows: count, start: first, total: first + count * 0.01 }), is_unique: true, key: Some(Keyed { distinct: count, tuples: count, most: 0.0, index: None, ..other }), ..b };
+        let groups_guess = groups.guess?;
+        let cost = joining((groups, groups_guess), (a, left), Some(has));
+        if is_better(cost, best.1) {
+            best = (Once::Asked, cost);
+        }
+        let cost = joining((a, left), (groups, groups_guess), Some(has));
+        if is_better(cost, best.1) {
+            best = (Once::Grouped, cost);
+        }
+    }
+    Some((best.0, Guess { rows, start: best.1.0, total: best.1.1 }))
+}
+
+/// Whether PostgreSQL drops a way to do something for a new one, given what each costs until the first row and until the
+/// last. The new one has to be better by more than a hundredth in the end, or else at the start.
+pub fn is_better(new: (f64, f64), old: (f64, f64)) -> bool {
+    let is_less = |x: f64, y: f64| x * 1.01 < y;
+    if is_less(new.1, old.1) || is_less(old.1, new.1) {
+        return new.1 < old.1;
+    }
+    if is_less(new.0, old.0) || is_less(old.0, new.0) { new.0 < old.0 } else { new.1 < old.1 && new.0 <= old.0 }
+}
+
+/// Whether PostgreSQL would keep the rows of the first of two sides of a join in a hash table, not those of the second, and
+/// what it would expect of that if they are small. All rows of the first side are given if `is_left`.
+pub fn hashed(a: Side, b: Side, is_left: bool) -> (bool, Option<Guess>) {
+    let (Some(left), Some(right)) = (a.guess, b.guess) else {
+        return (a.rows < b.rows || a.rows == b.rows && a.is_unique && !b.is_unique, None);
+    };
+    let (old, new) = (joining((b, right), (a, left), None), if is_left { hashing((a, left), (b, right), None) } else { joining((a, left), (b, right), None) });
+    let is_new = is_better(new, old);
+    let (start, total) = if is_new { new } else { old };
+    (is_new, joined(a, b).map(|rows| Guess { rows, start, total }))
+}
+
+/// How many rows PostgreSQL expects of a join by equal keys.
+fn joined(a: Side, b: Side) -> Option<f64> {
+    let (left, right) = (a.guess?.rows, b.guess?.rows);
+    let (key, other) = (a.key(left), b.key(right));
+    let share = if key.refers == Some(other.place) {
+        1.0 / other.tuples.max(1.0)
+    } else if other.refers == Some(key.place) {
+        1.0 / key.tuples.max(1.0)
+    } else {
+        share_of(key, other)
+    };
+    Some(whole(left * right * share))
+}
+
+/// The same as `is_unique`, also for a join that finds at most one row for each of the side that has them.
+pub fn is_keyed(plan: &Plan, keys: &[X]) -> bool {
+    let columns: Vec<usize> = keys.iter().filter_map(|x| if let X::Col(c) = x { Some(*c) } else { None }).collect();
+    if columns.is_empty() || columns.len() != keys.len() {
+        return false;
+    }
+    match plan {
+        Plan::Join(j) if !j.is_full => {
+            let width = j.outer_columns.len();
+            let of = |list: &[usize], from: usize| columns.iter().filter_map(|c| list.get(c.checked_sub(from)?)).map(|c| X::Col(*c)).collect::<Vec<X>>();
+            let (first, second) = (of(&j.outer_columns, 0), of(&j.inner_columns, width));
+            first.len() == keys.len() && is_keyed(&j.outer, &first) && is_keyed(&j.inner, &j.inner_keys)
+                || second.len() == keys.len() && !j.is_left && is_keyed(&j.inner, &second) && is_keyed(&j.outer, &j.outer_keys)
+        }
+        plan => is_unique(plan, &columns),
+    }
 }
 
 /// Whether no two rows of a plan have the same values, none of them null, in some of its columns.

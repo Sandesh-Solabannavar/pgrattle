@@ -1,0 +1,72 @@
+-- Functions and unnest whose rows have one column, and functions with one result that is a row.
+create type one as (name text); create type two as (a int,b int);
+create table t1(x int); create table t2(x int,y int);
+create function f1() returns setof one language sql as $$select 'a'::text$$;
+create function f2() returns one language sql as $$select 'a'::text$$;
+create function f3() returns setof t1 language sql as $$select 5$$;
+create function f4() returns t1 language plpgsql as $$declare r t1; begin r.x=3; return r; end$$;
+create function f5(anyarray) returns setof anyelement language sql as $$select unnest($1)$$;
+create function f6(out x int, out y int) returns setof record language sql as $$select 1,2$$;
+create function f7(anyelement) returns anyelement language sql as $$select $1$$;
+create function f8(anyarray) returns setof anyelement language plpgsql as $$begin return query select unnest($1); end$$;
+select * from f1(); select * from f2(); select * from f3(); select * from f4();
+select * from f1() x(q); select * from f2() with ordinality; select * from f3() x; select x from f3() x; select x.x from f3() x;
+select * from f5(array[row('a')::one]); select * from f5(array[row(1,2)::two]); select * from f5(array[1]);
+select * from f7(row('a')::one); select * from f7(row(1,2)::two); select * from f7(row(1)::t1);
+select * from f8(array[row('a')::one]); select * from f8(array[row(1,2)::two]);
+select * from unnest(array[row('a')::one]); select * from unnest(array[row(1)::t1]); select * from unnest(array[row(1)::t1]) with ordinality;
+select x from unnest(array[row(1)::t1]) x; select x.x from unnest(array[row(1)::t1]) x; select name from unnest(array[row('a')::one]) x;select x.name from unnest(array[row('a')::one]) x;
+select * from unnest(array[row('a')::one], array[1,2]); select * from unnest(array[1,2],array[row('a')::one]); 
+select * from rows from(unnest(array[row('a')::one]), f1(), generate_series(1,2));
+select * from unnest(array[row('a')::one, null, row(null)::one]); select * from unnest(array[row('a')::one]) x(z);
+select (unnest(array[row('a')::one])).*; select (f1()).*; select (f5(array[row('a')::one])).name;
+select * from jsonb_populate_record(null::one,'{"name":"q"}'); select * from jsonb_populate_recordset(null::one,'[{"name":"q"},{"name":"r"}]');
+select * from json_populate_recordset(null::t1,'[{"x":1}]'); select * from (values(row('a')::one)) v; select * from f7(null::one);
+select * from pg_catalog.array_agg(1); select * from coalesce(row('a')::one,null); select * from cast(row('a') as one);
+create domain done as one; select * from unnest(array[row('a')::done]);
+select t.* from (select row(1)::t1 as t) s; select (t).* from (select row(1)::t1 as t) s;
+insert into t1 values(1),(2); select * from unnest((select array_agg(t1) from t1)); select u.x from unnest((select array_agg(t1) from t1)) u;
+alter table t2 drop column y; insert into t2 values(7); select * from unnest((select array_agg(t2) from t2)); select * from f7((select t2 from t2));
+select f1(); select f2(); select f3(); select x from f3() x; select f3() from generate_series(1,2); select (f3()).x;
+create function g1(out r t1) returns setof t1 language sql as $$select row(4)::t1$$; select g1(); select * from g1(); select (g1()).*;
+create function g2(out r t1) language sql as $$select row(4)::t1$$; select g2(); select * from g2(); select (g2()).*;
+create function g3() returns table(z t1) language plpgsql as $$begin z:=row(1); return next; return query select row(2)::t1; end$$; select g3(); select * from g3(); select (g3()).*;
+create type nest as (o one); create function g4() returns setof nest language sql as $$select row('k')::one$$; select g4(); select * from g4(); select (g4()).*; select ((g4()).o).*;
+create function g5() returns setof nest language plpgsql as $$begin return query select row('k')::one; return query execute 'select 1'; end$$; select * from g5();
+create function g6() returns setof nest language plpgsql as $$declare n nest; begin n.o.name='h'; return next n; end$$; select g6(); select * from g6(); select (g6()).*;
+select * from unnest(array[row(row('b')::one)::nest]); select o.* from unnest(array[row(row('b')::one)::nest]) x(o); select (o).* from unnest(array[row(row('b')::one)::nest]) x(o);
+select unnest(array[row(row('b')::one)::nest]); 
+update t1 set x=x returning t1.*; select nope.* from t1; select x.* from t1; 
+create type publisher as (name varchar(255)); create type label as (name varchar(255), value varchar(255));
+create table book(id bigint primary key, title varchar(255), publishers publisher[], labels label[]);
+insert into book values(1,'book1','{}','{}'),(2,'book2','{"(abc)",NULL,"(def)"}','{"(k1,v1)",NULL,"(k2,v2)"}'),(3,'book3',null,null);
+select * from book;
+select b.id,p.name,l.name,l.value from book b join lateral unnest(b.publishers) p on true join lateral unnest(b.labels) l on true order by b.id,p.name nulls first,l.name nulls first,l.value nulls first;
+select b.id,p.ordinality,p.name from book b join lateral unnest(b.publishers) with ordinality p on true order by b.id,p.ordinality;
+select b.id,p.ordinality,p.name from book b left join lateral unnest(b.publishers) with ordinality p(name,ordinality) on true order by b.id,p.ordinality;
+prepare q(bigint,text,publisher[],label[]) as insert into book values($1,$2,$3,$4);
+execute q(4,'x','{"(abc)",NULL,"(def)"}','{"(k1,v1)",NULL,"(k2,v2)"}');
+select * from book where id=4;
+create function all_items() return refcursor as 'select 1' language sql;
+create function all_items() return 1 language sql;
+
+-- What frameworks do to the catalogs and ask of them.
+create table grown (id serial primary key, name varchar(10), n numeric(5,2), check (grown is not null), check (n > 0));
+insert into grown (name, n) values ('a', 1.5), ('b', 2);
+do $$
+declare
+    seq oid := pg_get_serial_sequence('grown', 'id')::regclass; place smallint;
+begin
+    select attnum into place from pg_attribute where attrelid = 'grown'::regclass and attname = 'id';
+    alter table grown alter id drop default;
+    update pg_depend set deptype = 'i' where (classid, objid, objsubid) = ('pg_class'::regclass, seq, 0) and deptype = 'a';
+    update pg_attribute set attidentity = 'd' where attrelid = 'grown'::regclass and attname = 'id';
+end $$;
+insert into grown (name, n) values ('c', 3) returning *;
+select column_name, is_identity, identity_generation, column_default from information_schema.columns where table_name = 'grown' order by ordinal_position;
+update pg_attribute set atttypmod = 24 where attrelid = 'grown'::regclass and attname = 'name';
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'grown'::regclass and attnum > 0 order by attnum;
+insert into grown (name, n) values ('twelve chars', 3) returning name;
+select conname, contype, conkey, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'grown'::regclass order by conname;
+create index grown_name on grown (name collate "C" desc, lower(name), n) where n > 1;
+select k, pg_get_indexdef('grown_name'::regclass, k, false), pg_get_indexdef('grown_name'::regclass, k, true) from generate_series(0, 4) k;
