@@ -19,6 +19,9 @@ backup() { "$bin/pg_basebackup" -h "$d" -p $a -U postgres -c fast "$@" 2>&1; }
 
 mkdir "$d/space" "$d/space2"; start $a -c max_wal_senders=3
 at $a -c "create table t(id int primary key, x text); insert into t select g, 'x' || g from generate_series(1, 1000) g; create publication pub for table t; select pg_create_physical_replication_slot('phys', true)" > /dev/null
+# Who takes a backup may be slow. Only who reads the log has to answer in time.
+at $a -c "create table slow as select md5(g::text) || md5((-g)::text) as x from generate_series(1, 400000) g"
+size=$(PGOPTIONS="-c wal_sender_timeout=1500ms" backup -D - -Ft -X none | (sleep 4; wc -c)); is "a backup into something slow" "$(( size > 25000000 )) $size" "1 $size"; at $a -c "drop table slow"
 at $a -c "create tablespace own location '$d/space'"; at $a -c "create database elsewhere tablespace own oid 70000"
 
 # Backups that are packed on the way or stay on the server. PostgreSQL's own programs check them.
@@ -44,6 +47,21 @@ at $a -c "insert into t values (2000)"; until_is "with both there" $c "select ma
 stop $b; at $a -c "insert into t values (3000)"; sleep 1.5
 is "not without the standby" "$(at $c -c "select max(id) from t"; at $a -c "select pg_get_replication_slots() is null" | wc -l)" $'2000\n'"$(at $a -c "select pg_get_replication_slots() is null" | wc -l)"
 start $b -c hot_standby_feedback=on -c sync_replication_slots=on; until_is "with it again" $c "select max(id) from t" 3000
+
+# A server that falls silent, as one does whose network is gone, holds nobody up for longer than the settings say.
+for p in $a $b $c; do at $p -c "alter system set wal_sender_timeout = '1500ms'" -c "alter system set wal_receiver_timeout = '1500ms'" -c "select pg_reload_conf()" > /dev/null; done
+gone() { for _ in $(seq 100); do grep -q "$2" "$d/$1.log" && { echo "ok: $2"; return; }; sleep 0.1; done; is "$2" "" "in the log of $1"; }
+sleep 0.5; kill -STOP "$(cat "$d/$a.pid")"; gone $b "terminating walreceiver due to timeout"; gone $c "terminating logical replication worker due to timeout"
+kill -CONT "$(cat "$d/$a.pid")"; until_is "both are back" $a "select count(*) from pg_stat_replication where state = 'streaming'" 2
+kill -STOP "$(cat "$d/$b.pid")"; at $a -c "create table much as select repeat(md5(g::text), 30) as x from generate_series(1, 40000) g"
+until_is "a standby that takes no more" $a "select count(*) from pg_stat_replication where application_name <> 'sub'" 0
+kill -CONT "$(cat "$d/$b.pid")"; until_is "and has it all later" $b "select count(*) from much" 40000
+is "nothing after half a message" "$(grep "broken message" "$d/$b.log")" ""
+# One that answers but takes nothing for a while isn't silent.
+sender="select pid from pg_stat_replication where application_name <> 'sub'"; before=$(at $a -c "$sender"); at $b -c "select pg_wal_replay_pause()"
+at $a -c "insert into much select x from much" -c "insert into much select x from much" -c "delete from much where ctid >= '(0,0)'"; sleep 5
+is "a standby that is busy" "$(at $a -c "$sender")" "$before"; at $b -c "select pg_wal_replay_resume()"; until_is "and has that too" $b "select count(*) from much" 0
+for p in $a $b $c; do at $p -c "alter system reset wal_sender_timeout" -c "alter system reset wal_receiver_timeout" -c "select pg_reload_conf()" > /dev/null; done
 
 # A standby's own slots: its readers get what the primary logs, also after it has become the primary itself.
 recv() { timeout "${T:-20}" "$bin/pg_recvlogical" -h 127.0.0.1 -p $b -U postgres -d postgres -S "$1" --start -f - --no-loop -o include-xids=0 -o skip-empty-xacts=1 "${@:2}" 2>&1; }

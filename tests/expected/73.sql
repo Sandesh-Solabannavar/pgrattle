@@ -1,0 +1,33 @@
+-- Switches that keep the planner from some plans.
+create table a (id int primary key, n int); create table b (id int primary key, a int, n int); create index on b (a);
+insert into a select i, i % 10 from generate_series(1, 5000) i; insert into b select i, i % 5000, i from generate_series(1, 20000) i;
+analyze a, b;
+explain (costs off) select * from a join b on b.a = a.id where a.id < 10;
+set enable_nestloop = off; set enable_mergejoin = off;
+explain (costs off) select * from a join b on b.a = a.id where a.id < 10;
+select count(*), sum(b.n) from a join b on b.a = a.id where a.id < 10;
+select count(*) from a where not exists (select 1 from b where b.a = a.id) and a.n = 3;
+reset enable_nestloop; set enable_hashjoin = off;
+select count(*), sum(b.n) from a join b on b.a = a.id;
+reset all;
+create table p (k int, v int) partition by range (k);
+create table p1 partition of p for values from (0) to (10);
+create table p2 partition of p for values from (10) to (20);
+insert into p values (1, 1), (11, 2);
+explain (costs off) select * from p where k = 11;
+set enable_partition_pruning = off;
+explain (costs off) select * from p where k = 11;
+select * from p where k = 11;
+prepare q(int) as select * from p where k = $1;
+execute q(11);
+set plan_cache_mode = force_generic_plan;
+execute q(11);
+reset all;
+-- One thread or more give the same.
+create table big as select i % 1000 as g, i as n from generate_series(1, 300000) i;
+set max_parallel_workers_per_gather = 0; set max_parallel_maintenance_workers = 0;
+select count(*), sum(n), max(g) from big;
+create index on big using gin ((array[g]));
+select count(*) from (select g, sum(n) from big group by g) x;
+set max_parallel_workers_per_gather = 1;
+select count(*), sum(n), max(g) from big;

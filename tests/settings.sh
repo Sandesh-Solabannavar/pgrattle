@@ -95,4 +95,20 @@ stop; start -c shared_preload_libraries=pg_prewarm; is "it is read again" "$(for
 stop; is "without a server" "$(printf 'select 1 as a, null as b;\nselect nope\n;' | "$binary" --single -D "$d/data" postgres 2> /dev/null | tr '\t' ' ' | grep -v stand-alone)" \
   $'\nbackend>   1: a (typeid = 23, len = 4, typmod = -1, byval = t)\n  2: b (typeid = 25, len = -1, typmod = -1, byval = f)\n ----\n  1: a = "1" (typeid = 23, len = 4, typmod = -1, byval = t)\n ----\nbackend> backend> backend> '
 chmod 755 "$d/data"; is "a folder open to others" "$("$binary" -D "$d/data" -p $port 2>&1 | grep -o 'FATAL.*' | sed 's/".*"/THIS/')" 'FATAL:  data directory THIS has invalid permissions'; chmod 700 "$d/data"
+
+# Signals, and PostgreSQL's own pg_ctl, which sends them.
+ctl=$(ls -d /usr/lib/postgresql/*/bin/pg_ctl | tail -1); export PGHOST=$d; log=$d/ctl.log
+run() { "$ctl" -D "$d/data" -p "$binary" -l "$log" -o "-p $port -k $d" -s -w "$@" 2>&1; echo $?; }
+pid() { head -1 "$d/data/postmaster.pid"; }
+gone() { for _ in $(seq 100); do [[ -e $d/data/postmaster.pid ]] || { echo gone; return; }; sleep 0.05; done; echo still; }
+: > "$log"; is "pg_ctl start" "$(run start; at -c 'create table public.kept as select 1 as a')" 0
+is "pg_ctl status" "$("$ctl" -D "$d/data" status | head -1)" "pg_ctl: server is running (PID: $(pid))"
+echo "work_mem = 9MB" >> "$d/data/postgresql.conf"; is "pg_ctl reload" "$(run reload; sleep 0.3; at -c 'show work_mem')" $'0\n9MB'
+is "pg_ctl promote" "$(run promote)" $'pg_ctl: cannot promote server; server is not in standby mode\n1'
+(at -c 'select pg_sleep(1.5), 7' > "$d/slept") & sleep 0.5; kill -TERM "$(pid)"; sleep 0.3
+is "nobody comes in any more" "$(at -c 'select 1' | grep -c 'the database system is shutting down')" 1; is "SIGTERM waits for a client" "$(gone; cat "$d/slept")" $'gone\n|7'
+run start > /dev/null; (at -c 'select pg_sleep(20)' > "$d/slept") & sleep 0.5; kill -TERM "$(pid)"; sleep 0.3; kill -INT "$(pid)"
+is "SIGINT doesn't" "$(gone; head -1 "$d/slept")" $'gone\nFATAL:  terminating connection due to administrator command'
+is "none of these was a crash" "$(run start; grep -c 'not properly shut down' "$log"; run -m immediate stop; run start; grep -c 'not properly shut down' "$log"; at -c 'table public.kept')" $'0\n0\n0\n0\n1\n1'
+is "pg_ctl restart and stop" "$(run restart; run stop; ls "$d/data/postmaster.pid" 2> /dev/null)" $'0\n0'
 [[ $failed == 0 ]] && echo "settings: passed" || { echo "settings: FAILED"; exit 1; }

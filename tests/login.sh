@@ -43,7 +43,7 @@ done <<'E'
 -E SJIS|"SJIS" is not a valid server encoding name
 -E LATIN1 --locale C --locale-provider builtin --builtin-locale C.UTF-8|requires encoding "UTF-8"
 -A scram-sha-256|must specify a password
--A peer|invalid authentication method "peer"
+--auth-host peer|invalid authentication method "peer" for "host" connections
 -U pg_me|role names cannot begin with "pg_"
 -c foo=bar|foo
 -c work_mem=x|invalid value for parameter "work_mem"

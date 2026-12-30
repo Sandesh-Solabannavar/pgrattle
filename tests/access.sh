@@ -44,13 +44,28 @@ is "patterns" "bob " "$(q "user=bob dbname=shop")"
 is "a host by name" "*pg_hba.conf rejects*" "$(q "user=bob")"
 is "as rows" "1|pg_hba.conf|1|{all}|{postgres}|all||trust 2|10.conf|1|{shop,workshop}|{ann}|samehost||trust 3|pg_hba.conf|4|{/shop\$}|{/^b.b}|samenet||trust 4|pg_hba.conf|5|{all}|{bob}|localhost||reject " \
     "$(q user=postgres "select rule_number, regexp_replace(file_name, '.*/', ''), line_number, database, user_name, address, netmask, auth_method from pg_hba_file_rules")"
-rules "host all postgres 127.0.0.1/32 trust" "host all all 1.2.3.4/33 trust" "local all all peer" "local all all trust map=x" "hosts all all" "include gone" "host @gone all all trust"
-is "what is wrong" "invalid CIDR mask in address \"1.2.3.4/33\"|invalid authentication method \"peer\": not supported by this build|*map*is only valid for*|invalid connection type \"hosts\"|could not open file \"*/gone\": No such file or directory|could not open file*" \
-    "$(rules "host all all 1.2.3.4/33 trust" "local all all peer" "local all all trust map=x" "hosts all all" "include gone" "host @gone all all trust" > /dev/null; cp "$d/data/pg_hba.conf" "$d/bad"; rules "host all all all trust"
+rules "host all postgres 127.0.0.1/32 trust" "host all all 1.2.3.4/33 trust" "host all all all peer" "local all all trust map=x" "hosts all all" "include gone" "host @gone all all trust"
+is "what is wrong" "invalid CIDR mask in address \"1.2.3.4/33\"|peer authentication is only supported on local sockets|*map*is only valid for*|invalid connection type \"hosts\"|could not open file \"*/gone\": No such file or directory|could not open file*" \
+    "$(rules "host all all 1.2.3.4/33 trust" "host all all all peer" "local all all trust map=x" "hosts all all" "include gone" "host @gone all all trust" > /dev/null; cp "$d/data/pg_hba.conf" "$d/bad"; rules "host all all all trust"
        q user=postgres "select 1" > /dev/null; (sleep 0.6; cp "$d/bad" "$d/data/pg_hba.conf") & q user=postgres "select string_agg(error, '|') from pg_sleep(1), lateral (select error, pg_sleep(0) from pg_hba_file_rules) x")"
 is "nobody comes in with those" "*could not load pg_hba.conf*" "$(q user=postgres)"
 printf 'm "a b" ann\nm /^(.*)@x$ \\1\nshort line\n' > "$d/data/pg_ident.conf"; rules "host all all all trust"
 is "names" "1|m|a b|ann| 2|m|/^(.\*)@x\$|\\\\1| ||||missing entry at end of line " "$(q user=postgres "select map_number, map_name, sys_name, pg_username, error from pg_ident_file_mappings")"
+# Who another program says that someone is.
+me=$(id -un); cp "$d/data/pg_ident.conf" "$d/ident"; stop; start -k "$d"; l() { q "host=$d $1" "select current_user, system_user"; }
+rules "local all bob peer map=m" "local all all peer" "host all postgres all trust" "host all all all ident map=n"
+printf 'm %s bob\nn /^x(.*) \\1\n' "$me" > "$d/data/pg_ident.conf"
+is "a peer by its map" "bob|peer:$me " "$(l user=bob)"
+is "a peer with another name" '*Peer authentication failed for user "ann"*' "$(l user=ann)"
+is "why" 1 "$(grep -c "provided user name (ann) and authenticated user name ($me) do not match" "$d/log")"
+q user=postgres "create role \"$me\" login" > /dev/null; is "a peer with its name" "$me|peer:$me " "$(l "user=$me")"
+is "nobody to ask" '*Ident authentication failed for user "ann"*' "$(q user=ann)"
+if perl -MIO::Socket::INET -e 1 2> /dev/null && [[ $me == root ]]; then
+    perl -MIO::Socket::INET -e '$l = IO::Socket::INET->new(LocalPort => 113, Listen => 1, ReuseAddr => 1); while ($c = $l->accept) { $q = <$c>; $q =~ s/\s*$//; print $c "$q : USERID : UNIX : xann\r\n"; close $c }' & sleep 0.5
+    is "one who asks says so" "ann|ident:xann " "$(q user=ann "select current_user, system_user")"
+    is "and for nobody else" '*Ident authentication failed for user "bob"*' "$(q user=bob)"
+fi
+cp "$d/ident" "$d/data/pg_ident.conf"
 stop
 
 # Certificates.

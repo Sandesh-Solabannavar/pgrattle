@@ -7,7 +7,7 @@ start() { # start NAME PORT
     for _ in $(seq 100); do grep -q ready "$d/$1.log" && return; sleep 0.05; done
     echo "$1 did not start: $(cat "$d/$1.log")"
 }
-stop() { local p=pid_$1; kill ${!p}; wait ${!p} 2>/dev/null; }
+stop() { local p=pid_$1; kill -INT ${!p}; wait ${!p} 2>/dev/null; }
 q() { local port=$1; shift; PGCONNECT_TIMEOUT=5 psql -X -w "host=127.0.0.1 port=$port user=${user:-postgres} dbname=postgres" -At "$@" 2>&1; }
 is() { # is NAME WANTED GOT
     [[ $3 == "$2" || $3 == $2 ]] || { echo "$1: wanted $2"; echo "  got ${3:0:600}"; failed=1; }
@@ -127,7 +127,9 @@ is "a cancelled one" "*canceling statement due to statement timeout*" "$(q $b -c
 (echo "select count(*) from t;"; sleep 1.5; echo "select count(*) from t;"; echo "begin; select count(*) from t;"; sleep 1.5; echo "select count(*) from t; rollback; select count(*) from t;") | q $b > "$d/lost" & asker=$!
 sleep 0.6; stop a; start a $a; sleep 1.5; stop a; start a $a; wait $asker
 is "a lost server" "997 997 BEGIN 997 *server closed the connection unexpectedly*ROLLBACK 997" "$(tr '\n' ' ' < "$d/lost" | sed 's/ $//')"
-stop a
+kill -STOP $pid_a # It takes connections, and never answers.
+is "a silent server can be given up" "SET*canceling statement due to statement timeout" "$(q $b -c "set statement_timeout = 700" -c "select count(*) from t" | tr '\n' ' ' | sed 's/ $//')"
+kill -CONT $pid_a; stop a
 is "no server" '*could not connect to server "far"*' "$(q $b -c "select count(*) from t")"
 # Files.
 printf 'id;name\n1;one\n2;"t;wo"\n3;\n' > "$d/f.csv"

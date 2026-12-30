@@ -283,6 +283,25 @@ for end in commit rollback; do
   is "names after a $end" "$(sort <<< "$got" | paste -sd,)" "$([[ $end == commit ]] && echo '0 given,1' || echo '0,1 given')"
   db -c 'drop table wanted, given'
 done
+# A row's partition is locked when it goes there, and what has become of it meanwhile counts.
+db -c 'create table pp (a int, n int) partition by range (a)' -c 'create table pp1 partition of pp for values from (0) to (10)' -c 'create table pp_rest partition of pp default'
+(printf '%s\n' 'begin;' 'alter table pp1 add constraint low check (n < 5);' 'create index late on pp1 (n);' '\! sleep 1' 'commit;' | db) & sleep 0.4
+is 'a row waits only for its partition' "$(db -c "set lock_timeout = '200ms'" -c 'insert into pp values (50, 9)' 2>&1)" ''
+is 'and meets the checks that it has then' "$(db -c 'insert into pp values (1, 9)' 2>&1 | grep -c '"low"')" 1; wait
+db -c 'insert into pp values (1, 4)'
+is 'and goes into new indexes' "$(db -c 'set enable_seqscan = off' -c 'select a from pp1 where n = 4')" 1
+(printf '%s\n' 'begin;' 'insert into pp values (2, 2);' '\! sleep 1' 'savepoint s;' 'insert into pp values (60, 1);' 'rollback to s;' '\! sleep 1' 'commit;' | db) & sleep 0.4
+is 'a transaction keeps that lock' "$(db -c "set lock_timeout = '200ms'" -c begin -c 'lock table pp1 in share mode' 2>&1 | grep -c 'lock timeout')" 1; sleep 1.1
+is 'but not one from after a savepoint' "$(db -c "set lock_timeout = '200ms'" -c begin -c 'lock table pp_rest in share mode' -c commit 2>&1)" ''; wait
+is 'and lets go of it at its end' "$(db -c "set lock_timeout = '200ms'" -c 'begin' -c 'lock table pp1' -c 'commit' 2>&1)" ''
+db -c 'drop table pp'
+# A session ends even while its client takes nothing of a long answer, and with its client if that is asked for.
+gone() { for _ in $(seq 40); do [ "$(db -c "select count(*) from pg_stat_activity where application_name = '$1'")" = 0 ] && { echo 0; return; }; sleep 0.1; done; echo 1; }
+stuck() { (PGAPPNAME=stuck db "$@" -c "copy (select repeat('x', 1000) from generate_series(1, 200000)) to stdout" 2> /dev/null | sleep 7) & sleep 1; }
+stuck; is 'a client that takes nothing keeps its session' "$(gone stuck)" 1
+is 'but not one that is terminated' "$(db -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'stuck'"; gone stuck)" "$(printf 't\n0')"; wait
+PGAPPNAME=left psql -X -qAt -h 127.0.0.1 -p "$port" -U postgres postgres -c 'set client_connection_check_interval = 100' -c 'select pg_sleep(9)' > /dev/null 2>&1 & left=$!; disown; sleep 0.6; kill -9 $left
+is 'one that is gone is noticed while its statement runs' "$(gone left)" 0
 # Serializable transactions: each of two reads what the other changes, so that only one may commit.
 db -c 'drop table if exists w' 2> /dev/null
 db -c 'create table w (id int primary key, g int, n int)' -c 'create index on w (g)' -c 'insert into w select i, i % 10, 100 from generate_series(1, 2000) i'

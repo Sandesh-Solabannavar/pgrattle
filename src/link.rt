@@ -53,6 +53,9 @@ pub struct Link {
     pub is_sound: bool,
 }
 
+/// How long a wait for another server lasts until the thread looks whether it is still wanted.
+const PAUSE: Duration = Duration::from_millis(100);
+
 fn lost<T>(e: io::Error) -> Res<T> {
     if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) {
         return err("08006", "server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally\n\tbefore or while processing the request.".to_string());
@@ -216,7 +219,17 @@ impl Link {
                 }
             }
         };
-        let open = |wants_tls: bool, needs_tls: bool| Link::open_once(asked, app, wants_tls, needs_tls, trust.as_ref(), me.as_ref());
+        let open = |wants_tls: bool, needs_tls: bool| {
+            // One that follows a server which never answers has to see some time that it is no longer wanted.
+            let usual = if *crate::peers::me().kind.lock() == "client backend" { 0 } else { 60 };
+            let most = of("connect_timeout").and_then(|t| t.trim().parse().ok()).filter(|t| *t > 0).unwrap_or(usual);
+            let until = Some(Instant::now() + Duration::from_secs(most)).filter(|_| most > 0);
+            let link = crate::socket::connecting(until, || Link::open_once(asked, app, wants_tls, needs_tls, trust.as_ref(), me.as_ref(), until));
+            if link.is_err() {
+                crate::peers::me().check()?;
+            }
+            link
+        };
         let is_refusal = |e: &PgErr| e.code == "28000" || e.msg.contains("SSL");
         match mode {
             _ if host.starts_with('/') => open(false, false),
@@ -232,7 +245,7 @@ impl Link {
     }
 
     #[unconfined]
-    fn open_once(asked: &[(String, String)], app: &str, wants_tls: bool, needs_tls: bool, trust: Option<&Trust>, me: Option<&Identity>) -> Res<Link> {
+    fn open_once(asked: &[(String, String)], app: &str, wants_tls: bool, needs_tls: bool, trust: Option<&Trust>, me: Option<&Identity>, until: Option<Instant>) -> Res<Link> {
         let of = |name: &str| asked.iter().rev().find(|p| p.0 == name).map(|p| p.1.as_str()).filter(|v| !v.is_empty());
         let first = |name: &str| of(name).and_then(|h| h.split(',').next());
         let host = first("hostaddr").or(first("host")).unwrap_or("127.0.0.1");
@@ -241,7 +254,6 @@ impl Link {
         let is_local = host.starts_with('/');
         let place = if is_local { format!("connection to server on socket \"{host}/.s.PGSQL.{number}\" failed") } else { format!("connection to server at \"{host}\", port {number} failed") };
         let refuse = |e: String| err::<Link>("08001", format!("{place}: {e}"));
-        let patience = Duration::from_secs(of("connect_timeout").and_then(|t| t.parse().ok()).filter(|t| *t > 0).unwrap_or(20));
         let mut result = Err(io::Error::other("no address found"));
         if is_local {
             result = UnixStream::connect(format!("{host}/.s.PGSQL.{number}")).map(Socket::Unix);
@@ -251,7 +263,18 @@ impl Link {
                 Err(e) => return refuse(format!("could not translate host name: {e}")),
             };
             for address in found {
-                result = TcpStream::connect_timeout(&address, patience).map(Socket::Tcp);
+                // As long as Linux itself would try, in pieces, so that the statement can be cancelled meanwhile.
+                let end = until.unwrap_or_else(|| Instant::now() + Duration::from_secs(130));
+                let mut piece = Duration::from_secs(1);
+                loop {
+                    let left = end.saturating_duration_since(Instant::now());
+                    result = TcpStream::connect_timeout(&address, piece.min(left).max(Duration::from_millis(1))).map(Socket::Tcp);
+                    let is_late = result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
+                    if !is_late || left <= piece || crate::peers::me().wants_end() {
+                        break;
+                    }
+                    piece *= 2;
+                }
                 if result.is_ok() {
                     break;
                 }
@@ -265,7 +288,9 @@ impl Link {
             Ok(Some((ip, port))) => Ok(SocketAddr::new(ip, port)),
             _ => Err(format!("{host}/.s.PGSQL.{number}")),
         };
-        let made = output.set_read_timeout(Some(patience)).and_then(|_| output.try_clone());
+        let number = |name: &str| of(name).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        output.tune(["keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout"].map(number));
+        let made = output.set_read_timeout(Some(PAUSE)).and_then(|_| output.try_clone());
         let mut input = match made {
             Ok(input) => input,
             Err(e) => return refuse(e.to_string()),
@@ -325,7 +350,6 @@ impl Link {
             e.msg = format!("{place}: {}", e.msg.trim_start_matches(": "));
             return Err(e);
         }
-        link.patience(None)?;
         Ok(link)
     }
 
@@ -484,9 +508,9 @@ impl Link {
         Ok(())
     }
 
-    /// How long a read may take. None is forever.
-    pub fn patience(&mut self, time: Option<Duration>) -> Res<()> {
-        self.output.set_read_timeout(time).or_else(lost)
+    /// How long `has_more` waits.
+    pub fn patience(&mut self, time: Duration) -> Res<()> {
+        self.output.set_read_timeout(Some(time)).or_else(lost)
     }
 
     fn put(&mut self, kind: u8, body: &[u8]) {
@@ -514,16 +538,25 @@ impl Link {
         self.flush()
     }
 
-    /// Reads the rest of a message, which may take longer than the wait for a new one.
+    /// Reads a part of a message, for as long as the statement may take. If the message `has_begun`, what follows the log
+    /// of another server doesn't wait for more of it for longer than it may be silent.
     #[unconfined]
-    fn fill(&mut self, out: &mut [u8]) -> Res<()> {
-        let since = Instant::now();
+    fn fill(&mut self, out: &mut [u8], has_begun: bool) -> Res<()> {
+        let me = crate::peers::me();
+        let is_follower = has_begun && *me.kind.lock() != "client backend";
+        let mut since = Instant::now();
         let mut filled = 0;
         while let Some(rest) = out.get_mut(filled..).filter(|r| !r.is_empty()) {
             match self.input.read(rest) {
                 Ok(0) => return lost(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                Ok(n) => filled += n,
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) && since.elapsed() < Duration::from_secs(60) => {}
+                Ok(n) => (filled, since) = (filled + n, Instant::now()),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                    me.check()?;
+                    let most = if is_follower { crate::settings::read_amount(&crate::config::get("wal_receiver_timeout"), "ms").unwrap_or(60_000.0) } else { 0.0 };
+                    if most > 0.0 && since.elapsed().as_secs_f64() * 1000.0 > most {
+                        return lost(e);
+                    }
+                }
                 Err(e) => return lost(e),
             }
         }
@@ -532,13 +565,13 @@ impl Link {
 
     pub fn read(&mut self) -> Res<(u8, Vec<u8>)> {
         let mut head = [0; 5];
-        self.fill(&mut head)?;
+        self.fill(&mut head, !self.is_idle())?;
         let size = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         if !(4..=1 << 30).contains(&size) {
             return cut();
         }
         let mut body = vec![0; size - 4];
-        self.fill(&mut body)?;
+        self.fill(&mut body, true)?;
         Ok((head[0], body))
     }
 
