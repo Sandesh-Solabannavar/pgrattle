@@ -2,6 +2,7 @@
 
 use crate::tally::{self, Numbers};
 use crate::db::Db;
+use crate::heap::Table;
 use crate::locks::Want;
 use crate::types::{PgErr, Res, err, err_detail};
 use crate::socket::Socket;
@@ -9,7 +10,7 @@ use crate::suites::Kind;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Shutdown};
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -92,6 +93,12 @@ pub struct Peer {
     patience: AtomicI64,
     /// Since when it waits for a lock, or 0, and less than that once the log knows.
     waits: AtomicI64,
+    /// From when on its client is looked for while its statement runs, or 0.
+    looks: AtomicI64,
+    /// What the kernel was told last about asking for its client.
+    tcp: Mutex<[u32; 4]>,
+    /// Whether it sends the log, whose reader has to say something now and then.
+    pub sends_log: AtomicBool,
     /// How many savepoints its transaction has.
     pub depth: AtomicU32,
     /// The first id of its latest transaction that wrote.
@@ -102,6 +109,8 @@ pub struct Peer {
     awaited: Mutex<Option<String>>,
     /// The tables that it has locked with `LOCK`, and how strongly.
     pub tables: Mutex<Vec<(u32, u8)>>,
+    /// The locks that a running statement took of partitions, and how strongly, until the session has them.
+    pub late: Mutex<Vec<(Arc<Table>, u8)>>,
     pub doing: Mutex<Doing>,
     /// Which channels it listens to.
     pub channels: Mutex<Vec<String>>,
@@ -146,15 +155,19 @@ impl Peer {
             deadline: AtomicI64::new(0),
             idle_end: AtomicI64::new(0),
             transaction_end: AtomicI64::new(0),
+            looks: AtomicI64::new(0),
+            tcp: Mutex::new([0; 4]),
             doing: Mutex::new(Doing { state: "active", ..Doing::default() }),
             channels: Mutex::new(Vec::new()),
             patience: AtomicI64::new(0),
             waits: AtomicI64::new(0),
+            sends_log: AtomicBool::new(false),
             depth: AtomicU32::new(0),
             xid: AtomicU64::new(0),
             want: Mutex::new(None),
             awaited: Mutex::new(None),
             tables: Mutex::new(Vec::new()),
+            late: Mutex::new(Vec::new()),
             inbox: Mutex::default(),
             news: Condvar::new(),
             numbers: Arc::new(Numbers::new()),
@@ -209,6 +222,12 @@ impl Peer {
             return Ok(());
         }
         self.stopped(stop, deadline)
+    }
+
+    /// Whether `check` would fail.
+    pub fn wants_end(&self) -> bool {
+        let deadline = self.deadline.load(Ordering::Relaxed);
+        self.stop.load(Ordering::Relaxed) != 0 || deadline != 0 && deadline <= crate::session::now()
     }
 
     /// Does a part of the statement's work. Only the first thread is told of a cancel, so this has the others end too.
@@ -321,6 +340,28 @@ impl Peer {
         stop(self.pid, 2);
     }
 
+    /// Notes at a statement's start how its client is to be looked for.
+    #[unconfined]
+    pub fn mind_client(&self, now: i64, pause: i64, tcp: [u32; 4]) {
+        self.looks.store(if pause > 0 { now + pause } else { 0 }, Ordering::Relaxed);
+        let mut last = self.tcp.lock();
+        if let (true, Some(stream)) = (*last != tcp, &self.stream) {
+            // Linux's own values, for what has another one.
+            let usual = [7200, 75, 9, 0];
+            stream.tune(std::array::from_fn(|i| if tcp[i] == 0 && last[i] != 0 { usual[i] } else { tcp[i] }));
+        }
+        *last = tcp;
+    }
+
+    /// Ends the session if its client has closed the connection while its statement runs.
+    fn look_for_client(&self, now: i64) {
+        let from = self.looks.load(Ordering::Relaxed);
+        if (1..=now).contains(&from) && !self.is_ending() && self.doing.lock().state == "active" && self.stream.as_ref().is_some_and(|s| s.is_gone()) {
+            *self.last.lock() = Some(Box::new(PgErr::new("08006", "connection to client lost".to_string())));
+            stop(self.pid, 2);
+        }
+    }
+
     pub fn is_ending(&self) -> bool {
         self.stop.load(Ordering::Relaxed) == 2
     }
@@ -346,9 +387,6 @@ pub fn stand_aside(pid: u32, why: u8) {
     let is_busy = why != DATABASE && peer.doing.lock().state == "active";
     stop(pid, if is_busy { 3 } else { 2 });
 }
-
-/// How long a client may take to come in, in microseconds.
-const PATIENCE: i64 = 60_000_000;
 
 static PEERS: OnceLock<Mutex<Vec<Arc<Peer>>>> = OnceLock::new();
 
@@ -382,6 +420,19 @@ pub fn forget() {
 }
 
 /// The session that runs in this thread.
+/// Whether to go on waiting for the other side of a connection, which has taken nothing for so long.
+pub fn may_wait(time: Duration) -> std::io::Result<()> {
+    let Some(me) = ME.with(|m| m.borrow().clone()) else { return Ok(()) };
+    if me.is_ending() {
+        return Err(std::io::ErrorKind::ConnectionAborted.into());
+    }
+    let most = if me.sends_log.load(Ordering::Relaxed) { crate::settings::ask(|s| s.reader_timeout) } else { 0 };
+    if most > 0 && time.as_micros() >= u128::from(most.cast_unsigned()) {
+        return Err(std::io::Error::other("terminating walsender process due to replication timeout"));
+    }
+    Ok(())
+}
+
 pub fn me() -> Arc<Peer> {
     if let Some(me) = ME.with(|m| m.borrow().clone()) {
         return me;
@@ -564,13 +615,15 @@ pub fn watch() {
         std::thread::sleep(Duration::from_millis(50));
         memory.look();
         let now = crate::session::now();
+        let patience = crate::settings::read_amount(&crate::config::get("authentication_timeout"), "s").unwrap_or(60.0) * 1e6;
         for (_, since, stream) in greeting().lock().iter() {
-            if now - since > PATIENCE {
+            if (now - since) as f64 > patience {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
         for peer in all().iter() {
             peer.end_in_time(now);
+            peer.look_for_client(now);
             let since = peer.waits.load(Ordering::Relaxed);
             // shortcut: the server's own deadlock_timeout counts, not one that the session has set.
             if since > 0 && now - since >= crate::settings::in_unit(&crate::config::get("deadlock_timeout"), "ms").parse::<i64>().unwrap_or(1000) * 1000 {
@@ -593,4 +646,16 @@ pub fn watch() {
             }
         }
     });
+}
+
+/// Locks a table that a statement comes to while it runs. The session takes that over when the statement has ended.
+pub fn lock_late(table: &Arc<Table>, strength: u8) -> Res<()> {
+    let me = me();
+    let before = table.guard.held_by(me.pid);
+    let mut has = before;
+    table.lock(strength, &mut has, true)?;
+    if has != before {
+        me.late.lock().push((table.clone(), has));
+    }
+    Ok(())
 }

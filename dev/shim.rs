@@ -43,3 +43,57 @@ pub fn flock(fd: u32, how: u32) -> isize {
     unsafe extern "C" { fn flock(fd: i32, how: i32) -> i32; }
     unsafe { flock(fd as i32, how as i32) as isize }
 }
+pub fn poll(asked: &mut [u8], count: u32, ms: u32) -> isize {
+    unsafe extern "C" { fn poll(asked: *mut u8, count: u64, ms: i32) -> i32; }
+    assert_eq!(asked.len(), count as usize * 8);
+    unsafe { poll(asked.as_mut_ptr(), count as u64, ms as i32) as isize }
+}
+pub fn ioctl_fionread(fd: u32, what: u32, out: &mut [u8]) -> isize {
+    unsafe extern "C" { fn ioctl(fd: i32, what: u64, out: *mut u8) -> i32; }
+    assert_eq!(out.len(), 4);
+    unsafe { ioctl(fd as i32, what as u64, out.as_mut_ptr()) as isize }
+}
+pub fn set_option(fd: u32, level: u32, name: u32, value: Option<&[u8]>, size: u32) -> isize {
+    unsafe extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, size: u32) -> i32; }
+    assert_eq!(value.map_or(0, |v| v.len()), size as usize);
+    unsafe { setsockopt(fd as i32, level as i32, name as i32, value.map_or(std::ptr::null(), |v| v.as_ptr()), size) as isize }
+}
+pub use set_option as setsockopt_keepalive;
+pub use set_option as setsockopt_keepidle;
+pub use set_option as setsockopt_keepintvl;
+pub use set_option as setsockopt_keepcnt;
+pub use set_option as setsockopt_user_timeout;
+pub fn getsockopt_peercred(fd: u32, level: u32, name: u32, out: &mut [u8], size: &mut [u8]) -> isize {
+    unsafe extern "C" { fn getsockopt(fd: i32, level: i32, name: i32, value: *mut u8, size: *mut u8) -> i32; }
+    assert_eq!((out.len(), &*size), (128, &128u32.to_ne_bytes()[..]));
+    unsafe { getsockopt(fd as i32, level as i32, name as i32, out.as_mut_ptr(), size.as_mut_ptr()) as isize }
+}
+#[derive(Clone, Copy)]
+pub enum Signal { Hangup = 1, Interrupt = 2, Quit = 3, User1 = 10, User2 = 12, Terminate = 15, WindowChange = 28 }
+/// Threads that start after `new` leave the signals to `wait`.
+pub struct Signals(Vec<Signal>);
+unsafe extern "C" {
+    fn pthread_sigmask(how: i32, set: *const u64, old: *mut u64) -> i32;
+    fn sigwait(set: *const u64, got: *mut i32) -> i32;
+}
+impl Signals {
+    fn set(&self) -> [u64; 16] {
+        let mut set = [0; 16];
+        self.0.iter().for_each(|s| set[0] |= 1 << (*s as u64 - 1));
+        set
+    }
+    pub fn new(all: &[Signal]) -> std::io::Result<Signals> {
+        let new = Signals(all.to_vec());
+        unsafe { pthread_sigmask(0, new.set().as_ptr(), std::ptr::null_mut()) };
+        Ok(new)
+    }
+    pub fn wait(&self) -> std::io::Result<Signal> {
+        loop {
+            let mut got = 0;
+            unsafe { sigwait(self.set().as_ptr(), &mut got) };
+            if let Some(s) = self.0.iter().find(|s| **s as i32 == got) {
+                return Ok(*s);
+            }
+        }
+    }
+}

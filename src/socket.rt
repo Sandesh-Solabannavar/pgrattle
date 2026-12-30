@@ -1,10 +1,33 @@
 //! Connections over the network or through a Unix socket.
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+thread_local! {
+    /// While this thread connects to another server: until when it waits for answers, if not for as long as it takes.
+    static CONNECTING: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
+}
+
+/// Connects to another server. Reads then wait on while the statement may, and no longer than until then.
+pub fn connecting<T>(until: Option<Instant>, work: impl FnOnce() -> T + Drop) -> T {
+    CONNECTING.set(Some(until));
+    let result = work();
+    CONNECTING.set(None);
+    result
+}
+
+/// Whether to read on after a pause without a word.
+fn reads_on(e: &io::Error) -> io::Result<bool> {
+    let Some(until) = CONNECTING.get().filter(|_| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) else { return Ok(false) };
+    if crate::peers::me().wants_end() {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
+    if until.is_some_and(|u| Instant::now() > u) { Err(io::Error::other("timeout expired")) } else { Ok(true) }
+}
 
 #[derive(Drop)]
 pub enum Socket {
@@ -64,10 +87,118 @@ impl Socket {
     }
 
     #[unconfined]
-    pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Socket::Tcp(s) => (&*s).write_all(bytes),
-            Socket::Unix(s) => (&*s).write_all(bytes),
+    pub fn send(&self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let taken = self.put(bytes)?;
+            bytes = crate::safe::part(bytes, taken, bytes.len());
+        }
+        Ok(())
+    }
+
+    /// Sends as much as goes. While the other side takes nothing, it asks five times a second whether that is worth waiting for.
+    #[unconfined]
+    fn put(&self, bytes: &[u8]) -> io::Result<usize> {
+        let mut waits = None;
+        loop {
+            let result = match self {
+                Socket::Tcp(s) => (&*s).write(bytes),
+                Socket::Unix(s) => (&*s).write(bytes),
+            };
+            match result {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    // Whoever still says something is there, though it may be too busy to read.
+                    let now = self.unread();
+                    let wait = waits.get_or_insert((now, Instant::now()));
+                    if now != wait.0 {
+                        *wait = (now, Instant::now());
+                    }
+                    if let Err(e) = crate::peers::may_wait(wait.1.elapsed()) {
+                        // It may have half of a message, so nothing else may follow.
+                        let _ = self.shutdown(Shutdown::Both);
+                        return Err(e);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// How many bytes have come in that nobody has read yet.
+    #[unconfined]
+    fn unread(&self) -> u32 {
+        let mut out = [0; 4];
+        // FIONREAD
+        let _ = std::os::linux::ioctl_fionread(self.number().cast_unsigned(), 0x541b, &mut out);
+        u32::from_ne_bytes(out)
+    }
+
+    /// Whether the other side has closed the connection.
+    #[unconfined]
+    pub fn is_gone(&self) -> bool {
+        // POLLRDHUP, which comes with POLLHUP and POLLERR.
+        let mut asked = [0; 8];
+        asked[..4].copy_from_slice(&self.number().to_ne_bytes());
+        asked[4..6].copy_from_slice(&0x2000u16.to_ne_bytes());
+        std::os::linux::poll(&mut asked, 1, 0) > 0
+    }
+
+    /// Has the kernel ask a silent other side whether it is still there, after so many seconds, again after so many, and
+    /// so many times, and give up after so many milliseconds without an answer to what was sent. 0 leaves what is usual.
+    #[unconfined]
+    pub fn tune(&self, times: [u32; 4]) {
+        let Socket::Tcp(s) = self else { return };
+        let number = s.as_raw_fd().cast_unsigned();
+        let [idle, pause, count, most] = times.map(|t| t.to_ne_bytes());
+        // Linux may refuse one, as PostgreSQL's log would tell, and then goes on as before.
+        if times[0] > 0 {
+            let _ = std::os::linux::setsockopt_keepidle(number, 6, 4, Some(&idle), 4);
+        }
+        if times[1] > 0 {
+            let _ = std::os::linux::setsockopt_keepintvl(number, 6, 5, Some(&pause), 4);
+        }
+        if times[2] > 0 {
+            let _ = std::os::linux::setsockopt_keepcnt(number, 6, 6, Some(&count), 4);
+        }
+        let _ = std::os::linux::setsockopt_user_timeout(number, 6, 18, Some(&most), 4);
+    }
+
+    /// The number of the user whose process is at the other end of a Unix socket.
+    #[unconfined]
+    pub fn owner(&self) -> Option<u32> {
+        let Socket::Unix(s) = self else { return None };
+        let (mut out, mut size) = ([0; 128], 128u32.to_ne_bytes());
+        // Linux's `ucred`: the process, the user and the group.
+        let answer = std::os::linux::getsockopt_peercred(s.as_raw_fd().cast_unsigned(), 1, 17, &mut out, &mut size);
+        if answer < 0 || size != 12u32.to_ne_bytes() { None } else { Some(u32::from_ne_bytes([out[4], out[5], out[6], out[7]])) }
+    }
+
+    /// Asks the machine at the other end whose connection this is, as RFC 1413 has it.
+    #[unconfined]
+    pub fn ask_ident(&self) -> Option<String> {
+        let Socket::Tcp(s) = self else { return None };
+        let (far, near) = (s.peer_addr().ok()?, s.local_addr().ok()?);
+        let place = std::net::SocketAddr::new(far.ip(), 113);
+        let found = TcpStream::connect_timeout(&place, Duration::from_secs(10)).and_then(|mut to| {
+            to.set_read_timeout(Some(Duration::from_secs(10)))?;
+            to.write_all(format!("{} , {}\r\n", far.port(), near.port()).as_bytes())?;
+            let mut line = Vec::new();
+            io::BufRead::read_until(&mut io::BufReader::new(to.take(1000)), b'\n', &mut line)?;
+            Ok(String::from_utf8_lossy(&line).into_owned())
+        });
+        match found {
+            Ok(line) => {
+                let user = ident_user(&line);
+                if user.is_none() {
+                    crate::journal::log(format!("invalidly formatted response from Ident server: \"{}\"", line.trim_end()));
+                }
+                user
+            }
+            Err(e) => {
+                crate::journal::log(format!("could not connect to Ident server at address \"{}\", port 113: {e}", far.ip()));
+                None
+            }
         }
     }
 
@@ -78,22 +209,41 @@ impl Socket {
         s.local_addr().ok().map(|a| (a.ip(), a.port()))
     }
 
-    /// Has answers go out at once. Gives where the client is, if not on this machine through a Unix socket, and its port.
+    /// Has answers go out at once, and the kernel look whether the other side is still there. Gives where the client is, if not on this machine through a Unix socket, and its port.
     #[unconfined]
     pub fn begin(&self) -> io::Result<Option<(IpAddr, u16)>> {
-        let Socket::Tcp(s) = self else { return Ok(None) };
+        let pause = Some(Duration::from_millis(200));
+        let s = match self {
+            Socket::Tcp(s) => s,
+            Socket::Unix(s) => return s.set_write_timeout(pause).map(|()| None),
+        };
+        s.set_write_timeout(pause)?;
         s.set_nodelay(true)?;
+        let _ = std::os::linux::setsockopt_keepalive(s.as_raw_fd().cast_unsigned(), 1, 9, Some(&1u32.to_ne_bytes()), 4);
         let from = s.peer_addr()?;
         Ok(Some((from.ip(), from.port())))
     }
 }
 
+/// The user in an answer such as `6193, 23 : USERID : UNIX : stjohns`.
+fn ident_user(line: &str) -> Option<String> {
+    let mut parts = line.trim_end_matches(['\r', '\n']).splitn(4, ':').skip(1).map(|p| p.trim_matches([' ', '\t']));
+    let (kind, _, user) = (parts.next()?, parts.next()?, parts.next()?);
+    if kind == "USERID" && !user.is_empty() && user.len() <= 512 { Some(user.to_string()) } else { None }
+}
+
 impl Read for Socket {
     #[unconfined]
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Socket::Tcp(s) => s.read(out),
-            Socket::Unix(s) => s.read(out),
+        loop {
+            let result = match self {
+                Socket::Tcp(s) => s.read(out),
+                Socket::Unix(s) => s.read(out),
+            };
+            match result {
+                Err(e) if reads_on(&e)? => {}
+                result => return result,
+            }
         }
     }
 }
@@ -101,13 +251,22 @@ impl Read for Socket {
 impl Write for Socket {
     #[unconfined]
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self {
-            Socket::Tcp(s) => s.write(bytes),
-            Socket::Unix(s) => s.write(bytes),
-        }
+        self.put(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users() {
+        assert_eq!(ident_user("6193, 23 : USERID : UNIX : stjohns\r\n").as_deref(), Some("stjohns"));
+        assert_eq!(ident_user("6193, 23 : USERID : UNIX,US-ASCII :a:b"), Some("a:b".to_string()));
+        assert_eq!([ident_user("6195, 23 : ERROR : NO-USER\r\n"), ident_user(""), ident_user("1,2:USERID:UNIX:")], [None, None, None]);
     }
 }

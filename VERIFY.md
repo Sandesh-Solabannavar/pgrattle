@@ -30,49 +30,50 @@ tests/isolation.sh run/pgrattle          # 4 minutes
 tests/programs.sh run/pgrattle           # 5 minutes, and some for an image with Perl the first time
 ```
 
-At the end: `51873 of 53936 statements (96.2%), 105 of 231 tests whole` and `7842 of 8246 statements (95.1%), 99 of 149 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
+At the end: `51884 of 53936 statements (96.2%), 106 of 231 tests whole` and `7843 of 8246 statements (95.1%), 99 of 149 tests whole`. [regress.txt](results/regress.txt) and [contrib.txt](results/contrib.txt) have each test.
 
 - **Sessions that work at the same time.** PostgreSQL has specifications that say which session does what and when, and lists all orders of those steps with what each prints. [isolation.sh](tests/isolation.sh) runs them with PostgreSQL's own program, and counts an order if all of it is the same: `1497 of 1648 orders (90.8%), 101 of 122 tests whole`. [isolation.txt](results/isolation.txt) has each test.
-- **Programs, standbys and logins.** PostgreSQL has more tests in Perl, which start servers and use its programs with them. [programs.sh](tests/programs.sh) runs those for `pg_dump`, `psql`, `pg_basebackup`, `pgbench`, recovery, subscriptions, passwords, TLS, some extensions and a few more, with small scripts that call our server in the place of `initdb` and `pg_ctl`: `19023 of 19100 checks, 130 of 183 files whole`. A file that stops early leaves out the checks after that, and some need Windows or a special build of PostgreSQL and are skipped, so read [programs.txt](results/programs.txt) and not only the sum.
-- **How we count.** PostgreSQL itself counts whole tests, by which we pass 105 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
+- **Programs, standbys and logins.** PostgreSQL has more tests in Perl, which start servers and use its programs with them. [programs.sh](tests/programs.sh) runs those for `pg_dump`, `psql`, `pg_basebackup`, `pgbench`, recovery, subscriptions, passwords, TLS, some extensions and a few more, with small scripts that call our server in the place of `initdb` and `pg_ctl`: `19076 of 19153 checks, 131 of 183 files whole`. A file that stops early leaves out the checks after that, and some need Windows or a special build of PostgreSQL and are skipped, so read [programs.txt](results/programs.txt) and not only the sum.
+- **How we count.** PostgreSQL itself counts whole tests, by which we pass 106 of 231. We count statements, as one difference fails a whole test. A statement counts if all that is printed after it is the same, apart from an error's `LINE 1: …` and `^`, which show its position. [regress.py](tests/regress.py) does this.
 - PostgreSQL has other expected files for servers that lack something, and we take the one that fits best. So `collate.windows.win1252`, which is for Windows, counts as a whole: like PostgreSQL on Linux, we skip it.
 - Many statements print nothing, and count if they give no error.
-- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 51,873. A slow machine may need that too.
+- A test stops after 9 seconds. Only `stats` does with us. With `T=60` it goes on, and the sum is 51,884. A slow machine may need that too.
 - The tests are 18.6's, though we compare with 18.7 elsewhere.
 
 ## 3. Our own tests
 
 ```sh
-tests/run.sh run/pgrattle                # 3 minutes, or name some suites
+tests/run.sh run/pgrattle                # 15 minutes, or name some suites
 ```
 
 | Suite | What it checks |
 |---|---|
-| `expected`, `compat` | 71 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
+| `expected`, `compat` | 73 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
 | `fuzz` | 906 statements made at random. None gives other rows than PostgreSQL. It refuses 10 that PostgreSQL runs, for a division by zero or a number out of range, and runs 1 or 2 that PostgreSQL refuses. |
 | `changes` | For each of a few seeds, all made at random: 400 statements that change rows, with subqueries, `WITH`, `MERGE`, foreign keys and triggers. 250 tables whose columns, types, keys and views change or go away. 150 partitioned tables whose partitions come and go, in transactions and savepoints. 150 tables with many nulls and all kinds of btree indexes. All have the same rows and definitions afterwards as with PostgreSQL, and refuse the same statements. They are also the same after a restart and after a kill. |
-| `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change |
+| `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change. Clients that stop reading or go away don't hold on to their locks. |
 | `crash`, `crash-16mb` | The server is killed with `kill -9` during transfers, three times each. No commit that a client was told of is lost, and the sums are right. |
 | `again` | All kinds of objects are the same after a restart from the log and from a base file. Rows of 1 to 70 MB between small tables stay whole. `ALTER TABLE` without writing the rows anew, unlogged tables after a stop and after a crash. A damaged page is found, and only its rows are given up if that is asked for. |
 | `prepared` | Two-phase commit, across restarts and kills too, is the same as with PostgreSQL |
 | `inverted` | Inverted indexes find what a full read finds, also after kills |
 | `spill` | Sorts, joins, groups, windows, `WITH` and distinct aggregates with 16 MB for tables give the same as with 4 GB |
 | `login` | Passwords, `pg_hba.conf` and TLS, against psql and OpenSSL |
-| `settings` | `postgresql.conf`, `ALTER SYSTEM`, arguments, Unix sockets, and `ANALYZE` by itself |
+| `settings` | `postgresql.conf`, `ALTER SYSTEM`, arguments, Unix sockets, `ANALYZE` by itself, signals, and PostgreSQL's `pg_ctl` |
 | `replication` | Logical replication from pgrattle to PostgreSQL, the other way round and between two of ours, with a kill on the way, slots that are made while others write or that a crash interrupts, and `test_decoding`'s lines against PostgreSQL's |
 | `backup` | PostgreSQL's `pg_basebackup` and `pg_verifybackup`, while rows change, and starts from what they made |
-| `standby` | Standbys of a server and of another standby, with queries, kills, a promotion and synchronous commits. Queries with an old snapshot see the same all along, and a transaction that was open during the backup counts whole. |
-| `failover` | Slots and subscriptions that go on with a promoted standby, a standby's own slots, compressed backups and such that the server writes, `max_wal_senders`, and statistics after a restart |
+| `standby` | Standbys of a server and of another standby, with queries, kills, a promotion and synchronous commits. Queries with an old snapshot see the same all along, also while the primary's vacuums arrive, and a transaction that was open during the backup counts whole. |
+| `failover` | Slots and subscriptions that go on with a promoted standby, a standby's own slots, compressed backups and such that the server writes, `max_wal_senders`, statistics after a restart, and servers that are frozen in the middle of it |
+| `network` | A standby and a subscriber get everything over connections that are slow, are cut at any place, or go silent without a word |
 | `archive` | Archiving, `pg_receivewal`, and recovery to a time, a name, a transaction and a place |
 | `tls` | Connections to other servers with `sslmode` up to `verify-full`, with good and bad certificates |
-| `access` | Files that include others, `pg_ident.conf`, and clients that show certificates |
-| `foreign` | `postgres_fdw`, `file_fdw` and `dblink` between two servers, with triggers, partitions and lost connections |
+| `access` | Files that include others, `pg_ident.conf`, clients that show certificates, `peer` and `ident` |
+| `foreign` | `postgres_fdw`, `file_fdw` and `dblink` between two servers, with triggers, partitions, lost connections and a server that never answers |
 | `limits` | Extreme values, broken messages and noise don't stop the server |
 | `heavy` | Neither do statements that are very deep, whose values are very large, or that want more than the 3 GB of memory that the container has. Another statement at the same time ends as it should. |
 
 - `dev/expected.sh && git diff` makes the expected output again with PostgreSQL 18.7, in a minute. It shows that we didn't change it in our favour.
 - `ROUNDS=20 tests/run.sh run/pgrattle crash` kills it more often. **A kill isn't a power cut.** The suite `power` simulates those: it notes each write and sync of a server that works, and starts another on what a disk could have after some of them, where writes that weren't synced may be lost, or only their first part is there. A real disk can do worse.
-- `dev/rustcheck.sh test` runs 131 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported only two casts in `squeeze.rt`, which drop the higher bits on purpose. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
+- `dev/rustcheck.sh test` runs 132 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported only two casts in `squeeze.rt`, which drop the higher bits on purpose. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
 
 ## 4. Clients
 

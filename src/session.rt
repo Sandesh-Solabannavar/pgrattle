@@ -6,6 +6,7 @@ use crate::ast::{ExplainOptions, Expr, From, Holding, Item, Kind, Name, Select, 
 use crate::db::{self, Db, Relation, Undo};
 use crate::eval::{Ctx, Env, Later, NO_ROW, Row, eval};
 use crate::exec::{AGAIN, Exec};
+use crate::family::Noted;
 use crate::heap::{ALONE, Heap, READ, STILL, Table, TEND, Tid, WRITE, Writer};
 use crate::info;
 use crate::locals::{Locals, Place};
@@ -57,6 +58,8 @@ pub struct Compiled {
     pub locks_rows: bool,
     /// Whether it has to be made again with the parameters' values in their places.
     pub needs_values: bool,
+    /// The statement and the variables it may use, if each run plans it anew with the values. Nothing is locked for this plan.
+    pub varied: Option<Arc<(Stmt, Option<Locals>)>>,
     /// Whether subqueries read the tables that it changes.
     reads_own: bool,
     /// Whether a rule makes several statements of it.
@@ -176,6 +179,8 @@ pub struct Txn {
     is_read_only: bool,
     pub undo: Vec<Undo>,
     pub locks: Vec<(Arc<Table>, u8)>,
+    /// Where a table's guard is among them, once there are many.
+    lock_places: HashMap<usize, usize>,
     pub held: Arc<Mutex<Vec<(Arc<Heap>, Tid)>>>,
     /// Checks that wait for its end.
     pub later: Vec<Later>,
@@ -185,6 +190,31 @@ pub struct Txn {
     /// What to go back to if it fails.
     settings: Arc<Settings>,
 }
+
+impl Txn {
+    /// How a table is locked, if it is.
+    fn lock_of(&mut self, table: &Table) -> Option<&mut (Arc<Table>, u8)> {
+        let place = if self.locks.len() < MANY {
+            self.locks.iter().position(|l| Arc::ptr_eq(&l.0.guard, &table.guard))
+        } else {
+            self.lock_places.get(&(Arc::as_ptr(&table.guard) as usize)).copied()
+        };
+        place.and_then(|i| self.locks.get_mut(i))
+    }
+
+    fn add_lock(&mut self, table: Arc<Table>, has: u8) {
+        self.locks.push((table, has));
+        let count = self.locks.len();
+        if count >= MANY {
+            // Those before are noted once it gets so many.
+            let from = if self.lock_places.is_empty() { 0 } else { count - 1 };
+            self.lock_places.extend(self.locks.iter().enumerate().skip(from).map(|(i, l)| (Arc::as_ptr(&l.0.guard) as usize, i)));
+        }
+    }
+}
+
+/// How many locks are looked through one by one.
+const MANY: usize = 16;
 
 /// A point that a transaction can go back to.
 #[derive(Drop)]
@@ -234,7 +264,8 @@ impl Prepared {
         let has_params = self.plan.as_ref().map_or(!self.declared.is_empty(), |p| !p.params.is_empty());
         let customs = at(&*self.runs, 1).load(Ordering::Relaxed);
         // shortcut: from the sixth run on it is the one for any values, though PostgreSQL compares their costs.
-        let is_custom = has_params && settings::ask(|s| s.wants_custom).unwrap_or(customs < 5);
+        let is_varied = self.plan.as_ref().is_some_and(|p| p.varied.is_some());
+        let is_custom = has_params && settings::ask(|s| s.wants_custom).unwrap_or(customs < 5 || is_varied);
         at(&*self.runs, is_custom as usize).fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -978,6 +1009,7 @@ impl Session {
                 is_read_only,
                 undo: Vec::new(),
                 locks: Vec::new(),
+                lock_places: HashMap::new(),
                 held: Arc::default(),
                 later: Vec::new(),
                 changes: None,
@@ -1108,18 +1140,18 @@ impl Session {
         if strength >= TEND && !self.doing.is_empty() {
             self.check_free(table)?;
         }
-        self.lock_or_fail(table, strength, true)?;
-        self.show_lock(table.id, if (self.strength, strength) == (5, STILL) { 5 } else { strength });
+        let is_new = self.lock_new(table, strength, true)?;
+        self.show_lock(table.id, if (self.strength, strength) == (5, STILL) { 5 } else { strength }, is_new);
         Ok(())
     }
 
     /// Locks a table for no longer than something runs.
     pub fn while_locked<T: Drop>(&mut self, table: &Arc<Table>, strength: u8, f: impl FnOnce(&mut Session) -> Res<T> + Drop) -> Res<T> {
-        let had = self.txn().locks.iter().find(|(t, _)| Arc::ptr_eq(&t.guard, &table.guard)).map_or(0, |l| l.1);
+        let had = self.txn().lock_of(table).map_or(0, |l| l.1);
         self.lock_or_fail(table, strength, true)?;
         let out = f(self);
         table.guard.keep(self.peer.pid, had);
-        self.txn().locks.iter_mut().filter(|(t, _)| Arc::ptr_eq(&t.guard, &table.guard)).for_each(|l| l.1 = had);
+        self.txn().lock_of(table).into_iter().for_each(|l| l.1 = had);
         out
     }
 
@@ -1132,25 +1164,51 @@ impl Session {
         }
     }
 
-    /// Has `pg_locks` show a lock for the rest of a transaction that the client began.
-    pub fn show_lock(&self, table: u32, strength: u8) {
+    /// Has `pg_locks` show a lock for the rest of a transaction that the client began. `is_new` is for tables that it
+    /// had no lock of.
+    pub fn show_lock(&self, table: u32, strength: u8, is_new: bool) {
         if self.is_explicit {
             let mut shown = self.peer.tables.lock();
-            if !shown.contains(&(table, strength)) {
+            if is_new || !shown.contains(&(table, strength)) {
                 shown.push((table, strength));
             }
         }
     }
 
     pub fn lock_or_fail(&mut self, table: &Arc<Table>, strength: u8, waits: bool) -> Res<()> {
-        let locks = &mut self.txn().locks;
-        if let Some((_, has)) = locks.iter_mut().find(|(t, _)| Arc::ptr_eq(&t.guard, &table.guard)) {
-            return table.lock(strength, has, waits);
+        self.lock_new(table, strength, waits).map(|_| ())
+    }
+
+    /// Locks a table, and tells whether the transaction had no lock of it.
+    fn lock_new(&mut self, table: &Arc<Table>, strength: u8, waits: bool) -> Res<bool> {
+        let txn = self.txn();
+        if let Some((_, has)) = txn.lock_of(table) {
+            table.lock(strength, has, waits)?;
+            return Ok(false);
         }
         let mut has = 0;
         table.lock(strength, &mut has, waits)?;
-        locks.push((table.clone(), has));
-        Ok(())
+        txn.add_lock(table.clone(), has);
+        Ok(true)
+    }
+
+    /// Takes over the locks that a statement took of partitions while it ran.
+    pub fn settle_late(&mut self) {
+        let late = std::mem::take(&mut *self.peer.late.lock());
+        if self.txn.is_none() {
+            late.iter().for_each(|(table, _)| table.unlock());
+            return;
+        }
+        for (table, has) in late {
+            for strength in (1..=8).filter(|s| has & crate::locks::bit(*s) != 0) {
+                self.show_lock(table.id, strength, false);
+            }
+            let txn = self.txn();
+            match txn.lock_of(&table) {
+                Some(l) => l.1 |= has,
+                None => txn.add_lock(table, has),
+            }
+        }
     }
 
     /// Locks a table that a statement leads to without changing it.
@@ -1253,6 +1311,7 @@ impl Session {
 
     /// Marks a point to go back to.
     pub fn mark(&mut self, name: &str) -> usize {
+        self.settle_late();
         let (shown, keys) = (self.peer.tables.lock().len(), crate::locks::holds(self.peer.pid));
         let txn = self.txn();
         if txn.own.xid != 0 {
@@ -1294,6 +1353,7 @@ impl Session {
         if self.txn.is_none() {
             return;
         }
+        self.settle_late();
         self.settle_running(false);
         self.unwind(place + 1, false);
         let Some(txn) = &mut self.txn else { return };
@@ -1335,6 +1395,7 @@ impl Session {
             }
         }
         txn.locks.truncate(save.locks.len());
+        txn.lock_places.retain(|_, i| *i < save.locks.len());
         self.peer.tables.lock().truncate(save.shown);
         crate::locks::keep(self.peer.pid, &save.keys);
     }
@@ -1378,6 +1439,7 @@ impl Session {
     /// Goes on without a transaction, once that is prepared.
     pub fn leave_promised(&mut self) {
         self.settle_running(true);
+        self.settle_late();
         if let Some(txn) = self.txn.take() {
             crate::serial::leave();
             // Who waits for the transaction no longer waits for this session.
@@ -1400,6 +1462,7 @@ impl Session {
             self.end(false)?;
             return Err(e);
         }
+        self.settle_late();
         let Some(txn) = self.txn.take() else { return Ok(()) };
         // `COMMIT AND CHAIN` begins another one like it, even if it failed some time ago.
         self.modes = Modes { level: Some(txn.level), read_only: Some(txn.is_read_only), deferrable: Some(settings::ask(|s| s.is_deferrable)) };
@@ -1601,6 +1664,7 @@ impl Session {
             crate::journal::begins(&settings);
         }
         self.keep_timer();
+        self.peer.mind_client(now, settings.looks, settings.tcp);
         let mut doing = self.peer.doing.lock();
         if doing.xact_start != 0 && doing.state != "active" {
             tally::count(tally::WAITING, (now - doing.state_change).max(0).cast_unsigned());
@@ -1710,6 +1774,18 @@ impl Session {
     }
 
     fn compile_given(&mut self, stmt: &Stmt, params: &[Ty], locals: Option<Locals>, given: Vec<(Expr, Ty)>) -> Res<Compiled> {
+        let may_vary = !matches!(stmt, Stmt::Explain(..)) && settings::ask(|s| s.wants_custom) != Some(false);
+        let around = crate::family::note(Some(Noted { may_vary, ..Noted::default() }));
+        let mut out = self.compile_noting(stmt, params, locals.clone(), given.clone());
+        if matches!(&out, Ok(plan) if plan.varied.is_some() && plan.params.is_empty()) {
+            let _others = crate::family::note(Some(Noted::default()));
+            out = self.compile_noting(stmt, params, locals, given);
+        }
+        let _done = crate::family::note(around);
+        out
+    }
+
+    fn compile_noting(&mut self, stmt: &Stmt, params: &[Ty], locals: Option<Locals>, given: Vec<(Expr, Ty)>) -> Res<Compiled> {
         let start = clock();
         // shortcut: a kept plan goes without such an index until something else makes it stale.
         let of_txn = self.txn.as_ref().filter(|t| t.level >= Level::Repeatable).and_then(|t| t.snap.as_ref());
@@ -1782,6 +1858,9 @@ impl Session {
                 *ty = Ty::Text;
             }
         }
+        let mut known: HashSet<u32> = b.tables.iter().map(|t| t.id).collect();
+        let noted = crate::family::note(None).unwrap_or_default();
+        b.tables.extend(noted.tables.iter().filter(|t| known.insert(t.id)).cloned());
         let query = if b.tables.iter().any(|t| t.remote.is_some()) { crate::afar::ship(query, &b.params, inner) } else { query };
         if b.tables.iter().any(|t| t.remote.is_some()) {
             for effect in &mut b.effects {
@@ -1797,6 +1876,7 @@ impl Session {
         }
         let origins = if explained.is_some() || (verb != "SELECT" && query.tys.is_empty()) { Vec::new() } else { std::mem::take(&mut b.origins) };
         let writes = locks_rows || verb != "SELECT" || !b.effects.is_empty();
+        let varied = noted.varies.then(|| Arc::new((stmt.clone(), b.locals.clone())));
         let (mut names, mut tys) = (query.names.clone(), query.tys.clone());
         if explained.is_some() {
             let is_json = explained.as_ref().is_some_and(|o| o.format == "json");
@@ -1837,6 +1917,7 @@ impl Session {
             writes,
             locks_rows,
             needs_values,
+            varied,
             reads_own,
             has_steps,
             makes: if explained.is_some() && matches!(inner, Stmt::CreateTable(_) | Stmt::CreateView { .. }) { Some(inner.clone()) } else { None },
@@ -1856,6 +1937,9 @@ impl Session {
         let now = settings::current();
         if self.db.version.load(Ordering::Acquire) != plan.version || !is_same_path(&now.path, &plan.path) || now.user != plan.user || now.row_security != plan.row_security {
             return Ok(false);
+        }
+        if plan.varied.is_some() {
+            return Ok(true);
         }
         for (table, strength) in plan.tables.iter().zip(&plan.strengths) {
             self.lock(table, *strength)?;
@@ -1901,6 +1985,16 @@ impl Session {
 
     /// Runs a plan whose tables are locked. Gives the command's tag.
     pub fn run(&mut self, plan: &Compiled, params: Vec<Val<'static>>, out: &mut dyn Output) -> Res<String> {
+        if let Some(varied) = &plan.varied {
+            let (stmt, locals) = &**varied;
+            let given: Vec<(Expr, Ty)> = if locals.is_some() { Vec::new() } else { params.iter().zip(&plan.params).map(|(v, ty)| (Expr::Lit(v.clone(), *ty, 0), *ty)).collect() };
+            let locals = locals.clone().map(|l| Locals { values: l.used.iter().copied().zip(params).collect(), used: Vec::new(), ..l });
+            let mut plan = self.compile_given(stmt, &[], locals.clone(), given.clone())?;
+            while !self.lock_plan(&plan)? {
+                plan = self.compile_given(stmt, &[], locals.clone(), given.clone())?;
+            }
+            return self.run(&plan, Vec::new(), out);
+        }
         if plan.needs_values && plan.explained.is_none() {
             return err("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification".to_string());
         }
@@ -2012,6 +2106,10 @@ impl Session {
             None
         };
         let (snap, is_kept) = self.snapshot()?;
+        // One that reads nothing, as `SELECT pg_promote()`, isn't in the way of what a standby still has to do.
+        if plan.ranges == 0 && plan.uses.iter().all(|u| u.id < db::FIRST_OID) && !is_kept && crate::standby::is_on() {
+            self.horizon.store(0, Ordering::Release);
+        }
         let mut env = Env::new(params, snap, if self.began == 0 { now() } else { self.began }, plan.cells, writer);
         env.is_apart = is_apart;
         if is_apart && !plan.has_steps {

@@ -12,7 +12,8 @@ for f in src/*.rt; do
         -e 's/ \+ (Drop|Unconditional)//g; s/([<, ][A-Z]): Drop([,>])/\1\2/g' \
         -e 's/use std::sync::(\{|Mutex|Arc|RwLock)/use crate::shim::\1/' \
         -e 's/use std::num::(MaybeNan|casts::FloatCast)/use crate::shim::\1/; s/shim::casts::/shim::/' \
-        -e 's/std::os::linux::(flock|umask)/crate::shim::\1/' \
+        -e 's/std::signal::/crate::shim::/g' \
+        -e 's/std::os::linux::(flock|umask|poll|ioctl_fionread|[gs]etsockopt_[a-z_]+)/crate::shim::\1/' \
         -e 's/leaves\.range\(/leaves.range::<(Key, Tid), _>(/' \
         -e 's/worker\.join\(\)/crate::shim::Join::joined(worker)/' \
         "$f" > "$out/src/$(basename "$f" .rt).rs.new"

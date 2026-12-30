@@ -32,7 +32,8 @@ at $a -c "insert into t values (2005)"; archived "$(at $a -c "select pg_walfile_
 names=$(cd "$d/arch" && ls | tr '\n' ' '); first=$((16#${names:16:8})); is "no gaps" "$names" "$(for n in $(seq $first $((first + $(ls "$d/arch" | wc -l) - 1))); do printf '0000000100000000%08X ' "$n"; done)"
 
 # recover NAME SETTING...: a server from the backup, up to where the settings say.
-recover() { rm -rf "${d:?}/$b" "$d/$b.log"; cp -r "$d/base" "$d/$b"; touch "$d/$b/recovery.signal"; start $b "${restore[@]}" "${@:2}"; until_is "$1 ends" $b "select pg_is_in_recovery()" f; [[ ${SHOW:-} ]] && cat "$d/$b.log"; is "$1" "$(at $b -c "select count(*), max(n) from t; insert into t values (3000); set enable_seqscan = off; select count(*) from t where n > 0; select timeline_id from pg_control_checkpoint()" | tr '\n' ' ')" "$want"; stop $b; }
+recover() { rm -rf "${d:?}/$b" "$d/$b.log"; cp -r "$d/base" "$d/$b"; touch "$d/$b/recovery.signal"; start $b "${restore[@]}" "${@:2}"; until_is "$1 ends" $b "select pg_is_in_recovery()" f; [[ ${SHOW:-} ]] && cat "$d/$b.log"; is "$1" "$(at $b -c "select count(*), max(n) from t; insert into t values (3000); set enable_seqscan = off; select count(*) from t where n > 0; select timeline_id from pg_control_checkpoint()" | tr '\n' ' ')" "$want"; stop $b
+  grep -o 'starting point-in-time.*\|recovery stopping.*' "$d/$b.log" | sed -E 's/[0-9]{4}-.*/TIME/; s/(XID|transaction) [0-9]+/\1 N/; s/"[0-9A-F]+\/[0-9A-F]+"/"LSN"/' >> "$d/said"; }
 promote=(-c recovery_target_action=promote)
 want='1006|2005 1007 2 ' recover "to the end"
 want='1001|2000 1002 2 ' recover "to a transaction" -c "recovery_target_xid=$xid" "${promote[@]}"
@@ -41,6 +42,18 @@ want='1002|2001 1003 2 ' recover "to a name" -c recovery_target_name=here "${pro
 want='1003|2002 1004 2 ' recover "to a time" -c "recovery_target_time=$time" "${promote[@]}"
 want='1004|2003 1005 2 ' recover "to a place" -c "recovery_target_lsn=$place" -c recovery_target_inclusive=off "${promote[@]}"
 want='1000|1000 1001 2 ' recover "to where all is consistent" -c recovery_target=immediate "${promote[@]}"
+is "what the log says" "$(cat "$d/said")" 'starting point-in-time recovery to XID N
+recovery stopping after commit of transaction N, time TIME
+starting point-in-time recovery to XID N
+recovery stopping before commit of transaction N, time TIME
+starting point-in-time recovery to "here"
+recovery stopping at restore point "here", time TIME
+starting point-in-time recovery to TIME
+recovery stopping before commit of transaction N, time TIME
+starting point-in-time recovery to WAL location (LSN) "LSN"
+recovery stopping before WAL location (LSN) "LSN"
+starting point-in-time recovery to earliest consistent point
+recovery stopping after reaching consistency'
 rm -rf "${d:?}/$b"; cp -r "$d/base" "$d/$b"; touch "$d/$b/recovery.signal"
 run $b "${restore[@]}" -c recovery_target_name=nowhere; for _ in $(seq 100); do kill -0 "$(cat "$d/$b.pid")" 2> /dev/null || break; sleep 0.1; done; is "to nowhere" "$(tail -1 "$d/$b.log" | sed 's/.*FATAL/FATAL/')" "FATAL:  recovery ended before configured recovery target was reached"
 rm -rf "${d:?}/$b"; cp -r "$d/base" "$d/$b"; touch "$d/$b/recovery.signal"

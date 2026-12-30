@@ -20,6 +20,7 @@ for line in run.stdout.splitlines():
         if s['is_primary'] and not s['expansion']:
             spans.setdefault(s['file_name'], {})[(s['byte_start'], s['byte_end'])] = s['line_start']
 print(sum(map(len, spans.values())), 'casts')
+is_const = lambda before: before[:before.rfind(b'fn ')].rstrip().endswith(b'const')  # What reports can't be called there.
 skip = set(tuple(l.split(':')) for l in os.environ.get('SKIP', '').split())
 for name, all in spans.items():
     data = open(f'{out}/{name}', 'rb').read()
@@ -32,7 +33,7 @@ for name, all in spans.items():
             a, b, text = a + 1, b - 1, text[1:-1]
             all[(a, b)] = line
         i = text.rfind(b' as ')
-        if (os.path.basename(name), str(line)) in skip or name.endswith('shim.rs') or re.match(rb'[A-Z_]+ as ', text):
+        if (os.path.basename(name), str(line)) in skip or name.endswith('shim.rs') or re.match(rb'[A-Z_]+ as ', text) or is_const(data[:a]):
             continue
         spans[name][(a, b)] = (line, a + i, text[i + 4:])
     # `x as T` becomes `fit::<_, T>(x, line, file)`.

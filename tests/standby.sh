@@ -95,6 +95,12 @@ at $a -c "create table keyed(id int primary key); insert into keyed select gener
 { echo "begin isolation level repeatable read; set enable_seqscan = off; select count(*) from keyed where id > 0;"; read -r _ < "$d/go"; echo "select count(*) from keyed where id > 0; commit; select count(*) from keyed where id > 0;"; } | psql -X -qAt -h 127.0.0.1 -p $b -U postgres postgres > "$d/old" 2>&1 & one=$!
 sleep 0.5; at $a -c "delete from keyed where id > 100" -c "reindex table keyed"; reached $a $b; echo > "$d/go"; wait $one
 is "an index that is newer than the snapshot" "$(cat "$d/old")" $'5000\n5000\n100'
+# Counts by an index alone, while the primary's vacuums free what the standby's index still leads to.
+at $a -c "alter system set autovacuum = off" -c "select pg_reload_conf()" -c "create table gone(id int primary key, x text); insert into gone select g, md5(g::text) from generate_series(1, 2000) g" > /dev/null; reached $a $b
+for _ in $(seq 20); do at $a -c "insert into gone select g, md5(g::text) from generate_series(2001, 100000) g" -c "delete from gone where id > 2000" -c "vacuum gone"; done > "$d/gone" & one=$!
+counts() { while kill -0 $one 2> /dev/null; do echo "begin isolation level repeatable read; select count(*) as n from gone \\gset
+set local enable_seqscan = off; select count(*) - :n from gone where id > 0; select count(*) - :n from gone where id > 0; commit;"; sleep 0.02; done | psql -X -qAt -h 127.0.0.1 -p $b -U postgres postgres 2>&1 | sort -u; }
+is "counts while rows go" "$(counts & counts; wait)" $'0\n0'; at $a -c "alter system reset autovacuum" -c "select pg_reload_conf()" > /dev/null
 # One more that gets its log from the first, and one that comes late.
 is "a copy of the copy" "$(copy $b $c -C -S two)" ""; start $c; at $a -c "insert into log(a) values ('further')"; reached $a $b; same "a cascade" "select count(*) from log where a = 'further'" $c
 is "what they are" "$(at $a -c "select application_name, state, sync_state, replay_lsn is not null from pg_stat_replication"; at $b -c "select status, slot_name, sender_port, received_tli from pg_stat_wal_receiver; select count(*) from pg_stat_replication")" $'walreceiver|streaming|async|t\nstreaming|one|5541|1\n1'
