@@ -215,7 +215,8 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
-/// The first few groups of a small table's rows in their order, if PostgreSQL would find them by an index.
+/// The first few groups of a table's rows in their order, if an index has them in it, so that not all rows are read. For a
+/// small table that is so if PostgreSQL would do it.
 fn by_index(plan: Plan, few: f64) -> Plan {
     let is_cheaper = |input: &Plan, groups: &[X]| {
         let Some(X::Col(c)) = groups.first() else { return false };
@@ -225,23 +226,41 @@ fn by_index(plan: Plan, few: f64) -> Plan {
         let count = crate::size::as_guessed(|| crate::size::groups(input, groups)).max(1.0);
         0.15 + (few / count).min(1.0) * (all.total + 4.0 + 4.0 * pages) < all.total + all.rows * 0.0025
     };
-    let sorted = |plan: Plan, width: usize, all: usize| {
-        let keys = (0..width).map(|column| SortKey { column, desc: false, nulls_first: false }).collect();
+    // The numbers of the groups' columns, in the order that they come in.
+    let order_for = |input: &Plan, groups: &[X]| -> Option<Vec<usize>> {
+        // shortcut: what a parameter says isn't known here, and most such limits are small.
+        let most = if few.is_finite() { few.max(1.0) as usize } else { 100 };
+        let count = groups.len();
+        if few.is_finite() && is_cheaper(input, groups) {
+            return Some((0..count).collect());
+        }
+        (0..count).map(|first| std::iter::once(first).chain((0..count).filter(|i| *i != first)).collect::<Vec<usize>>()).find(|list| {
+            let order: crate::early::Order = list.iter().map(|i| (at(groups, *i).clone(), false, false)).collect();
+            let is_found = |w: Option<crate::walk::Walk>| w.is_some_and(|w| w.near.is_none() && w.known > 0);
+            match crate::early::merged_by(input, order.clone()) {
+                Some((append, order, n)) => (0..n).all(|i| is_found(crate::walk::walk_in(crate::exec::Given::Branch(append, i), append, order.clone(), Some(most)))),
+                None => is_found(crate::walk::walk_in(crate::exec::Given::Nothing, input, order, Some(most))),
+            }
+        })
+    };
+    let sorted = |plan: Plan, order: Vec<usize>, all: usize| {
+        let keys = order.into_iter().map(|column| SortKey { column, desc: false, nulls_first: false }).collect();
         Plan::Sort { input: Box::new(plan), keys, width: all, keeps: true }
     };
     match plan {
-        Plan::Project(input, outputs) => match *input {
-            Plan::Agg { input, groups, aggs, sets } if sets.is_empty() && is_cheaper(&input, &groups) => {
-                let (width, all) = (groups.len(), groups.len() + aggs.len());
-                Plan::Project(Box::new(sorted(Plan::Agg { input, groups, aggs, sets }, width, all)), outputs)
-            }
-            input => Plan::Project(Box::new(input), outputs),
-        },
+        Plan::Project(input, outputs) => {
+            let grouped = if let Plan::Filter(below, _, _) = &*input { below } else { &input };
+            let found = match &**grouped {
+                Plan::Agg { input, groups, aggs, sets } if sets.is_empty() => order_for(input, groups).map(|o| (o, groups.len() + aggs.len())),
+                _ => None,
+            };
+            Plan::Project(if let Some((order, all)) = found { Box::new(sorted(*input, order, all)) } else { input }, outputs)
+        }
         Plan::Distinct(input, None) => {
             let width = if let Plan::Project(_, list) = &*input { list.len() } else { 0 };
-            let is_sorted = is_cheaper(&input, &(0..width).map(X::Col).collect::<Vec<_>>());
+            let found = order_for(&input, &(0..width).map(X::Col).collect::<Vec<_>>());
             let plan = Plan::Distinct(input, None);
-            if is_sorted { sorted(plan, width, width) } else { plan }
+            if let Some(order) = found { sorted(plan, order, width) } else { plan }
         }
         plan => plan,
     }
@@ -317,6 +336,8 @@ pub struct Join {
     pub is_looped: bool,
     /// Whether a left join gives only the rows that match nothing.
     pub is_anti: bool,
+    /// Whether it gives each outer row once, with the first partner that is found.
+    pub is_semi: bool,
     /// A condition on the result, which a left join checks before it adds nulls.
     pub on: Option<X>,
 }
@@ -504,6 +525,8 @@ impl Query {
 pub struct Level {
     pub scope: Scope,
     pub args: Vec<X>,
+    /// Whether what is inside of it runs no more often than this itself.
+    pub is_once: bool,
 }
 
 /// A name that `WITH` gives to a query.
@@ -838,12 +861,12 @@ fn direct_of(a: &Agg) -> impl Iterator<Item = &X> + Drop {
     a.arg.iter().chain(&a.more).take(a.direct)
 }
 
-fn agg_parts(a: &Agg, f: &mut dyn FnMut(&X)) {
+pub fn agg_parts(a: &Agg, f: &mut dyn FnMut(&X)) {
     a.arg.iter().chain(&a.filter).chain(&a.more).for_each(|x| f(x));
     a.order.iter().for_each(|o| f(&o.0));
 }
 
-fn over_parts(o: &Over, f: &mut dyn FnMut(&X)) {
+pub fn over_parts(o: &Over, f: &mut dyn FnMut(&X)) {
     use crate::expr::Edge;
     o.args.iter().chain(&o.partition).for_each(|x| f(x));
     o.order.iter().for_each(|o| f(&o.0));
@@ -1191,6 +1214,7 @@ impl<'a> Binder<'a> {
                 None => self.nested(&mut scope, &mut |b| match &*cte.stmt {
                     Stmt::Select(s) => {
                         b.gives_raw = true;
+                        b.levels.iter_mut().last().into_iter().for_each(|l| l.is_once = true);
                         let query = b.select(s)?;
                         Ok(b.made_known(query)?.with_fields())
                     }
@@ -2163,6 +2187,10 @@ impl<'a> Binder<'a> {
         let all = outputs.len();
         plan = Plan::Project(Box::new(plan), outputs);
         if is_distinct && firsts.is_none() {
+            if !keys.is_empty() && all == width && crate::bucket::sorts_first(&plan, width) {
+                let rest = (0..width).filter(|c| !keys.iter().any(|k| k.column == *c)).collect::<Vec<_>>();
+                keys.extend(rest.into_iter().filter(|c| crate::catalog::can_sort(*at(&tys, *c))).map(|column| SortKey { column, desc: false, nulls_first: false }));
+            }
             plan = Plan::Distinct(Box::new(plan), None);
             if !tys.iter().all(|t| can_hash(*t)) {
                 plan = sorted(plan, width, all);
@@ -2711,7 +2739,7 @@ impl<'a> Binder<'a> {
             (Some(X::Const(Val::Int(n))), Some(X::Const(Val::Int(m)))) => *n as f64 + *m as f64,
             _ => f64::INFINITY,
         };
-        if is_unordered && few.is_finite() {
+        if is_unordered && limit.is_some() {
             plan = by_index(plan, few);
         }
         plan = Plan::Limit { input: Box::new(plan), limit, offset, ties };
@@ -3339,7 +3367,7 @@ impl<'a> Binder<'a> {
                         Plan::Work(k.id, Arc::new(Label { source: k.name.clone(), ..Label::default() }))
                     }
                     // Within a subquery it is only so if reading it again and again costs little.
-                    Some(query) if k.is_single && (k.depth == self.levels.len() || query.plan.is_plain()) => {
+                    Some(query) if k.is_single && (k.depth == self.levels.len() || self.levels.iter().all(|l| l.is_once) || query.plan.is_plain()) => {
                         raw = query.raw.clone();
                         query.plan.clone()
                     }
@@ -4479,10 +4507,35 @@ fn path_for(table: &Table, conditions: &[X], reads: Option<&[usize]>) -> (Path, 
     }
     if best_score < 3 && !table.indexes.is_empty() {
         if let Some(path) = search_for(table, conditions).filter(|p| best_score == 0 || read_by(table, p, conditions) < read_by(table, &best, conditions)) {
-            best = path;
+            best = as_range(table, path);
         }
     }
     (best, rows)
+}
+
+/// A search for how texts start as the range of the index that has those, which can give the texts without the table.
+fn as_range(table: &Table, path: Path) -> Path {
+    if let Path::Found { search, .. } = &path {
+        if let Search::Index(index, list) = &**search {
+            if let ([w], Some(X::Col(c))) = (list.as_slice(), index.keys.first()) {
+                let is_text = matches!(at(&table.tys, *c), Ty::Text | Ty::Varchar(_)) && matches!(w.value, X::Const(Val::Text(_)));
+                // `text_pattern_ops` and `varchar_pattern_ops` sort as the system's own do.
+                let is_usual = index.shown.first().is_some_and(|s| matches!(s.class, 0 | 4217 | 4218));
+                if index.is_btree && is_usual && index.operators.is_empty() && w.key == 0 && is_text && matches!(w.want, Want::Like(_) | Want::Regex(_) | Want::StartsWith) {
+                    let ends = crate::explain::starts_of(index, w);
+                    if let [X::Cmp(Op::Ge, _, low), X::Cmp(Op::Lt, _, high)] = ends.as_slice() {
+                        if let (X::Const(Val::Text(from)), X::Const(Val::Text(to))) = (&**low, &**high) {
+                            // Longer ones are cut in an index.
+                            if from < to && from.len() < 500 {
+                                return Path::Index { index: index.clone(), equal: Vec::new(), low: Some(((**low).clone(), true)), high: Some(((**high).clone(), false)) };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    path
 }
 
 /// Another way to an `EXISTS` with this plan, if it needs nothing from outside but values to compare a table's with.
@@ -4494,11 +4547,11 @@ pub fn lookup(plan: &Plan, raw: Option<&Raw>) -> Option<crate::expr::Lookup> {
     if let (Plan::Scan { table, name, filter: Some(x), is_whole: false, .. }, true) = (plan, raw.is_none_or(|r| r.rels.len() == 1)) {
         let mut all = Vec::new();
         split(x.clone(), &mut all);
-        let (rest, own, keys) = asked(all)?;
+        let Asked { rest, own, keys, tests } = asked(all)?;
         let mut reads = Vec::new();
         own.iter().for_each(|x| columns_of(x, &mut reads));
         let (scan, _) = scan_of(table.clone(), name.clone(), rest, false, Some(reads.into()));
-        return Some(crate::expr::Lookup { plan: Plan::Project(Box::new(scan), own), tables: vec![table.clone()], keys });
+        return Some(crate::expr::Lookup { plan: Plan::Project(Box::new(scan), own), tables: vec![table.clone()], keys, tests });
     }
     // One that joins relations, or reads something else than a table.
     let raw = raw.filter(|r| r.parts.is_empty())?;
@@ -4507,13 +4560,13 @@ pub fn lookup(plan: &Plan, raw: Option<&Raw>) -> Option<crate::expr::Lookup> {
     if raw.rels.iter().any(|r| has_open(&r.plan) || r.args.iter().any(is_open)) || trees.iter().any(asks) {
         return None;
     }
-    let (rest, own, keys) = asked(all)?;
+    let Asked { rest, own, keys, tests } = asked(all)?;
     let mut used = Vec::new();
     own.iter().for_each(|x| columns_of(x, &mut used));
     let part = join_all(raw.rels.clone(), trees, rest, &used, None, None).ok()?;
     let own = own.iter().map(|x| place(x, &part.ids)).collect::<Res<_>>().ok()?;
     let tables = raw.rels.iter().filter_map(|r| origin(&r.plan)).map(|o| o.0).collect();
-    Some(crate::expr::Lookup { plan: Plan::Project(Box::new(part.plan), own), tables, keys })
+    Some(crate::expr::Lookup { plan: Plan::Project(Box::new(part.plan), own), tables, keys, tests })
 }
 
 /// Whether something needs a value from outside.
@@ -4538,28 +4591,54 @@ fn asks(tree: &Tree) -> bool {
     }
 }
 
-/// Conditions that need nothing from outside, what the others say about, and the values from outside that this equals.
-fn asked(all: Vec<X>) -> Option<(Vec<X>, Vec<X>, Vec<X>)> {
+/// Conditions that need nothing from outside, what the others say about, and the values from outside that the first of this
+/// equals. Then come tests of all of it.
+#[derive(Drop)]
+struct Asked {
+    rest: Vec<X>,
+    own: Vec<X>,
+    keys: Vec<X>,
+    tests: Vec<X>,
+}
+
+fn asked(all: Vec<X>) -> Option<Asked> {
     let has_columns = |x: &X| {
         let mut columns = Vec::new();
         columns_of(x, &mut columns);
         !columns.is_empty()
     };
-    let (mut rest, mut own, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut rest, mut own, mut keys, mut tests) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for x in all {
         if !is_open(&x) {
             rest.push(x);
             continue;
         }
-        let X::Cmp(Op::Eq, a, b) = x else { return None };
-        let (a, b) = if is_open(&a) { (b, a) } else { (a, b) };
-        if is_open(&a) || has_columns(&b) {
+        if let X::Cmp(Op::Eq, a, b) = &x {
+            let (a, b) = if is_open(a) { (b, a) } else { (a, b) };
+            if !is_open(a) && !has_columns(b) {
+                own.push(X::clone(a));
+                keys.push(X::clone(b));
+                continue;
+            }
+        }
+        if is_volatile(&x) || !can_pass(&x) || runs_queries(&x) {
             return None;
         }
-        own.push(*a);
-        keys.push(*b);
+        tests.push(x);
     }
-    (!own.is_empty()).then_some((rest, own, keys))
+    if own.is_empty() {
+        return None;
+    }
+    let mut place = |c: usize| {
+        let is_it = |x: &X| matches!(x, X::Col(own) if *own == c);
+        let i = own.iter().position(is_it).unwrap_or(own.len());
+        if i == own.len() {
+            own.push(X::Col(c));
+        }
+        i
+    };
+    let tests = tests.iter().map(|x| rewrite(x, &mut |x| Ok(if let X::Col(c) = x { Some(X::Col(place(*c))) } else { None }))).collect::<Res<_>>().ok()?;
+    Some(Asked { rest, own, keys, tests })
 }
 
 /// Where the target's system columns are among those of other tables.
@@ -4865,21 +4944,6 @@ fn join_keys(conditions: Vec<X>, outer: &[usize], inner: &[usize]) -> Res<(Vec<X
     Ok((outer_keys, inner_keys, whole, rest))
 }
 
-/// Whether a join finds for each of a table's rows just that row again.
-fn is_same_row(outer: &Plan, inner: &Plan, outer_keys: &[X], inner_keys: &[X]) -> bool {
-    let (Plan::Scan { table, is_whole: false, filter: a, .. }, Plan::Scan { table: other, is_whole: false, filter: b, .. }) = (outer, inner) else { return false };
-    let mut own = Vec::new();
-    for pair in outer_keys.iter().zip(inner_keys) {
-        match pair {
-            (X::Col(a), X::Col(b)) if a == b && is_never_null(outer, *a) => own.push(*a),
-            // The place of a comparison of a column with itself, which its nulls would fail.
-            (X::Col(a), X::Col(b)) if a == b => return false,
-            _ => {}
-        }
-    }
-    table.id == other.id && Arc::ptr_eq(table, other) && table.remote.is_none() && !a.iter().chain(b).any(is_volatile) && crate::size::is_unique(outer, &own)
-}
-
 fn kept(ids: &[usize], used: &[usize]) -> Vec<usize> {
     ids.iter().enumerate().filter(|(_, id)| used.contains(id)).map(|(i, _)| i).collect()
 }
@@ -5137,36 +5201,6 @@ fn join_two(mut outer: Part, mut inner: Part, kind: JoinKind, mut on: Vec<X>, ro
         return Ok(Part { plan: Plan::Apply(Box::new(apply)), ids, rows, args: outer.args, label: None });
     }
     let (outer_keys, inner_keys, whole, mut rest) = join_keys(on, &outer.ids, &inner.ids)?;
-    if kind == JoinKind::Inner && inner.label.is_none() && is_same_row(&outer.plan, &inner.plan, &outer_keys, &inner_keys) {
-        let mut both = outer.ids.clone();
-        both.extend(&inner.ids);
-        let width = inner.ids.len();
-        let mut plan = inner.plan;
-        let filter = if let Plan::Scan { filter: Some(x), .. } = outer.plan { Some(x) } else { None };
-        for x in whole.iter().chain(&rest) {
-            let x = rewrite(&place(x, &both)?, &mut |x| Ok(if let X::Col(c) = x { Some(X::Col(c % width)) } else { None }))?;
-            // Those that compare a column with itself only say that it is not null, which it is.
-            if !matches!(&x, X::Cmp(Op::Eq, a, b) if is_same(a, b)) || is_volatile(&x) {
-                plan = push(plan, x);
-            }
-        }
-        for x in filter {
-            plan = push(plan, x);
-        }
-        if let Plan::Scan { table, name, filter, is_whole, .. } = plan {
-            // What the other scan was read for has to come from this one too.
-            let mut conditions = Vec::new();
-            if let Some(x) = filter {
-                split(x, &mut conditions);
-            }
-            let reads = outer_columns.iter().chain(&inner_columns).copied().collect();
-            plan = scan_of(table, name, conditions, is_whole, Some(reads)).0;
-        }
-        let list = outer_columns.iter().chain(&inner_columns).map(|c| X::Col(*c)).collect();
-        let rows = outer.rows.min(inner.rows);
-        return Ok(Part { plan: Plan::Project(Box::new(plan), list), ids, rows, args: outer.args, label: None });
-    }
-
     // A small outer side is looked up in the inner table's index, if one begins with keys.
     if let (Plan::Scan { table, name, filter, is_whole, .. }, true) = (&inner.plan, kind != JoinKind::Full) {
         let keys: Vec<&X> = inner_keys.iter().collect();
@@ -5224,7 +5258,7 @@ fn join_two(mut outer: Part, mut inner: Part, kind: JoinKind, mut on: Vec<X>, ro
     let is_turned = kind == JoinKind::Left && !inner_keys.is_empty() && !is_of_catalogs(&inner.plan) && (is_fewer || is_one_row(&outer.plan));
     // PostgreSQL finds the rows of catalogs by their indexes.
     let is_looped = !is_turned && !is_full && (is_of_catalogs(&inner.plan) || crate::size::is_looped(a, b));
-    let join = Join { is_looped, outer: outer.plan, inner: inner.plan, outer_keys, inner_keys, outer_columns, inner_columns, is_left, is_full, is_turned, is_anti: false, on };
+    let join = Join { is_looped, outer: outer.plan, inner: inner.plan, outer_keys, inner_keys, outer_columns, inner_columns, is_left, is_full, is_turned, is_anti: false, is_semi: false, on };
     Ok(Part { plan: Plan::Join(Box::new(join)), ids, rows, args: outer.args, label: None })
 }
 
@@ -5435,9 +5469,18 @@ fn moved_tree(tree: &Tree, moved: &dyn Fn(&X) -> Res<X>, place: &dyn Fn(usize) -
     })
 }
 
-/// The query that a condition looks for a value in, what its columns then have to equal, and the same condition with a
-/// search for each row if an index helps with that.
-fn among(x: &X) -> Option<(Plan, Vec<X>, Option<X>)> {
+/// The query that a condition looks for a value in, what its first columns then have to equal, what else has to be true of
+/// them, with the values from outside for that, and the same condition with a search for each row if an index helps with that.
+#[derive(Drop)]
+struct Among {
+    plan: Plan,
+    keys: Vec<X>,
+    tests: Vec<X>,
+    args: Vec<X>,
+    probe: Option<X>,
+}
+
+fn among(x: &X) -> Option<Among> {
     let X::Sub(sub, args, left) = x else { return None };
     if !sub.is_steady || !sub.query.locks.is_empty() {
         return None;
@@ -5463,19 +5506,23 @@ fn among(x: &X) -> Option<(Plan, Vec<X>, Option<X>)> {
     if keys.iter().any(|x| is_volatile(x) || !can_pass(x)) || !keys.iter().any(reads_row) {
         return None;
     }
+    let tests = sub.lookup.as_ref().filter(|_| matches!(sub.kind, SubKind::Exists)).map_or(Vec::new(), |l| l.tests.clone());
+    if !tests.is_empty() && args.iter().any(|x| is_volatile(x) || !can_pass(x)) {
+        return None;
+    }
     let probe = match &sub.kind {
         SubKind::Exists => is_found(&sub.query.plan).then(|| x.clone()),
         _ => {
             let pair = |i: usize| X::Cmp(Op::Eq, Box::new(X::Col(i)), Box::new(X::Var(i)));
             let found = (0..keys.len()).map(pair).fold(plan.clone(), push);
             is_found(&found).then(|| {
-                let lookup = lookup(&found, None);
+                let lookup = lookup(&found, None).filter(|l| l.tests.is_empty());
                 let sub = SubPlan { id: sub.id, query: Query { plan: found, ..sub.query.clone() }, kind: SubKind::Exists, is_steady: true, lookup };
                 X::Sub(Arc::new(sub), keys.clone(), None)
             })
         }
     };
-    Some((plan, keys, probe))
+    Some(Among { plan, keys, tests, args: args.clone(), probe })
 }
 
 /// Whether an expression has a column by itself, and not only for a subquery.
@@ -5510,17 +5557,20 @@ fn is_found(plan: &Plan) -> bool {
     }
 }
 
-/// A query that must have no row for a row of the rest: its relation, what is equal in both, and the condition itself if
-/// an index helps to search for each row.
+/// A query that must have no row for a row of the rest, or has to have one: its relation, what is equal in both or else has
+/// to be true, and the condition itself if an index helps to search for each row.
 #[derive(Drop)]
 struct Without {
     rel: usize,
     on: Vec<X>,
+    tests: Vec<X>,
     probe: Option<X>,
+    is_semi: bool,
 }
 
 /// Makes relations of the queries that conditions look for a value in, so that these can be joined in any order. Those
-/// that must have none come after all others.
+/// that must have none come after all others, and so do those with more conditions than equal values.
+/// shortcut: the latter could come sooner if they leave few rows.
 fn join_queries(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec<X>, used: &[usize]) -> (Vec<(usize, X)>, Vec<Without>) {
     let (mut probes, mut without) = (Vec::new(), Vec::new());
     let split_not = |x: &X| match x {
@@ -5537,16 +5587,19 @@ fn join_queries(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec
     let mut start = rels.iter().map(|r| r.start + r.width).fold(first, usize::max);
     for x in std::mem::take(conditions) {
         let (is_not, asked) = split_not(&x);
-        let Some((plan, keys, probe)) = among(&asked) else {
+        let Some(Among { plan, keys, tests, args, probe }) = among(&asked) else {
             conditions.push(x);
             continue;
         };
-        let columns: Vec<usize> = (0..keys.len()).collect();
+        let list = if let (Plan::Project(_, list), false) = (&plan, tests.is_empty()) { list.len() } else { keys.len() };
+        let columns: Vec<usize> = (0..list).collect();
+        // Any partner will do then, so there may be several.
+        let is_last = is_not || !tests.is_empty();
         // The rows of a table can be looked up too, if none is there twice.
         let own = match &plan {
-            Plan::Project(input, list) if is_not || crate::size::is_unique(&plan, &columns) => match &**input {
+            Plan::Project(input, list) if is_last || crate::size::is_unique(&plan, &columns) => match &**input {
                 Plan::Scan { is_whole: false, table, .. } => {
-                    let own: Option<Vec<usize>> = list.iter().take(keys.len()).map(|x| if let X::Col(c) = x { Some(*c) } else { None }).collect();
+                    let own: Option<Vec<usize>> = list.iter().take(columns.len()).map(|x| if let X::Col(c) = x { Some(*c) } else { None }).collect();
                     own.map(|own| (Plan::clone(input), table.columns.len(), own))
                 }
                 _ => None,
@@ -5555,13 +5608,22 @@ fn join_queries(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec
         };
         let is_table = own.is_some();
         let (plan, width, own) = own.unwrap_or_else(|| {
-            let is_unique = is_not || crate::size::is_unique(&plan, &columns);
-            (if is_unique { plan } else { Plan::Distinct(Box::new(plan), None) }, keys.len(), columns)
+            let is_unique = is_last || crate::size::is_unique(&plan, &columns);
+            (if is_unique { plan } else { Plan::Distinct(Box::new(plan), None) }, columns.len(), columns)
         });
+        let outside = |x: &X| Ok(match x {
+            X::Col(c) => Some(X::Col(start + *at(&own, *c))),
+            X::Var(i) => args.get(*i).cloned(),
+            _ => None,
+        });
+        let Ok(tests) = tests.iter().map(|x| rewrite(x, &mut |x| outside(x))).collect::<Res<Vec<X>>>() else {
+            conditions.push(x);
+            continue;
+        };
         // What isn't from the rest decides which rows of it count.
         let (mut plan, mut pairs) = (plan, Vec::new());
         for (x, c) in keys.into_iter().zip(own) {
-            if is_not && !reads_row(&x) {
+            if is_last && !reads_row(&x) {
                 plan = push(plan, X::Cmp(Op::Eq, Box::new(X::Col(c)), Box::new(x)));
             } else {
                 pairs.push((x, c));
@@ -5569,8 +5631,8 @@ fn join_queries(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec
         }
         let on = pairs.into_iter().map(|(x, c)| X::Cmp(Op::Eq, Box::new(x), Box::new(X::Col(start + c))));
         let probe = probe.filter(|_| !is_table);
-        if is_not {
-            without.push(Without { rel: rels.len(), on: on.collect(), probe: probe.map(|_| x) });
+        if is_last {
+            without.push(Without { rel: rels.len(), on: on.collect(), tests, probe: probe.map(|_| x), is_semi: !is_not });
         } else {
             conditions.extend(on);
             probes.extend(probe.map(|x| (start, x)));
@@ -5582,29 +5644,33 @@ fn join_queries(rels: &mut Vec<Rel>, trees: &mut Vec<Tree>, conditions: &mut Vec
     (probes, without)
 }
 
-/// Leaves out the rows that a query has a row for.
+/// Leaves out the rows that a query has a row for, or those that it has none for.
 fn leave_out(outer: Part, rels: &mut Vec<Option<Rel>>, w: Without, used: &[usize], shares: &estimate::Rels) -> Res<Part> {
     let Some(rel) = at_mut(rels, w.rel).take() else { return err("XX000", "a relation was planned twice".to_string()) };
     let inner = Part { plan: rel.plan, ids: (rel.start..rel.start + rel.width).collect(), rows: rel.rows, args: Vec::new(), label: None };
-    let mut outer = outer;
+    let (mut outer, mut on, mut used) = (outer, w.on, used.to_vec());
+    // The join checks the tests on its result, which has to have their columns.
+    w.tests.iter().for_each(|x| columns_of(x, &mut used));
+    on.extend(w.tests);
     // Even if a few rows are enough, all may have partners. While few are taken, the index is asked in any case.
     outer.rows = outer.rows.max(crate::size::rows(&outer.plan));
-    let rows = crate::size::without(outer.rows, outer.rows * inner.rows * shares.all(&w.on));
+    let alone = crate::size::without(outer.rows, outer.rows * inner.rows * shares.all(&on));
+    let rows = if w.is_semi { (outer.rows - alone).max(1.0) } else { alone };
     if let Some(x) = w.probe.filter(|_| order::probes(outer.rows, (inner.rows, rows_read(&inner)), shares.times.get()).is_some()) {
         filtered(&mut outer, x)?;
         outer.rows = rows;
         return Ok(outer);
     }
-    let mut part = join_two(outer, inner, JoinKind::Left, w.on, rows, used, shares)?;
+    let mut part = join_two(outer, inner, JoinKind::Left, on, rows, &used, shares)?;
     match &mut part.plan {
         Plan::Join(j) => {
-            j.is_anti = true;
+            (j.is_anti, j.is_semi, j.is_left) = (!w.is_semi, w.is_semi, !w.is_semi);
             let (a, b) = (crate::size::side(&j.outer, &j.outer_keys, 0.0), crate::size::side(&j.inner, &j.inner_keys, 0.0));
-            if let Some((way, _)) = crate::size::once(a, b, true).filter(|_| !j.outer_keys.is_empty()) {
+            if let Some((way, _)) = crate::size::once(a, b, !w.is_semi).filter(|_| !j.outer_keys.is_empty()) {
                 j.is_turned = way == crate::size::Once::Turned;
             }
         }
-        Plan::IndexJoin(j) => j.is_anti = true,
+        Plan::IndexJoin(j) => (j.is_anti, j.is_one, j.is_left) = (!w.is_semi, w.is_semi, !w.is_semi),
         _ => return err("XX000", "a join has the wrong form".to_string()),
     }
     Ok(part)
@@ -5674,7 +5740,7 @@ fn lonely(tree: Tree, rels: &mut [Rel], conditions: &mut Vec<X>, used: &[usize],
     let plan = std::mem::replace(&mut rel.plan, Plan::Once);
     rel.plan = push_all(plan, inside);
     rel.rows = crate::size::rows(&rel.plan);
-    out.push(Without { rel: i, on: pairs, probe: None });
+    out.push(Without { rel: i, on: pairs, tests: Vec::new(), probe: None, is_semi: false });
     lonely(*left, rels, conditions, used, out)
 }
 
@@ -5691,10 +5757,18 @@ fn join_all(rels: Vec<Rel>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize]
     let asked = used;
     // A join needs the columns of its conditions too, though they may not go into the result.
     let mut used = used.to_vec();
-    without.iter().for_each(|w| w.on.iter().chain(&w.probe).for_each(|x| columns_of(x, &mut used)));
+    without.iter().for_each(|w| w.on.iter().chain(&w.tests).chain(&w.probe).for_each(|x| columns_of(x, &mut used)));
     probes.iter().for_each(|p| columns_of(&p.1, &mut used));
     trees.iter().for_each(|t| join_columns(t, &mut used));
     rels.iter().for_each(|r| r.args.iter().for_each(|x| columns_of(x, &mut used)));
+    let mut read = used.clone();
+    conditions.iter().for_each(|x| columns_of(x, &mut read));
+    for rel in &mut rels {
+        if matches!(rel.plan, Plan::Project(..) | Plan::Filter(..) | Plan::Sort { .. } | Plan::Limit { .. } | Plan::Append(_)) {
+            let own: Vec<usize> = read.iter().filter_map(|c| c.checked_sub(rel.start)).filter(|c| *c < rel.width).collect();
+            rel.plan = crate::thin::thin(std::mem::replace(&mut rel.plan, Plan::Once), &own);
+        }
+    }
     // One that is alone has nothing to be joined to.
     let origins: Vec<Option<Origin>> = if rels.len() < 2 { Vec::new() } else { rels.iter().map(|r| origin(&r.plan)).collect() };
     let mut columns: Vec<Option<(usize, usize)>> = Vec::new();
@@ -5715,7 +5789,7 @@ fn join_all(rels: Vec<Rel>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize]
     for i in 0..without.len() {
         let Some(one) = at_mut(&mut without, i).take() else { continue };
         let mut used = asked.to_vec();
-        without.iter().flatten().for_each(|w| w.on.iter().chain(&w.probe).for_each(|x| columns_of(x, &mut used)));
+        without.iter().flatten().for_each(|w| w.on.iter().chain(&w.tests).chain(&w.probe).for_each(|x| columns_of(x, &mut used)));
         part = leave_out(part, &mut rels, one, &used, &shares)?;
     }
     Ok(part)
@@ -5760,28 +5834,39 @@ fn ids_of(tree: &Tree, rels: &[Option<Rel>], out: &mut Vec<usize>) {
     }
 }
 
-/// A condition without `NOT` as far as that goes, and without the tests for nulls that a table's constraints answer.
-fn told(x: X, table: &Table) -> X {
+/// A condition without `NOT` as far as that goes, and without the tests for nulls of columns that never are.
+fn told(x: X, is_sure: &dyn Fn(usize) -> bool) -> X {
     match x {
-        X::IsNull(a, not) if matches!(&*a, X::Col(c) if table.columns.get(*c).is_some_and(|c| c.not_null && !c.rule.is_invalid)) => X::Const(Val::Bool(not)),
+        X::IsNull(a, not) if matches!(&*a, X::Col(c) if is_sure(*c)) => X::Const(Val::Bool(not)),
         X::Not(x) => match crate::expr::negated(&x) {
-            Some(x) => told(x, table),
+            Some(x) => told(x, is_sure),
             None => X::Not(x),
         },
-        X::And(list) => X::And(list.into_iter().map(|x| told(x, table)).collect()),
+        X::And(list) => X::And(list.into_iter().map(|x| told(x, is_sure)).collect()),
         X::Or(list) => {
-            let mut list: Vec<X> = list.into_iter().map(|x| told(x, table)).filter(|x| !matches!(x, X::Const(Val::Bool(false)))).collect();
-            if list.iter().any(|x| matches!(x, X::Const(Val::Bool(true)))) {
-                return X::Const(Val::Bool(true));
-            }
-            match list.len() {
-                0 => X::Const(Val::Bool(false)),
-                1 => list.remove(0),
-                _ => X::Or(list),
+            let all: Vec<X> = list.iter().map(|x| told(x.clone(), is_sure)).collect();
+            let is = |x: &X, b: bool| matches!(x, X::Const(Val::Bool(v)) if *v == b);
+            if all.iter().any(|x| is(x, true)) {
+                X::Const(Val::Bool(true))
+            } else if all.iter().all(|x| is(x, false)) {
+                X::Const(Val::Bool(false))
+            } else {
+                X::Or(list)
             }
         }
         x => x,
     }
+}
+
+/// Whether a table's constraint says that a column has no nulls.
+fn is_filled(table: &Table, c: usize) -> bool {
+    table.columns.get(c).is_some_and(|c| c.not_null && !c.rule.is_invalid)
+}
+
+/// The conditions of a join without what the tables' constraints say anyway, where no outer join adds nulls.
+fn told_all(conditions: Vec<X>, rels: &[Option<Rel>], nulled: &[usize]) -> Vec<X> {
+    let is_sure = |c: usize| !nulled.contains(&c) && rels.iter().flatten().any(|r| (r.start..r.start + r.width).contains(&c) && matches!(&r.plan, Plan::Scan { table, .. } if is_filled(table, c - r.start)));
+    conditions.into_iter().map(|x| told(x, &is_sure)).filter(|x| !matches!(x, X::Const(Val::Bool(true)))).collect()
 }
 
 /// A table's conditions in the order that PostgreSQL checks them in: the cheap ones first, and of those that cost the
@@ -5863,8 +5948,8 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
                 let mut all = Vec::new();
                 own.into_iter().for_each(|x| match x {
                     // What equals itself only has to be there.
-                    X::Cmp(Op::Eq, a, b) if matches!((&*a, &*b), (X::Col(a), X::Col(b)) if a == b) => split(told(X::IsNull(a, true), &table), &mut all),
-                    x => split(told(x, &table), &mut all),
+                    X::Cmp(Op::Eq, a, b) if matches!((&*a, &*b), (X::Col(a), X::Col(b)) if a == b) => split(told(X::IsNull(a, true), &|c| is_filled(&table, c)), &mut all),
+                    x => split(told(x, &|c| is_filled(&table, c)), &mut all),
                 });
                 own = ordered(all.into_iter().filter(|x| !matches!(x, X::Const(Val::Bool(true)))).collect(), &table);
                 if own.iter().any(|x| matches!(x, X::Const(Val::Bool(false) | Val::Null))) {
@@ -5966,6 +6051,10 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
             ids_of(&right, rels, &mut right_ids);
             let (mut to_left, mut to_right, mut above) = (Vec::new(), Vec::new(), Vec::new());
             let mut rest = Vec::new();
+            let mut nulled = Vec::new();
+            nullable(&left, rels, &mut nulled);
+            nullable(&right, rels, &mut nulled);
+            let on = told_all(on, rels, &nulled);
             if kind == JoinKind::Full {
                 above = std::mem::take(&mut conditions);
                 rest = on;
@@ -5983,12 +6072,8 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
                 for x in &rest {
                     let X::Cmp(Op::Eq, a, b) = x else { continue };
                     for (own, other) in [(a, b), (b, a)] {
-                        let known = to_left.iter().find_map(|x| match x {
-                            X::Cmp(Op::Eq, c, v) if is_same(c, own) && is_constant(v) => Some(v.clone()),
-                            _ => None,
-                        });
-                        if let Some(v) = known.filter(|_| is_within(other, &right_ids) && !is_constant(other)) {
-                            to_right.push(X::Cmp(Op::Eq, other.clone(), v));
+                        if let Some(v) = constant_of(own, &to_left).filter(|_| is_within(other, &right_ids) && !is_constant(other)) {
+                            to_right.push(X::Cmp(Op::Eq, other.clone(), Box::new(v)));
                         }
                     }
                 }
@@ -6042,6 +6127,158 @@ fn unit(rels: &mut Vec<Option<Rel>>, tree: Tree, mut conditions: Vec<X>, used: &
     }
 }
 
+/// What is known of a column of a table that is to be joined by it.
+fn side_of(rels: &[Option<Rel>], c: usize, is_one: bool) -> Option<crate::size::Side> {
+    let rel = rels.iter().flatten().find(|r| (r.start..r.start + r.width).contains(&c))?;
+    let Plan::Scan { table, .. } = &rel.plan else { return None };
+    let key = X::Col(c - rel.start);
+    Some(crate::size::Side { rows: 0.0, guess: None, is_unique: is_one && order::is_unique(table, &[&key]), is_table: is_one, key: Some(estimate::keyed(table, &key)) })
+}
+
+/// The constant that some conditions say something is equal to.
+fn constant_of(x: &X, conditions: &[X]) -> Option<X> {
+    conditions.iter().find_map(|c| match c {
+        X::Cmp(Op::Eq, a, v) if is_same(a, x) && is_constant(v) => Some((**v).clone()),
+        _ => None,
+    })
+}
+
+/// Two columns that a condition says are equal.
+fn equals(x: &X) -> Option<(usize, usize)> {
+    let X::Cmp(Op::Eq, a, b) = x else { return None };
+    if let (X::Col(a), X::Col(b)) = (&**a, &**b) { Some((*a, *b)) } else { None }
+}
+
+/// The tables of some joins, each with the conditions of its left join if it has one, and the conditions of the inner joins.
+/// False if there is anything else.
+fn leaves<'a>(tree: &'a Tree, out: &mut Vec<(usize, Option<&'a Vec<X>>)>, conditions: &mut Vec<X>) -> bool {
+    match tree {
+        Tree::Leaf(r) => out.push((*r, None)),
+        Tree::Join { kind: JoinKind::Inner, left, right, on } => {
+            conditions.extend(on.iter().cloned());
+            return leaves(left, out, conditions) && leaves(right, out, conditions);
+        }
+        Tree::Join { kind: kind @ (JoinKind::Left | JoinKind::Right), left, right, on } => {
+            let (left, right) = if *kind == JoinKind::Left { (left, right) } else { (right, left) };
+            let Tree::Leaf(r) = &**right else { return false };
+            out.push((*r, Some(on)));
+            return leaves(left, out, conditions);
+        }
+        Tree::Join { .. } => return false,
+    }
+    true
+}
+
+/// Small tables with inner and left joins among them in the order in which PostgreSQL would join them, if they are only
+/// joined by equal columns.
+fn mixed(trees: &[Tree], conditions: &[X], rels: &[Option<Rel>], used: &[usize], shares: &estimate::Rels) -> Res<Option<Part>> {
+    let (mut all, mut deep) = (Vec::new(), Vec::new());
+    if !trees.iter().all(|t| leaves(t, &mut all, &mut deep)) || all.len() < 3 || all.len() > crate::chain::MOST {
+        return Ok(None);
+    }
+    all.sort_by_key(|a| a.0);
+    let is_small = |r: usize| matches!(at(rels, r), Some(Rel { plan: Plan::Scan { table, .. }, args, .. }) if args.is_empty() && crate::bucket::is_small(table));
+    if !all.iter().all(|a| is_small(a.0)) || conditions.iter().chain(&deep).any(is_volatile) {
+        return Ok(None);
+    }
+    let spans: Vec<Vec<usize>> = all.iter().map(|(r, _)| {
+        let mut ids = Vec::new();
+        ids_of(&Tree::Leaf(*r), rels, &mut ids);
+        ids
+    }).collect();
+    let place = |c: usize| spans.iter().position(|s| s.contains(&c));
+    let ty = |c: usize| rels.iter().flatten().find(|r| (r.start..r.start + r.width).contains(&c)).and_then(|r| if let Plan::Scan { table, .. } = &r.plan { table.columns.get(c - r.start).map(|c| c.ty) } else { None });
+    let mut own: Vec<Vec<X>> = spans.iter().map(|_| Vec::new()).collect();
+    // The columns that are equal to each other.
+    let mut classes: Vec<Vec<usize>> = Vec::new();
+    for x in conditions.iter().chain(&deep) {
+        let mut columns = Vec::new();
+        columns_of(x, &mut columns);
+        let Some(first) = columns.first().and_then(|c| place(*c)).filter(|i| at(&all, *i).1.is_none()) else { return Ok(None) };
+        if is_within(x, at(&spans, first)) {
+            at_mut(&mut own, first).push(x.clone());
+            continue;
+        }
+        let Some((a, b)) = equals(x).filter(|(a, b)| ty(*a) == ty(*b) && [a, b].into_iter().all(|c| place(*c).is_some_and(|i| at(&all, i).1.is_none()))) else { return Ok(None) };
+        let (mut same, others): (Vec<_>, Vec<_>) = classes.into_iter().partition(|c| c.contains(&a) || c.contains(&b));
+        same.push(vec![a, b]);
+        let mut same = same.concat();
+        same.sort_unstable();
+        same.dedup();
+        classes = others;
+        classes.push(same);
+    }
+    // One equality of each class says it all if each table has one of the columns.
+    let is_twice = |class: &Vec<usize>| spans.iter().any(|s| class.iter().filter(|c| s.contains(*c)).count() > 1);
+    if classes.iter().any(is_twice) {
+        return Ok(None);
+    }
+    let (mut spare, mut insides): (_, Vec<Vec<X>>) = (rels.to_vec(), Vec::new());
+    let mut units = Vec::new();
+    let nobody = crate::size::Side { rows: 0.0, guess: None, is_unique: false, is_table: false, key: None };
+    for (((r, on), own), ids) in all.iter().zip(own).zip(&spans) {
+        let (mut parent, mut inside, mut sides, mut is_sure) = (None, own, (nobody, nobody), false);
+        if let Some(on) = on {
+            let (alone, between): (Vec<&X>, Vec<&X>) = on.iter().partition(|x| is_within(x, ids) && !is_volatile(x));
+            let [x] = between[..] else { return Ok(None) };
+            let Some((a, b)) = equals(x) else { return Ok(None) };
+            let (a, b) = if ids.contains(&a) { (b, a) } else { (a, b) };
+            parent = place(a).filter(|_| ids.contains(&b) && !ids.contains(&a));
+            let (Some(_), Some(other), Some(own)) = (parent, side_of(rels, a, true), side_of(rels, b, true)) else { return Ok(None) };
+            sides = (other, own);
+            inside.extend(alone.into_iter().cloned());
+            let known = parent.and_then(|p| insides.get(p)).and_then(|c| constant_of(&X::Col(a), c));
+            is_sure = known.is_some();
+            inside.extend(known.map(|v| X::Cmp(Op::Eq, Box::new(X::Col(b)), Box::new(v))));
+        }
+        let Some(guess) = crate::size::seeming(&unit(&mut spare, Tree::Leaf(*r), inside.clone(), used, shares, None)?.plan) else { return Ok(None) };
+        *at_mut(&mut spare, *r) = at(rels, *r).clone();
+        insides.push(inside);
+        units.push(crate::chain::Unit { guess, parent, other: sides.0, own: sides.1, is_sure });
+    }
+    let known = |class: &Vec<usize>| class.iter().filter_map(|c| Some((place(*c)?, side_of(rels, *c, true)?))).collect::<Vec<_>>();
+    let Some(shape) = crate::chain::shape(&units, &classes.iter().map(known).collect::<Vec<_>>()) else { return Ok(None) };
+    let parents: Vec<Option<usize>> = units.iter().map(|u| u.parent).collect();
+    let equal = |a: &[usize], b: &[usize]| {
+        let of = |class: &Vec<usize>, all: &[usize]| class.iter().find(|c| place(**c).is_some_and(|i| all.contains(&i))).map(|c| Box::new(X::Col(*c)));
+        classes.iter().filter_map(|c| Some(X::Cmp(Op::Eq, of(c, a)?, of(c, b)?))).collect::<Vec<X>>()
+    };
+    let on_of = |a: &[usize], b: &[usize]| {
+        let root = b.iter().find(|i| at(&parents, **i).is_some_and(|p| a.contains(&p)));
+        root.and_then(|i| at(&all, *i).1).map_or_else(|| (JoinKind::Inner, equal(a, b)), |on| (JoinKind::Left, on.iter().filter(|x| equals(x).is_some_and(|e| place(e.0) != place(e.1))).cloned().collect()))
+    };
+    fn part_of(shape: &crate::chain::Shape, used: &[usize], leaf: &mut dyn FnMut(usize, &[usize]) -> Res<Part>, on_of: &dyn Fn(&[usize], &[usize]) -> (JoinKind, Vec<X>), shares: &estimate::Rels) -> Res<Part> {
+        fn has(shape: &crate::chain::Shape) -> Vec<usize> {
+            match shape {
+                crate::chain::Shape::One(i) => vec![*i],
+                crate::chain::Shape::Two(a, b, _) => [has(a), has(b)].concat(),
+            }
+        }
+        let (a, b, is_kept) = match shape {
+            crate::chain::Shape::One(i) => return leaf(*i, used),
+            crate::chain::Shape::Two(a, b, is_kept) => (a, b, *is_kept),
+        };
+        let (kind, on) = on_of(&has(a), &has(b));
+        let mut below = used.to_vec();
+        on.iter().for_each(|x| columns_of(x, &mut below));
+        let (left, right) = (part_of(a, &below, leaf, on_of, shares)?, part_of(b, &below, leaf, on_of, shares)?);
+        let rows = left.rows * right.rows * shares.all(&on);
+        if kind == JoinKind::Inner {
+            let (outer, inner) = if is_kept { (right, left) } else { (left, right) };
+            return join_two(outer, inner, kind, on, rows.max(1.0), used, shares);
+        }
+        let rows = rows.max(left.rows);
+        let mut part = join_two(left, right, kind, on, rows, used, shares)?;
+        if let Plan::Join(join) = &mut part.plan {
+            join.is_looped &= !is_kept;
+            join.is_turned = is_kept;
+        }
+        Ok(part)
+    }
+    let mut leaf = |i: usize, used: &[usize]| unit(&mut spare, Tree::Leaf(at(&all, i).0), at(&insides, i).clone(), used, shares, None);
+    part_of(&shape, used, &mut leaf, &on_of, shares).map(Some)
+}
+
 /// A chain of left joins of small tables in the order in which PostgreSQL would join them.
 fn chained(tree: &Tree, conditions: &[X], rels: &[Option<Rel>], used: &[usize], shares: &estimate::Rels) -> Res<Option<Tree>> {
     // The first one and what is joined to it, from the last one back.
@@ -6064,18 +6301,14 @@ fn chained(tree: &Tree, conditions: &[X], rels: &[Option<Rel>], used: &[usize], 
     let mut guessed = |tree: Tree, conditions: Vec<X>| -> Res<Option<crate::size::Guess>> {
         Ok(crate::size::seeming(&unit(&mut spare, tree, conditions, used, shares, None)?.plan))
     };
-    let own = conditions.iter().filter(|x| is_within(x, &ids) && !is_volatile(x)).cloned().collect();
-    let Some(guess) = guessed(first.clone(), own)? else { return Ok(None) };
-    // Which of them has a column, and what is known of that.
+    let own: Vec<X> = conditions.iter().filter(|x| is_within(x, &ids) && !is_volatile(x)).cloned().collect();
+    let Some(guess) = guessed(first.clone(), own.clone())? else { return Ok(None) };
+    let mut insides = vec![own];
+    // Which of them has a column.
     let mut spans = vec![ids];
-    let side = |c: usize, is_one: bool| -> Option<crate::size::Side> {
-        let rel = rels.iter().flatten().find(|r| (r.start..r.start + r.width).contains(&c))?;
-        let Plan::Scan { table, .. } = &rel.plan else { return None };
-        let key = X::Col(c - rel.start);
-        Some(crate::size::Side { rows: 0.0, guess: None, is_unique: is_one && order::is_unique(table, &[&key]), is_table: is_one, key: Some(estimate::keyed(table, &key)) })
-    };
+    let side = |c: usize, is_one: bool| side_of(rels, c, is_one);
     let nobody = crate::size::Side { rows: 0.0, guess: None, is_unique: false, is_table: false, key: None };
-    let mut units = vec![crate::chain::Unit { guess, parent: 0, other: nobody, own: nobody }];
+    let mut units = vec![crate::chain::Unit { guess, parent: None, other: nobody, own: nobody, is_sure: false }];
     for (r, on) in &others {
         let mut ids = Vec::new();
         ids_of(&Tree::Leaf(*r), rels, &mut ids);
@@ -6086,21 +6319,26 @@ fn chained(tree: &Tree, conditions: &[X], rels: &[Option<Rel>], used: &[usize], 
         let (a, b) = if ids.contains(a) { (*b, *a) } else { (*a, *b) };
         let Some(parent) = spans.iter().position(|s| s.contains(&a)).filter(|_| ids.contains(&b)) else { return Ok(None) };
         let (Some(other), Some(own)) = (side(a, parent > 0 || matches!(first, Tree::Leaf(_))), side(b, true)) else { return Ok(None) };
-        let Some(guess) = guessed(Tree::Leaf(*r), inside.into_iter().cloned().collect())? else { return Ok(None) };
-        units.push(crate::chain::Unit { guess, parent, other, own });
+        let mut inside: Vec<X> = inside.into_iter().cloned().collect();
+        let known = constant_of(&X::Col(a), at(&insides, parent));
+        let is_sure = known.is_some();
+        inside.extend(known.map(|v| X::Cmp(Op::Eq, Box::new(X::Col(b)), Box::new(v))));
+        let Some(guess) = guessed(Tree::Leaf(*r), inside.clone())? else { return Ok(None) };
+        insides.push(inside);
+        units.push(crate::chain::Unit { guess, parent: Some(parent), other, own, is_sure });
         spans.push(ids);
     }
     fn tree_of(shape: &crate::chain::Shape, first: &Tree, others: &[(usize, &Vec<X>)]) -> (Tree, usize) {
         match shape {
             crate::chain::Shape::One(0) => (first.clone(), 0),
             crate::chain::Shape::One(i) => (Tree::Leaf(at(others, i - 1).0), *i),
-            crate::chain::Shape::Two(a, b) => {
+            crate::chain::Shape::Two(a, b, _) => {
                 let ((left, unit), (right, new)) = (tree_of(a, first, others), tree_of(b, first, others));
                 (Tree::Join { kind: JoinKind::Left, left: Box::new(left), right: Box::new(right), on: at(others, new - 1).1.clone() }, unit)
             }
         }
     }
-    Ok(crate::chain::shape(&units).map(|s| tree_of(&s, first, &others).0))
+    Ok(crate::chain::shape(&units, &[]).map(|s| tree_of(&s, first, &others).0))
 }
 
 /// For how many rows of an outer join's first side a joined other side may be searched instead of read as a whole.
@@ -6268,6 +6506,124 @@ fn partners(tree: &Tree, units: &[Tree], conditions: &[X], rels: &[Option<Rel>],
     conditions.iter().filter(|x| !is_within(x, &ids)).fold(others, |rows, x| rows * shares.one(x))
 }
 
+/// Two of some inner joined tables of which the second one's row is always the first one's: both are the same table, joined
+/// by equal keys.
+fn twins(units: &[Tree], conditions: &[X], rels: &[Option<Rel>], used: &[usize]) -> Option<(usize, usize)> {
+    let mut read = used.to_vec();
+    conditions.iter().for_each(|x| columns_of(x, &mut read));
+    let of = |i: usize| {
+        let Tree::Leaf(r) = at(units, i) else { return None };
+        let rel = at(rels, *r).as_ref()?;
+        let Plan::Scan { table, filter: None, .. } = &rel.plan else { return None };
+        // One whose places are asked for is to be locked or changed.
+        let is_plain = rel.args.is_empty() && !read.iter().any(|c| (rel.start + table.columns.len()..rel.start + rel.width).contains(c));
+        (is_plain && table.remote.is_none() && table.indexes.iter().any(|i| i.is_unique)).then_some((rel.start, table))
+    };
+    let ty = |c: usize| rels.iter().flatten().find(|r| (r.start..r.start + r.width).contains(&c)).and_then(|r| if let Plan::Scan { table, .. } = &r.plan { table.columns.get(c - r.start).map(|c| c.ty) } else { None });
+    let is_told = |a: &X, b: &X| {
+        let (X::Col(a), X::Col(b)) = (a, b) else {
+            return conditions.iter().any(|x| matches!(x, X::Cmp(Op::Eq, l, r) if is_same(l, a) && is_same(r, b) || is_same(l, b) && is_same(r, a)));
+        };
+        // Also by what both are equal to.
+        let mut same = vec![*a];
+        let mut next = 0;
+        while let Some(c) = same.get(next).copied() {
+            next += 1;
+            for (l, r) in conditions.iter().filter_map(equals).filter(|(l, r)| ty(*l).is_some() && ty(*l) == ty(*r)) {
+                let other = if l == c { r } else if r == c { l } else { continue };
+                if !same.contains(&other) {
+                    same.push(other);
+                }
+            }
+        }
+        same.contains(b)
+    };
+    // Whether both equal the same constant.
+    let is_fixed = |a: &X, b: &X| {
+        let fixed = |key: &X| -> Vec<&X> {
+            let sides = conditions.iter().filter_map(|x| if let X::Cmp(Op::Eq, a, b) = x { Some((&**a, &**b)) } else { None });
+            let others = sides.filter_map(|(a, b)| if is_same(a, key) { Some(b) } else if is_same(b, key) { Some(a) } else { None });
+            others.filter(|x| is_within(x, &[]) && !is_volatile(x)).collect()
+        };
+        let known = fixed(b);
+        fixed(a).into_iter().any(|x| known.iter().any(|y| is_same(x, y)))
+    };
+    let all: Vec<_> = (0..units.len()).filter_map(|i| Some((i, of(i)?))).collect();
+    all.iter().enumerate().find_map(|(n, (i, (start, table)))| all.iter().skip(n + 1).find_map(|(k, (other, again))| {
+        let moved = |key: &X, by: usize| rewrite(key, &mut |x| Ok(if let X::Col(c) = x { Some(X::Col(c + by)) } else { None })).ok();
+        let is_joined = |key: &X| {
+            let (Some(a), Some(b)) = (moved(key, *start), moved(key, *other)) else { return false };
+            is_told(&a, &b) || is_fixed(&a, &b)
+        };
+        let is_key = |i: &Arc<Index>| i.is_unique && i.is_valid && !i.is_deferrable && i.filter.is_none() && i.keys.iter().all(is_joined);
+        (Arc::ptr_eq(table, again) && table.indexes.iter().any(is_key)).then_some((*i, *k))
+    }))
+}
+
+/// The same with other columns.
+fn renumbered(tree: Tree, to: &dyn Fn(&X) -> Res<X>) -> Res<Tree> {
+    let Tree::Join { kind, left, right, on } = tree else { return Ok(tree) };
+    let on = on.iter().map(to).collect::<Res<_>>()?;
+    Ok(Tree::Join { kind, left: Box::new(renumbered(*left, to)?), right: Box::new(renumbered(*right, to)?), on })
+}
+
+/// Joins some without the first of two tables like that. Whoever asks for its columns gets those of the other one.
+fn join_once(rels: &mut Vec<Option<Rel>>, mut units: Vec<Tree>, conditions: Vec<X>, used: &[usize], shares: &estimate::Rels, wish: Option<&Wish>, (first, second): (usize, usize)) -> Res<Part> {
+    let mut spans = [Vec::new(), Vec::new()];
+    for (span, i) in spans.iter_mut().zip([first, second]) {
+        ids_of(at(&units, i), rels, span);
+    }
+    let [from, to] = spans;
+    let place = |c: usize| from.iter().position(|f| *f == c).and_then(|i| to.get(i)).copied();
+    let map = |x: &X| rewrite(x, &mut |x| Ok(if let X::Col(c) = x { place(*c).map(X::Col) } else { None }));
+    let _gone = units.remove(first);
+    let units = units.into_iter().map(|t| renumbered(t, &map)).collect::<Res<Vec<Tree>>>()?;
+    for rel in rels.iter_mut().flatten() {
+        rel.args = rel.args.iter().map(map).collect::<Res<_>>()?;
+    }
+    let (theirs, own): (Vec<X>, Vec<X>) = conditions.into_iter().partition(|x| {
+        let mut columns = Vec::new();
+        columns_of(x, &mut columns);
+        columns.iter().any(|c| from.contains(c))
+    });
+    // What compared both now only says that it isn't null.
+    let (mut there, mut others) = (Vec::new(), Vec::new());
+    for x in &theirs {
+        match map(x)? {
+            X::Cmp(Op::Eq, a, b) if is_same(&a, &b) && !is_volatile(&a) => there.push(X::IsNull(a, true)),
+            x => others.push(x),
+        }
+    }
+    let mut all: Vec<X> = Vec::new();
+    let is_again = |o: &X, x: &X| is_same(o, x) || matches!((o, x), (X::Cmp(Op::Eq, a, b), X::Cmp(Op::Eq, c, d)) if is_same(a, d) && is_same(b, c));
+    for x in there.into_iter().chain(own).chain(others) {
+        if is_volatile(&x) || !all.iter().any(|o| is_again(o, &x)) {
+            all.push(x);
+        }
+    }
+    let mut below: Vec<usize> = used.iter().map(|c| place(*c).unwrap_or(*c)).collect();
+    below.sort_unstable();
+    below.dedup();
+    let wish = match wish {
+        Some(w) => Some(Wish {
+            keys: w.keys.iter().map(|(x, a, b)| Ok((map(x)?, *a, *b))).collect::<Res<_>>()?,
+            groups: match &w.groups {
+                Some(list) => Some(list.iter().map(map).collect::<Res<_>>()?),
+                None => None,
+            },
+            ..w.clone()
+        }),
+        None => None,
+    };
+    let mut part = join_trees(rels, units, all, &below, shares, wish.as_ref())?;
+    let copies: Vec<(usize, usize)> = from.iter().filter(|c| used.contains(c)).filter_map(|c| Some((*c, part.ids.iter().position(|i| Some(*i) == place(*c))?))).collect();
+    if !copies.is_empty() {
+        part.plan = Plan::Project(Box::new(part.plan), (0..part.ids.len()).chain(copies.iter().map(|c| c.1)).map(X::Col).collect());
+        part.ids.extend(copies.iter().map(|c| c.0));
+    }
+    Ok(part)
+}
+
 fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>, used: &[usize], shares: &estimate::Rels, wish: Option<&Wish>) -> Res<Part> {
     let (mut units, mut conditions) = (Vec::new(), conditions);
     for tree in trees {
@@ -6280,6 +6636,17 @@ fn join_trees(rels: &mut Vec<Option<Rel>>, trees: Vec<Tree>, conditions: Vec<X>,
     let sure: Vec<usize> = rels.iter().flatten().filter(has_place).map(|r| r.start + r.width - 1).filter(|c| !nulled.contains(c)).collect();
     for x in &mut conditions {
         *x = ungated(x, &sure)?;
+    }
+    if units.len() > 1 || !nulled.is_empty() {
+        conditions = told_all(conditions, rels, &nulled);
+    }
+    if units.len() > 1 && crate::settings::current().get("enable_self_join_elimination").is_none_or(|v| v == "on") {
+        if let Some(pair) = twins(&units, &conditions, rels, used) {
+            return join_once(rels, units, conditions, used, shares, wish, pair);
+        }
+    }
+    if let Some(part) = if wish.is_none() { mixed(&units, &conditions, rels, used, shares)? } else { None } {
+        return Ok(part);
     }
     if units.len() > 1 && !conditions.iter().any(is_volatile) {
         if let Some(i) = units.iter().position(|t| can_wait(t, &units, &conditions, rels) && (wish.is_some() || partners(t, &units, &conditions, rels, shares) <= 1.0)) {

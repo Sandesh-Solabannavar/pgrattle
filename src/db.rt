@@ -9,7 +9,7 @@ use crate::ranges::RangeType;
 use crate::expr::{Column as ScopeColumn, Scope, X};
 use crate::family::{Bound, End, Kin, Split, SplitKey};
 use crate::invert::Kind;
-use crate::heap::{Check, Column, Foreign, Heap, Index, IndexKey, NotNull, Right, Storage, Table, Tid};
+use crate::heap::{Check, Column, Foreign, Heap, Index, IndexKey, Keep, NotNull, Right, Storage, Table, Tid};
 use crate::plan::Binder;
 use crate::policy::{Policy, Rule};
 use crate::rules::Rewrite;
@@ -17,11 +17,12 @@ use crate::safe::{at, len32, low8, low32, part};
 use crate::settings;
 use crate::things::{Sort, Thing};
 use crate::stats::Tended;
-use crate::store::Frame;
+use crate::reshape::Reshape;
+use crate::store::{Base, Frame};
 use crate::tally;
 use crate::tree::{Key, Tree};
 use crate::twophase::{Promise, Record};
-use crate::txn::{FIRST, NOBODY, Own, Txns};
+use crate::txn::{FIRST, FROZEN, NOBODY, Own, Txns};
 use crate::types::{Res, Ty, Val, err, err_detail, err_hint};
 use crate::wal::{self, Wal, u32_at, u64_at};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -92,7 +93,7 @@ impl View {
             rights: self.rights.clone(),
             tys: self.columns.iter().map(|c| c.1).collect(),
             columns,
-            heap: Arc::new(Heap::new(0, false)),
+            heap: Arc::new(Heap::new(0, Keep::Never)),
             indexes: Vec::new(),
             checks: Vec::new(),
             foreigns: Vec::new(),
@@ -646,7 +647,9 @@ pub const DERIVED: u32 = 4;
 /// Those of real comments are higher.
 pub const NOTES: u32 = 5;
 
-const MAGIC: &[u8] = b"pgrattle base 20\n";
+const MAGIC: &[u8] = b"pgrattle base 21\n";
+/// The same, from versions up to 0.10.4, whose tables all had pages of their own.
+const MAGIC_ALONE: &[u8] = b"pgrattle base 20\n";
 /// The same, from versions up to 0.10.2, which could write over pages when a row had more than 1 MB.
 const MAGIC_UNSURE: &[u8] = b"pgrattle base 19\n";
 /// That of version 0.5, with the log beside it.
@@ -1583,12 +1586,27 @@ impl Db {
         Ok(id)
     }
 
-    pub fn new_heap(&self, is_logged: bool) -> Arc<Heap> {
-        make_heap(self.next_heap.fetch_add(1, Ordering::Relaxed), is_logged)
+    pub fn new_heap(&self, keep: Keep) -> Arc<Heap> {
+        make_heap(self.next_heap.fetch_add(1, Ordering::Relaxed), keep)
     }
 
-    pub fn new_tree(&self, is_logged: bool) -> Arc<Tree> {
-        Arc::new(Tree::new(self.new_heap(is_logged)))
+    pub fn new_tree(&self, keep: Keep) -> Arc<Tree> {
+        Arc::new(Tree::new(self.new_heap(keep)))
+    }
+
+    /// A new place for a table's rows in another form, which costs nothing before someone reads them. Nobody may change the
+    /// old one any more, unless the transaction `xid` is rolled back.
+    pub fn reshape(&self, old: &Arc<Heap>, how: crate::reshape::Reshape, xid: u64) -> Res<Arc<Heap>> {
+        // A checkpoint has the log's record and the pages, or neither.
+        let _gate = self.storage.gate.read();
+        let new = self.new_heap(old.keep);
+        if old.is_logged() {
+            let mut out = Out(Vec::new());
+            how.write(&mut out);
+            self.storage.wal.append(wal::RESHAPE, xid, new.id, &[old.id as u64], &out.0)?;
+        }
+        new.take_over(old, &Arc::new(how));
+        Ok(new)
     }
 
     /// The object that has a name, and the schema where it was found.
@@ -2186,20 +2204,22 @@ impl Db {
         }
         crate::times::load(folder)?;
         // The first pass finds which transactions committed.
-        let (mut end, mut next, mut promises, mut reads) = (head.start, head.next, head.promises, 0);
+        let (mut end, mut next, mut promises, mut reads, mut is_quiet) = (head.start, head.next, head.promises, 0, true);
         for (i, n) in logs.iter().enumerate() {
             let path = crate::backup::log_file(folder, *n);
             let before = end;
             starts.push((end, *n));
             reads += 1;
             let read = wal::replay(&path, end, &mut |r, _| {
-                if r.xid >= next {
+                // A row that was moved may have a mark for that everyone sees it.
+                if (next..FROZEN).contains(&r.xid) {
                     if is_standby {
                         running.extend(next..=r.xid);
                     }
                     next = r.xid + 1;
                 }
                 crate::times::redo(&r);
+                is_quiet &= matches!(r.kind, wal::SWITCH | wal::RUNNING | wal::POINT);
                 match r.kind {
                     wal::COMMIT | wal::ABORT => {
                         let others = r.ended().1;
@@ -2275,7 +2295,7 @@ impl Db {
         if is_standby {
             cluster.storage.txns.follow(running.into_iter().collect(), next);
         }
-        let mut files = Found { promised: promises.iter().map(|p| p.own.clone()).collect(), keeps_open: is_standby, ..Found::default() };
+        let mut files = Found { promised: promises.iter().map(|p| p.own.clone()).collect(), keeps_open: is_standby, keeps_unlogged: is_quiet && !is_standby && least == 0, ..Found::default() };
         if let Err(e) = all.load(&base, head.end, &mut files) {
             return Ok(Err(e));
         }
@@ -2483,39 +2503,77 @@ impl Db {
             return Ok(());
         }
         let mut r = Reader { bytes: base, at: start };
-        let read_place = |r: &mut Reader| if base.starts_with(MAGIC) { r.long().cast_unsigned() } else { crate::store::from_old(r.long().cast_unsigned()) };
-        let mut places: Vec<(u64, u32, usize)> = Vec::new();
+        let (is_new, is_sure) = (base.starts_with(MAGIC), base.starts_with(MAGIC) || base.starts_with(MAGIC_ALONE));
+        let read_place = |r: &mut Reader| if is_sure { r.long().cast_unsigned() } else { crate::store::from_old(r.long().cast_unsigned()) };
+        let read_form = |r: &mut Reader| if is_new { r.num() as usize } else { 0 };
+        let forms: Vec<(u32, Option<Arc<Reshape>>)> = if is_new { r.list(|r| (r.num(), if r.flag() { Some(Arc::new(Reshape::read(r))) } else { None })) } else { Vec::new() };
+        let unlogged: HashSet<u32> = if is_new { r.list(|r| r.num()).into_iter().collect() } else { HashSet::new() };
+        let keep_of = |id: u32| if unlogged.contains(&id) { Keep::Unlogged } else { Keep::Always };
+        let keeps_unlogged = files.keeps_unlogged;
+        let is_kept = |id: u32| keeps_unlogged || !unlogged.contains(&id);
+        let named = |form: usize, id: u32| forms.get(form.wrapping_sub(1)).map_or(id, |f| f.0);
+        // Each with the table or index that its image names, and the one that it is for.
+        let mut places: Vec<(u64, u32, usize, u32)> = Vec::new();
+        let mut heaps: Vec<(u32, Vec<(usize, u64, u64)>)> = Vec::new();
         for _ in 0..r.num() {
-            let heap = make_heap(r.num(), true);
-            let mut pages = heap.pages.write();
+            let id = r.num();
+            let mut pages = Vec::new();
             for i in 0..r.num() as usize {
-                let (place, oldest) = (read_place(&mut r), r.long().cast_unsigned());
-                places.push((place, heap.id, i));
-                pages.push(Arc::new(Frame::stored(i, place, oldest)));
+                let (form, place, oldest) = (read_form(&mut r), read_place(&mut r), r.long().cast_unsigned());
+                if is_kept(id) {
+                    places.push((place, named(form, id), i, id));
+                    pages.push((form, place, oldest));
+                }
             }
-            heap.known.store(pages.len(), Ordering::Relaxed);
-            drop(pages);
-            files.heaps.insert(heap.id, heap);
+            if is_kept(id) {
+                heaps.push((id, pages));
+            }
         }
         let mut trees = Vec::new();
         for _ in 0..r.num() {
             let id = r.num();
             let (is_int, count, next) = (r.flag(), r.long(), r.long());
-            let leaves = r.list(|r| {
+            let mut leaves = Vec::new();
+            for _ in 0..r.num() {
+                let form = read_form(&mut r);
                 let key = if is_int { Key::Int(r.long()) } else { Key::Bytes(r.blob()) };
-                (key, r.long().cast_unsigned(), r.long() as usize, read_place(r))
-            });
-            places.extend(leaves.iter().map(|l| (l.3, id, l.2)));
-            trees.push((id, is_int, count as usize, next as usize, leaves));
+                let (tid, number, place) = (r.long().cast_unsigned(), r.long() as usize, read_place(&mut r));
+                if is_kept(id) {
+                    places.push((place, named(form, id), number, id));
+                    leaves.push((key, tid, number, form, place));
+                }
+            }
+            if is_kept(id) {
+                trees.push((id, is_int, count as usize, next as usize, leaves));
+            }
+        }
+        // The pages that others are made of, by their places. They may be a table's own too, if that is still there.
+        let mut shared: HashMap<u64, Arc<Frame>> = HashMap::new();
+        for (i, (form, place, oldest)) in heaps.iter().flat_map(|h| h.1.iter().enumerate()).filter(|p| p.1.0 != 0) {
+            shared.entry(*place).or_insert_with(|| Arc::new(Frame::stored(i, *place, *oldest)));
+        }
+        for (_, _, number, _, place) in trees.iter().flat_map(|t: &(u32, bool, usize, usize, Vec<(Key, Tid, usize, usize, u64)>)| &t.4).filter(|l| l.3 != 0) {
+            shared.entry(*place).or_insert_with(|| Arc::new(Frame::stored(*number, *place, u64::MAX)));
+        }
+        let frame = |number: usize, form: usize, place: u64, oldest: u64| match (shared.get(&place).filter(|_| place != 0), forms.get(form.wrapping_sub(1))) {
+            (Some(base), Some((heap, how))) => Arc::new(Frame::made_of(number, Base { heap: *heap, frame: base.clone(), how: how.clone() })),
+            (Some(own), None) => own.clone(),
+            _ => Arc::new(Frame::stored(number, place, oldest)),
+        };
+        for (id, list) in heaps {
+            let heap = make_heap(id, keep_of(id));
+            heap.known.store(list.len(), Ordering::Relaxed);
+            *heap.pages.write() = list.into_iter().enumerate().map(|(i, (form, place, oldest))| frame(i, form, place, oldest)).collect();
+            files.heaps.insert(id, heap);
         }
         let mut bad = HashSet::new();
         if let Some(store) = crate::store::get() {
-            if !base.starts_with(MAGIC) || crate::config::get("zero_damaged_pages") == "on" {
+            if !is_sure || crate::config::get("zero_damaged_pages") == "on" {
                 crate::journal::log(format!("checking {} pages for damage, which is done once after older versions", places.len()));
                 bad = store.damaged(&places);
                 files.is_checked = true;
             }
-            store.claim(places.iter().filter(|p| !bad.contains(&(p.1, p.2))).map(|p| p.0).collect());
+            store.claim(places.iter().filter(|p| !bad.contains(&(p.3, p.2))).map(|p| p.0).collect());
         }
         // An index without all of its pages is built again.
         let lost: HashSet<u32> = bad.iter().map(|b| b.0).collect();
@@ -2523,8 +2581,8 @@ impl Db {
             if lost.contains(&id) {
                 continue;
             }
-            let tree = Tree::new(make_heap(id, true));
-            tree.restore(is_int, count, next, leaves);
+            let tree = Tree::new(make_heap(id, keep_of(id)));
+            tree.restore(is_int, count, next, leaves.into_iter().map(|(key, tid, number, form, place)| (key, tid, frame(number, form, place, u64::MAX))).collect());
             files.trees.insert(id, Arc::new(tree));
         }
         for (id, number) in &bad {
@@ -2684,6 +2742,15 @@ impl Db {
                 if r.kind == wal::ENTER {
                     return Ok(());
                 }
+                if r.kind == wal::RESHAPE {
+                    // The checkpoint may have it already.
+                    if !files.heaps.contains_key(&r.table) {
+                        let old = files.heap(self, low32(first)).clone();
+                        let how = Reshape::read(&mut Reader::new(part(r.body, 8, r.body.len())));
+                        files.heap(self, r.table).take_over(&old, &Arc::new(how));
+                    }
+                    return Ok(());
+                }
                 files.heap(self, r.table).redo(r, lsn)?;
                 // Only who waits for the end of a prepared transaction asks where a row has gone.
                 if r.kind == wal::MOVE && files.promised.iter().any(|own| own.has(r.xid)) {
@@ -2766,6 +2833,16 @@ impl Cluster {
     /// go on meanwhile. Unless it is urgent, it takes its time.
     #[unconfined]
     pub fn checkpoint(&self, is_urgent: bool) -> io::Result<()> {
+        self.save(is_urgent, false)
+    }
+
+    /// The checkpoint at the end, which also keeps the rows of unlogged tables.
+    pub fn save_all(&self) -> io::Result<()> {
+        self.save(true, true)
+    }
+
+    #[unconfined]
+    fn save(&self, is_urgent: bool, is_last: bool) -> io::Result<()> {
         let Some(store) = crate::store::get() else { return Ok(()) };
         let mut files = self.files.lock();
         let began = Instant::now();
@@ -2784,7 +2861,7 @@ impl Cluster {
         crate::backup::sync_logs(&self.folder)?;
         // Most of the log is written before anyone has to wait.
         storage.wal.sync(storage.wal.end()).map_err(fail)?;
-        let (start, oldest, promises, origins, running, held) = {
+        let (start, oldest, promises, origins, (next_xid, running), held) = {
             let _gate = storage.gate.write();
             let mut replay = self.replay.lock();
             let held = replay.as_mut().map(|r| r.hold(self));
@@ -2792,7 +2869,11 @@ impl Cluster {
                 Some(replay) => replay.promises.clone(),
                 None => self.promises.lock().iter().map(|p| p.record.clone()).collect(),
             };
-            (storage.wal.switch(file, next).map_err(fail)?, storage.txns.oldest(), promises, crate::origin::all(), storage.txns.running(), held)
+            let start = storage.wal.switch(file, next).map_err(fail)?;
+            // The log from here on tells of those that begin or end later. One that has committed may still be active.
+            let (next_xid, mut running) = storage.txns.now();
+            running.retain(|x| !storage.txns.is_committed(*x));
+            (start, storage.txns.oldest(), promises, crate::origin::all(), (next_xid, running), held)
         };
         files.log = next;
         // Every page that was changed before `start` is written once from here on.
@@ -2807,16 +2888,23 @@ impl Cluster {
         let every = content.iter().flat_map(|(_, objects, open)| objects.iter().chain(open.iter().filter_map(|o| o.2.as_ref())));
         for o in every {
             if let Object::Table(t) = o {
-                if !t.is_temporary && !heaps.iter().any(|h| Arc::ptr_eq(h, &t.heap)) {
+                if t.is_temporary || !is_last && !t.heap.is_logged() {
+                    continue;
+                }
+                if !heaps.iter().any(|h| Arc::ptr_eq(h, &t.heap)) {
                     heaps.push(t.heap.clone());
                 }
-                for index in t.indexes.iter().filter(|i| i.has_entries() && i.is_valid && !t.is_temporary) {
+                for index in t.indexes.iter().filter(|i| i.has_entries() && i.is_valid) {
                     if !trees.iter().any(|t| Arc::ptr_eq(t, &index.tree)) {
                         trees.push(index.tree.clone());
                     }
                 }
             }
         }
+        // A table that is being written anew is only known once all of its rows are there. What the log has of them from
+        // before `start` won't be read again.
+        let known: HashSet<u32> = heaps.iter().map(|h| h.id).collect();
+        heaps.extend(store.logged().into_iter().filter(|h| !known.contains(&h.id)));
         // A standby may have rows of tables that it doesn't know yet.
         let later = held.map_or(Vec::new(), |(open, later)| {
             for heap in open {
@@ -2856,6 +2944,18 @@ impl Cluster {
         storage.wal.sync(storage.wal.end()).map_err(fail)?;
         store.sync()?;
         let synced = began.elapsed();
+        // What became of rows, each once. The pages have its number here, from 1, and 0 if they are their own.
+        let mut forms: Vec<(u32, Option<Arc<Reshape>>)> = Vec::new();
+        let mut numbers = HashMap::new();
+        let mut form = |stored: &crate::store::Stored| {
+            let Some((heap, how)) = &stored.base else { return 0 };
+            *numbers.entry((*heap, how.as_ref().map(Arc::as_ptr))).or_insert_with(|| {
+                forms.push((*heap, how.clone()));
+                len32(forms.len())
+            })
+        };
+        let of_heaps: Vec<Vec<u32>> = places.iter().map(|l| l.iter().map(|p| form(&p.0)).collect()).collect();
+        let of_trees: Vec<Vec<u32>> = shapes.iter().map(|s| s.leaves.iter().map(|l| form(&l.3)).collect()).collect();
         let floor = places.iter().flatten().map(|p| p.1).min().unwrap_or(u64::MAX).min(oldest).max(files.floor);
         let mut out = Out(MAGIC.to_vec());
         out.long(self.system_id.cast_signed());
@@ -2868,39 +2968,50 @@ impl Cluster {
         out.num(self.next_oid.load(Ordering::Relaxed));
         out.num(self.next_heap.load(Ordering::Relaxed));
         out.long(start.cast_signed());
-        let (next_xid, committed) = storage.txns.save(floor);
         out.long(floor.cast_signed());
         out.long(next_xid.cast_signed());
-        out.blob(&committed);
+        out.blob(&storage.txns.save(floor, next_xid, &running));
         out.list(&promises, |out, p| p.write(out));
         out.list(&origins, |out, (id, p)| {
             out.num(*id);
             out.long(p.remote.cast_signed());
             out.long(p.local.cast_signed());
         });
+        out.list(&forms, |out, (heap, how)| {
+            out.num(*heap);
+            out.flag(how.is_some());
+            if let Some(how) = how {
+                how.write(out);
+            }
+        });
+        let unlogged: Vec<u32> = heaps.iter().chain(trees.iter().map(|t| &t.heap)).filter(|h| !h.is_logged()).map(|h| h.id).collect();
+        out.list(&unlogged, |out, id| out.num(*id));
         out.num(len32(heaps.len()));
-        for (heap, pages) in heaps.iter().zip(&places) {
+        for ((heap, pages), forms) in heaps.iter().zip(&places).zip(&of_heaps) {
             out.num(heap.id);
             out.num(len32(pages.len()));
-            for (place, oldest) in pages {
-                out.long(place.cast_signed());
+            for ((stored, oldest), form) in pages.iter().zip(forms) {
+                out.num(*form);
+                out.long(stored.place.cast_signed());
                 out.long(oldest.cast_signed());
             }
         }
         out.num(len32(trees.len()));
-        for (tree, shape) in trees.iter().zip(&shapes) {
+        for ((tree, shape), forms) in trees.iter().zip(&shapes).zip(&of_trees) {
             out.num(tree.heap.id);
             out.flag(shape.is_int);
             out.long(shape.count as i64);
             out.long(shape.next as i64);
-            out.list(&shape.leaves, |out, (key, tid, frame, place, _)| {
+            let mut forms = forms.iter();
+            out.list(&shape.leaves, |out, (key, tid, frame, stored, _)| {
+                out.num(forms.next().copied().unwrap_or(0));
                 match key {
                     Key::Int(i) => out.long(*i),
                     Key::Bytes(b) => out.blob(b),
                 }
                 out.long(tid.cast_signed());
                 out.long(frame.number as i64);
-                out.long(place.cast_signed());
+                out.long(stored.place.cast_signed());
             });
         }
         let current = CURRENT.with(|c| c.get());
@@ -2973,10 +3084,12 @@ impl Cluster {
 
     /// Brings back the prepared transactions, with what they have changed.
     fn resume_all(&'static self, promises: Vec<Record>, files: &mut Found) -> Res<()> {
+        let me = crate::peers::known();
         for record in promises {
             enter(self.content(record.database));
             the().resume(record, files)?;
         }
+        me.map_or_else(crate::peers::forget, crate::peers::adopt);
         Ok(())
     }
 
@@ -3103,7 +3216,7 @@ impl Db {
         Ok(match *at(bytes, 0) {
             b't' => {
                 let (schema, name, owner, rights) = (r.num(), r.text(), r.num(), r.rights());
-                let heap = files.heap(self, r.num()).clone();
+                let heap = r.num();
                 let how = Cell::new(0);
                 let columns = r.list(|r| Column {
                     name: r.text(),
@@ -3129,6 +3242,8 @@ impl Db {
                     remote: r.list(|r| (r.text(), r.text())),
                 });
                 let named = named(&columns);
+                let is_unlogged = r.flag();
+                let keep = if is_unlogged { Keep::Unlogged } else { Keep::Always };
                 let mut table = Table {
                     id,
                     schema,
@@ -3137,13 +3252,13 @@ impl Db {
                     rights,
                     tys: columns.iter().map(|c| c.ty).collect(),
                     columns,
-                    heap,
+                    heap: files.heap_kept(self, heap, keep).clone(),
                     indexes: Vec::new(),
                     checks: Vec::new(),
                     foreigns: Vec::new(),
                     view: None,
                     is_temporary: false,
-                    is_unlogged: r.flag(),
+                    is_unlogged,
                     options: r.list(|r| (r.text(), r.text())),
                     on_commit: 0,
                     row_security: false,
@@ -3180,7 +3295,7 @@ impl Db {
                         probes: Vec::new(),
                         keys: Vec::new(),
                         filter: None,
-                        tree: files.tree(self, r.num()),
+                        tree: files.tree(self, r.num(), keep),
                     };
                     let mut index = index;
                     // Its parameters come after its method, which is alone up to version 0.5.
@@ -4185,7 +4300,7 @@ fn read_head(base: &[u8]) -> Res<Head> {
         return Ok(Head { system_id: new_id(), timeline: 1, past: Vec::new(), running: Vec::new(), next_oid: FIRST_OID, next_heap: 1, start: crate::backup::segment_size(), floor: FIRST, next: FIRST, committed: Vec::new(), promises: Vec::new(), origins: Vec::new(), end: 0 });
     }
     let end = base.len().saturating_sub(8);
-    if ![MAGIC, MAGIC_UNSURE, MAGIC_BESIDE, MAGIC_BEFORE].iter().any(|m| base.starts_with(m)) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {
+    if ![MAGIC, MAGIC_ALONE, MAGIC_UNSURE, MAGIC_BESIDE, MAGIC_BEFORE].iter().any(|m| base.starts_with(m)) || wal::checksum(part(base, 0, end)) != u64_at(base, end) {
         return err("XX001", "the base file is damaged, or of an older version".to_string());
     }
     let mut r = Reader { bytes: base, at: MAGIC.len() };
@@ -4224,6 +4339,8 @@ pub struct Found {
     pub later: Vec<Late>,
     /// Whether all pages were looked at for damage.
     is_checked: bool,
+    /// Whether the last server ended in an orderly way, and so has kept the rows of unlogged tables.
+    keeps_unlogged: bool,
     /// Whether that also has what other open transactions did, as they may still commit.
     keeps_open: bool,
 }
@@ -4283,19 +4400,24 @@ impl Late {
 }
 
 impl Found {
+    /// The rows of a heap. If nothing is known of them, they are of a table whose changes are in the log.
     pub fn heap(&mut self, db: &Db, id: u32) -> &Arc<Heap> {
-        db.next_heap.fetch_max(id + 1, Ordering::Relaxed);
-        self.heaps.entry(id).or_insert_with(|| make_heap(id, true))
+        self.heap_kept(db, id, Keep::Always)
     }
 
-    fn tree(&mut self, db: &Db, id: u32) -> Arc<Tree> {
+    fn heap_kept(&mut self, db: &Db, id: u32, keep: Keep) -> &Arc<Heap> {
         db.next_heap.fetch_max(id + 1, Ordering::Relaxed);
-        self.trees.entry(id).or_insert_with(|| Arc::new(Tree::new(make_heap(id, true)))).clone()
+        self.heaps.entry(id).or_insert_with(|| make_heap(id, keep))
+    }
+
+    fn tree(&mut self, db: &Db, id: u32, keep: Keep) -> Arc<Tree> {
+        db.next_heap.fetch_max(id + 1, Ordering::Relaxed);
+        self.trees.entry(id).or_insert_with(|| Arc::new(Tree::new(make_heap(id, keep)))).clone()
     }
 }
 
-fn make_heap(id: u32, is_logged: bool) -> Arc<Heap> {
-    let heap = Arc::new(Heap::new(id, is_logged));
+fn make_heap(id: u32, keep: Keep) -> Arc<Heap> {
+    let heap = Arc::new(Heap::new(id, keep));
     if let Some(store) = crate::store::get() {
         store.add_heap(&heap);
     }

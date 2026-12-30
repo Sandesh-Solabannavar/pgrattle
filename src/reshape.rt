@@ -1,0 +1,177 @@
+//! `ALTER TABLE` without writing the rows anew: a table's new pages are made of the old ones when they are first read.
+
+use crate::db::{Out, Reader};
+use crate::row::{BIG, bitmap_len, encode};
+use crate::safe::{at, at_mut, len32, part, put_at};
+use crate::types::{Form, Ty, Val};
+use crate::wal::u64_at;
+
+/// How a column's eight bytes are to be read: they are the value, or say where a long one is, or may do either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Long,
+    Num,
+}
+
+fn kind_of(ty: Ty) -> Kind {
+    match ty.form() {
+        Form::Num => Kind::Num,
+        Form::Text | Form::Fold | Form::Bytes | Form::List | Form::Interval => Kind::Long,
+        Form::Bool | Form::Int | Form::Float | Form::Date | Form::Time => Kind::Plain,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Source {
+    Old(usize),
+    /// The same value in all rows, as a row of its own.
+    New(Kind, Vec<u8>),
+}
+
+/// How each row of a table becomes one of another.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Reshape {
+    old: Vec<Kind>,
+    new: Vec<Source>,
+}
+
+/// A word that says where a value is, once that has moved.
+fn moved(kind: Kind, word: u64, from: usize, to: usize) -> u64 {
+    let place = |at: u64| at + to as u64 - from as u64;
+    match kind {
+        Kind::Long => word >> 32 << 32 | place(word & 0xffff_ffff),
+        Kind::Num if word & 0xff >= BIG => place(word >> 8) << 8 | word & 0xff,
+        Kind::Plain | Kind::Num => word,
+    }
+}
+
+impl Reshape {
+    /// Adds a value at the end of rows whose columns have these types.
+    pub fn add(old: &[Ty], ty: Ty, v: &Val) -> Reshape {
+        let new = Source::New(kind_of(ty), encode(std::slice::from_ref(v)));
+        Reshape { old: old.iter().map(|ty| kind_of(*ty)).collect(), new: (0..old.len()).map(Source::Old).chain([new]).collect() }
+    }
+
+    /// Leaves out a column.
+    pub fn cut(old: &[Ty], column: usize) -> Reshape {
+        Reshape { old: old.iter().map(|ty| kind_of(*ty)).collect(), new: (0..old.len()).filter(|i| *i != column).map(Source::Old).collect() }
+    }
+
+    /// This and then another one.
+    pub fn then(&self, next: &Reshape) -> Reshape {
+        let new = next.new.iter().map(|s| match s {
+            Source::Old(i) => at(&self.new, *i).clone(),
+            Source::New(..) => s.clone(),
+        });
+        Reshape { old: self.old.clone(), new: new.collect() }
+    }
+
+    // shortcut: the values of dropped columns stay in the rows until those change, as in PostgreSQL.
+    pub fn row(&self, row: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        let (old_head, head) = (bitmap_len(self.old.len()), bitmap_len(self.new.len()));
+        let (from, to) = (old_head + self.old.len() * 8, head + self.new.len() * 8);
+        out.resize(start + to, 0);
+        out.extend_from_slice(part(row, from, row.len()));
+        let is_null = |row: &[u8], i: usize| *at(row, i / 8) & 1u8 << (i % 8) != 0;
+        for (i, source) in self.new.iter().enumerate() {
+            let word = match source {
+                Source::Old(k) if is_null(row, *k) => None,
+                Source::Old(k) => Some(moved(*at(&self.old, *k), u64_at(row, old_head + k * 8), from, to)),
+                Source::New(_, one) if is_null(one, 0) => None,
+                Source::New(kind, one) => {
+                    let end = out.len() - start;
+                    out.extend_from_slice(part(one, 16, one.len()));
+                    Some(moved(*kind, u64_at(one, 8), 16, end))
+                }
+            };
+            match word {
+                Some(word) => put_at(out, start + head + i * 8, &word.to_le_bytes()),
+                None => *at_mut(out, start + i / 8) |= 1u8 << (i % 8),
+            }
+        }
+    }
+
+    pub fn write(&self, out: &mut Out) {
+        out.list(&self.old, |out, kind| out.num(*kind as u32));
+        out.list(&self.new, |out, source| match source {
+            Source::Old(i) => {
+                out.num(0);
+                out.num(len32(*i));
+            }
+            Source::New(kind, one) => {
+                out.num(1);
+                out.num(*kind as u32);
+                out.blob(one);
+            }
+        });
+    }
+
+    pub fn read(r: &mut Reader) -> Reshape {
+        let kind = |r: &mut Reader| match r.num() {
+            0 => Kind::Plain,
+            1 => Kind::Long,
+            _ => Kind::Num,
+        };
+        let old = r.list(kind);
+        let new = r.list(|r| if r.num() == 0 { Source::Old(r.num() as usize) } else { Source::New(kind(r), r.blob()) });
+        Reshape { old, new }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::row::decode;
+
+    #[test]
+    fn rows() {
+        let text = |t: &str| Val::Text(t.to_string().into());
+        let big = |digits: usize| crate::types::Dec::parse(&"7".repeat(digits)).map_or(Val::Null, Val::Num);
+        // More than 64 columns need a longer list of nulls.
+        for count in [3, 63, 64, 65, 130] {
+            let mut tys = vec![Ty::Int4, Ty::Text, Ty::Numeric(0, 0)];
+            let mut row = vec![Val::Int(-5), text("some text"), big(30)];
+            while tys.len() < count {
+                tys.push(Ty::Text);
+                row.push(if tys.len() % 3 == 0 { Val::Null } else { text(&format!("column {}", tys.len())) });
+            }
+            let mut stored = encode(&row);
+            let mut all: Option<Reshape> = None;
+            let steps: [(Option<usize>, Ty, Val<'static>); 7] = [
+                (None, Ty::Text, text("new")), (Some(1), Ty::Text, Val::Null), (None, Ty::Int8, Val::Int(7)), (None, Ty::Numeric(0, 0), big(35)),
+                (Some(0), Ty::Text, Val::Null), (None, Ty::Date, Val::Null), (Some(count - 2), Ty::Text, Val::Null),
+            ];
+            let first = stored.clone();
+            for (cut, ty, v) in steps {
+                let step = match cut {
+                    Some(i) => Reshape::cut(&tys, i),
+                    None => Reshape::add(&tys, ty, &v),
+                };
+                match cut {
+                    Some(i) => {
+                        let _gone = (tys.remove(i), row.remove(i));
+                    }
+                    None => {
+                        tys.push(ty);
+                        row.push(v);
+                    }
+                }
+                all = Some(all.map_or(step.clone(), |a| a.then(&step)));
+                // Behind another row, as on a page.
+                let mut out = vec![1, 2, 3];
+                step.row(&stored, &mut out);
+                stored = part(&out, 3, out.len()).to_vec();
+                assert_eq!(format!("{:?}", decode(&tys, &stored)), format!("{row:?}"));
+            }
+            let Some(all) = all else { return };
+            let mut out = Out(Vec::new());
+            all.write(&mut out);
+            let all = Reshape::read(&mut Reader::new(&out.0));
+            let mut once = Vec::new();
+            all.row(&first, &mut once);
+            assert_eq!(format!("{:?}", decode(&tys, &once)), format!("{row:?}"));
+        }
+    }
+}

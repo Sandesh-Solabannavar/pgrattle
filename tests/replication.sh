@@ -121,6 +121,31 @@ pair() {
   is "both ways, no loop" "$(sleep 1; at $a -c 'select sum(apply_error_count) from pg_stat_subscription_stats'; at $b -c 'select sum(apply_error_count) from pg_stat_subscription_stats')" $'0\n0'
 }
 pair pgrattle pgrattle 5511 5512
+echo "slots that are made while others write"
+at 5511 -c "create table begun(id int primary key, t text); create table twophase(id int primary key); create publication begun for table begun; create publication twophase for table twophase"
+at 5512 -c "create table twophase(id int primary key)"
+# The slot waits for the first. The second begins meanwhile, with changes in the log from before the slot's start, and commits after it.
+at 5511 -c "begin; insert into begun values (0); select pg_sleep(1.5); commit" > /dev/null & sleep 0.3
+at 5511 -c "select slot_name from pg_create_logical_replication_slot('begun', 'test_decoding')" > "$d/begun" & making=$!; sleep 0.3
+(echo "begin; set local logical_decoding_work_mem = '64kB'; insert into begun select g, repeat('x', 500) from generate_series(1, 2000) g; select pg_sleep(2); insert into begun values (2001); commit") | at 5511 -f - > /dev/null & writing=$!
+wait $making $writing
+is "one that began meanwhile" "$(cat "$d/begun"; at 5511 -c "select count(*) filter (where data ~ 'INSERT'), count(*) filter (where data ~ 'COMMIT') from pg_logical_slot_get_changes('begun', null, null)")" $'begun\n2001|1'
+at 5511 -c "select pg_drop_replication_slot('begun')" > /dev/null
+# The subscriber is further than the slot knows when it wants transactions as they are prepared. One was prepared in between.
+at 5512 -c "create subscription tp connection 'host=127.0.0.1 port=5511 user=postgres dbname=postgres' publication twophase" > /dev/null
+at 5511 -c "insert into twophase values (1)"; for _ in $(seq 100); do [[ $(at 5512 -c "select count(*) from twophase") == 1 ]] && break; sleep 0.1; done
+at 5512 -c "alter subscription tp disable"; for _ in $(seq 100); do [[ $(at 5511 -c "select active from pg_replication_slots where slot_name = 'tp'") == f ]] && break; sleep 0.1; done
+at 5511 -c "begin; insert into twophase values (2); prepare transaction 'between'"; there=$(at 5511 -c "select pg_current_wal_lsn()")
+at 5512 -c "select pg_replication_origin_advance('pg_' || oid, '$there') from pg_subscription where subname = 'tp'" -c "alter subscription tp set (two_phase = true)" -c "alter subscription tp enable" > /dev/null
+for _ in $(seq 100); do [[ $(at 5511 -c "select active from pg_replication_slots where slot_name = 'tp'") == t ]] && break; sleep 0.1; done
+at 5511 -c "commit prepared 'between'" -c "insert into twophase values (3)"
+is "one that was prepared in between" "$(for _ in $(seq 100); do got=$(at 5512 -c "select string_agg(id::text, ',' order by id) from twophase"); [[ $got == 1,2,3 ]] && break; sleep 0.1; done; echo "$got")" 1,2,3
+# It must not get one twice if the server is killed after that.
+at 5511 -c "begin; insert into twophase values (4); prepare transaction 'sent'"
+for _ in $(seq 100); do [[ $(at 5512 -c "select count(*) from pg_prepared_xacts") == 1 ]] && break; sleep 0.1; done
+stop pgrattle 5511; start pgrattle 5511; at 5511 -c "insert into twophase values (5)" -c "commit prepared 'sent'"
+is "one that was sent before a crash" "$(for _ in $(seq 100); do got=$(at 5512 -c "select string_agg(id::text, ',' order by id) from twophase"); [[ $got == 1,2,3,4,5 ]] && break; sleep 0.1; done; echo "$got")" 1,2,3,4,5
+at 5512 -c "drop subscription tp" > /dev/null
 if [[ -x $bin/postgres ]]; then
   pair postgres pgrattle 5513 5514; pair pgrattle postgres 5515 5516
   echo "test_decoding and slots"

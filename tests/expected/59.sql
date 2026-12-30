@@ -26,4 +26,4 @@ set client_min_messages = debug1;
 create table e1x (a int); 
 alter table e1x add constraint k check (a > 3 or a is null) not valid;
 alter table e1x validate constraint k;
-alter table e1x alter a type bigint;
+alter table e1x alter a type float8;
