@@ -40,7 +40,7 @@ create table ag_f(a int references ag_p deferrable initially deferred, x int);
 insert into ag_f values (5, 1), (100, 2);
 create table ag_h(a int not null, c int check (c > 0)); create table ag_h1(z text) inherits (ag_h);
 insert into ag_h values (1, 1); insert into ag_h1 values (2, 2, 'z');
-create unlogged table ag_u(a int, b int generated always as (a * 2) virtual, c text collate "C") with (fillfactor = 70);
+create table ag_u(a int, b int generated always as (a * 2) virtual, c text collate "C") with (fillfactor = 70);
 alter table ag_u alter column c set storage external, alter column a set statistics 50;
 insert into ag_u values (4);
 create table ag_d(a int unique deferrable initially deferred, b int constraint ag_nn not null no inherit);

@@ -43,6 +43,11 @@ stop $b; sleep 0.3; start $b; is "whole commits after a kill" "$(seen)" ' 0 0|20
 stop $a; sleep 0.3; start $a; sleep 0.5; is "whole commits after the primary's" "$(seen)" ' 0 0|20000 '
 at $b -c checkpoint; sleep 0.3; stop $b; start $b; is "whole commits after a checkpoint and a kill" "$(seen)" ' 0 0|20000 '
 touch "$d/stop"; wait $writer 2> /dev/null; writer=
+# While a table is written anew, a new copy and a standby's checkpoint have what is there of it.
+at $a -c "create table anew as select g, md5(g::text) m from generate_series(1, 50000) g"
+at $a -c "alter table anew alter g type bigint using case g when 40000 then g + length(pg_sleep(4)::text) else g end" & c=$!; sleep 1.5
+at $b -c checkpoint; is "a copy meanwhile" "$(copy $a 5544)" ""; wait $c; reached $a $b; stop $b; start $b; start 5544
+same "a table that was written anew" "select count(*), sum(g), count(distinct m) from anew" "$b 5544"; stop 5544
 all='select count(*), sum(v), md5(string_agg(note, id::text order by id)) from sums; select count(*), sum(n), sum(a) from log; set enable_seqscan = off; select count(*) from sums where note > '"'nnnnnnnn'"'; select count(*) from log where n > 5; select count(*) from many where words @> array['"'w5'"']'
 same "all rows" "$all"
 # A standby settles pages that nobody has pruned, whose old versions still lead to the new ones.
@@ -86,15 +91,30 @@ is "a conflict" "$(cat "$d/old")" $'5000\nERROR:  canceling statement due to con
 at $b -c "alter system set hot_standby_feedback = on" -c "select pg_reload_conf()" > /dev/null; at $a -c "insert into worn select g from generate_series(101, 5000) g"; reached $a $b
 old > "$d/old" & one=$!; sleep 1.2; at $a -c "delete from worn where id > 100" -c "vacuum worn"; wait $one
 is "no conflict" "$(cat "$d/old")" $'5000\n\n5000'
+at $a -c "create table keyed(id int primary key); insert into keyed select generate_series(1, 5000)"; reached $a $b; mkfifo "$d/go"
+{ echo "begin isolation level repeatable read; set enable_seqscan = off; select count(*) from keyed where id > 0;"; read -r _ < "$d/go"; echo "select count(*) from keyed where id > 0; commit; select count(*) from keyed where id > 0;"; } | psql -X -qAt -h 127.0.0.1 -p $b -U postgres postgres > "$d/old" 2>&1 & one=$!
+sleep 0.5; at $a -c "delete from keyed where id > 100" -c "reindex table keyed"; reached $a $b; echo > "$d/go"; wait $one
+is "an index that is newer than the snapshot" "$(cat "$d/old")" $'5000\n5000\n100'
 # One more that gets its log from the first, and one that comes late.
 is "a copy of the copy" "$(copy $b $c -C -S two)" ""; start $c; at $a -c "insert into log(a) values ('further')"; reached $a $b; same "a cascade" "select count(*) from log where a = 'further'" $c
 is "what they are" "$(at $a -c "select application_name, state, sync_state, replay_lsn is not null from pg_stat_replication"; at $b -c "select status, slot_name, sender_port, received_tli from pg_stat_wal_receiver; select count(*) from pg_stat_replication")" $'walreceiver|streaming|async|t\nstreaming|one|5541|1\n1'
 at $b -c "select pg_wal_replay_pause()"; at $a -c "insert into log(a) values ('paused')"; sleep 0.5; is "a pause" "$(at $b -c "select count(*), pg_get_wal_replay_pause_state() from log where a = 'paused'" -c "select pg_wal_replay_resume()")" '0|paused'
 same "after a pause" "select count(*) from log where a = 'paused'"
+at $a -c "create unlogged table quick as select 1 a"; reached $a $b; is "an unlogged table" "$(at $b -c "select * from quick" -c "select 1 from pg_class where relname = 'quick'")" $'ERROR:  cannot access temporary or unlogged relations during recovery\n1'
+# A transaction that begins during a backup's checkpoint, and commits once the copy is there. Its commit comes at once, and
+# the pages that were read before that have what it did.
+at $a -c "create table late as select g as id, 'old' as t from generate_series(1, 100) g; create table filler as select repeat('x', 900) from generate_series(1, 70000)"
+begun=$(grep -c "checkpoint starting" "$d/$a.log"); copy $a 5545 -c spread > "$d/late" & one=$!
+for _ in $(seq 500); do [[ $(grep -c "checkpoint starting" "$d/$a.log") -gt $begun ]] && break; sleep 0.01; done
+{ echo "begin; delete from late where id = 1; update late set t = 'new' where id = 2;"; until [[ -e $d/late.go ]]; do sleep 0.05; done; echo "commit;"; } | psql -X -qAt -h 127.0.0.1 -p $a -U postgres postgres > /dev/null &
+wait $one; start 5545
+{ echo "begin isolation level repeatable read; select count(*), min(t) from late;"; sleep 0.5; touch "$d/late.go"; sleep 1; echo "select count(*), min(t) from late; commit; select count(*), min(t) from late;"; } | psql -X -qAt -h 127.0.0.1 -p 5545 -U postgres postgres > "$d/late" 2>&1
+is "a transaction from the time of the backup" "$(cat "$d/late")" $'100|old\n100|old\n99|new'; stop 5545
 # Prepared transactions go along, too.
 at $a -c "begin; insert into log(a) values ('promised'); create table pt(x int); insert into pt values (1); prepare transaction 'p'; begin; insert into log(a) values ('taken back'); prepare transaction 'q'; rollback prepared 'q'" -c "begin; insert into log(a) values ('open'); select pg_sleep(20)" > /dev/null & open=$!
 sleep 1; reached $a $b; reached $b $c; stop $a; kill $open 2> /dev/null
 is "a new primary" "$(at $b -c "select pg_promote()" -c "select pg_is_in_recovery(), pg_promote()")" $'t\nERROR:  recovery is not in progress\nHINT:  Recovery control functions can only be executed during recovery.'
+is "the unlogged table is empty" "$(at $b -c "select count(*) from quick")" 0
 is "it writes" "$(at $b -c "commit prepared 'p'" -c "insert into log(a) values ('here') returning a" -c "select a, count(*) from log where a in ('promised', 'open', 'taken back', 'here') group by 1 order by 1; select * from pt" -c "vacuum" -c "select count(*) from log where a = 'here'")" $'here\nhere|1\npromised|1\n1\n1'
 is "its history" "$("$bin/pg_receivewal" --version > /dev/null; psql -X -qAt "host=127.0.0.1 port=$b user=postgres replication=true" -c 'timeline_history 2' | cut -f 1,3; at $b -c "select timeline_id from pg_control_checkpoint()")" $'00000002.history|1\tno recovery target specified\n\n2'
 a=$b; same "the other follows" "select count(*), sum(n) from log; select * from pt" $c

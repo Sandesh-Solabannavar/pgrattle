@@ -1,0 +1,23 @@
+-- A table that is joined to itself by a unique key is read once.
+create table keyed (a int primary key, b int unique, c int);
+create table paired (a int not null, b int, c int, unique (a, b));
+insert into keyed select g, nullif(g, 3), g % 2 from generate_series(1, 6) g;
+insert into paired select g % 3, nullif(g / 3, 1), g from generate_series(0, 8) g;
+analyze keyed; analyze paired;
+explain (costs off) select p.* from keyed p, keyed q where p.a = q.a and p.c = 1;
+select p.*, q.* from keyed p, keyed q where p.a = q.a and p.c = 1 order by 1;
+explain (costs off) select p.* from keyed p, keyed q where p.b = q.b;
+select p.a, q.a from keyed p, keyed q where p.b = q.b order by 1;
+explain (costs off) select p.c from paired p join paired q on p.b = q.b where p.a = 1 and q.a = 1;
+select p.c, q.c from paired p join paired q on p.b = q.b where p.a = 1 and q.a = 1 order by 1;
+explain (costs off) select p.c from paired p join paired q on p.b = q.b where p.a = 1 and q.a = 2;
+select p.c, q.c from paired p join paired q on p.b = q.b where p.a = 1 and q.a = 2 order by 1;
+explain (costs off) select p.a from keyed p, keyed q, paired x where p.a = x.c and x.c = q.a and q.c = 0;
+select k.a, s.* from keyed k left join (select p.a, q.b from keyed p join keyed q using (a) where q.c = 1) s on s.a = k.a order by 1;
+select p.a, s.n from keyed p join keyed q on q.a = p.a, lateral (select count(*) as n from paired x where x.c < p.a + q.a) s order by 1;
+select p.a, q.b from keyed p join keyed q on q.a = p.a order by p.a desc limit 2;
+update keyed p set c = q.c + 10 from keyed q where q.a = p.a and q.b < 3;
+select * from keyed order by a;
+set enable_self_join_elimination = off;
+explain (costs off) select p.* from keyed p, keyed q where p.a = q.a and p.c = 1;
+drop table keyed, paired;

@@ -137,7 +137,13 @@ db -c 'create table w3 (a int, b int)' -c 'insert into w3 select i, i from gener
 (printf '%s\n' 'begin isolation level repeatable read;' 'select count(*) from w3;' '\! sleep 1' 'set enable_seqscan = off; select b from w3 where a = 7;' 'commit;' 'select count(*) from w3 where a = 7;' | db > /tmp/old.$$) & sleep 0.4
 db -c 'update w3 set a = 0 where a = 7' -c 'create index on w3 (a)'; wait
 is 'an old snapshot does without a new index' "$(paste -sd, /tmp/old.$$)" 20000,7,0
-rm -f /tmp/locks.$$ /tmp/old.$$; db -c 'drop table w, w2, w3'
+# A table that is written again, or twice, still has what an older snapshot sees, as pg_dump's is one.
+db -c 'create table w4 (id int primary key, b int)' -c 'insert into w4 select i, i from generate_series(1, 5000) i' -c 'delete from w4 where id > 4000'
+(printf '%s\n' 'begin isolation level repeatable read;' 'select count(*) from w2;' "\\! touch /tmp/began.$$; until [ -e /tmp/go.$$ ]; do sleep 0.05; done" 'select count(*), sum(b) from w4;' 'set enable_seqscan = off; select b from w4 where id = 7;' \
+  'update w4 set b = 1 where id = 8;' 'rollback; set enable_seqscan = off;' 'select count(*), sum(b) from w4 where id > 0; select b from w4 where id = 7;' | db > /tmp/old.$$) & until [ -e /tmp/began.$$ ]; do sleep 0.05; done
+db -c 'update w4 set b = 0 where id < 10' -c 'delete from w4 where id > 100' -c 'vacuum full w4' -c 'cluster w4 using w4_pkey' -c 'insert into w4 values (9000, 0)'; touch /tmp/go.$$; wait
+is 'an old snapshot sees a table that was written again' "$(paste -sd, /tmp/old.$$)" '0,4000|8002000,7,101|5005,0'
+rm -f /tmp/locks.$$ /tmp/old.$$ /tmp/began.$$ /tmp/go.$$; db -c 'drop table w, w2, w3, w4'
 
 # What a transaction makes, changes and drops is there for others once it has committed, and not before.
 db -c 'create table old_one (a int); insert into old_one values (1)' -c 'create view old_view as select 1 as a' -c 'create function old_f() returns int language sql as $$ select 1 $$'
