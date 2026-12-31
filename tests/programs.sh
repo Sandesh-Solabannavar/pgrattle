@@ -1,10 +1,10 @@
 #!/bin/bash
 # programs.sh BINARY [FOLDER|FILE...]: PostgreSQL's tests in Perl, which start servers and use its programs with them, such as
 # src/test/recovery or src/bin/pg_dump/t/001_basic.pl. Run dev/fetch.sh postgres first.
-cd "$(dirname "$0")/.."; bin=$1; shift; image=pgrattle-programs; P=run/deps/postgres
+cd "$(dirname "$0")/.."; bin=$1; shift; image=${IMAGE:-pgrattle-programs}; P=run/deps/postgres
 docker build -q -t $image tests/programs > /dev/null || exit 1
-folders=(src/test/recovery src/test/subscription src/test/authentication src/test/ssl src/bin/{initdb,pg_dump,psql,scripts,pg_basebackup,pgbench,pg_verifybackup,pg_ctl,pg_amcheck} src/test/{icu,postmaster}
-    src/test/modules/{brin,commit_ts,test_misc} contrib/{amcheck,auto_explain,basebackup_to_shell,bloom,dblink,oid2name,pg_prewarm,pg_stat_statements,pg_visibility,postgres_fdw,test_decoding,vacuumlo})
+folders=(src/test/recovery src/test/subscription src/test/authentication src/test/ssl src/bin/{initdb,pg_dump,psql,scripts,pg_basebackup,pgbench,pg_verifybackup,pg_combinebackup,pg_walsummary,pg_ctl,pg_amcheck} src/test/{icu,kerberos,ldap,postmaster}
+    src/interfaces/libpq/t/{003_load_balance_host_list,005_negotiate_encryption,006_service}.pl src/test/modules/{brin,commit_ts,test_misc} contrib/{amcheck,auto_explain,basebackup_to_shell,bloom,dblink,oid2name,pg_prewarm,pg_stat_statements,pg_visibility,postgres_fdw,test_decoding,vacuumlo})
 rm -rf run/out/programs; mkdir -p run/out/programs
 for w in "${@:-${folders[@]}}"; do if [[ $w == *.pl ]]; then echo "$w"; else (cd $P && ls "$w"/t/*.pl); fi; done > run/out/programs/list
 echo "postgres:x:$(id -u):$(id -g)::/tmp:/bin/bash" > run/out/programs/passwd

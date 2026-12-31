@@ -5,6 +5,7 @@
 here=$(cd "$(dirname "$0")/.." && pwd); binary=$(realpath "$1") || exit 1; shift
 mkdir -p "$here/run/out"; more=(); [[ -n ${BOX_MEMORY:-} ]] && more=(--memory "$BOX_MEMORY" --memory-swap "$BOX_MEMORY")
 [[ -d $here/run/deps/postgres ]] && more+=(-v "$here/run/deps/postgres:/postgres:ro")
+[[ -d $here/run/deps/pgvector ]] && more+=(-v "$here/run/deps/pgvector:/pgvector:ro")
 exec docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:exec,mode=1777 --shm-size 1g \
     -v "${PASSWD:-/etc/passwd}:/etc/passwd:ro" -e HOME=/tmp -e PGUSER=postgres -e T -e FIRST -e ROUNDS -e CUTS -e KEEP -e SEED -e MEMORY -e LINES_MAX -v "$here:/pgrattle:ro" -v "$binary:/server:ro" -v "$here/run/out:/out" "${more[@]}" \
     --entrypoint "$1" "${PG_IMAGE:-postgres:18.7}" "${@:2}"

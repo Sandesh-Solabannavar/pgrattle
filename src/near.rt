@@ -1,0 +1,998 @@
+//! The indexes of the extension vector, `ivfflat` and `hnsw`. Both work alike here: vectors that are near each other are
+//! in a list together, and a search looks only through the lists whose middles are nearest to what it is asked for.
+//!
+//! An entry has no vector but a code of it, with one bit for each dimension, that says how far away it can be at the
+//! least (as RaBitQ does: Gao and Long, 2024). A search takes the rows with the least such distance first, and reads
+//! those to know their real one, until no other can be nearer.
+//!
+//! The entries are in an inverted index's tree: those of the lists' middles, which begin with 1, and those of the rows,
+//! which begin with 2 and the number of the list. A list that grows too long is split in two.
+//!
+//! shortcut: `hnsw` has lists as well, and no graph, so that `m` and `ef_construction` change nothing.
+
+use crate::heap::{Index, NONE, Table, Tid, page_of, slot_of, tid};
+use crate::safe::{HELPER_STACK, at, at_mut, begin_stack, len16, len32, part};
+use crate::catalog::Setting;
+use crate::tree::Tree;
+use crate::types::{PgErr, Res, Ty, Val, err, err_detail, err_hint, to_f32};
+use crate::vector::{Measure, Point};
+use crate::wal::u32_at;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+/// How many numbers a vector has here at least. With more bits, a code tells more.
+const LEAST: usize = 256;
+/// How many at most. Longer ones, and those that are mostly 0, are added up to fewer.
+const MOST: usize = 4096;
+const FOLDED: usize = 1024;
+/// The first numbers, which are enough to find middles that may be near.
+const SHORT: usize = 256;
+
+const MIDDLE: u8 = 1;
+const ROW: u8 = 2;
+/// How many bytes of a middle an entry has.
+const PIECE: usize = 1024;
+/// How many rows a list of an `hnsw` index has if the table isn't very big.
+const ROWS: usize = 500;
+
+const fn setting(name: &'static str, value: &'static str, kind: &'static str, range: [&'static str; 2]) -> Setting {
+    Setting { name, value, unit: "\\N", context: "user", kind, choices: "", range }
+}
+
+pub static SETTINGS: [Setting; 7] = [
+    setting("hnsw.ef_search", "40", "integer", ["1", "1000"]),
+    Setting { choices: "{off,relaxed_order,strict_order}", ..setting("hnsw.iterative_scan", "strict_order", "enum", ["\\N", "\\N"]) },
+    setting("hnsw.max_scan_tuples", "20000", "integer", ["1", "2147483647"]),
+    setting("hnsw.scan_mem_multiplier", "1", "real", ["1", "1000"]),
+    setting("ivfflat.probes", "-1", "integer", ["-1", "32768"]),
+    Setting { choices: "{off,relaxed_order}", ..setting("ivfflat.iterative_scan", "off", "enum", ["\\N", "\\N"]) },
+    setting("ivfflat.max_probes", "32768", "integer", ["1", "32768"]),
+];
+
+// A vector as it is here: turned, so that its numbers are about alike in size, which the codes need.
+
+/// Numbers that look like chance and are always the same.
+fn mixed(n: u64) -> u64 {
+    let n = n.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let n = (n ^ n >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let n = (n ^ n >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    n ^ n >> 31
+}
+
+/// Turns it by the signs of chance and a Hadamard matrix, three times. Its length must be a power of 2.
+fn turn(xs: &mut [f32]) {
+    let scale = 1.0 / (xs.len() as f32).sqrt();
+    for round in 0..3u64 {
+        for (i, some) in xs.chunks_mut(64).enumerate() {
+            let signs = mixed(round << 32 | i as u64);
+            for (j, x) in some.iter_mut().enumerate() {
+                *x *= if signs >> (j & 63) & 1 == 1 { -scale } else { scale };
+            }
+        }
+        let mut half = 1;
+        while half < xs.len() {
+            for pair in xs.chunks_mut(half * 2) {
+                let (a, b) = pair.split_at_mut(half);
+                for (a, b) in a.iter_mut().zip(b) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+            half *= 2;
+        }
+    }
+}
+
+/// Whether vectors with so many dimensions are added up to fewer numbers, and how many they have then.
+fn size_here(dimensions: usize, is_sparse: bool) -> (bool, usize) {
+    let is_folded = is_sparse || dimensions > MOST;
+    (is_folded, if is_folded { FOLDED } else { dimensions.next_power_of_two().max(LEAST) })
+}
+
+/// A value as a vector of this index. None for a null, and if it is 0 where only the direction matters.
+fn turned(v: &Val, input: &str, by: Measure) -> Option<Vec<f32>> {
+    let of = Point::new(v, input)?;
+    let (is_folded, size) = size_here(of.size(), of.is_sparse());
+    let mut xs = vec![0f32; size];
+    let mut norm = 0f64;
+    of.each(by == Measure::Hamming, &mut |i, x| {
+        let place = if is_folded { mixed(i as u64) } else { i as u64 };
+        if let Some(to) = xs.get_mut((place as usize) & (size - 1)) {
+            *to += if is_folded && place >> 63 == 1 { -x } else { x };
+        }
+        norm += x as f64 * x as f64;
+    });
+    if matches!(by, Measure::Cosine | Measure::Jaccard) {
+        if norm == 0.0 && by == Measure::Cosine {
+            return None;
+        }
+        let scale = if norm == 0.0 { 0.0 } else { to_f32(1.0 / norm.sqrt()) };
+        xs.iter_mut().for_each(|x| *x *= scale);
+    }
+    // The sum of the parts isn't kept by turning.
+    if by != Measure::Taxi {
+        turn(&mut xs);
+    }
+    Some(xs)
+}
+
+/// Sums up what each pair gives, eight at once.
+#[inline(always)]
+fn sum(a: &[f32], b: &[f32], of: impl Fn(f32, f32) -> f32 + Drop) -> f32 {
+    let mut sums = [0f32; 8];
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        for ((s, p), q) in sums.iter_mut().zip(x).zip(y) {
+            *s += of(*p, *q);
+        }
+    }
+    sums.iter().sum()
+}
+
+fn square(a: &[f32], b: &[f32]) -> f32 {
+    sum(a, b, |x, y| (x - y) * (x - y))
+}
+
+fn product(a: &[f32], b: &[f32]) -> f32 {
+    sum(a, b, |x, y| x * y)
+}
+
+fn short(xs: &[f32]) -> &[f32] {
+    part(xs, 0, SHORT.min(xs.len()))
+}
+
+// The lists.
+
+#[derive(Debug, Drop)]
+struct Middle {
+    number: u32,
+    xs: Vec<f32>,
+    /// How much more the distance is whose parts are added up than the straight one, for those that ask for it.
+    ratio: f32,
+    /// How many rows came since they were last counted, and after how many they are again.
+    fresh: AtomicUsize,
+    step: AtomicUsize,
+}
+
+impl Middle {
+    fn new(number: u32, xs: Vec<f32>, ratio: f32) -> Middle {
+        Middle { number, xs, ratio, fresh: AtomicUsize::new(0), step: AtomicUsize::new(ROWS / 2) }
+    }
+}
+
+/// The middles of an index's lists.
+#[derive(Debug, Drop)]
+pub struct Middles {
+    size: usize,
+    all: Vec<Middle>,
+    /// Their first numbers, one after the other.
+    shorts: Vec<f32>,
+    /// If they are many, middles of groups of them.
+    groups: Vec<(Vec<f32>, Vec<u32>)>,
+    next: u32,
+    /// One more than the place of a list that may be too long.
+    long: AtomicUsize,
+}
+
+/// The least of some distances with their places.
+fn least(distances: impl Iterator<Item = (u32, f32)> + Drop, count: usize) -> Vec<(f32, u32)> {
+    let mut heap: BinaryHeap<(u32, u32)> = BinaryHeap::with_capacity(count + 1);
+    // Positive floats sort as their bits do. Others are turned round.
+    let bits = |x: f32| { let b = x.to_bits(); if b >> 31 == 1 { !b } else { b | 1 << 31 } };
+    let back = |b: u32| f32::from_bits(if b >> 31 == 1 { b & !(1 << 31) } else { !b });
+    for (i, d) in distances {
+        let b = bits(d);
+        if heap.len() < count {
+            heap.push((b, i));
+        } else if heap.peek().is_some_and(|m| b < m.0) {
+            heap.pop();
+            heap.push((b, i));
+        }
+    }
+    heap.into_sorted_vec().into_iter().map(|(b, i)| (back(b), i)).collect()
+}
+
+impl Middles {
+    fn new(size: usize, all: Vec<Middle>) -> Middles {
+        let next = all.iter().map(|m| m.number + 1).max().unwrap_or(0);
+        let mut out = Middles { size, all, shorts: Vec::new(), groups: Vec::new(), next, long: AtomicUsize::new(0) };
+        if out.all.is_empty() {
+            out.all.push(Middle::new(0, vec![0.0; size], 0.0));
+            out.next = 1;
+        }
+        out.arrange();
+        out
+    }
+
+    fn arrange(&mut self) {
+        self.shorts = self.all.iter().flat_map(|m| short(&m.xs)).copied().collect();
+        self.groups.clear();
+        let count = self.all.len();
+        if count >= 128 {
+            let (middles, of) = clusters(&self.shorts, self.width(), count.isqrt(), &|_| true);
+            self.groups = middles.chunks(self.width()).map(|m| (m.to_vec(), Vec::new())).collect();
+            for (i, group) in of.iter().enumerate() {
+                at_mut(&mut self.groups, *group as usize).1.push(len32(i));
+            }
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.size.min(SHORT)
+    }
+
+    fn short_of(&self, i: u32) -> &[f32] {
+        let width = self.width();
+        part(&self.shorts, i as usize * width, (i as usize + 1) * width)
+    }
+
+    /// The places of the lists whose middles are nearest to a vector, or have the greatest product with it.
+    fn nearest(&self, xs: &[f32], count: usize, by_product: bool) -> Vec<u32> {
+        let (count, first) = (count.min(self.all.len()), short(xs));
+        let far = |a: &[f32], b: &[f32]| if by_product { -product(a, b) } else { square(a, b) };
+        if self.all.len() == 1 {
+            return vec![0];
+        }
+        // The first numbers tell well enough which may be among them.
+        let some = count * 3 + 5;
+        let found = if self.groups.is_empty() || some * 4 > self.all.len() {
+            least((0..len32(self.all.len())).map(|i| (i, far(first, self.short_of(i)))), some)
+        } else {
+            let order = least(self.groups.iter().enumerate().map(|(i, g)| (len32(i), far(first, &g.0))), self.groups.len());
+            let (mut members, mut groups) = (Vec::new(), 0);
+            for (_, g) in order {
+                if groups >= 8 && members.len() >= some * 3 {
+                    break;
+                }
+                members.extend_from_slice(&at(&self.groups, g as usize).1);
+                groups += 1;
+            }
+            least(members.into_iter().map(|i| (i, far(first, self.short_of(i)))), some)
+        };
+        least(found.into_iter().map(|(_, i)| (i, far(xs, &at(&self.all, i as usize).xs))), count).into_iter().map(|(_, i)| i).collect()
+    }
+}
+
+/// What has to be done for many, by several threads. Gives what each has for its part, in order.
+fn shared<T: Send + Drop>(count: usize, least: usize, f: &(dyn Fn(usize, usize) -> T + Sync)) -> Vec<T> {
+    let threads = crate::batch::makers().min(count / least.max(1)).max(1);
+    let share = count.div_ceil(threads).max(1);
+    let here = crate::peers::Here::new();
+    let mut out = Vec::new();
+    thread::scope(|s| {
+        let mut workers = Vec::new();
+        for start in (share..count).step_by(share) {
+            let here = here.clone();
+            let worker = thread::Builder::new().stack_size(HELPER_STACK).spawn_scoped(s, move || {
+                begin_stack(HELPER_STACK);
+                here.enter();
+                f(start, count.min(start + share))
+            });
+            workers.push((start, worker));
+        }
+        out.push(f(0, count.min(share)));
+        for (start, worker) in workers {
+            out.push(match worker {
+                Ok(worker) => worker.join(),
+                Err(_) => f(start, count.min(start + share)),
+            });
+        }
+    });
+    out
+}
+
+/// Puts vectors, which come one after the other, into groups of those that are near each other. Gives the groups'
+/// middles, and the group of each vector. `goes_on` is asked after each round.
+fn clusters(xs: &[f32], width: usize, count: usize, goes_on: &dyn Fn(usize) -> bool) -> (Vec<f32>, Vec<u32>) {
+    const ROUNDS: usize = 8;
+    let all = xs.len() / width.max(1);
+    let one = |i: usize| part(xs, i * width, (i + 1) * width);
+    // Begins with some that are far from each other: each is the farthest of a few from those before it.
+    let mut middles: Vec<f32> = Vec::new();
+    let mut chance = 1u64;
+    for _ in 0..count.min(all) {
+        let mut best: Option<(f32, usize)> = None;
+        for _ in 0..if middles.len() < 32 * width { 8 } else { 2 } {
+            chance += 1;
+            let i = mixed(chance) as usize % all.max(1);
+            let far = middles.chunks(width).map(|m| square(m, one(i))).fold(f32::INFINITY, f32::min);
+            if best.is_none_or(|b| far > b.0) {
+                best = Some((far, i));
+            }
+        }
+        match best {
+            Some((far, i)) if far > 0.0 => middles.extend_from_slice(one(i)),
+            // Most are alike. One that isn't there yet may still be found.
+            _ => match (0..all.min(1000)).find(|i| middles.chunks(width).all(|m| m != one(*i))) {
+                Some(i) => middles.extend_from_slice(one(i)),
+                None => break,
+            },
+        }
+    }
+    let mut of = vec![0u32; all];
+    for round in 0..ROUNDS {
+        let found = shared(all, 2000, &|from, to| {
+            let nearest = |i: usize| least(middles.chunks(width).enumerate().map(|(j, m)| (len32(j), square(m, one(i)))), 1).first().map_or(0, |b| b.1);
+            (from..to).map(nearest).collect::<Vec<u32>>()
+        });
+        let new: Vec<u32> = found.into_iter().flatten().collect();
+        let is_same = new == of && round > 0;
+        of = new;
+        if is_same || !goes_on(round) {
+            break;
+        }
+        let mut sums = vec![0f64; middles.len()];
+        let mut counts = vec![0usize; middles.len() / width.max(1)];
+        for (i, group) in of.iter().enumerate() {
+            let group = *group as usize;
+            *at_mut(&mut counts, group) += 1;
+            for (s, x) in sums.iter_mut().skip(group * width).zip(one(i)) {
+                *s += *x as f64;
+            }
+        }
+        for ((middle, sum), n) in middles.chunks_mut(width).zip(sums.chunks(width)).zip(&counts) {
+            if *n > 0 {
+                middle.iter_mut().zip(sum).for_each(|(m, s)| *m = to_f32(*s / *n as f64));
+            }
+        }
+    }
+    (middles, of)
+}
+
+// The codes.
+
+/// The entry of a vector in the list with this middle.
+fn entry(list: &Middle, xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + xs.len() / 8 + 10);
+    out.push(ROW);
+    out.extend_from_slice(&list.number.to_be_bytes());
+    let (mut norm, mut total, mut ones) = (0f64, 0f64, 0usize);
+    for (some, middle) in xs.chunks(8).zip(list.xs.chunks(8)) {
+        let mut byte = 0u8;
+        for (i, (x, m)) in some.iter().zip(middle).enumerate() {
+            let left = (*x - *m) as f64;
+            norm += left * left;
+            total += left.abs();
+            byte |= ((left > 0.0) as u8) << (i & 7);
+        }
+        ones += byte.count_ones() as usize;
+        out.push(byte);
+    }
+    let norm = norm.sqrt();
+    // How much of it is in the direction that its bits say.
+    let share = if norm > 0.0 { total / (norm * (xs.len() as f64).sqrt()) } else { 1.0 };
+    out.extend_from_slice(&to_f32(norm).to_le_bytes());
+    out.extend_from_slice(&to_f32(share).to_le_bytes());
+    out.extend_from_slice(&len16(ones).to_le_bytes());
+    out
+}
+
+/// What is asked for, next to one list.
+#[derive(Drop)]
+struct Asked {
+    /// The bits of its numbers, of which each has four: for each 64 numbers first the lowest bits.
+    planes: Vec<[u64; 4]>,
+    low: f64,
+    step: f64,
+    sum: f64,
+    norm: f64,
+    /// Its product with the list's middle.
+    middle: f64,
+    is_product: bool,
+}
+
+impl Asked {
+    fn new(xs: &[f32], list: &Middle, is_product: bool) -> Asked {
+        let left: Vec<f32> = if is_product { xs.to_vec() } else { xs.iter().zip(&list.xs).map(|(x, m)| x - m).collect() };
+        let (low, high) = left.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
+        let step = ((high - low) / 15.0).max(f32::MIN_POSITIVE);
+        let mut planes = Vec::with_capacity(left.len() / 64);
+        for some in left.chunks(64) {
+            let mut words = [0u64; 4];
+            for (i, x) in some.iter().enumerate() {
+                // With so much added, the last bits are the number itself, rounded.
+                let n = (((*x - low) / step).min(15.0) + 8_388_608.0).to_bits() as u64 & 15;
+                for (bit, word) in words.iter_mut().enumerate() {
+                    *word |= (n >> bit & 1) << (i & 63);
+                }
+            }
+            planes.push(words);
+        }
+        let norm = left.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+        let sum = left.iter().map(|x| *x as f64).sum();
+        let middle = if is_product { product(xs, &list.xs) as f64 } else { 0.0 };
+        Asked { planes, low: low as f64, step: step as f64, sum, norm, middle, is_product }
+    }
+
+    /// The square of the distance that a row with an entry has at the least, or its negative product.
+    #[inline]
+    fn least(&self, key: &[u8]) -> f64 {
+        /// How sure it is. With this, about one in ten thousand is nearer than it says.
+        const SURE: f64 = 2.4;
+        let Some((code, rest)) = key.get(5..).and_then(|k| k.split_at_checked(k.len().saturating_sub(10))) else { return 0.0 };
+        let (norm, share) = (f32::from_bits(u32_at(rest, 0)) as f64, (f32::from_bits(u32_at(rest, 4)) as f64).max(1e-6));
+        let ones = u16::from_le_bytes([*at(rest, 8), *at(rest, 9)]) as f64;
+        let (mut a, mut b, mut c, mut d) = (0, 0, 0, 0);
+        for ([p, q, r, s], own) in self.planes.iter().zip(code.chunks_exact(8)) {
+            let own = <[u8; 8]>::try_from(own).map_or(0, u64::from_le_bytes);
+            a += (p & own).count_ones();
+            b += (q & own).count_ones();
+            c += (r & own).count_ones();
+            d += (s & own).count_ones();
+        }
+        let above = self.low * ones + self.step * (a + 2 * b + 4 * c + 8 * d) as f64;
+        let size = (code.len() * 8) as f64;
+        // The product of both directions, and how far off that may be.
+        let whole = (2.0 * above - self.sum) / (size.sqrt() * share);
+        let off = self.norm * ((1.0 - share * share).max(0.0) / (share * share * (size - 1.0))).sqrt() * SURE + self.step * 0.5;
+        let most = norm * (whole + off).min(self.norm);
+        if self.is_product { -(self.middle + most) } else { (norm * norm + self.norm * self.norm - 2.0 * most).max(0.0) }
+    }
+}
+
+/// What the least square of a distance says of the distance that is asked for.
+fn as_measured(least: f64, by: Measure, ratio: f64, is_folded: bool) -> f64 {
+    // Turning and rounding must not make it farther, and adding up numbers of a long vector changes it a little.
+    let least = if by == Measure::NegativeInner { least - least.abs() * 1e-6 } else { least * if is_folded { 0.85 } else { 1.0 - 1e-6 } };
+    match by {
+        Measure::Straight => least.sqrt(),
+        Measure::Cosine => least / 2.0,
+        Measure::Taxi => least.sqrt() * ratio * 0.8,
+        // Those with as many ones have the least for a product.
+        Measure::Jaccard => (2.0 * least / (2.0 + least)).min(1.0),
+        _ => least,
+    }
+}
+
+// The tree.
+
+/// What splitting a list does to the tree: the ranges of keys that go, and the entries that come.
+#[derive(Drop)]
+pub struct Change {
+    pub gone: Vec<(Vec<u8>, Vec<u8>)>,
+    pub new: Vec<(Vec<u8>, Tid)>,
+}
+
+/// The place that entries of middles have, which no row has.
+fn nowhere() -> Tid {
+    tid(u32::MAX as usize, 0)
+}
+
+fn rows_of(number: u32) -> (Vec<u8>, Vec<u8>) {
+    let key = |n: u64| {
+        let mut out = vec![ROW];
+        out.extend_from_slice(&n.to_be_bytes());
+        // Of the number, the last four bytes. Past the last list it is the next kind of entry.
+        out.drain(1..5);
+        if n > u32::MAX as u64 { vec![ROW + 1] } else { out }
+    };
+    (key(number as u64), key(number as u64 + 1))
+}
+
+fn middle_entries(m: &Middle) -> Vec<Vec<u8>> {
+    let mut data = m.ratio.to_le_bytes().to_vec();
+    m.xs.iter().for_each(|x| data.extend_from_slice(&x.to_le_bytes()));
+    let key = |(i, piece): (usize, &[u8])| {
+        let mut out = vec![MIDDLE];
+        out.extend_from_slice(&m.number.to_be_bytes());
+        out.extend_from_slice(&len16(i).to_be_bytes());
+        out.extend_from_slice(piece);
+        out
+    };
+    data.chunks(PIECE).enumerate().map(key).collect()
+}
+
+fn read_middles(tree: &Tree, size: usize) -> Middles {
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
+    tree.each(&[MIDDLE], Some(&[ROW]), &mut |key, _| pieces.push(key.to_vec()));
+    pieces.sort_unstable();
+    pieces.dedup();
+    let mut all: Vec<(u32, Vec<u8>)> = Vec::new();
+    for p in &pieces {
+        let number = <[u8; 4]>::try_from(part(p, 1, 5)).map_or(0, u32::from_be_bytes);
+        if all.last().is_none_or(|l| l.0 != number) {
+            all.push((number, Vec::new()));
+        }
+        if let Some(last) = all.last_mut() {
+            last.1.extend_from_slice(part(p, 7, p.len()));
+        }
+    }
+    let read = |(number, data): (u32, Vec<u8>)| {
+        let mut xs: Vec<f32> = data.chunks_exact(4).map(|b| f32::from_bits(u32_at(b, 0))).collect();
+        let ratio = if xs.is_empty() { 0.0 } else { xs.remove(0) };
+        xs.resize(size, 0.0);
+        Middle::new(number, xs, ratio)
+    };
+    Middles::new(size, all.into_iter().map(read).collect())
+}
+
+/// Does something with the middles of an index whose vectors have such a size here.
+fn with<T: Drop>(tree: &Tree, size: usize, f: impl FnOnce(&Middles) -> T + Drop) -> T {
+    let known = tree.near.read();
+    if let Some(all) = &*known {
+        return f(all);
+    }
+    drop(known);
+    let mut known = tree.near.write();
+    let all = known.get_or_insert_with(|| read_middles(tree, size));
+    f(all)
+}
+
+/// The input function of a type of the extension, or nothing for bits.
+fn input_of(ty: Ty) -> &'static str {
+    match ty.base() {
+        Ty::Own(oid, _) => crate::bases::code(oid).map_or("", |c| c.input),
+        _ => "",
+    }
+}
+
+/// Gives the entry of a value, unless it has none.
+pub fn enter(tree: &Tree, v: &Val, ty: Ty, by: Measure, give: &mut dyn FnMut(&[u8])) -> Res<()> {
+    /// The most that a `sparsevec` may have in an index.
+    const ENTRIES: usize = 1000;
+    let input = input_of(ty);
+    if let (Val::Bytes(b), "sparsevec_in") = (v, input) {
+        if b.len() / 9 > ENTRIES {
+            return err("54000", format!("sparsevec cannot have more than {ENTRIES} non-zero elements for hnsw index"));
+        }
+    }
+    let Some(xs) = turned(v, input, by) else { return Ok(()) };
+    with(tree, xs.len(), |m| {
+        let Some(place) = m.nearest(&xs, 1, false).first().copied() else { return };
+        let list = at(&m.all, place as usize);
+        give(&entry(list, &xs));
+        if list.fresh.fetch_add(1, Ordering::Relaxed) >= list.step.load(Ordering::Relaxed) {
+            m.long.store(place as usize + 1, Ordering::Relaxed);
+        }
+    });
+    Ok(())
+}
+
+fn option(index: &Index, name: &str, usual: usize) -> usize {
+    index.options.iter().find(|o| o.0 == name).and_then(|o| o.1.parse().ok()).unwrap_or(usual)
+}
+
+/// How many lists there should be for so many rows, and how many rows one may have.
+fn wanted(index: &Index, rows: usize) -> (usize, usize) {
+    const MANY: usize = 1_000_000;
+    let lists = if index.method == "ivfflat" {
+        option(index, "lists", 100)
+    } else if rows <= MANY {
+        rows / ROWS
+    } else {
+        MANY / ROWS * (rows / MANY).isqrt().max(1)
+    };
+    let lists = lists.max(1);
+    (lists, (rows / lists).max(ROWS) * 2)
+}
+
+/// The vector of a row, from its index's key.
+fn vector_of(table: &Table, index: &Index, t: Tid) -> Option<Vec<f32>> {
+    let page = table.heap.page(page_of(t));
+    let page = page.read();
+    let place = page.chain(page_of(t), slot_of(t)).first().copied()?;
+    let v = index.first_value(page.row(place), &table.tys).ok()?;
+    let shown = index.shown.first()?;
+    let crate::invert::Kind::Near(by) = shown.kind else { return None };
+    turned(&v, input_of(shown.ty), by)
+}
+
+fn ratio_of<'x>(middle: &[f32], members: impl Iterator<Item = &'x [f32]> + Drop) -> f32 {
+    let (mut all, mut count) = (0f32, 0f32);
+    for xs in members {
+        let far = square(xs, middle).sqrt();
+        if far > 0.0 {
+            all += sum(xs, middle, |x, y| (x - y).abs()) / far;
+            count += 1.0;
+        }
+    }
+    if count > 0.0 { all / count } else { 0.0 }
+}
+
+/// Finds the lists for a table's rows, before they are entered.
+pub fn begin(table: &Table, index: &Index, can_tell: bool) -> Res<()> {
+    check(index)?;
+    *index.tree.near.write() = None;
+    let rows = table.heap.row_count();
+    let (lists, most) = wanted(index, rows);
+    if can_tell && index.method == "ivfflat" && rows < lists {
+        let told = err_detail("00000", "ivfflat index created with little data".to_string(), "This will cause low recall.".to_string());
+        crate::session::tell_all("NOTICE", told.map_err(|mut e: Box<PgErr>| {
+            e.hint = Some("Drop the index until the table has more data.".to_string());
+            e
+        }));
+    }
+    if lists < 2 {
+        return Ok(());
+    }
+    let me = crate::peers::me();
+    // Some rows of pages that are far apart, as many as there is memory for.
+    let room = crate::spill::room() / (SHORT * 4);
+    let sample = (lists * 50).min(room).max(lists);
+    let pages = table.heap.page_count();
+    let mut places: Vec<Tid> = Vec::new();
+    let wanted_pages = (sample / (rows / pages.max(1)).max(1) + 1).min(pages);
+    for i in 0..wanted_pages {
+        let number = i * pages / wanted_pages.max(1);
+        let page = table.heap.page(number);
+        let page = page.read();
+        places.extend((0..page.slots.len()).filter(|s| !page.chain(number, *s).is_empty()).map(|s| tid(number, s)));
+    }
+    let read = |from: usize, to: usize, f: &mut dyn FnMut(usize, Vec<f32>)| {
+        for (i, t) in places.iter().enumerate().take(to).skip(from) {
+            if i % 64 == 0 && me.check().is_err() {
+                return;
+            }
+            if let Some(xs) = vector_of(table, index, *t) {
+                f(i, xs);
+            }
+        }
+    };
+    let parts = shared(places.len(), 500, &|from, to| {
+        let mut out = Vec::new();
+        read(from, to, &mut |_, xs| out.extend_from_slice(short(&xs)));
+        out
+    });
+    let shorts: Vec<f32> = parts.into_iter().flatten().collect();
+    me.check()?;
+    let goes_on = |_: usize| me.check().is_ok();
+    // First into some groups, and then each of those, as that is much quicker for many.
+    let mut middles: Vec<f32> = Vec::new();
+    let count = shorts.len() / SHORT;
+    if lists <= 64 {
+        middles = clusters(&shorts, SHORT, lists, &goes_on).0;
+    } else {
+        let (_, of) = clusters(&shorts, SHORT, lists.isqrt(), &goes_on);
+        let mut groups: Vec<Vec<f32>> = vec![Vec::new(); lists.isqrt()];
+        for (group, xs) in of.iter().zip(shorts.chunks(SHORT)) {
+            at_mut(&mut groups, *group as usize).extend_from_slice(xs);
+        }
+        for group in &groups {
+            let own = (group.len() / SHORT * lists).div_ceil(count.max(1));
+            middles.extend(clusters(group, SHORT, own, &goes_on).0);
+        }
+    }
+    me.check()?;
+    drop(shorts);
+    // The rest of each middle's numbers.
+    let kinds = middles.len() / SHORT;
+    let nearest = |xs: &[f32]| least(middles.chunks(SHORT).enumerate().map(|(i, m)| (len32(i), square(m, short(xs)))), 1).first().map_or(0, |b| b.1 as usize);
+    let sums = shared(places.len(), 2000, &|from, to| {
+        let mut sums: Vec<(Vec<f32>, usize)> = vec![(Vec::new(), 0); kinds];
+        read(from, to, &mut |_, xs| {
+            if let Some((sum, n)) = sums.get_mut(nearest(&xs)) {
+                sum.resize(xs.len(), 0.0);
+                sum.iter_mut().zip(&xs).for_each(|(s, x)| *s += x);
+                *n += 1;
+            }
+        });
+        sums
+    });
+    me.check()?;
+    let mut size = 0;
+    let mut all = Vec::new();
+    for i in 0..kinds {
+        let (mut whole, mut count) = (Vec::new(), 0usize);
+        for (sum, n) in sums.iter().filter_map(|s| s.get(i)).filter(|s| s.1 > 0) {
+            whole.resize(sum.len(), 0f32);
+            whole.iter_mut().zip(sum).for_each(|(w, s)| *w += s);
+            count += n;
+        }
+        if count > 0 {
+            whole.iter_mut().for_each(|w| *w /= count as f32);
+            size = whole.len();
+            let list = Middle::new(len32(all.len()), whole, 0.0);
+            list.step.store(most, Ordering::Relaxed);
+            all.push(list);
+        }
+    }
+    if let (crate::invert::Kind::Near(Measure::Taxi), true) = (index.shown.first().map_or(crate::invert::Kind::None, |k| k.kind), size > 0) {
+        // One for all will do.
+        let some: Vec<Vec<f32>> = places.iter().step_by(places.len() / 200 + 1).filter_map(|t| vector_of(table, index, *t)).collect();
+        let probe = Middles::new(size, all);
+        let ratios: Vec<f32> = some.iter().filter_map(|xs| Some(ratio_of(&at(&probe.all, *probe.nearest(xs, 1, false).first()? as usize).xs, std::iter::once(xs.as_slice())))).collect();
+        let ratio = ratios.iter().sum::<f32>() / ratios.len().max(1) as f32;
+        all = probe.all;
+        all.iter_mut().for_each(|m| m.ratio = ratio);
+    }
+    if !all.is_empty() {
+        *index.tree.near.write() = Some(Middles::new(size, all));
+    }
+    Ok(())
+}
+
+/// Keeps the lists that `begin` found next to the rows' entries, and splits those that got too many.
+pub fn keep(table: &Table, index: &Index) -> Res<()> {
+    let tree = &index.tree;
+    let known = tree.near.read();
+    for m in known.iter().flat_map(|k| &k.all) {
+        let entries = middle_entries(m);
+        tree.enter(|give| { entries.iter().for_each(|e| give(e)); Ok(()) }, nowhere())?;
+    }
+    drop(known);
+    tree.flush();
+    while tend(table, index) {
+        crate::peers::me().check()?;
+    }
+    Ok(())
+}
+
+/// Splits a list if one may have got too long, and says if so, since there may be others. Nothing may be locked meanwhile
+/// that a page's readers wait for.
+pub fn tend(table: &Table, index: &Index) -> bool {
+    let tree = &index.tree;
+    let entries = |number: u32| {
+        let (from, to) = rows_of(number);
+        let mut out: Vec<(Vec<u8>, Tid)> = Vec::new();
+        tree.each(&from, Some(&to), &mut |key, t| out.push((key.to_vec(), t)));
+        out
+    };
+    let is_long = |l: &Middle| l.fresh.load(Ordering::Relaxed) >= l.step.load(Ordering::Relaxed);
+    if tree.near.read().as_ref().is_none_or(|m| m.long.load(Ordering::Relaxed) == 0) {
+        return false;
+    }
+    // One at a time.
+    let Ok(_alone) = tree.tending.try_lock() else { return false };
+    let (number, old, size, found) = {
+        let known = tree.near.read();
+        let Some(m) = &*known else { return false };
+        m.long.store(0, Ordering::Relaxed);
+        let Some(list) = m.all.iter().find(|l| is_long(l)) else { return false };
+        if m.all.iter().any(|l| l.number != list.number && is_long(l)) {
+            m.long.store(1, Ordering::Relaxed);
+        }
+        let (lists, most) = wanted(index, tree.len());
+        list.fresh.store(0, Ordering::Relaxed);
+        list.step.store(most / 4, Ordering::Relaxed);
+        if index.method == "ivfflat" && m.all.len() >= lists {
+            return true;
+        }
+        let found = entries(list.number);
+        if found.len() <= most {
+            return true;
+        }
+        // If they can't be told apart, it isn't tried again soon.
+        list.step.store(found.len(), Ordering::Relaxed);
+        (list.number, Middle::new(list.number, list.xs.clone(), list.ratio), m.size, found)
+    };
+    /// More rows than these don't make the halves better.
+    const SAMPLE: usize = 4000;
+    // Rows whose vector isn't the one that the entry is of have changed since.
+    let read = |key: &[u8], t: Tid| vector_of(table, index, t).filter(|xs| xs.len() == size && entry(&old, xs) == key);
+    let step = found.len() / SAMPLE + 1;
+    let some: Vec<Vec<f32>> = found.iter().step_by(step).filter_map(|(key, t)| read(key, *t)).collect();
+    let shorts: Vec<f32> = some.iter().flat_map(|xs| short(xs)).copied().collect();
+    let (_, of) = clusters(&shorts, size.min(SHORT), 2, &|_| true);
+    let mut halves = Vec::new();
+    for half in 0..2u32 {
+        let own = || some.iter().zip(&of).filter(|(_, o)| **o == half).map(|(xs, _)| xs.as_slice());
+        let count = own().count();
+        if count * 20 < some.len() || count == 0 {
+            return true;
+        }
+        let mut middle = vec![0f32; size];
+        own().for_each(|xs| middle.iter_mut().zip(xs).for_each(|(m, x)| *m += x / count as f32));
+        let ratio = ratio_of(&middle, own());
+        halves.push(Middle::new(0, middle, ratio));
+    }
+    drop(some);
+    let [a, b] = halves.as_mut_slice() else { return true };
+    let mut moved: HashMap<(Vec<u8>, Tid), Vec<u8>> = HashMap::new();
+    for _ in 0..10 {
+        let is_done = tree.exchange(|m| {
+            let place = m.all.iter().position(|l| l.number == number)?;
+            let now = entries(number);
+            if !now.iter().all(|e| moved.contains_key(e)) {
+                return None;
+            }
+            {
+                // The number of a half has been left open in its entries.
+                let numbered = |key: &[u8], next: u32| {
+                    let half = u32_at(key, 1);
+                    let mut key = key.to_vec();
+                    crate::safe::put_at(&mut key, 1, &(next + half).to_be_bytes());
+                    key
+                };
+                let mut new: Vec<(Vec<u8>, Tid)> = now.iter().filter_map(|e| Some((numbered(moved.get(e)?, m.next), e.1))).collect();
+                for (i, half) in [&mut *a, &mut *b].into_iter().enumerate() {
+                    half.number = m.next + i as u32;
+                    new.extend(middle_entries(half).into_iter().map(|e| (e, nowhere())));
+                }
+                let mut own = vec![MIDDLE];
+                own.extend_from_slice(&number.to_be_bytes());
+                let mut end = own.clone();
+                end.extend_from_slice(&[0xff; 4]);
+                m.next += 2;
+                let take = |h: &Middle| Middle::new(h.number, h.xs.clone(), h.ratio);
+                *at_mut(&mut m.all, place) = take(a);
+                m.all.push(take(b));
+                m.arrange();
+                Some(Change { gone: vec![(own, end), rows_of(number)], new })
+            }
+        });
+        if is_done {
+            return true;
+        }
+        for (key, t) in entries(number) {
+            if moved.contains_key(&(key.clone(), t)) {
+                continue;
+            }
+            // Without the row, what the code says of it.
+            let xs = read(&key, t).unwrap_or_else(|| guessed(&old, &key));
+            let is_second = square(&b.xs, &xs) < square(&a.xs, &xs);
+            let mut new = entry(if is_second { b } else { a }, &xs);
+            crate::safe::put_at(&mut new, 1, &(is_second as u32).to_le_bytes());
+            moved.insert((key, t), new);
+        }
+    }
+    true
+}
+
+/// About what vector an entry is of.
+fn guessed(list: &Middle, key: &[u8]) -> Vec<f32> {
+    let Some((code, rest)) = key.get(5..).and_then(|k| k.split_at_checked(k.len().saturating_sub(10))) else { return list.xs.clone() };
+    let each = f32::from_bits(u32_at(rest, 0)) / ((code.len() * 8) as f32).sqrt();
+    let is_one = |i: usize| code.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1);
+    list.xs.iter().enumerate().map(|(i, m)| if is_one(i) { m + each } else { m - each }).collect()
+}
+
+// Searching.
+
+/// How many lists are looked through first.
+fn probes(index: &Index, lists: usize) -> usize {
+    let settings = crate::settings::current();
+    let get = |name: &str, usual: i64| settings.get(name).and_then(|v| v.parse::<i64>().ok()).unwrap_or(usual);
+    if index.method == "ivfflat" {
+        return usize::try_from(get("ivfflat.probes", -1)).ok().filter(|n| *n > 0).unwrap_or(lists.isqrt()).max(1);
+    }
+    // Longer searches look at a greater part of the lists, of which big tables have more.
+    let wanted = usize::try_from(get("hnsw.ef_search", 40)).unwrap_or(40);
+    (wanted / 2 + 2 + lists / 200).max(4)
+}
+
+/// Gives rows by how near they are to a value at the least, with that, until it is told to stop. Once it has looked
+/// through the lists that it should, the rest come with a distance beyond all, since enough may have been found.
+pub fn each(index: &Index, from: &Val, by: Measure, give: &mut dyn FnMut(f64, Tid) -> Res<bool>) -> Res<bool> {
+    let Some(ty) = index.shown.first().map(|k| k.ty) else { return Ok(false) };
+    let input = input_of(ty);
+    let Some(xs) = turned(from, input, by) else { return Ok(false) };
+    let (is_folded, size) = size_here(usize::try_from(ty.base().typmod()).unwrap_or(0), input == "sparsevec_in");
+    // Another number of dimensions is an error, which the distance itself tells.
+    if xs.len() != size {
+        return Ok(false);
+    }
+    let is_product = by == Measure::NegativeInner;
+    let tree = &index.tree;
+    let (mut done, mut seen): (HashSet<u32>, HashSet<Tid>) = (HashSet::new(), HashSet::new());
+    let mut count = with(tree, xs.len(), |m| probes(index, m.all.len()));
+    // A search ends when so many lists in turn have no row that is among the nearest `hnsw.ef_search`.
+    const PATIENCE: usize = 4;
+    let wanted = crate::settings::current().get("hnsw.ef_search").and_then(|v| v.parse::<usize>().ok()).unwrap_or(40);
+    let patience = if index.method == "ivfflat" { usize::MAX } else { PATIENCE + with(tree, xs.len(), |m| m.all.len()) / 500 };
+    loop {
+        let mut best: BinaryHeap<u64> = BinaryHeap::new();
+        let (mut empty, mut is_cut) = (0, false);
+        let mut found: Vec<Reverse<(u64, Tid)>> = Vec::new();
+        let is_all = with(tree, xs.len(), |m| {
+            for place in m.nearest(&xs, count, is_product) {
+                let list = at(&m.all, place as usize);
+                if !done.insert(list.number) {
+                    continue;
+                }
+                if empty >= patience && seen.is_empty() {
+                    done.remove(&list.number);
+                    is_cut = true;
+                    break;
+                }
+                empty += 1;
+                let (from, to) = rows_of(list.number);
+                let asked = Asked::new(&xs, list, is_product);
+                tree.each(&from, Some(&to), &mut |key, t| {
+                    let far = as_measured(asked.least(key), by, list.ratio as f64, is_folded);
+                    let far = crate::cells::place(far);
+                    if best.len() < wanted {
+                        best.push(far);
+                        empty = 0;
+                    } else if let Some(mut last) = best.peek_mut().filter(|last| far < **last) {
+                        *last = far;
+                        empty = 0;
+                    }
+                    found.push(Reverse((far, t)));
+                });
+            }
+            count >= m.all.len() && !is_cut
+        });
+        let is_first = seen.is_empty();
+        let mut found = BinaryHeap::from(found);
+        while let Some(Reverse((far, t))) = found.pop() {
+            if seen.insert(t) && !give(if is_first { crate::cells::float_at(far) } else { f64::INFINITY }, t)? {
+                return Ok(false);
+            }
+        }
+        if is_all {
+            return Ok(true);
+        }
+        count *= 2;
+        if is_first && seen.is_empty() {
+            seen.insert(NONE);
+        }
+    }
+}
+
+/// Checks what an index is made for.
+pub fn check(index: &Index) -> Res<()> {
+    let Some(key) = index.shown.first() else { return Ok(()) };
+    let (ty, method) = (key.ty, index.method.as_str());
+    let size = ty.base().typmod();
+    let (name, most) = match input_of(ty) {
+        "vector_in" => ("vector", 2000),
+        "halfvec_in" => ("halfvec", 4000),
+        "sparsevec_in" => ("sparsevec", i32::MAX),
+        _ if matches!(ty.base(), Ty::Bit(_)) => ("bit", 64_000),
+        _ => return err("0A000", format!("type not supported for {method} index")),
+    };
+    if size < 1 {
+        return err("22023", "column does not have dimensions".to_string());
+    }
+    if size > most {
+        let msg = format!("{name} column cannot have more than {most} dimensions for {method} index");
+        return match input_of(ty) {
+            "vector_in" if size <= 4000 => err_hint("0A000", msg, "Use halfvec or binary quantization."),
+            "vector_in" | "halfvec_in" => err_hint("0A000", msg, "Use binary quantization if possible."),
+            _ => err("0A000", msg),
+        };
+    }
+    if method == "ivfflat" && size == 1 && matches!(key.kind, crate::invert::Kind::Near(Measure::Cosine | Measure::NegativeInner)) {
+        return err("22023", "dimensions must be greater than one for this opclass".to_string());
+    }
+    if method == "hnsw" && option(index, "ef_construction", 64) < 2 * option(index, "m", 16) {
+        return err("22023", "ef_construction must be greater than or equal to 2 * m".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A vector of numbers from -1 to 1 that look like chance.
+    fn any(seed: u64, size: usize) -> Vec<f32> {
+        (0..size as u64).map(|i| (mixed(seed << 20 | i) % 2001) as f32 / 1000.0 - 1.0).collect()
+    }
+
+    #[test]
+    fn turning_keeps_distances() {
+        let (mut a, mut b) = (any(1, 256), any(2, 256));
+        let before = square(&a, &b);
+        turn(&mut a);
+        turn(&mut b);
+        assert!((square(&a, &b) - before).abs() < before * 1e-4);
+    }
+
+    #[test]
+    fn codes_say_what_is_least() {
+        let list = Middle::new(7, any(3, 1024), 0.0);
+        let mut wrong = 0;
+        let mut off = 0.0;
+        for i in 0..500 {
+            let (a, b) = (any(100 + i, 1024), any(1000 + i / 7, 1024));
+            let real = square(&a, &b) as f64;
+            let least = Asked::new(&b, &list, false).least(&entry(&list, &a));
+            wrong += (least > real) as usize;
+            off += (real - least) / real;
+            let least = Asked::new(&b, &list, true).least(&entry(&list, &a));
+            wrong += (least > -product(&a, &b) as f64) as usize;
+        }
+        assert!(wrong < 100, "{wrong}");
+        assert!(off / 500.0 < 0.15, "{off}");
+    }
+
+    #[test]
+    fn groups_are_found() {
+        // Three heaps.
+        let xs: Vec<f32> = (0..300u64).flat_map(|i| [(i % 3) as f32 * 10.0 + (mixed(i) % 100) as f32 / 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+        let (middles, of) = clusters(&xs, 8, 3, &|_| true);
+        assert_eq!(middles.len(), 24);
+        assert!((3..300).all(|i| of[i] == of[i % 3]));
+    }
+}

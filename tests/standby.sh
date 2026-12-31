@@ -91,6 +91,13 @@ is "a conflict" "$(cat "$d/old")" $'5000\nERROR:  canceling statement due to con
 at $b -c "alter system set hot_standby_feedback = on" -c "select pg_reload_conf()" > /dev/null; at $a -c "insert into worn select g from generate_series(101, 5000) g"; reached $a $b
 old > "$d/old" & one=$!; sleep 1.2; at $a -c "delete from worn where id > 100" -c "vacuum worn"; wait $one
 is "no conflict" "$(cat "$d/old")" $'5000\n\n5000'
+# A snapshot from before some rows changed and before an index was built beside those who write, which lacks their old versions.
+mkfifo "$d/go2"
+at $a -c "create table beside(id int primary key, t text)" -c "insert into beside select g, md5(g::text) from generate_series(1, 5000) g"; reached $a $b
+{ echo "begin isolation level repeatable read; set enable_seqscan = off; set enable_bitmapscan = off; select 1 from pg_class limit 1;"; read -r _ < "$d/go2"; echo "select count(*) from beside where id > 0; commit;"; } | at $b > "$d/beside" & reader=$!
+for _ in $(seq 100); do [[ $(at $b -c "select count(*) from pg_stat_activity where state = 'idle in transaction'") == 1 ]] && break; sleep 0.05; done
+at $a -c "update beside set t = t || 1 where id % 50 = 1" -c "reindex table concurrently beside"; reached $a $b; echo > "$d/go2"; wait $reader
+is "an index lacks old rows" "$(cat "$d/beside")" $'1\n5000'
 at $a -c "create table keyed(id int primary key); insert into keyed select generate_series(1, 5000)"; reached $a $b; mkfifo "$d/go"
 { echo "begin isolation level repeatable read; set enable_seqscan = off; select count(*) from keyed where id > 0;"; read -r _ < "$d/go"; echo "select count(*) from keyed where id > 0; commit; select count(*) from keyed where id > 0;"; } | psql -X -qAt -h 127.0.0.1 -p $b -U postgres postgres > "$d/old" 2>&1 & one=$!
 sleep 0.5; at $a -c "delete from keyed where id > 100" -c "reindex table keyed"; reached $a $b; echo > "$d/go"; wait $one

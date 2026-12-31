@@ -31,3 +31,13 @@ create index on big using gin ((array[g]));
 select count(*) from (select g, sum(n) from big group by g) x;
 set max_parallel_workers_per_gather = 1;
 select count(*), sum(n), max(g) from big;
+-- A subquery that doesn't depend on the row runs once, whatever it calls.
+create table t (a int); insert into t select generate_series(1, 3); create sequence s;
+select a, (select nextval('s')) from t;
+select a, (select nextval('s') + a) from t;
+update t set a = a + (select nextval('s')) * 100 returning a;
+select a, array(select nextval('s') from generate_series(1, 2)) from t;
+select a, a in (select nextval('s') from generate_series(1, 2)) from t; select last_value from s;
+select x, (select sum(y + (select nextval('s'))) - x from generate_series(1, 2) y) from generate_series(1, 3) x;
+with recursive r(n) as (select 1 union all select n + 1 from r where (select nextval('s')) > 0 and n < 4) select * from r; select last_value from s;
+drop table t; drop sequence s;

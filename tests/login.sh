@@ -160,6 +160,61 @@ allow ssl_ciphers nonsense
 is "no cipher left, so nothing changes" "TLSv1.2 " "$(q "$c" "select version from pg_stat_ssl where pid = pg_backend_pid()")"
 q "$c" "alter system reset all" > /dev/null
 stop
+# A RADIUS server that knows one password. Its second door has another secret, and nobody is at a third.
+cat > "$d/radius.pl" <<'E'
+use Digest::MD5 'md5'; use IO::Select; use IO::Socket::INET; $| = 1;
+my ($all, %secret) = IO::Select->new;
+for ([15812, 'se,cret'], [15813, 'other']) {
+    my $door = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $$_[0], Proto => 'udp') or die $!;
+    $all->add($door); $secret{$door} = $$_[1];
+}
+print "ready\n";
+while (my @ready = $all->can_read) {
+    for my $door (@ready) {
+        my $who = $door->recv(my $q, 4096); my ($secret, $seed, %fields) = ($secret{$door}, substr $q, 4, 16);
+        for (my $at = 20; $at < length $q; $at += ord substr $q, $at + 1, 1) { $fields{ord substr $q, $at, 1} = substr $q, $at + 2, ord(substr $q, $at + 1, 1) - 2 }
+        my ($word, $before) = ('', $seed);
+        for my $piece (unpack '(a16)*', $fields{2}) { $word .= $piece ^ md5($secret . $before); $before = $piece }
+        $word =~ s/\0+$//;
+        my $ok = $fields{1} eq 'ann' && $word eq 'a password of more than 16 ü' && $fields{32} eq 'here';
+        my $lies = $fields{1} eq 'liar';
+        my $head = pack 'CCn', $ok || $lies ? 2 : 3, ord(substr $q, 1, 1), 20;
+        $door->send($head . md5($head . $seed . ($lies ? '' : $secret)), 0, $who);
+    }
+}
+E
+perl "$d/radius.pl" > "$d/radius.log" 2>&1 & radius=$!
+for _ in $(seq 100); do grep -q ready "$d/radius.log" && break; sleep 0.05; done
+start
+all="host all postgres all trust"; ask='radiussecrets="""se,cret""" radiusidentifiers=here'
+long="user=ann password='a password of more than 16 ü'"
+q user=postgres "create role liar login" > /dev/null
+rules "$all" "host all all all radius radiusservers=127.0.0.1 radiusports=15812 $ask"
+is "RADIUS" "ann " "$(q "$long")"
+is "RADIUS, a wrong password" '*RADIUS authentication failed for user "ann"*' "$(q "user=ann password=no")"
+is "RADIUS, a forged answer" '*RADIUS authentication failed for user "liar"*' "$(q "user=liar password=x")"
+is "RADIUS, why" "*incorrect MD5 signature*" "$(cat "$d/log")"
+rules "$all" "host all all all radius radiusservers=\"127.0.0.1,127.0.0.1\" radiusports=\"15814,15812\" $ask"
+is "RADIUS, the second server" "ann " "$(q "$long")"
+rules "$all" "host all all all radius radiusservers=127.0.0.1 radiusports=15813 $ask"
+is "RADIUS, another secret" '*RADIUS authentication failed*' "$(q "$long")"
+rules "$all" "host all all all ldap ldapserver=127.0.0.1 ldapport=15814 ldapprefix=uid="
+is "LDAP, nobody there" '*LDAP authentication failed for user "ann"*' "$(q "$long")"
+rules "$all" "host all all all ldap ldapserver=127.0.0.1 ldapprefix=uid= ldapbasedn=dc=net"
+is "LDAP, options that don't go together" "*could not load pg_hba.conf*" "$(q "$long")"
+is "Kerberos, options" "{include_realm=true,krb_realm=NET}*" "$(rules "$all" "host all all all gss krb_realm=NET"; q user=postgres "select options from pg_hba_file_rules where auth_method = 'gss'")"
+rules "local all all gss" "$all"
+is "Kerberos, not through a socket" "*could not load pg_hba.conf*" "$(q "user=ann")"
+# A password for another server comes from a file, which nobody else may read.
+rules "$all" "host all all all scram-sha-256"
+q user=postgres "alter role ann password 'a:b'; create extension if not exists dblink" > /dev/null
+printf '# none\n*:1:*:*:x\n127.0.0.1:%s:postgres:ann:a\\:b\n' $port > "$d/pass"; chmod 600 "$d/pass"
+far="select * from dblink('host=127.0.0.1 port=$port dbname=postgres user=ann passfile=$d/pass', 'select current_user') as t(n text)"
+is "a password file" "ann " "$(q user=postgres "$far")"
+chmod 644 "$d/pass"
+is "a password file that others can read" "*no password supplied*" "$(q user=postgres "$far")"
+rules "host all all all trust"
+kill $radius; stop
 # A key with a password.
 openssl pkcs8 -topk8 -v2 aes-256-cbc -passout pass:'one two' -in "$d/data/server.key" -out "$d/locked.key"
 cp "$d/data/server.key" "$d/open.key"; cp "$d/locked.key" "$d/data/server.key"

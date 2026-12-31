@@ -3,7 +3,8 @@
 # on the same filesystem, with the same pgbench. Results go to OUT as tab-separated lines.
 # usage: bench.sh OUT PGRUST_FOLDER PGRATTLE_BINARY [NAME...]
 # SCALE, SECONDS_EACH, ROUNDS, CLIENTS and DATA can be set in the environment. DATA is where the servers' folders go,
-# such as /dev/shm to leave the disk out. EXTRA has more settings for PostgreSQL and pgrust. With ONLY=load or ONLY=tpcb it just measures that.
+# such as /dev/shm to leave the disk out. EXTRA has more settings for all of them. With ONLY=load or ONLY=tpcb it just measures that.
+# LIMIT=2g gives each server's container only so much memory, and BUFFERS=512MB each server that for its pages, for data that is larger.
 set -euo pipefail
 out=$(realpath -m "$1") pgrust=$(realpath "$2") pgrattle=$(realpath "$3"); shift 3
 servers=("$@"); [ $# -gt 0 ] || servers=(postgres pgrust pgrattle)
@@ -15,8 +16,9 @@ data=${DATA:-$here/../run/bench}/pgrattle-bench only=${ONLY:-}
 mkdir -p "$data" "$(dirname "$out")"
 # No server has a network. The clients join its loopback instead.
 box=(--user "$(id -u):$(id -g)" -v /etc/passwd:/etc/passwd:ro --shm-size 1g --ulimit nofile=65536)
-# PostgreSQL's defaults suit a tiny machine, so both get the memory that lets the data stay cached.
-tuning=(-c shared_buffers=2GB -c max_wal_size=4GB -c listen_addresses=127.0.0.1 -c max_connections=100 ${EXTRA:-})
+limit=(${LIMIT:+--memory "$LIMIT" --memory-swap "$LIMIT"})
+# The defaults suit a tiny machine, so all get the memory that lets the data stay cached.
+tuning=(-c shared_buffers=${BUFFERS:-2GB} -c max_wal_size=4GB -c listen_addresses=127.0.0.1 -c max_connections=100 ${EXTRA:-})
 
 cleanup() { docker rm -f bench-server > /dev/null 2>&1 || true; }
 trap 'cleanup; rm -rf "${data:?}"' EXIT
@@ -26,14 +28,14 @@ pgbench() { docker run --rm --network container:bench-server "${box[@]}" $image 
 start() {
   cleanup
   rm -rf "${data:?}/$1"; mkdir -p "$data/$1"
-  local run=(docker run -d --name bench-server --network none --cap-drop ALL --security-opt no-new-privileges "${box[@]}" -v "$data/$1:/data" --entrypoint bash)
+  local run=(docker run -d --name bench-server "${limit[@]}" --network none --cap-drop ALL --security-opt no-new-privileges "${box[@]}" -v "$data/$1:/data" --entrypoint bash)
   case $1 in
     postgres) "${run[@]}" $image -c "initdb -D /data/db --no-locale -E UTF8 -U postgres > /dev/null &&
       exec postgres -D /data/db -p $port -k /tmp ${tuning[*]}" ;;
     pgrust) "${run[@]}" --ulimit stack=-1 -v "$pgrust:/pgrust:ro" -e RUST_MIN_STACK=33554432 $image -c "
       /pgrust/bin/initdb -D /data/db --no-locale --encoding UTF8 -U postgres > /dev/null &&
       exec /pgrust/bin/postgres -D /data/db -p $port -k /tmp ${tuning[*]} -c io_method=sync -c max_stack_depth=60000" ;;
-    pgrattle*) "${run[@]}" -v "$pgrattle:/pgrattle:ro" $image -c "exec /pgrattle -D /data/db -p $port" ;;
+    pgrattle*) "${run[@]}" -v "$pgrattle:/pgrattle:ro" $image -c "exec /pgrattle -D /data/db -p $port ${tuning[*]}" ;;
   esac > /dev/null
   for _ in $(seq 300); do sql -c 'select 1' > /dev/null 2>&1 && return; sleep 0.2; done
   docker logs bench-server; echo "$1 didn't start" >&2; exit 1

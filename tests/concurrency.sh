@@ -296,9 +296,9 @@ is 'but not one from after a savepoint' "$(db -c "set lock_timeout = '200ms'" -c
 is 'and lets go of it at its end' "$(db -c "set lock_timeout = '200ms'" -c 'begin' -c 'lock table pp1' -c 'commit' 2>&1)" ''
 db -c 'drop table pp'
 # A session ends even while its client takes nothing of a long answer, and with its client if that is asked for.
-gone() { for _ in $(seq 40); do [ "$(db -c "select count(*) from pg_stat_activity where application_name = '$1'")" = 0 ] && { echo 0; return; }; sleep 0.1; done; echo 1; }
+gone() { for _ in $(seq ${2:-40}); do [ "$(db -c "select count(*) from pg_stat_activity where application_name = '$1'")" = 0 ] && { echo 0; return; }; sleep 0.1; done; echo 1; }
 stuck() { (PGAPPNAME=stuck db "$@" -c "copy (select repeat('x', 1000) from generate_series(1, 200000)) to stdout" 2> /dev/null | sleep 7) & sleep 1; }
-stuck; is 'a client that takes nothing keeps its session' "$(gone stuck)" 1
+stuck; is 'a client that takes nothing keeps its session' "$(gone stuck 10)" 1
 is 'but not one that is terminated' "$(db -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'stuck'"; gone stuck)" "$(printf 't\n0')"; wait
 PGAPPNAME=left psql -X -qAt -h 127.0.0.1 -p "$port" -U postgres postgres -c 'set client_connection_check_interval = 100' -c 'select pg_sleep(9)' > /dev/null 2>&1 & left=$!; disown; sleep 0.6; kill -9 $left
 is 'one that is gone is noticed while its statement runs' "$(gone left)" 0

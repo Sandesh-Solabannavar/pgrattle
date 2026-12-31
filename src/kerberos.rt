@@ -1,0 +1,486 @@
+//! Kerberos 5 (RFC 4120) as GSS-API has it (RFC 4121): a client shows a ticket that a key of this server opens, and what
+//! follows between the two can be encrypted.
+
+use crate::enctypes::{Key, Sealer, Use};
+use crate::identity::{der, items};
+use crate::safe::{at, len16, len32, low8, part, put_at};
+use crate::server::Link;
+use crate::socket::Socket;
+use crate::tickets::{Agreed, Shown, Tickets};
+use crate::tls::Tls;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The method's name for GSS-API, 1.2.840.113554.1.2.2.
+pub const METHOD: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2];
+/// How far clocks may be apart, in seconds.
+const SKEW: i64 = 300;
+/// The longest packet with its length, as clients take no longer one.
+const MOST: usize = 16_384;
+/// The same while the two get to know each other, as tickets can be long.
+const MOST_GREETING: usize = 65_536;
+
+const DELEGATES: u32 = 1;
+const ANSWERS: u32 = 2;
+
+/// An item of DER data.
+pub fn put(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = body.len();
+    match len {
+        0..128 => out.push(low8(len as u64)),
+        128..65_536 => {
+            out.push(0x82);
+            out.extend_from_slice(&len16(len).to_be_bytes());
+        }
+        _ => {
+            out.push(0x84);
+            out.extend_from_slice(&len32(len).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn put_number(n: i64) -> Vec<u8> {
+    let all = n.to_be_bytes();
+    // The first of what stays has to tell the sign.
+    let from = (0..7).find(|i| !matches!((*at(&all, *i), *at(&all, *i + 1) >> 7), (0, 0) | (0xff, 1))).unwrap_or(7);
+    put(2, part(&all, from, 8))
+}
+
+fn number(held: &[u8]) -> Option<i64> {
+    let first = *held.first().filter(|_| held.len() <= 8)?;
+    Some(held.iter().fold(if first > 127 { -1 } else { 0 }, |n, b| n << 8 | *b as i64))
+}
+
+/// The numbered parts of a sequence.
+#[derive(Drop)]
+pub struct Parts<'a>(pub Vec<(u8, &'a [u8])>);
+
+impl<'a> Parts<'a> {
+    /// Of what has the tag, if it isn't 0, and holds a sequence.
+    pub fn of(tag: u8, data: &'a [u8]) -> Option<Parts<'a>> {
+        let inner = if tag == 0 { data } else { der(data).filter(|d| d.0 == tag)?.1 };
+        Some(Parts(items(der(inner).filter(|d| d.0 == 0x30)?.1)?))
+    }
+
+    /// The whole item that a part holds.
+    pub fn part(&self, n: u8) -> Option<&'a [u8]> {
+        self.0.iter().find(|p| p.0 == 0xa0 + n).map(|p| p.1)
+    }
+
+    pub fn held(&self, n: u8) -> Option<&'a [u8]> {
+        Some(der(self.part(n)?)?.1)
+    }
+
+    pub fn number(&self, n: u8) -> Option<i64> {
+        number(self.held(n)?)
+    }
+
+    pub fn text(&self, n: u8) -> Option<String> {
+        String::from_utf8(self.held(n)?.to_vec()).ok().filter(|t| !t.contains('\0'))
+    }
+
+    /// A time as seconds since 2000.
+    pub fn time(&self, n: u8) -> Option<i64> {
+        let text = std::str::from_utf8(self.held(n)?).ok()?.strip_suffix('Z').filter(|t| t.len() == 14 && t.bytes().all(|b| b.is_ascii_digit()))?;
+        let two = |i: usize| text.get(i..i + 2).and_then(|t| t.parse::<i64>().ok());
+        let day = crate::datetime::day_of(two(0)? * 100 + two(2)?, two(4)?.clamp(1, 12), two(6)?.clamp(1, 31));
+        Some(day * 86_400 + two(8)? * 3600 + two(10)? * 60 + two(12)?)
+    }
+
+    pub fn key(&self, n: u8) -> Option<Key> {
+        let key = Parts::of(0, self.part(n)?)?;
+        Key::new(key.number(0)?, key.held(1)?)
+    }
+
+    pub fn name(&self, n: u8) -> Option<Vec<String>> {
+        let name = Parts::of(0, self.part(n)?)?;
+        items(name.held(1)?)?.into_iter().map(|p| String::from_utf8(p.1.to_vec()).ok().filter(|t| !t.contains('\0'))).collect()
+    }
+
+    /// Something encrypted: the kind of the key, and it.
+    pub fn sealed(&self, n: u8) -> Option<(i64, &'a [u8])> {
+        let sealed = Parts::of(0, self.part(n)?)?;
+        Some((sealed.number(0)?, sealed.held(2)?))
+    }
+}
+
+pub fn now() -> i64 {
+    crate::session::now().div_euclid(1_000_000)
+}
+
+/// A name as people write it, such as `ann@EXAMPLE.COM`.
+pub fn show_name(name: &[String], realm: &str) -> String {
+    let plain = |text: &str| {
+        let mut out = String::new();
+        for c in text.chars() {
+            match c {
+                '/' | '@' | '\\' => out.extend(['\\', c]),
+                '\n' => out += "\\n",
+                '\t' => out += "\\t",
+                '\u{8}' => out += "\\b",
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let name: Vec<String> = name.iter().map(|n| plain(n)).collect();
+    format!("{}@{}", name.join("/"), plain(realm).replace("\\/", "/"))
+}
+
+/// The keys of a file that `kadmin` or `ktutil` made.
+fn read_keys(data: &[u8]) -> Option<Vec<Key>> {
+    let take = |from: &mut &[u8], count: usize| -> Option<Vec<u8>> {
+        let (first, rest) = from.split_at_checked(count)?;
+        *from = rest;
+        Some(first.to_vec())
+    };
+    let short = |from: &mut &[u8]| take(from, 2).map(|b| (*at(&b, 0) as usize) << 8 | *at(&b, 1) as usize);
+    let mut rest = data.strip_prefix(&[5, 2])?;
+    let mut out = Vec::new();
+    while rest.len() >= 4 {
+        let size = take(&mut rest, 4)?.iter().fold(0u32, |n, b| n << 8 | *b as u32).cast_signed();
+        let entry = take(&mut rest, size.unsigned_abs() as usize)?;
+        // A negative size is that of a gap.
+        if size <= 0 {
+            continue;
+        }
+        let mut entry = entry.as_slice();
+        // The name's parts after its realm, then its type, the time and the key's version.
+        for _ in 0..=short(&mut entry)? {
+            let len = short(&mut entry)?;
+            take(&mut entry, len)?;
+        }
+        take(&mut entry, 9)?;
+        let kind = short(&mut entry)?;
+        let len = short(&mut entry)?;
+        out.extend(Key::new(kind as i64, &take(&mut entry, len)?));
+    }
+    Some(out)
+}
+
+/// This server's keys, or why there are none.
+#[unconfined]
+fn own_keys() -> Result<Vec<Key>, String> {
+    let given = Some(crate::config::get("krb_server_keyfile")).filter(|f| !f.is_empty()).or_else(|| std::env::var("KRB5_KTNAME").ok());
+    let given = given.unwrap_or("/etc/krb5.keytab".to_string());
+    let path = given.strip_prefix("FILE:").or(given.strip_prefix("WRFILE:")).unwrap_or(&given);
+    let data = std::fs::read(path).map_err(|e| format!("could not open key table file \"{path}\": {}", crate::system::os_error(&e)))?;
+    let keys = read_keys(&data).ok_or(format!("bad format in key table file \"{path}\""))?;
+    if keys.is_empty() { Err(format!("key table file \"{path}\" has no AES key")) } else { Ok(keys) }
+}
+
+/// Whether clients that want Kerberos could get it.
+pub fn is_ready() -> bool {
+    own_keys().is_ok()
+}
+
+/// Whether a proof of who someone is hasn't been shown before.
+fn is_new(proof: &[u8]) -> bool {
+    static SEEN: OnceLock<Mutex<HashMap<Vec<u8>, i64>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(Mutex::default).lock();
+    let now = now();
+    seen.retain(|_, time| *time + 2 * SKEW >= now);
+    seen.insert(crate::crypto::sha256(proof), now).is_none()
+}
+
+/// Whom a ticket shows, and the keys for talking with them.
+#[derive(Drop)]
+pub struct Guest {
+    pub name: String,
+    /// The client's tickets, if it hands them on and they are taken.
+    pub tickets: Tickets,
+    /// Goes to the client.
+    pub answer: Vec<u8>,
+    key: Key,
+    /// The number of the client's first packet.
+    first: u64,
+}
+
+/// Looks at what a client shows first.
+pub fn accept(token: &[u8]) -> Result<Guest, String> {
+    greet(token, &own_keys()?, now(), crate::config::get("gss_accept_delegation") == "on")
+}
+
+fn greet(token: &[u8], keys: &[Key], now: i64, takes_more: bool) -> Result<Guest, String> {
+    const ODD: &str = "An invalid token was supplied";
+    let (_, held, _) = der(token).filter(|t| t.0 == 0x60).ok_or(ODD)?;
+    let (_, method, rest) = der(held).filter(|t| t.0 == 6).ok_or(ODD)?;
+    if method != METHOD {
+        return Err("An unsupported mechanism was requested".to_string());
+    }
+    let ask = rest.strip_prefix(&[1, 0]).and_then(|r| Parts::of(0x6e, r)).ok_or(ODD)?;
+    let ticket = ask.part(3).and_then(|t| Parts::of(0x61, t)).ok_or(ODD)?;
+    let (kind, sealed) = ticket.sealed(3).ok_or(ODD)?;
+    if !(17..=20).contains(&kind) {
+        return Err(format!("The ticket is encrypted by a method that isn't supported ({kind})"));
+    }
+    let service = show_name(&ticket.name(2).ok_or(ODD)?, &ticket.text(1).ok_or(ODD)?);
+    let opened = keys.iter().filter(|k| k.kind == kind).find_map(|k| k.sealer(Use::Ticket).open(sealed)).ok_or(format!("No key table entry found that opens a ticket for {service}"))?;
+    let inner = Parts::of(0x63, &opened).ok_or(ODD)?;
+    let key = inner.key(1).ok_or("The session's key is of a kind that isn't supported")?;
+    let (realm, name) = (inner.text(2).ok_or(ODD)?, inner.name(3).ok_or(ODD)?);
+    let flags = inner.held(0).and_then(|f| f.get(1..5)).ok_or(ODD)?.iter().fold(0u32, |n, b| n << 8 | *b as u32);
+    let has_flag = |n: u32| flags >> (31 - n) & 1 == 1;
+    if inner.time(7).ok_or(ODD)? + SKEW < now {
+        return Err("Ticket expired".to_string());
+    }
+    if inner.time(6).or(inner.time(5)).ok_or(ODD)? > now + SKEW || has_flag(7) {
+        return Err("Ticket not yet valid".to_string());
+    }
+    // Someone has to have looked at the realms between the client's and ours, and we don't.
+    if ticket.text(1).as_ref() != Some(&realm) && !has_flag(12) {
+        return Err("Illegal cross-realm ticket".to_string());
+    }
+    let (kind, sealed) = ask.sealed(4).ok_or(ODD)?;
+    let proof = key.sealer(Use::Authenticator).open(sealed).filter(|_| kind == key.kind).ok_or("Decrypt integrity check failed")?;
+    let proof = Parts::of(0x62, &proof).ok_or(ODD)?;
+    if proof.text(1).as_ref() != Some(&realm) || proof.name(2).as_ref() != Some(&name) {
+        return Err("Ticket and authenticator don't match".to_string());
+    }
+    if (proof.time(5).ok_or(ODD)? - now).abs() > SKEW {
+        return Err("Clock skew too great".to_string());
+    }
+    let check = proof.part(3).and_then(|c| Parts::of(0, c)).ok_or(ODD)?;
+    let what = check.held(1).filter(|w| check.number(0) == Some(0x8003) && w.len() >= 24).ok_or("Inappropriate type of checksum in message")?;
+    let wants = u32::from_le_bytes([*at(what, 20), *at(what, 21), *at(what, 22), *at(what, 23)]);
+    let own = match proof.part(6) {
+        Some(_) => Some(proof.key(6).ok_or("The session's key is of a kind that isn't supported")?),
+        None => None,
+    };
+    // They come after the number 1 and their length.
+    let given = what.get(24..).filter(|_| takes_more && wants & DELEGATES != 0).and_then(|w| w.strip_prefix(&[1, 0])).and_then(|w| w.get(2..2 + (*w.first()? as usize | (*w.get(1)? as usize) << 8)));
+    let tickets = given.and_then(|g| crate::tickets::handed(g, &own.iter().chain([&key]).collect::<Vec<_>>())).unwrap_or_default();
+    if !is_new(sealed) {
+        return Err("Request is a replay".to_string());
+    }
+    let mut answer = Vec::new();
+    if wants & ANSWERS != 0 {
+        // The client's time comes back, and our packets begin with 0.
+        let body = [put(0xa0, proof.part(5).ok_or(ODD)?), put(0xa1, proof.part(4).ok_or(ODD)?), put(0xa3, &put_number(0))].concat();
+        let sealed = key.sealer(Use::Reply).seal(&[&put(0x7b, &put(0x30, &body))]);
+        let sealed = put(0x30, &[put(0xa0, &put_number(key.kind)), put(0xa2, &put(4, &sealed))].concat());
+        let reply = put(0x6f, &put(0x30, &[put(0xa0, &put_number(5)), put(0xa1, &put_number(15)), put(0xa2, &sealed)].concat()));
+        answer = put(0x60, &[put(6, METHOD), vec![2, 0], reply].concat());
+    }
+    let first = proof.number(7).unwrap_or(0).cast_unsigned() & 0xffff_ffff;
+    Ok(Guest { name: show_name(&name, &realm), tickets: Arc::new(tickets), answer, key: own.unwrap_or(key), first })
+}
+
+/// A connection whose packets Kerberos encrypts. The same as `Tls` otherwise.
+#[derive(Drop)]
+pub struct Sealed {
+    socket: Socket,
+    ours: Sealer,
+    theirs: Sealer,
+    /// The numbers of the next packets.
+    sent: u64,
+    heard: u64,
+    raw: Vec<u8>,
+    plain: Vec<u8>,
+    used: usize,
+    has_ended: bool,
+    /// What each side's packets say of themselves: ours, and theirs.
+    flags: (u8, u8),
+}
+
+const HEAD: usize = 16;
+
+fn head(flags: u8, extra: u16, turn: u16, number: u64) -> [u8; HEAD] {
+    let mut out = [0; HEAD];
+    let body = [&[5, 4, flags, 0xff][..], &extra.to_be_bytes(), &turn.to_be_bytes(), &number.to_be_bytes()].concat();
+    put_at(&mut out, 0, &body);
+    out
+}
+
+/// Opens a packet that has a number.
+fn unwrap(sealer: &Sealer, packet: &[u8], flags: u8, number: u64) -> Option<Vec<u8>> {
+    let (first, sealed) = packet.split_at_checked(HEAD)?;
+    let two = |i: usize| u16::from_be_bytes([*at(first, i), *at(first, i + 1)]);
+    let (extra, turn) = (two(4), two(6));
+    if sealed.is_empty() || first != head(flags, extra, turn, number) {
+        return None;
+    }
+    // The end of it may have been put first.
+    let mut sealed = sealed.to_vec();
+    let turn = turn as usize % sealed.len();
+    sealed.rotate_left(turn);
+    let mut open = sealer.open(&sealed)?;
+    let end = open.len().checked_sub(HEAD)?;
+    if part(&open, end, open.len()) != head(flags, extra, 0, number) {
+        return None;
+    }
+    open.truncate(end.checked_sub(extra as usize)?);
+    Some(open)
+}
+
+const SEALED: u8 = 2;
+const FROM_SERVER: u8 = 1;
+
+impl Sealed {
+    fn new(socket: Socket, raw: Vec<u8>, guest: &Guest) -> Sealed {
+        let (ours, theirs) = (guest.key.sealer(Use::AcceptorSeal), guest.key.sealer(Use::InitiatorSeal));
+        Sealed { socket, ours, theirs, sent: 0, heard: guest.first, raw, plain: Vec::new(), used: 0, has_ended: false, flags: (SEALED | FROM_SERVER, SEALED) }
+    }
+
+    /// As the client.
+    fn to_server(socket: Socket, agreed: &Agreed) -> Sealed {
+        let (ours, theirs) = (agreed.key.sealer(Use::InitiatorSeal), agreed.key.sealer(Use::AcceptorSeal));
+        let whose = if agreed.is_theirs { 4 } else { 0 };
+        Sealed { socket, ours, theirs, sent: agreed.numbers.0, heard: agreed.numbers.1, raw: Vec::new(), plain: Vec::new(), used: 0, has_ended: false, flags: (SEALED | whose, SEALED | FROM_SERVER | whose) }
+    }
+
+    fn size(&self) -> Option<usize> {
+        self.raw.get(..4).map(|b| b.iter().fold(0, |n, b| n << 8 | *b as usize))
+    }
+
+    fn has_more(&self) -> bool {
+        self.used < self.plain.len() || self.size().is_some_and(|s| self.raw.len() >= 4 + s) || self.has_ended
+    }
+
+    #[unconfined]
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut out = Vec::with_capacity(data.len() + data.len() / 128 + 128);
+        for data in data.chunks(MOST - 4 - HEAD - HEAD - self.ours.extra()) {
+            let head = head(self.flags.0, 0, 0, self.sent);
+            self.sent += 1;
+            let sealed = self.ours.seal(&[data, &head]);
+            out.extend_from_slice(&len32(HEAD + sealed.len()).to_be_bytes());
+            out.extend_from_slice(&head);
+            out.extend_from_slice(&sealed);
+            if out.len() > 1 << 20 {
+                self.socket.write_all(&out)?;
+                out.clear();
+            }
+        }
+        self.socket.write_all(&out)
+    }
+}
+
+impl Read for Sealed {
+    #[unconfined]
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.used == self.plain.len() && !self.has_ended {
+            let size = self.size();
+            let refuse = |what: String| {
+                crate::journal::log(what);
+                Err(io::Error::new(io::ErrorKind::InvalidData, "GSSAPI failed"))
+            };
+            if let Some(size) = size.filter(|s| *s > MOST - 4) {
+                return refuse(format!("oversize GSSAPI packet sent by the other side ({size} > {})", MOST - 4));
+            }
+            if let Some(packet) = size.and_then(|s| self.raw.get(4..4 + s)) {
+                let Some(open) = unwrap(&self.theirs, packet, self.flags.1, self.heard) else { return refuse("GSSAPI unwrap error: A token had an invalid Message Integrity Check (MIC)".to_string()) };
+                let end = 4 + packet.len();
+                self.raw.drain(..end);
+                self.heard += 1;
+                (self.plain, self.used) = (open, 0);
+                continue;
+            }
+            // A read may end with a timeout, after which what is there stays.
+            let mut buffer = [0; 1 << 15];
+            let n = self.socket.read(&mut buffer)?;
+            self.has_ended = n == 0;
+            self.raw.extend_from_slice(part(&buffer, 0, n));
+        }
+        let n = out.len().min(self.plain.len() - self.used);
+        put_at(out, 0, part(&self.plain, self.used, self.used + n));
+        self.used += n;
+        Ok(n)
+    }
+}
+
+/// What encrypts a connection.
+#[derive(Drop)]
+pub enum Cover {
+    Tls(Tls),
+    Gss(Box<Sealed>),
+}
+
+impl Cover {
+    pub fn tls(&self) -> Option<&Tls> {
+        match self {
+            Cover::Tls(tls) => Some(tls),
+            Cover::Gss(_) => None,
+        }
+    }
+
+    pub fn has_more(&self) -> bool {
+        match self {
+            Cover::Tls(tls) => tls.has_more(),
+            Cover::Gss(sealed) => sealed.has_more(),
+        }
+    }
+
+    #[unconfined]
+    pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Cover::Tls(tls) => tls.send(data),
+            Cover::Gss(sealed) => sealed.send(data),
+        }
+    }
+
+    pub fn close(&mut self) {
+        if let Cover::Tls(tls) = self {
+            tls.close();
+        }
+    }
+}
+
+impl Read for Cover {
+    #[unconfined]
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Cover::Tls(tls) => tls.read(out),
+            Cover::Gss(sealed) => sealed.read(out),
+        }
+    }
+}
+
+/// Begins as the client with a server that has agreed to encrypt.
+#[unconfined]
+pub fn meet(mut socket: Socket, shown: &Shown) -> io::Result<Cover> {
+    let refuse = |what: &str| Err(io::Error::new(io::ErrorKind::InvalidData, what));
+    socket.write_all(&[&len32(shown.token.len()).to_be_bytes()[..], &shown.token].concat())?;
+    let mut size = [0; 4];
+    socket.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > MOST_GREETING - 4 {
+        return refuse("oversize GSSAPI packet sent by the server");
+    }
+    let mut answer = vec![0; size];
+    socket.read_exact(&mut answer)?;
+    match shown.finish(&answer) {
+        Some(agreed) => Ok(Cover::Gss(Box::new(Sealed::to_server(socket, &agreed)))),
+        None => refuse("could not initiate GSSAPI security context"),
+    }
+}
+
+/// Lets a client that wants everything encrypted show who it is. Each packet comes after its length.
+#[unconfined]
+pub fn open(input: &mut io::BufReader<Link>, mut socket: Socket) -> io::Result<(Cover, Guest)> {
+    let refuse = |what: String| {
+        crate::journal::log(what);
+        Err(io::Error::new(io::ErrorKind::InvalidData, "GSSAPI failed"))
+    };
+    let mut size = [0; 4];
+    input.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > MOST_GREETING - 4 {
+        return refuse(format!("oversize GSSAPI packet sent by the client ({size} > {})", MOST_GREETING - 4));
+    }
+    let mut token = vec![0; size];
+    input.read_exact(&mut token)?;
+    let guest = match accept(&token) {
+        Ok(guest) => guest,
+        Err(why) => return refuse(format!("could not accept GSSAPI security context: {why}")),
+    };
+    if !guest.answer.is_empty() {
+        socket.write_all(&[&len32(guest.answer.len()).to_be_bytes()[..], &guest.answer].concat())?;
+    }
+    let sealed = Sealed::new(socket, input.buffer().to_vec(), &guest);
+    Ok((Cover::Gss(Box::new(sealed)), guest))
+}
