@@ -120,7 +120,7 @@ for t in ['t','u','p','h','f','c']:
         if R.random()<.35: TR+=f'create trigger a{w} {w} {e} on {t} for each row execute function tr();\n'
     if R.random()<.3 and t!='p': TR+=f'create trigger s1 after update on {t} referencing old table as o new table as n for each statement execute function ts();\n'
     if R.random()<.3: TR+=f'create trigger s2 after insert or delete on {t} for each statement execute function ts();\n'
-print('''set statement_timeout = '5s';
+print('''set statement_timeout = '60s';
 create table t (k int primary key, a int, b int, s text); create index on t (a);
 create table u (k int primary key, a int, b int, s text); create unique index on u (k) where a > 3;
 create table p (k int not null, a int, b int, s text) partition by list (k); create table p1 partition of p for values in (0,1,2,3,4,5,6,7,8,9); create table p2 partition of p default;

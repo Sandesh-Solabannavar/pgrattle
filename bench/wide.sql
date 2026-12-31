@@ -1,4 +1,4 @@
--- About 170 statements of many kinds, each run once, for wide.py. The tables come first.
+-- About 190 statements of many kinds, each run once, for wide.py. The tables come first.
 create table s1 as select g id, g%1000 k, ((g::bigint*7919)%100003)::int v from generate_series(1,1000000) g; analyze s1;
 create table j1 as select g id, g%1000 k, 'val "'||(g%5000)||E'" x\n' t, g%3=0 b, date '2020-01-01'+g%1000 d, timestamp '2024-05-06 07:08:09.123456' ts, g/7.0 n, g/3.0::float8 f, case when g%5=0 then null else g end z, array[g,g+1] a, json_build_object('a',g,'b',array[1,2],'c',json_build_object('d','text '||g)) js from generate_series(1,200000) g;
 alter table j1 add jb jsonb; update j1 set jb = js::jsonb; vacuum analyze j1;
@@ -7,6 +7,28 @@ vacuum analyze u1;
 create table w1 as select g id, g%1000 k, ((g::bigint*7919)%500009)::int v, ((g::bigint*7919)%100003)/7.0 n, (g%997)::float8/3 f, md5(g::text) t, timestamp '2024-01-01'+((g::bigint*7919)%500009)*interval '1 min' ts from generate_series(1,500000) g;
 create table w2 as select g id, md5(g::text) t, g%100 z from generate_series(1,50000) g;
 vacuum analyze w1; vacuum analyze w2;
+create table tt as select g as id, g%1000 as k, 'x'||g as v from generate_series(1,200000) g;
+create index on tt(id);
+vacuum analyze tt;
+create function v5() returns int volatile language plpgsql as 'begin return 5; end';
+create function i1(a int) returns int immutable language plpgsql as 'begin return a+1; end';
+create function v1(a int) returns int volatile language plpgsql as 'begin return a+1; end';
+create function iff(a int) returns text immutable language plpgsql as $$ declare r text; begin if a%2=0 then r := 'even'; else r := 'odd'; end if; return r; end $$;
+create function str(a text) returns text immutable language plpgsql as $$ begin return upper(a)||'!'; end $$;
+create function lp(n int) returns bigint language plpgsql as $$ declare s bigint := 0; begin for i in 1..n loop s := s + i; end loop; return s; end $$;
+create function wh(n int) returns bigint language plpgsql as $$ declare s bigint := 0; i int := 0; begin while i < n loop i := i + 1; if i % 3 = 0 then continue; end if; s := s + i; end loop; return s; end $$;
+create function arr(n int) returns int language plpgsql as $$ declare a int[] := '{}'; begin for i in 1..n loop a[i] := i; end loop; return a[n]; end $$;
+create function sel(a int) returns text stable language plpgsql as $$ declare r text; begin select v into r from tt where id = a; return r; end $$;
+create function exc(a int) returns int language plpgsql as $$ begin begin return 10/a; exception when division_by_zero then return 0; end; end $$;
+create function rec(n int) returns int language plpgsql as $$ begin if n < 2 then return n; end if; return rec(n-1)+rec(n-2); end $$;
+create function qry(n int) returns bigint language plpgsql as $$ declare s bigint := 0; r record; begin for r in select id, v from tt limit n loop s := s + r.id; end loop; return s; end $$;
+create function dyn(n int) returns bigint language plpgsql as $$ declare s bigint := 0; x int; begin for i in 1..n loop execute 'select $1+1' into x using i; s := s + x; end loop; return s; end $$;
+create function sqlv(a int) returns int volatile language sql as 'select a+1';
+create function sd(a int) returns int stable security definer language sql as 'select a+1';
+create function sc(n int) returns text language plpgsql as $$ declare s text := ''; begin for i in 1..n loop s := s || 'ab'; end loop; return length(s)::text; end $$;
+create function trg() returns trigger language plpgsql as $$ begin new.v := new.v || '?'; return new; end $$;
+create table tr(like tt);
+create trigger t before insert on tr for each row execute function trg();
 \timing on
 select count(*) from s1;
 select stddev(v), variance(v) from s1;
@@ -171,3 +193,20 @@ with x as materialized (select k, sum(v) s from w1 group by k) select count(*) f
 select count(*) from generate_series(1,2000) a, generate_series(1,1000) b;
 merge into w2 using (select id, v from w1 where id < 100000) s on w2.id = s.id when matched then update set z = s.v when not matched then insert values (s.id, 'x', 0);
 truncate w3;
+select count(v5()) from tt;
+select sum(i1(id)) from tt;
+select sum(v1(id)) from tt;
+select count(iff(id)) from tt;
+select max(str(v)) from tt;
+select lp(2000000);
+select wh(2000000);
+select arr(200000);
+select count(sel(id)) from tt where id <= 50000;
+select sum(exc(id)) from tt;
+select rec(23);
+select qry(200000);
+select dyn(50000);
+select sum(sqlv(id)) from tt;
+select sum(sd(id)) from tt;
+select sc(200000);
+insert into tr select * from tt;

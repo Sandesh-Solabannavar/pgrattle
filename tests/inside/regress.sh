@@ -14,6 +14,8 @@ one() {
   [[ $r == 124 ]] && echo "$1: stopped after $e ms"
   kill -0 %% 2>/dev/null || { echo "$1: $(tail -n 1 $log)"; up; }
 }
+# One test needs the system to have this locale, which the image can make.
+[[ " $* " == *" collate.linux.utf8 "* ]] && mkdir /tmp/locales && localedef -i tr_TR -f UTF-8 /tmp/locales/tr_TR && export LOCPATH=/tmp/locales
 up 2>/dev/null
 for t in $needs; do one $t /tmp/results/$t.out; [[ -n $FIRST ]] && cp /tmp/results/$t.out $O/; done 2>/dev/null
 declare -A before=([geometry]="point lseg line box path polygon circle" [horology]="date time timetz timestamp timestamptz interval"

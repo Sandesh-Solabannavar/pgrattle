@@ -8,6 +8,7 @@ impl<T> Mutex<T> {
     pub const fn new(v: T) -> Self { Mutex(std::sync::Mutex::new(v)) }
     pub fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, ()> { self.0.try_lock().map_err(|_| ()) }
+    pub fn get_mut(&mut self) -> &mut T { self.0.get_mut().unwrap() }
 }
 #[derive(Debug, Default)]
 pub struct RwLock<T>(std::sync::RwLock<T>);
@@ -16,6 +17,7 @@ impl<T> RwLock<T> {
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, T> { self.0.read().unwrap() }
     pub fn write(&self) -> std::sync::RwLockWriteGuard<'_, T> { self.0.write().unwrap() }
     pub fn try_read(&self) -> Result<std::sync::RwLockReadGuard<'_, T>, ()> { self.0.try_read().map_err(|_| ()) }
+    pub fn get_mut(&mut self) -> &mut T { self.0.get_mut().unwrap() }
     pub fn try_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, T>, ()> { self.0.try_write().map_err(|_| ()) }
 }
 pub struct Condvar(std::sync::Condvar);
@@ -97,3 +99,6 @@ impl Signals {
         }
     }
 }
+
+/// Only a hint, which the checker's build does without.
+pub fn fadvise64(_fd: u32, _at: usize, _len: usize, _what: u32) -> isize { 0 }

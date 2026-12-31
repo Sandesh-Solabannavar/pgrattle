@@ -1,0 +1,267 @@
+//! Logins that a RADIUS server decides, as RFC 2865 has them.
+
+use crate::auth::is_equal;
+use crate::ciphers::hmac;
+use crate::crypto::md5;
+use crate::journal;
+use crate::math::secret_bytes;
+use crate::safe::{at, len16, part, part_mut};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant};
+
+/// What a line of pg_hba.conf says of the servers. Of each list but the first, one item may do for all.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Radius {
+    pub servers: Option<Vec<String>>,
+    pub secrets: Option<Vec<String>>,
+    pub names: Option<Vec<String>>,
+    pub ports: Option<Vec<String>>,
+}
+
+/// How long a server may take, as with PostgreSQL.
+const TIME: Duration = Duration::from_secs(3);
+const HEAD: usize = 20;
+const LONGEST: usize = 128;
+/// The number of the attribute Message-Authenticator.
+const SEAL: u8 = 80;
+
+/// The items of a list with commas between them, some of which may be in quotes.
+pub fn read_list(text: &str) -> Option<Vec<String>> {
+    if text.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let (mut out, mut word, mut is_quoted, mut was_quoted) = (Vec::new(), String::new(), false, false);
+    let mut chars = text.chars().chain([',']).peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if is_quoted && chars.next_if_eq(&'"').is_some() => word.push('"'),
+            '"' if is_quoted || word.trim().is_empty() && !was_quoted => {
+                is_quoted = !is_quoted;
+                was_quoted = true;
+                if is_quoted {
+                    word.clear();
+                }
+            }
+            ',' if !is_quoted => {
+                let whole = if was_quoted { word.clone() } else { word.trim().to_string() };
+                if whole.is_empty() && !was_quoted {
+                    return None;
+                }
+                out.push(whole);
+                word.clear();
+                was_quoted = false;
+            }
+            c if was_quoted && !is_quoted => {
+                if !c.is_whitespace() {
+                    return None;
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if is_quoted { None } else { Some(out) }
+}
+
+impl Radius {
+    /// Fails unless the options go together.
+    pub fn check(&self) -> Result<(), String> {
+        let missing = |name: &str| format!("authentication method \"radius\" requires argument \"{name}\" to be set");
+        let servers = self.servers.as_ref().ok_or(missing("radiusservers"))?.len();
+        let secrets = self.secrets.as_ref().ok_or(missing("radiussecrets"))?.len();
+        for (count, what) in [(servers, "servers"), (secrets, "secrets")] {
+            if count == 0 {
+                return Err(format!("list of RADIUS {what} cannot be empty"));
+            }
+        }
+        for (list, what) in [(&self.secrets, "secrets"), (&self.ports, "ports"), (&self.names, "identifiers")] {
+            let count = list.as_ref().map_or(0, |l| l.len());
+            if count > 1 && count != servers {
+                return Err(format!("the number of RADIUS {what} ({count}) must be 1 or the same as the number of RADIUS servers ({servers})"));
+            }
+        }
+        Ok(())
+    }
+
+    /// As `pg_hba_file_rules` shows them.
+    pub fn options(&self) -> Vec<String> {
+        let all = [("radiusservers", &self.servers), ("radiussecrets", &self.secrets), ("radiusidentifiers", &self.names), ("radiusports", &self.ports)];
+        all.iter().filter_map(|(name, list)| list.as_ref().map(|l| format!("{name}={}", l.join(",")))).collect()
+    }
+
+    /// Whether one of the servers lets someone in. One that says no counts, and after one that says nothing comes the next.
+    pub fn log_in(&self, user: &str, password: &str) -> bool {
+        if password.len() > LONGEST {
+            journal::log(format!("RADIUS authentication does not support passwords longer than {LONGEST} characters"));
+            return false;
+        }
+        let of = |list: &Option<Vec<String>>, i: usize, usual: &str| list.as_ref().and_then(|l| if l.len() == 1 { l.first() } else { l.get(i) }).map_or(usual.to_string(), |s| s.to_string());
+        for (i, server) in self.servers.iter().flatten().enumerate() {
+            let answer = ask(server, &of(&self.ports, i, "1812"), &of(&self.secrets, i, ""), &of(&self.names, i, "postgresql"), user, password);
+            match answer {
+                Ok(is_right) => return is_right,
+                Err(e) => journal::log(e),
+            }
+        }
+        false
+    }
+}
+
+/// The password, or a part of the answer's proof, hidden with a secret that both sides know.
+fn hidden(password: &[u8], secret: &[u8], seed: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for piece in password.chunks(16) {
+        let before = if out.is_empty() { seed.to_vec() } else { part(&out, out.len() - 16, out.len()).to_vec() };
+        let key = md5(&[secret, before.as_slice()].concat());
+        out.extend(key.iter().enumerate().map(|(i, k)| k ^ piece.get(i).unwrap_or(&0)));
+    }
+    out
+}
+
+/// A question. None if a name is too long for one.
+fn question(id: u8, seed: &[u8], secret: &[u8], name: &str, user: &str, password: &[u8]) -> Option<Vec<u8>> {
+    let mut body = vec![SEAL, 18];
+    body.extend([0; 16]);
+    // That it is only about who that is, then the user, who asks, and the password.
+    for (kind, data) in [(6, vec![0, 0, 0, 8]), (1, user.as_bytes().to_vec()), (32, name.as_bytes().to_vec()), (2, hidden(password, secret, seed))] {
+        body.push(kind);
+        body.push(u8::try_from(data.len() + 2).ok()?);
+        body.extend_from_slice(&data);
+    }
+    let mut out = vec![1, id];
+    out.extend_from_slice(&len16(HEAD + body.len()).to_be_bytes());
+    out.extend_from_slice(seed);
+    out.extend_from_slice(&body);
+    let seal = hmac(md5, 64, secret, &out);
+    part_mut(&mut out, HEAD + 2, HEAD + 18).copy_from_slice(&seal);
+    Some(out)
+}
+
+/// Whether an answer's seal, if it has one, is right. MD5 alone can be forged by someone between the two (CVE-2024-3596).
+/// shortcut: an answer without a seal counts too, as older servers don't send one and PostgreSQL has no option to demand it.
+fn is_sealed(answer: &[u8], seed: &[u8], secret: &[u8]) -> bool {
+    let mut open = answer.to_vec();
+    part_mut(&mut open, 4, HEAD).copy_from_slice(seed);
+    let mut i = HEAD;
+    while i + 1 < answer.len() {
+        let length = usize::from(*at(answer, i + 1));
+        if length < 2 || i + length > answer.len() {
+            return false;
+        }
+        if *at(answer, i) == SEAL {
+            if length != 18 {
+                return false;
+            }
+            part_mut(&mut open, i + 2, i + 18).fill(0);
+            return is_equal(&hmac(md5, 64, secret, &open), part(answer, i + 2, i + 18));
+        }
+        i += length;
+    }
+    true
+}
+
+/// What an answer says, or why it counts for nothing.
+fn verdict(answer: &[u8], id: u8, seed: &[u8], secret: &[u8], server: &str, user: &str) -> Result<bool, String> {
+    let from = format!("RADIUS response from {server}");
+    if answer.len() < HEAD {
+        return Err(format!("{from} too short: {}", answer.len()));
+    }
+    let length = u16::from_be_bytes([*at(answer, 2), *at(answer, 3)]) as usize;
+    if length != answer.len() {
+        return Err(format!("{from} has corrupt length: {length} (actual length {})", answer.len()));
+    }
+    if *at(answer, 1) != id {
+        return Err(format!("{from} is to a different request: {} (should be {id})", at(answer, 1)));
+    }
+    let proof = md5(&[part(answer, 0, 4), seed, part(answer, HEAD, answer.len()), secret].concat());
+    if !is_equal(&proof, part(answer, 4, HEAD)) {
+        return Err(format!("{from} has incorrect MD5 signature"));
+    }
+    if !is_sealed(answer, seed, secret) {
+        return Err(format!("{from} has an incorrect Message-Authenticator"));
+    }
+    match at(answer, 0) {
+        2 => Ok(true),
+        3 => Ok(false),
+        code => Err(format!("{from} has invalid code ({code}) for user \"{user}\"")),
+    }
+}
+
+/// Asks one server. An answer that can't be the server's own is passed over, as anyone can send one.
+#[unconfined]
+fn ask(server: &str, port: &str, secret: &str, name: &str, user: &str, password: &str) -> Result<bool, String> {
+    let number: u16 = port.trim().parse().map_err(|_| format!("invalid RADIUS port number: \"{port}\""))?;
+    let place = (server, number).to_socket_addrs().ok().and_then(|mut all| all.next()).ok_or(format!("could not translate RADIUS server name \"{server}\" to address"))?;
+    let seed = secret_bytes(16);
+    let id = *at(&seed, 0);
+    let bytes = question(id, &seed, secret.as_bytes(), name, user, password.as_bytes()).ok_or("the names are too long for a RADIUS packet".to_string())?;
+    let own: SocketAddr = if place.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
+    let socket = UdpSocket::bind(own).map_err(|e| format!("could not bind local RADIUS socket: {e}"))?;
+    socket.send_to(&bytes, place).map_err(|e| format!("could not send RADIUS packet: {e}"))?;
+    let until = Instant::now() + TIME;
+    loop {
+        let late = || Err(format!("timeout waiting for RADIUS response from {server}"));
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return late();
+        }
+        let mut answer = [0; 1024];
+        let heard = socket.set_read_timeout(Some(left)).and_then(|()| socket.recv_from(&mut answer));
+        let (count, from) = match heard {
+            Ok(heard) => heard,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return late(),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("could not read RADIUS response: {e}")),
+        };
+        if from.port() != number {
+            journal::log(format!("RADIUS response from {server} was sent from incorrect port: {}", from.port()));
+            continue;
+        }
+        match verdict(part(&answer, 0, count), id, &seed, secret.as_bytes(), server, user) {
+            Ok(is_right) => return Ok(is_right),
+            Err(e) => journal::log(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists() {
+        assert_eq!(read_list("a, \"b,c\" ,d").unwrap(), ["a", "b,c", "d"]);
+        assert_eq!(read_list("").unwrap(), Vec::<String>::new());
+        assert_eq!(read_list("\"\"").unwrap(), [""]);
+        assert!(["a,", "\"a", "\"a\"b", ",a"].iter().all(|t| read_list(t).is_none()));
+    }
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        hex.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect()
+    }
+
+    /// The example of RFC 2865, section 7.1.
+    #[test]
+    fn packets() {
+        let seed = bytes("0f403f9473978057bd83d5cb98f4227a");
+        assert_eq!(hidden(b"arctangent", b"xyzzy5461", &seed), bytes("0dbe708d93d413ce3196e43f782a0aee"));
+        let mut answer = bytes("0200002686fe220e7624ba2a1005f6bf9b55e0b20606000000010f06000000000e06c0a80103");
+        assert_eq!(verdict(&answer, 0, &seed, b"xyzzy5461", "s", "nemo"), Ok(true));
+        assert!(verdict(&answer, 1, &seed, b"xyzzy5461", "s", "nemo").is_err());
+        assert!(verdict(&answer, 0, &seed, b"other", "s", "nemo").unwrap_err().contains("signature"));
+        answer.push(0);
+        assert!(verdict(&answer, 0, &seed, b"xyzzy5461", "s", "nemo").is_err() && verdict(&[2; 5], 2, &seed, b"", "s", "").is_err());
+        assert_eq!(hidden(&[b'x'; 17], b"s", &seed).len(), 32);
+        assert!(question(1, &seed, b"s", "n", &"u".repeat(300), b"p").is_none());
+        // Sealed by a server, then changed on its way with a right MD5 signature.
+        let mut sealed = [part(&bytes("0200002600000000000000000000000000000000"), 0, 4), &seed, &[SEAL, 18], &[0; 16]].concat();
+        let seal = hmac(md5, 64, b"s", &sealed);
+        for (seal, wanted) in [(seal, true), (vec![7; 16], false)] {
+            part_mut(&mut sealed, 22, 38).copy_from_slice(&seal);
+            part_mut(&mut sealed, 4, 20).copy_from_slice(&seed);
+            let proof = md5(&[sealed.as_slice(), b"s"].concat());
+            part_mut(&mut sealed, 4, 20).copy_from_slice(&proof);
+            assert_eq!(verdict(&sealed, 0, &seed, b"s", "s", "nemo").is_ok(), wanted);
+        }
+    }
+}

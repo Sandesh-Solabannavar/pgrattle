@@ -1,0 +1,377 @@
+//! Which parts of the page file each checkpoint has written, so that a backup can leave out what an earlier one has.
+//!
+//! PostgreSQL reads that out of its log. Here the file for pages notes it as it is written, and each checkpoint keeps it
+//! in `pg_wal/summaries`. A backup's copy of the page file has the folder's own number in its name, since the page file of
+//! another server, though it holds the same rows, has them in other places.
+
+use crate::crypto::{crc32, sha256, to_hex};
+use crate::json::Json;
+use crate::safe::{at, at_mut, len32, part};
+use crate::sender::{read_place, show_place};
+use crate::types::{Res, err, err_detail};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Backups count in blocks of this size, as PostgreSQL's programs do.
+pub const BLOCK: u64 = 8192;
+/// How many blocks a file has at most in them.
+pub const SEGMENT: u64 = crate::pages::PART / BLOCK;
+
+const FOLDER: &str = "pg_wal/summaries";
+const MAGIC: &[u8; 8] = b"pgratsum";
+
+pub fn is_on() -> bool {
+    crate::config::get("summarize_wal") == "on"
+}
+
+/// The blocks that were written since some place in the log, one bit for each.
+#[derive(Default, Drop)]
+pub struct Written {
+    /// None if nobody asks.
+    pub since: Option<u64>,
+    bits: Vec<u64>,
+}
+
+impl Written {
+    /// Takes note of some bytes of the file, once they are there.
+    pub fn note(&mut self, from: u64, len: u64) {
+        if self.since.is_none() || len == 0 {
+            return;
+        }
+        for block in from / BLOCK..=(from + len - 1) / BLOCK {
+            let i = (block / 64) as usize;
+            if self.bits.len() <= i {
+                self.bits.resize(i + 1, 0);
+            }
+            *at_mut(&mut self.bits, i) |= 1 << (block % 64);
+        }
+    }
+
+    fn has(&self, block: u64) -> bool {
+        self.bits.get((block / 64) as usize).is_some_and(|b| b >> (block % 64) & 1 == 1)
+    }
+
+    fn end(&self) -> u64 {
+        self.bits.len() as u64 * 64
+    }
+
+    /// The blocks as first ones and lengths.
+    fn runs(&self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for block in (0..self.end()).filter(|b| self.has(*b)) {
+            match out.last_mut() {
+                Some((first, len)) if (*first + *len) as u64 == block => *len += 1,
+                _ => out.push((block as u32, 1)),
+            }
+        }
+        out
+    }
+}
+
+/// The number that a data folder's page file goes by. It gets another when it is made of a backup.
+#[unconfined]
+fn number(folder: &str) -> io::Result<String> {
+    let path = format!("{folder}/{FOLDER}/number");
+    match fs::read_to_string(&path) {
+        Ok(text) if text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit()) => return Ok(text),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let new = format!("{:016x}", crate::math::random_bits());
+    fs::create_dir_all(format!("{folder}/{FOLDER}"))?;
+    write(folder, "number", new.as_bytes())?;
+    Ok(new)
+}
+
+/// Has a file there as a whole or not at all, also after a crash.
+#[unconfined]
+fn write(folder: &str, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(format!("{folder}/{FOLDER}/new"))?;
+    file.write_all(bytes)?;
+    crate::store::keep(&file)?;
+    fs::rename(format!("{folder}/{FOLDER}/new"), format!("{folder}/{FOLDER}/{name}"))?;
+    crate::store::keep(&File::open(format!("{folder}/{FOLDER}"))?)
+}
+
+/// Takes notes from the last checkpoint on, which began at `start`.
+pub fn begin(written: &Mutex<Written>, start: u64) {
+    written.lock().since = is_on().then_some(start);
+}
+
+/// A checkpoint that begins at `start` has all its pages in the file. This keeps which ones came since the one before, and
+/// goes on from here.
+#[unconfined]
+pub fn save(folder: &str, timeline: u32, written: &Mutex<Written>, start: u64) -> io::Result<()> {
+    let mut done = {
+        let mut now = written.lock();
+        std::mem::replace(&mut *now, Written { since: is_on().then_some(start), bits: Vec::new() })
+    };
+    let Some(from) = done.since else { return Ok(()) };
+    if from == start {
+        // Nothing was logged since the last one, but pages may have moved. They go to a summary of no length, and to the
+        // next one too, which may be kept for longer.
+        if done.bits.iter().all(|b| *b == 0) {
+            return Ok(());
+        }
+    }
+    for summary in every(folder).into_iter().filter(|s| s.1 == from && s.2 == from) {
+        // Without them this one would be wrong. A backup that needs it then says that it isn't there.
+        let Some(runs) = read(folder, summary) else { return Ok(()) };
+        runs.into_iter().for_each(|(first, len)| done.note(first as u64 * BLOCK, len as u64 * BLOCK));
+    }
+    let mut out = MAGIC.to_vec();
+    for (first, len) in done.runs() {
+        out.extend_from_slice(&first.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    out.extend_from_slice(&crc32(&out, 0x82f6_3b78).to_le_bytes());
+    fs::create_dir_all(format!("{folder}/{FOLDER}"))?;
+    write(folder, &format!("{timeline:08X}{from:016X}{start:016X}.summary"), &out)?;
+    let minutes = crate::settings::read_amount(&crate::config::get("wal_summary_keep_time"), "min").map_or(0, |n| n as u64);
+    let is_old = |entry: &fs::DirEntry| minutes > 0 && entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(minutes * 60));
+    for entry in fs::read_dir(format!("{folder}/{FOLDER}"))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with(".summary") && is_old(&entry) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// The summaries that are there, by their timelines, starts and ends, in the order of the log.
+#[unconfined]
+pub fn every(folder: &str) -> Vec<(u32, u64, u64)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(format!("{folder}/{FOLDER}")).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(name) = name.strip_suffix(".summary").filter(|n| n.len() == 40 && n.is_ascii()) else { continue };
+        let number = |from, to| u64::from_str_radix(crate::safe::text_part(name, from, to), 16).ok();
+        if let (Some(timeline), Some(from), Some(to)) = (number(0, 8), number(8, 24), number(24, 40)) {
+            out.push((timeline as u32, from, to));
+        }
+    }
+    out.sort_by_key(|s| (s.1, s.2));
+    out
+}
+
+/// The blocks that a summary has, as first ones and lengths. None if the file isn't whole.
+#[unconfined]
+pub fn read(folder: &str, (timeline, from, to): (u32, u64, u64)) -> Option<Vec<(u32, u32)>> {
+    let bytes = fs::read(format!("{folder}/{FOLDER}/{timeline:08X}{from:016X}{to:016X}.summary")).ok()?;
+    let len = bytes.len().checked_sub(4).filter(|n| n % 8 == 0 && *n >= 8)?;
+    let (content, sum) = (part(&bytes, 0, len), part(&bytes, len, bytes.len()));
+    if !content.starts_with(MAGIC) || crc32(content, 0x82f6_3b78).to_le_bytes() != *sum {
+        return None;
+    }
+    let number = |b: &[u8], i: usize| u32::from_le_bytes([*at(b, i), *at(b, i + 1), *at(b, i + 2), *at(b, i + 3)]);
+    Some(part(content, 8, len).chunks_exact(8).map(|c| (number(c, 0), number(c, 4))).collect())
+}
+
+/// The blocks that were written between two checkpoints' places in the log.
+pub fn between(folder: &str, timeline: u32, from: u64, to: u64) -> Res<Written> {
+    let mut out = Written { since: Some(from), bits: Vec::new() };
+    let mut done = from;
+    let what = format!("WAL summaries are required on timeline {timeline} from {} to {}", show_place(from), show_place(to));
+    for summary in every(folder) {
+        let goes_on = summary.1 <= done && summary.2 > done && done < to;
+        // A checkpoint that began where another did has more pages than that, and either may be meant.
+        let is_same = summary.1 == summary.2 && (from..=to).contains(&summary.1);
+        if !goes_on && !is_same {
+            continue;
+        }
+        let Some(runs) = read(folder, summary) else {
+            return err("XX001", format!("the WAL summary on timeline {} from {} to {} is damaged", summary.0, show_place(summary.1), show_place(summary.2)));
+        };
+        for (first, len) in runs {
+            out.note(first as u64 * BLOCK, len as u64 * BLOCK);
+        }
+        done = summary.2;
+    }
+    if done == from && from < to {
+        return err("55000", format!("{what}, but no summaries for that timeline and LSN range exist"));
+    }
+    if done < to {
+        return err_detail("55000", format!("{what}, but the summaries for that timeline and LSN range are incomplete"), format!("The first unsummarized LSN in this range is {}.", show_place(done)));
+    }
+    Ok(out)
+}
+
+/// An earlier backup, as its manifest tells of it.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Earlier {
+    paths: HashSet<String>,
+    pub timeline: u32,
+    pub start: u64,
+}
+
+impl Earlier {
+    pub fn read(bytes: &[u8], system: u64) -> Res<Earlier> {
+        let bad = |what: &str| err("22023", format!("could not parse backup manifest: {what}"));
+        let ends: Vec<usize> = bytes.iter().enumerate().rev().filter(|b| *b.1 == b'\n').map(|b| b.0).take(2).collect();
+        let &[last, before] = ends.as_slice() else { return bad("expected at least 2 lines") };
+        if last + 1 != bytes.len() {
+            return bad("last line not newline-terminated");
+        }
+        let Ok(whole) = std::str::from_utf8(bytes) else { return bad("invalid text") };
+        let Ok(Json::Obj(fields)) = crate::json::read(whole) else { return bad("it is no JSON object") };
+        fn field<'a>(all: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
+            all.iter().find(|f| f.0 == name).map(|f| &f.1)
+        }
+        fn text(j: Option<&Json>) -> Option<&str> {
+            if let Some(Json::Str(s) | Json::Num(s)) = j { Some(s) } else { None }
+        }
+        match text(field(&fields, "Manifest-Checksum")) {
+            None => return bad("manifest has no checksum"),
+            Some(sum) if !sum.eq_ignore_ascii_case(&to_hex(&sha256(part(bytes, 0, before + 1)))) => return bad("manifest checksum mismatch"),
+            _ => {}
+        }
+        match text(field(&fields, "System-Identifier")) {
+            Some(n) if n == system.to_string() => {}
+            n => return err("22023", format!("system identifier in backup manifest is {}, but database system identifier is {system}", n.unwrap_or("0"))),
+        }
+        let mut out = Earlier::default();
+        if let Some(Json::Arr(files)) = field(&fields, "Files") {
+            for file in files {
+                let Json::Obj(file) = file else { return bad("unexpected scalar") };
+                let plain = text(field(file, "Path")).map(|p| p.to_string());
+                let encoded = || text(field(file, "Encoded-Path")).and_then(|p| String::from_utf8(from_hex(p)?).ok());
+                let Some(path) = plain.or_else(encoded) else { return bad("missing path name") };
+                let _new = out.paths.insert(path);
+            }
+        }
+        // PostgreSQL has one for each timeline, and ours only ever one.
+        let Some(Json::Arr(ranges)) = field(&fields, "WAL-Ranges") else { return err("55000", "manifest contains no required WAL ranges".to_string()) };
+        let Some(Json::Obj(range)) = ranges.first() else { return err("55000", "manifest contains no required WAL ranges".to_string()) };
+        let Some(timeline) = text(field(range, "Timeline")).and_then(|t| t.parse().ok()) else { return bad("timeline is not an integer") };
+        let Some(start) = text(field(range, "Start-LSN")).and_then(|t| read_place(t).ok()) else { return bad("could not parse start LSN") };
+        (out.timeline, out.start) = (timeline, start);
+        Ok(out)
+    }
+
+    /// Whether it has a file, in whole or in part.
+    fn has(&self, folder: &str, name: &str) -> bool {
+        self.paths.contains(&format!("{folder}/{name}")) || self.paths.contains(&format!("{folder}/INCREMENTAL.{name}"))
+    }
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>()?;
+    (digits.len() % 2 == 0).then(|| digits.chunks_exact(2).map(|d| *at(d, 0) << 4 | *at(d, 1)).collect())
+}
+
+/// A segment of the page file as a backup has it.
+#[derive(Drop)]
+pub struct Segment {
+    pub name: String,
+    pub size: u64,
+    /// Its first block, and the blocks that it has, counted from there. None if it has all.
+    pub first: u64,
+    pub blocks: Option<Vec<u32>>,
+    /// What stands before the blocks.
+    pub head: Vec<u8>,
+}
+
+/// The files as they are, for a backup that nothing goes on from.
+pub fn plain(len: u64, is_split: bool) -> Vec<Segment> {
+    let each = if is_split { crate::pages::PART } else { len.max(1) };
+    (0..len.div_ceil(each).max(1)).map(|i| Segment { name: crate::pages::name(i), size: each.min(len - i * each), first: i * SEGMENT, blocks: None, head: Vec::new() }).collect()
+}
+
+/// How a backup has the page file, which is `len` bytes long: without what an earlier one has, if there is one.
+pub fn segments(folder: &str, len: u64, earlier: Option<&Earlier>, timeline: u32, start: u64) -> Res<Vec<Segment>> {
+    let number = match number(folder) {
+        Ok(number) => number,
+        Err(e) => return err("58030", format!("could not read the number of the page file: {e}")),
+    };
+    let place = format!("base/{number}");
+    let earlier = earlier.filter(|e| (0..len.div_ceil(BLOCK * SEGMENT)).any(|i| e.has(&place, &format!("pages.{i}"))));
+    let written = match earlier {
+        Some(e) => Some(between(folder, timeline, e.start, start)?),
+        None => None,
+    };
+    let count = len.div_ceil(BLOCK);
+    let mut out = Vec::new();
+    for i in 0..count.div_ceil(SEGMENT) {
+        let (first, end) = (i * SEGMENT, count.min((i + 1) * SEGMENT));
+        let name = format!("pages.{i}");
+        let known = earlier.is_some_and(|e| e.has(&place, &name));
+        let blocks: Option<Vec<u32>> = written.as_ref().filter(|_| known).map(|w| (first..end).filter(|b| w.has(*b)).map(|b| (b - first) as u32).collect());
+        // One that has nearly all is not worth it.
+        let blocks = blocks.filter(|b| b.len() as u64 * 10 <= (end - first) * 9);
+        let mut head = Vec::new();
+        if let Some(blocks) = &blocks {
+            for n in [0xd3ae_1f0d, len32(blocks.len()), (end - first) as u32].iter().chain(blocks) {
+                head.extend_from_slice(&n.to_le_bytes());
+            }
+            if !blocks.is_empty() {
+                head.resize(head.len().next_multiple_of(BLOCK as usize), 0);
+            }
+        }
+        let size = head.len() as u64 + BLOCK * blocks.as_ref().map_or(end - first, |b| b.len() as u64);
+        out.push(Segment { name: format!("{place}/{}{name}", if blocks.is_some() { "INCREMENTAL." } else { "" }), size, first, blocks, head });
+    }
+    Ok(out)
+}
+
+/// Puts the parts of a backup's page file where a server has them. If this is stopped, it goes on at the next start.
+#[unconfined]
+pub fn unpack(folder: &str) -> io::Result<()> {
+    // What a copied folder says about its page file is no longer true once that goes its own way.
+    let _ = fs::remove_dir_all(format!("{folder}/{FOLDER}"));
+    let base = format!("{folder}/base");
+    if !fs::exists(&base)? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&base)? {
+        let place = entry?.path();
+        let mut found = Vec::new();
+        for file in fs::read_dir(&place)? {
+            let file = file?;
+            let name = file.file_name().to_string_lossy().to_string();
+            match name.strip_prefix("pages.").and_then(|n| n.parse::<u64>().ok()) {
+                Some(i) => found.push((i, file.path())),
+                None => return Err(io::Error::other(format!("the backup has \"{name}\", which is only part of a file. Use pg_combinebackup to reconstruct a valid data directory."))),
+            }
+        }
+        found.sort();
+        for (i, path) in found {
+            fs::rename(path, format!("{folder}/{}", crate::pages::name(i)))?;
+        }
+    }
+    crate::store::keep(&File::open(folder)?)?;
+    fs::remove_dir_all(base)?;
+    crate::store::keep(&File::open(folder)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks() {
+        let mut w = Written { since: Some(1), bits: Vec::new() };
+        w.note(8191, 2);
+        w.note(70 * BLOCK, 1);
+        w.note(0, 0);
+        assert_eq!(w.runs(), [(0, 2), (70, 1)]);
+        assert!(w.has(1) && !w.has(2) && !w.has(1000));
+        let mut none = Written::default();
+        none.note(0, 100);
+        assert_eq!(none.runs(), []);
+    }
+
+    #[test]
+    fn manifests() {
+        let text = "{ \"System-Identifier\": 5,\n\"Files\": [{ \"Path\": \"base/ab/pages.0\" }, { \"Encoded-Path\": \"6162\" }],\n\"WAL-Ranges\": [{ \"Timeline\": 2, \"Start-LSN\": \"0/28\", \"End-LSN\": \"0/30\" }],\n";
+        let whole = format!("{text}\"Manifest-Checksum\": \"{}\"}}\n", to_hex(&sha256(text.as_bytes())));
+        let found = Earlier::read(whole.as_bytes(), 5).unwrap();
+        assert_eq!((found.timeline, found.start), (2, 40));
+        assert!(found.has("base/ab", "pages.0") && !found.has("base/ab", "pages.1") && found.paths.contains("ab"));
+        assert!(Earlier::read(whole.as_bytes(), 6).is_err());
+        assert!(Earlier::read(whole.replace("0/28", "0/29").as_bytes(), 5).is_err());
+        assert!(Earlier::read(b"{}", 5).is_err());
+    }
+}

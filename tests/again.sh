@@ -57,4 +57,16 @@ for change in 'select 1' 'alter table hurt add z int default 1'; do
   read -r by_index by_scan checked <<< "$got"
   [[ $by_index == "$by_scan" && $by_scan -gt 99000 && $by_scan -lt 100000 && $checked == 2 ]] && grep -q 'given up: table "hurt"' $d/damaged || { echo "damaged pages after $change: FAILED: $got, $(< $d/places)"; bad=1; }
 done
-[[ $bad == 0 ]] && echo "again: passed, $(wc -l < $d/before) lines" || exit 1
+# A page that VACUUM found seen by all is noted as that, and isn't written for it. What became of its transactions is forgotten then,
+# so the note has to stay when someone reads the page. With little memory most pages are only in the file. An older table
+# would keep the transactions known, so this has a new folder.
+lines=$(wc -l < $d/before); down; d=$d/new; mkdir $d; up "$1"; q -qc "alter system set shared_buffers = '16MB'" -c 'create extension amcheck'; down; up "$1"
+q -qc "create table noted(id int, v int, s text) with (autovacuum_enabled = off); create table other(s text); insert into noted select g, 0, repeat(md5(g::text), 8) from generate_series(1, 200000) g; insert into other select repeat(md5(g::text), 8) from generate_series(1, 100000) g" \
+  -c 'create index on noted(id)' -c 'update noted set v = 1 where id % 100 = 0' -c 'vacuum noted' -c 'select count(*) from other' -c checkpoint > /dev/null
+noted() { local got; got=$(q -XAtc 'select count(*), sum(v), count(distinct id) from noted'); [[ $got == '200000|2000|200000' ]] || { echo "noted pages, $1: FAILED: $got"; bad=1; }; }
+for i in 1 2 3; do
+  down; up "$1"; noted "restart $i"; q -qc 'begin; delete from noted where id < 3000; rollback' -c 'do $$ begin for i in 1..500 loop insert into other values (1); commit; end loop; end $$' -c checkpoint -c 'select count(*) from other' -c 'select count(*) from noted' -c checkpoint > /dev/null
+done
+q -qc 'alter table noted add c int default 5' -c checkpoint; down; up "$1"; noted 'new column'; q -qc 'vacuum noted' -c 'select count(*) from other' -c checkpoint > /dev/null; down; up "$1"; noted 'new column, vacuumed'
+[[ $(q -XAtc "select count(*) from verify_heapam('noted')" -c "select bt_index_check('noted_id_idx', true)") == 0 ]] || { echo "noted pages, check: FAILED"; bad=1; }
+[[ $bad == 0 ]] && echo "again: passed, $lines lines" || exit 1

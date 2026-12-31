@@ -5,8 +5,8 @@
 
 use crate::heap::{Heap, NONE, Page, PageRef, Tid};
 use crate::lists::{Filler, Lists, Pending};
-use crate::safe::{at as item, bug, len32, part};
-use crate::store::{Frame, Stored};
+use crate::safe::{at as item, bug, hold, len32, part};
+use crate::store::{Entry, Frame, Stored};
 use crate::types::Res;
 use crate::wal::{u32_at, u64_at};
 use std::collections::{BTreeMap, HashSet};
@@ -123,6 +123,10 @@ impl Leaf {
                 tids.insert(i, tid);
             }
             (Leaf::Bytes { data, keys, tids }, Key::Bytes(key)) => {
+                let (count, size) = (keys.len() + 1, data.len() + key.len());
+                hold(keys, count);
+                hold(tids, count);
+                hold(data, size);
                 keys.insert(i, (len32(data.len()), len32(key.len())));
                 tids.insert(i, tid);
                 data.extend_from_slice(key);
@@ -216,12 +220,15 @@ impl Leaf {
                 keys.clear();
                 tids.clear();
                 let mut start = 0;
+                hold(keys, count);
+                hold(tids, count);
                 for i in 0..count {
                     let len = u32_at(image, at + i * 4);
                     keys.push((start, len));
                     start += len;
                 }
                 at += count * 4;
+                hold(data, start as usize);
                 data.extend_from_slice(part(image, at, at + start as usize));
                 at += start as usize;
             }
@@ -264,12 +271,21 @@ pub struct Tree {
     uniques: Vec<Mutex<()>>,
     /// The new entries of an inverted index. Whoever takes them out holds the root for writing.
     pending: Mutex<Pending>,
+    /// The middles of an index of vectors' lists, once they are read. Whoever holds this may wait for the root, but not the
+    /// other way round.
+    pub near: RwLock<Option<crate::near::Middles>>,
+    /// Held for writing while such a list is split, and for reading from when an entry is made until it is entered.
+    entering: RwLock<()>,
+    /// Held by the one that splits a list.
+    pub tending: Mutex<()>,
     /// The transaction that filled it, if there were rows that only older snapshots see, which it lacks.
     pub since: std::sync::atomic::AtomicU64,
 }
 
 /// How many new entries wait until they go to their leaves, and how many a search looks through.
 const MOST_PENDING: usize = 1 << 18;
+/// How many bytes they may have.
+const MOST_BYTES: usize = 1 << 24;
 
 impl std::fmt::Debug for Tree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -304,7 +320,7 @@ impl Tree {
         for _ in 0..UNIQUES {
             uniques.push(Mutex::new(()));
         }
-        Tree { heap, root: RwLock::new(Root::default()), count: AtomicUsize::new(0), uniques, pending: Mutex::default(), since: Default::default() }
+        Tree { heap, root: RwLock::new(Root::default()), count: AtomicUsize::new(0), uniques, pending: Mutex::default(), near: RwLock::new(None), entering: RwLock::new(()), tending: Mutex::new(()), since: Default::default() }
     }
 
     pub fn is_int(&self) -> bool {
@@ -361,7 +377,7 @@ impl Tree {
     fn add_leaf(&self, root: &mut Root, from: (Key, Tid), leaf: Leaf) {
         let frame = Arc::new(Frame::new(root.next, Page::leaf(Arc::new(leaf))));
         root.next += 1;
-        self.heap.pages.write().push(frame.clone());
+        self.heap.pages.write().push(Entry::Here(frame.clone()));
         root.leaves.insert(from, frame);
     }
 
@@ -386,6 +402,24 @@ impl Tree {
         self.add_leaf(&mut root, from, leaf);
         self.count.store(count, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Has the leaves read where some entries belong.
+    pub fn expect<'a>(&self, entries: &mut dyn Iterator<Item = &'a (Key, Tid)>) {
+        let root = self.root.read();
+        crate::store::expect(entries.filter_map(|e| floor(&root, e)?.away()));
+    }
+
+    /// Enters many rows, and has the leaves read that the next of them need.
+    pub fn insert_all(&self, mut entries: Vec<(Key, Tid)>) {
+        entries.sort_unstable();
+        let mut left = entries.into_iter();
+        while left.len() > 0 {
+            self.expect(&mut left.as_slice().iter().take(crate::heap::SOON));
+            for (key, tid) in left.by_ref().take(crate::heap::SOON) {
+                self.insert(key, tid);
+            }
+        }
     }
 
     /// Enters a row, unless it's there.
@@ -458,6 +492,7 @@ impl Tree {
         if is_done {
             return;
         }
+        crate::store::expect(root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))).take(1024).filter_map(|l| l.1.away()));
         for (_, frame) in root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))) {
             let page = frame.read();
             let leaf = page.leaf_ref();
@@ -503,6 +538,7 @@ impl Tree {
 
     /// Enters a row's keys in an inverted index.
     pub fn enter(&self, give: impl FnOnce(&mut dyn FnMut(&[u8])) -> Res<()> + Drop, tid: Tid) -> Res<()> {
+        let _entering = self.entering.read();
         let mut own = Pending::default();
         give(&mut |key| own.push(key, tid))?;
         let is_full = {
@@ -512,7 +548,7 @@ impl Tree {
                     pending.push(key, tid);
                 }
             }
-            pending.len() >= MOST_PENDING
+            pending.len() >= MOST_PENDING || pending.size() >= MOST_BYTES
         };
         if is_full {
             self.settle(&mut self.root.write());
@@ -600,6 +636,48 @@ impl Tree {
             }
         }
         give(Part::Waiting(&mut self.pending.lock()));
+    }
+
+    /// Takes all entries with keys in some ranges out and puts others in, so that nobody ever sees it half done. `with` may
+    /// say no, once nobody can enter or look for any more.
+    pub fn exchange(&self, with: impl FnOnce(&mut crate::near::Middles) -> Option<crate::near::Change> + Drop) -> bool {
+        let _entering = self.entering.write();
+        let mut near = self.near.write();
+        let Some(middles) = &mut *near else { return false };
+        let Some(change) = with(middles) else { return false };
+        let mut root = self.root.write();
+        if root.leaves.is_empty() {
+            return false;
+        }
+        self.settle(&mut root);
+        for (from, to) in &change.gone {
+            let (low, high) = ((Key::Bytes(from.clone()), 0), (Key::Bytes(to.clone()), 0));
+            let own = root.leaves.range((Bound::Unbounded, Bound::Included(&low))).next_back();
+            let own: Vec<((Key, Tid), PageRef)> = own.into_iter().chain(root.leaves.range((Bound::Excluded(&low), Bound::Excluded(&high)))).map(|l| (l.0.clone(), l.1.clone())).collect();
+            let first = root.leaves.keys().next().cloned();
+            let mut empty = HashSet::new();
+            for (key, frame) in own {
+                let mut page = frame.write();
+                let Leaf::Lists(old) = &**page.leaf_ref() else { bug("an index that isn't inverted was read as one") };
+                let left = old.outside(from, to);
+                self.count.fetch_sub(old.count() - left.count(), Ordering::Relaxed);
+                if left.data().is_empty() && first.as_ref() != Some(&key) {
+                    empty.insert(frame.number);
+                    root.leaves.remove(&key);
+                    continue;
+                }
+                *page.leaf_mut() = Arc::new(Leaf::Lists(left));
+                page.is_dirty.store(true, Ordering::Relaxed);
+            }
+            if !empty.is_empty() {
+                *self.heap.pages.write() = root.leaves.values().map(|f| Entry::Here(f.clone())).collect();
+            }
+        }
+        let mut pending = self.pending.lock();
+        change.new.iter().for_each(|(key, t)| pending.push(key, *t));
+        drop(pending);
+        self.settle(&mut root);
+        true
     }
 
     /// Puts lists there, whose keys and rows are in order, in place of all that it had.
@@ -692,7 +770,7 @@ impl Tree {
         for (key, frame) in empty {
             if first.as_ref() != Some(&key) {
                 root.leaves.remove(&key);
-                self.heap.pages.write().retain(|p| !Arc::ptr_eq(p, &frame));
+                self.heap.pages.write().retain(|p| !p.held().is_some_and(|f| Arc::ptr_eq(f, &frame)));
             }
         }
     }
@@ -703,6 +781,7 @@ impl Tree {
         let mut removed = 0;
         let is_first = |from: &(Key, Tid)| root.leaves.keys().next() == Some(from);
         let next = root.leaves.range((Bound::Included(start), Bound::Unbounded)).nth(count).map(|l| l.0.clone());
+        crate::store::expect(root.leaves.range((Bound::Included(start), Bound::Unbounded)).take(count).filter_map(|l| l.1.away()));
         for (from, frame) in root.leaves.range((Bound::Included(start), Bound::Unbounded)).take(count) {
             let old = frame.read().leaf_ref().clone();
             if let Leaf::Lists(l) = &*old {
@@ -734,7 +813,7 @@ impl Tree {
             root.leaves.remove(from);
         }
         if !empty.is_empty() {
-            *self.heap.pages.write() = root.leaves.values().cloned().collect();
+            *self.heap.pages.write() = root.leaves.values().map(|f| Entry::Here(f.clone())).collect();
         }
         self.count.fetch_sub(removed, Ordering::Relaxed);
         next
@@ -757,6 +836,8 @@ impl Tree {
 
     /// Another one with the same entries, which it takes from this one's pages as it needs them.
     pub fn twin(&self, heap: Arc<Heap>) -> Tree {
+        // Before it has pages, as a checkpoint may already know it, which would take it for a table's.
+        heap.has_leaves.store(true, Ordering::Release);
         let mut root = self.root.write();
         if self.pending.lock().len() > 0 {
             self.settle(&mut root);
@@ -773,6 +854,7 @@ impl Tree {
 
     /// Goes back to having to be built.
     pub fn lose(&self) {
+        *self.near.write() = None;
         let mut root = self.root.write();
         self.heap.pages.write().clear();
         *root = Root::default();
@@ -780,11 +862,12 @@ impl Tree {
 
     /// Goes back to what a checkpoint has.
     pub fn restore(&self, is_int: bool, count: usize, next: usize, leaves: Vec<(Key, Tid, PageRef)>) {
+        *self.near.write() = None;
         let mut root = self.root.write();
         *root = Root { is_int, is_ready: true, next, ..Root::default() };
         let mut pages = self.heap.pages.write();
         for (key, tid, frame) in leaves {
-            pages.push(frame.clone());
+            pages.push(Entry::Here(frame.clone()));
             root.leaves.insert((key, tid), frame);
         }
         self.count.store(count, Ordering::Relaxed);
