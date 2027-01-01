@@ -16,7 +16,7 @@ use crate::wal::u32_at;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -289,7 +289,59 @@ impl Drop for Finish {
 }
 
 /// The rows of a query for someone who asks for them bit by bit. The thread stops when nobody can.
-pub struct Rows(Arc<Flow>);
+pub struct Rows(Arc<Flow>, Option<Late>);
+
+/// What locks rows once they are asked for.
+#[derive(Drop)]
+struct Late {
+    /// A `Plan::Lock`, whose input gives the rows.
+    lock: Plan,
+    /// How many locked rows still are before the first that counts, and how many count.
+    counts: Mutex<(usize, usize)>,
+    env: Mutex<Env>,
+    /// How many of those rows it has tried.
+    next: AtomicUsize,
+    locked: Flow,
+}
+
+impl Late {
+    /// Locks more rows until it has one of this number, or no more.
+    fn fill(&self, from: &Flow, i: usize) -> Res<()> {
+        let Plan::Lock { targets, width, recheck, .. } = &self.lock else { return Ok(()) };
+        if self.locked.is_done() || self.locked.state.lock().shelf.len > i {
+            return Ok(());
+        }
+        let env = self.env.lock();
+        let c = Ctx { env: &env, vars: &[] };
+        while self.locked.state.lock().shelf.len <= i {
+            if self.counts.lock().1 == 0 {
+                from.stop();
+                self.locked.is_done.store(true, Ordering::Release);
+                break;
+            }
+            let n = self.next.load(Ordering::Relaxed);
+            from.wait(n, false)?;
+            let row = from.state.lock().shelf.get(n)?;
+            let Some(row) = row else {
+                self.locked.state.lock().failure = from.state.lock().failure.take();
+                self.locked.is_done.store(true, Ordering::Release);
+                break;
+            };
+            self.next.store(n + 1, Ordering::Relaxed);
+            Exec::new(&c).lock_row(&Row::Vals(&row), (targets, recheck), *width, &mut |row| {
+                let mut counts = self.counts.lock();
+                if counts.0 > 0 {
+                    counts.0 -= 1;
+                    return Ok(true);
+                }
+                counts.1 -= 1;
+                self.locked.state.lock().shelf.push(row)?;
+                Ok(true)
+            })?;
+        }
+        Ok(())
+    }
+}
 
 impl Drop for Rows {
     fn drop(&mut self) {
@@ -298,15 +350,42 @@ impl Drop for Rows {
 }
 
 impl Rows {
+    /// Whether it still has rows to lock, for which it needs the ids that the transaction has by then.
+    pub fn locks(&self) -> bool {
+        self.1.as_ref().is_some_and(|late| !late.locked.is_done())
+    }
+
+    pub fn lock_as(&self, writer: crate::heap::Writer) {
+        if let Some(late) = &self.1 {
+            late.env.lock().writer = Some(writer);
+        }
+    }
+
+    /// Waits until there is a row of this number, or no more, and gives what has them.
+    fn ready(&self, i: usize) -> Res<&Flow> {
+        match &self.1 {
+            Some(late) => late.fill(&self.0, i).map(|()| &late.locked),
+            None => self.0.wait(i, false).map(|()| &*self.0),
+        }
+    }
+
     pub fn row(&self, i: usize) -> Res<Option<Vals>> {
-        self.0.wait(i, false)?;
-        self.0.state.lock().shelf.get(i)
+        self.ready(i)?.state.lock().shelf.get(i)
+    }
+
+    /// Some of the next rows from a number on, and none if there are no more.
+    pub fn some(&self, i: usize, most: usize) -> Res<Vec<Vals>> {
+        let shelf = &mut self.ready(i)?.state.lock().shelf;
+        let mut out = Vec::new();
+        for i in i..shelf.len.min(i.saturating_add(most.min(100))) {
+            out.extend(shelf.get(i)?);
+        }
+        Ok(out)
     }
 
     /// Moves out the rows from a number on that are there, but not all if there are many. None are left once it gives none.
     pub fn take(&self, i: usize) -> Res<Vec<Vals>> {
-        self.0.wait(i, false)?;
-        let shelf = &mut self.0.state.lock().shelf;
+        let shelf = &mut self.ready(i)?.state.lock().shelf;
         let end = shelf.len.min(i + 100);
         let mut taken = Vec::with_capacity(end.saturating_sub(i));
         for i in i..end {
@@ -318,18 +397,21 @@ impl Rows {
 
     /// How many there are, once that is known.
     pub fn len(&self) -> Res<usize> {
-        self.0.wait(usize::MAX, false)?;
-        Ok(self.0.state.lock().shelf.len)
+        Ok(self.ready(usize::MAX)?.state.lock().shelf.len)
+    }
+
+    fn last(&self) -> &Flow {
+        self.1.as_ref().map_or(&*self.0, |late| &late.locked)
     }
 
     pub fn has_failed(&self) -> bool {
-        self.0.is_done() && self.0.state.lock().failure.is_some()
+        self.last().is_done() && self.last().state.lock().failure.is_some()
     }
 
     /// What went wrong. After that, it only says that it did.
     pub fn failure(&self) -> Option<Box<PgErr>> {
         let gone = err::<()>("55000", "portal cannot be run".to_string()).err();
-        let mut state = self.0.state.lock();
+        let mut state = self.last().state.lock();
         if state.failure.is_some() { std::mem::replace(&mut state.failure, gone) } else { None }
     }
 }
@@ -342,6 +424,7 @@ pub struct Taker {
     /// How many pages its tables have to have at least for that.
     least: usize,
     survives: bool,
+    late: Option<Late>,
 }
 
 impl Taker {
@@ -356,8 +439,8 @@ impl Taker {
     }
 
     pub fn rows(self, failure: Option<Box<PgErr>>) -> Rows {
-        let Taker { shelf, flow, .. } = self;
-        Rows(flow.unwrap_or_else(|| Arc::new(Flow { state: Mutex::new(State { shelf, failure }), is_done: AtomicBool::new(true), aide: None, survives: true })))
+        let Taker { shelf, flow, late, .. } = self;
+        Rows(flow.unwrap_or_else(|| Arc::new(Flow { state: Mutex::new(State { shelf, failure }), is_done: AtomicBool::new(true), aide: None, survives: true })), late)
     }
 }
 
@@ -374,6 +457,15 @@ impl Output for Taker {
         // A thread takes longer to start than a few pages to read.
         let pages: usize = tables.iter().map(|t| t.heap.page_count()).sum();
         pages >= 50 && pages >= self.least || self.least == 0 && !is_quick(&query.plan)
+    }
+
+    fn wants_locks(&self) -> bool {
+        !self.survives || self.least > 0
+    }
+
+    fn take_locks(&mut self, lock: Plan, [limit, offset]: [Option<usize>; 2], env: Env) {
+        let locked = Flow { state: Mutex::default(), is_done: AtomicBool::new(false), aide: None, survives: false };
+        self.late = Some(Late { lock, counts: Mutex::new((offset.unwrap_or(0), limit.unwrap_or(usize::MAX))), env: Mutex::new(env), next: AtomicUsize::new(0), locked });
     }
 
     fn take_query(&mut self, query: Arc<Query>, env: Env) -> Option<Arc<Flow>> {
@@ -398,6 +490,7 @@ impl Output for Taker {
 /// What the thread does. Nothing of the query is in use any more when it ends.
 fn run(flow: &Flow, query: &Query, env: Env, aide: Arc<Peer>) -> Res<()> {
     env.enter_alone(aide);
+    crate::walk::FOR_CURSOR.with(|f| f.set(true));
     let c = Ctx { env: &env, vars: &[] };
     let me = me();
     Exec::new(&c).run(&query.plan, &mut |row| {

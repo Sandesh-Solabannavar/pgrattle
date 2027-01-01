@@ -4,13 +4,13 @@
 use crate::ast::Op;
 use crate::eval::{Ctx, NO_ROW, Row, eval, is_true, like};
 use crate::early::branches;
-use crate::exec::{Given, Acc, EMPTY, Exec, IntMap, Side, compare_by, finish, rank};
+use crate::exec::{Given, Acc, EMPTY, Exec, IntMap, Side, can_share_agg, compare_by, finish, merge, new_acc, rank, take};
 use crate::heap::{Page, PageRef, Reading, Table, Tid, page_of, settle, slot_of};
 use crate::expr::{Agg, AggFunc, SubKind, X, is_volatile, walk};
 use crate::only::Only;
 use crate::plan::{Join, Path, Plan, SortKey};
 use crate::row::{bitmap_len, text_bytes};
-use crate::safe::{at, at_mut, begin_stack, HELPER_STACK, len32, part, signed};
+use crate::safe::{add_floats, at, at_mut, begin_stack, HELPER_STACK, len32, part, signed};
 use crate::settings;
 use crate::spill::Best;
 use crate::types::{Form, Res, Ty, Val, err, out_of_range};
@@ -27,22 +27,38 @@ const PAGES: usize = 32;
 /// After how many matches a join gives them to the next step.
 const MATCHES: usize = 16384;
 const TIDS: usize = 1024;
+/// The error after which rows are read one at a time.
+const ODD: &str = "XX000";
 /// How many leaves of an index one thread reads faster than several do the table.
 const LEAVES: usize = 32;
 
 /// An expression that gives integers.
 #[derive(Drop)]
-enum V {
+enum V<'a> {
     /// A column of the table, or of a join's hashed side if it's past those.
     Col(usize),
     /// A column of floats, as numbers in the same order.
     Real(usize),
     Const(i64),
-    Arith(Op, Ty, Box<V>, Box<V>),
+    Arith(Op, Ty, Box<V<'a>>, Box<V<'a>>),
     /// Division by a constant, or its remainder.
-    Divide(bool, Ty, Box<V>, Divisor),
-    Neg(Ty, Box<V>),
-    Fit(Ty, Box<V>),
+    Divide(bool, Ty, Box<V<'a>>, Divisor),
+    Neg(Ty, Box<V<'a>>),
+    Fit(Ty, Box<V<'a>>),
+    /// What gives a number, a date, a time or a truth value, one row after the other.
+    Each(X),
+    /// What a `CASE` gives: for each way the conditions and the value, if it isn't null. The last one may have none.
+    Case(Vec<(Vec<Step<'a>>, Option<V<'a>>)>),
+}
+
+/// What an aggregate gets.
+#[derive(Drop)]
+enum Arg<'a> {
+    /// It counts rows.
+    Rows,
+    Ints(V<'a>),
+    /// The aggregate over the table's own columns, which gets one row after the other.
+    Each(Agg),
 }
 
 /// Divides by a constant with a multiplication, which is several times as fast as the processor's division.
@@ -107,15 +123,15 @@ fn like_of_padded<'a>(x: &X) -> Option<Step<'a>> {
 /// What happens to the rows of a batch, in order.
 #[derive(Drop)]
 enum Step<'a> {
-    Compare(Op, V, V),
+    Compare(Op, V<'a>, V<'a>),
     /// A condition that is checked a row at a time.
     Check(X),
     /// `LIKE` with a constant pattern on a text column. The flag is for `NOT`. Shorter texts get blanks up to the length.
     Like(usize, String, bool, usize),
     /// Whether a value is one of several, which are sorted. The flag is for none of them.
-    Among(V, Vec<i64>, bool),
+    Among(V<'a>, Vec<i64>, bool),
     /// Finds the rows of a join's hashed side.
-    Probe(V, &'a Join),
+    Probe(V<'a>, &'a Join),
 }
 
 #[derive(Drop)]
@@ -273,6 +289,9 @@ struct Cells {
     counts: Vec<i64>,
     sums: Vec<i128>,
     bests: Vec<i64>,
+    /// Those of one that gets rows.
+    accs: Vec<Acc>,
+    is_each: bool,
 }
 
 #[derive(Drop)]
@@ -294,8 +313,8 @@ fn better(func: AggFunc, a: i64, b: i64) -> i64 {
 }
 
 impl Groups {
-    fn new(aggs: &[Agg], is_grouped: bool) -> Groups {
-        let cells = aggs.iter().map(|_| Cells::default()).collect();
+    fn new(aggs: &[Agg], args: &[(Arg, Vec<Step>)], is_grouped: bool) -> Groups {
+        let cells = args.iter().map(|arg| Cells { is_each: matches!(arg.0, Arg::Each(_)), ..Cells::default() }).collect();
         let mut out = Groups { map: IntMap::new(), null: EMPTY, keys: Vec::new(), cells };
         if !is_grouped {
             out.null = out.add(None, aggs);
@@ -303,8 +322,18 @@ impl Groups {
         out
     }
 
+    /// About how much memory a group takes.
+    fn size(&self) -> usize {
+        // What an accumulator holds may be in a box.
+        32 + self.cells.iter().map(|c| if c.is_each { size_of::<Acc>() + 64 } else { size_of::<i128>() * 2 }).sum::<usize>()
+    }
+
     fn add(&mut self, key: Option<i64>, aggs: &[Agg]) -> u32 {
         for (cells, agg) in self.cells.iter_mut().zip(aggs) {
+            if cells.is_each {
+                cells.accs.push(new_acc(agg));
+                continue;
+            }
             cells.counts.push(0);
             match agg.func {
                 AggFunc::Count | AggFunc::Other(_) => {}
@@ -353,12 +382,12 @@ impl Groups {
         out
     }
 
-    fn merge(&mut self, from: Groups, aggs: &[Agg]) {
+    fn merge(&mut self, mut from: Groups, aggs: &[Agg]) -> Res<()> {
         let mut into = Vec::with_capacity(from.keys.len());
         for &key in &from.keys {
             into.push(self.group(key, aggs));
         }
-        for ((cells, from), agg) in self.cells.iter_mut().zip(&from.cells).zip(aggs) {
+        for ((cells, from), agg) in self.cells.iter_mut().zip(&mut from.cells).zip(aggs) {
             for (&g, n) in into.iter().zip(&from.counts) {
                 *at_mut(&mut cells.counts, g as usize) += n;
             }
@@ -369,7 +398,11 @@ impl Groups {
                 let best = at_mut(&mut cells.bests, g as usize);
                 *best = better(agg.func, *best, *n);
             }
+            for (&g, acc) in into.iter().zip(std::mem::take(&mut from.accs)) {
+                merge(at_mut(&mut cells.accs, g as usize), acc, agg.func)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -426,7 +459,51 @@ impl Cells {
         }
     }
 
+    /// Gives rows to an aggregate, all to the first group if there is no list of those.
+    fn take_rows(&mut self, agg: &Agg, groups: &[u32], (pipe, batch): (&Pipe, &Batch), c: &Ctx) -> Res<()> {
+        let tys = &pipe.table.tys;
+        let group = |i: usize| groups.get(i).map_or(0, |g| *g as usize);
+        let real = match &agg.arg {
+            Some(X::Col(i)) if tys.get(*i).is_some_and(|ty| ty.form() == Form::Float) => Some(*i),
+            _ => None,
+        };
+        let (Some(column), true) = (real, matches!(self.accs.first(), Some(Acc::Float(..) | Acc::Spread(_) | Acc::Best(_))) && agg.more.is_empty()) else {
+            for i in 0..batch.starts.len() {
+                take(at_mut(&mut self.accs, group(i)), agg, &row(pipe, batch, i), c)?;
+            }
+            return Ok(());
+        };
+        let bits = batch.load(column, tys.len());
+        for (i, v) in bits.values.iter().enumerate() {
+            let v = f64::from_bits(v.cast_unsigned());
+            match at_mut(&mut self.accs, group(i)) {
+                _ if bits.is_null(i) => {}
+                Acc::Float(sum, n) => {
+                    *sum = add_floats(*sum, v);
+                    *n += 1;
+                }
+                Acc::Spread(s) => s.add(v, v),
+                Acc::Best(best) => {
+                    // NaN is greater than all others, and the last one of equal values counts.
+                    let less = |a: f64, b: f64| a <= b || b.is_nan();
+                    let is_better = match best {
+                        Val::Float(b) => if agg.func == AggFunc::Min { less(v, *b) } else { less(*b, v) },
+                        _ => true,
+                    };
+                    if is_better {
+                        *best = Val::Float(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn result(&self, agg: &Agg, group: usize, c: &Ctx) -> Res<Val<'static>> {
+        if let Some(acc) = self.accs.get(group) {
+            return finish(acc, agg, c);
+        }
         let n = *at(&self.counts, group);
         finish(
             &match agg.func {
@@ -510,7 +587,7 @@ impl<'a> Exec<'a> {
         new.ok()
     }
 
-    fn ints_of(&self, x: &X, tys: &[Ty]) -> Option<V> {
+    fn ints_of(&self, x: &X, tys: &[Ty]) -> Option<V<'a>> {
         let sub = |x: &X| Some(Box::new(self.ints_of(x, tys)?));
         Some(match x {
             X::Col(i) if *i >= tys.len() || at(tys, *i).is_int() => V::Col(*i),
@@ -538,8 +615,63 @@ impl<'a> Exec<'a> {
         })
     }
 
+    /// The same for what has to be computed row by row, and what type it is of.
+    fn each_of(&self, x: &X, pipe: &Pipe) -> Option<(V<'a>, Form)> {
+        let tys = &pipe.table.tys;
+        if let Some(v) = self.ints_of(x, tys) {
+            return Some((v, Form::Int));
+        }
+        if let X::Case(arms, other) = x {
+            return self.case_of(arms, other.as_deref(), pipe);
+        }
+        let form = crate::deparse::type_of(x, &pipe.table.columns)?.form();
+        if !matches!(form, Form::Int | Form::Bool | Form::Date | Form::Time) || !is_own(x, tys.len()) {
+            return None;
+        }
+        Some((if let X::Col(i) = x { V::Col(*i) } else { V::Each(x.clone()) }, form))
+    }
+
+    fn case_of(&self, arms: &[(X, X)], other: Option<&X>, pipe: &Pipe) -> Option<(V<'a>, Form)> {
+        let (mut ways, mut form) = (Vec::new(), None);
+        for (test, value) in arms.iter().map(|a| (Some(&a.0), &a.1)).chain(other.map(|x| (None, x))) {
+            let mut steps = Vec::new();
+            if let Some(test) = test {
+                if !self.add_filter(&mut steps, &pipe.table.tys, test.clone()) {
+                    return None;
+                }
+            }
+            let value = match value {
+                X::Const(Val::Null) => None,
+                value => {
+                    let (value, of) = self.each_of(value, pipe)?;
+                    if form.is_some_and(|f| f != of) {
+                        return None;
+                    }
+                    form = Some(of);
+                    Some(value)
+                }
+            };
+            ways.push((steps, value));
+        }
+        Some((V::Case(ways), form?))
+    }
+
+    /// An aggregate over the table's columns without its filter, if it takes little memory and can get its rows in any order.
+    fn agg_of(&self, agg: &Agg, pipe: &Pipe) -> Option<Agg> {
+        let is_small = matches!(new_acc(agg), Acc::Count(_) | Acc::Int(..) | Acc::Num(..) | Acc::Float(..) | Acc::Best(_) | Acc::Spread(_) | Acc::Exact(_) | Acc::Fold(..));
+        if !is_small || agg.distinct || !agg.order.is_empty() || agg.own.is_some() || !can_share_agg(agg) {
+            return None;
+        }
+        let own = |x: &X| self.replace(x, &pipe.columns).filter(|x| is_own(x, pipe.table.tys.len()));
+        let mut new = Agg { filter: None, ..agg.clone() };
+        for x in new.arg.iter_mut().chain(&mut new.more) {
+            *x = own(x)?;
+        }
+        Some(new)
+    }
+
     /// The same for more types, whose values are ordered like the integers. Those are of one form.
-    fn ranks_of(&self, x: &X, tys: &[Ty]) -> Option<(V, Form)> {
+    fn ranks_of(&self, x: &X, tys: &[Ty]) -> Option<(V<'a>, Form)> {
         if let Some(v) = self.ints_of(x, tys) {
             return Some((v, Form::Int));
         }
@@ -605,38 +737,37 @@ impl<'a> Exec<'a> {
     }
 
     /// Adds a condition to a pipe's steps, or gives false if it can't be.
-    fn add_filter(&self, pipe: &mut Pipe<'a>, x: X) -> bool {
-        let tys = &pipe.table.tys;
+    fn add_filter(&self, steps: &mut Vec<Step<'a>>, tys: &[Ty], x: X) -> bool {
         match x {
-            X::And(list) => list.into_iter().all(|x| self.add_filter(pipe, x)),
+            X::And(list) => list.into_iter().all(|x| self.add_filter(steps, tys, x)),
             x => {
                 if let X::Cmp(op, a, b) = &x {
                     if let (Some((a, form)), Some((b, other))) = (self.ranks_of(a, tys), self.ranks_of(b, tys)) {
                         if form == other {
-                            pipe.steps.push(Step::Compare(*op, a, b));
+                            steps.push(Step::Compare(*op, a, b));
                             return true;
                         }
                     }
                 }
                 if let Some(step) = self.among(&x, tys) {
-                    pipe.steps.push(step);
+                    steps.push(step);
                     return true;
                 }
                 if let X::Like(a, b, not, false) = &x {
                     if let (X::Col(i), X::Const(Val::Text(p))) = (&**a, &**b) {
                         if tys.get(*i).is_some_and(|ty| ty.form() == Form::Text) && !crate::eval::is_cut_off(p.as_bytes()) {
-                            pipe.steps.push(Step::Like(*i, p.to_string(), *not, 0));
+                            steps.push(Step::Like(*i, p.to_string(), *not, 0));
                             return true;
                         }
                     }
                 }
                 if let Some(step) = like_of_padded(&x) {
-                    pipe.steps.push(step);
+                    steps.push(step);
                     return true;
                 }
                 let is_own = is_own(&x, tys.len());
                 if is_own {
-                    pipe.steps.push(Step::Check(x));
+                    steps.push(Step::Check(x));
                 }
                 is_own
             }
@@ -662,14 +793,14 @@ impl<'a> Exec<'a> {
                 let rest = if let Path::Found { rest, .. } = path { rest } else { only.as_ref().filter(|o| o.has_all).map_or(&None, |o| &o.rest) };
                 if let Some(x) = rest {
                     let x = self.replace(x, &pipe.columns)?;
-                    if !self.add_filter(&mut pipe, x) {
+                    if !self.add_filter(&mut pipe.steps, &pipe.table.tys, x) {
                         return None;
                     }
                     pipe.rest = std::mem::take(&mut pipe.steps);
                 }
                 if let Some(x) = filter {
                     let x = self.replace(x, &pipe.columns)?;
-                    if !self.add_filter(&mut pipe, x) {
+                    if !self.add_filter(&mut pipe.steps, &pipe.table.tys, x) {
                         return None;
                     }
                 }
@@ -680,7 +811,7 @@ impl<'a> Exec<'a> {
             Plan::Filter(input, x, _) => {
                 let mut pipe = self.pipe(input)?;
                 let x = self.replace(x, &pipe.columns)?;
-                if self.add_filter(&mut pipe, x) { Some(pipe) } else { None }
+                if self.add_filter(&mut pipe.steps, &pipe.table.tys, x) { Some(pipe) } else { None }
             }
             Plan::Project(input, list) => {
                 let mut pipe = self.pipe(input)?;
@@ -715,7 +846,7 @@ impl<'a> Exec<'a> {
                 pipe.columns = columns;
                 if let Some(x) = &join.on {
                     let x = self.replace(x, &pipe.columns)?;
-                    if !self.add_filter(&mut pipe, x) {
+                    if !self.add_filter(&mut pipe.steps, &pipe.table.tys, x) {
                         return None;
                     }
                 }
@@ -959,56 +1090,8 @@ impl<'a> Exec<'a> {
                 return Ok(());
             }
             let rows = match step {
-                Step::Compare(op, a, b) => {
-                    let (a, b) = (ints(pipe, sides, a, &batch)?, ints(pipe, sides, b, &batch)?);
-                    match op {
-                        Op::Eq => matching(&a, &b, |a, b| a == b),
-                        Op::Ne => matching(&a, &b, |a, b| a != b),
-                        Op::Lt => matching(&a, &b, |a, b| a < b),
-                        Op::Le => matching(&a, &b, |a, b| a <= b),
-                        Op::Gt => matching(&a, &b, |a, b| a > b),
-                        _ => matching(&a, &b, |a, b| a >= b),
-                    }
-                }
-                Step::Among(a, values, not) => {
-                    let ints = ints(pipe, sides, a, &batch)?;
-                    let has = |v: i64| if values.len() <= 8 { values.contains(&v) } else { values.binary_search(&v).is_ok() };
-                    (0..count).filter(|&i| !ints.is_null(i) && has(*at(&ints.values, i)) != *not).map(|i| i as u32).collect()
-                }
-                Step::Like(column, pattern, not, width) => {
-                    let mut rows = Vec::new();
-                    let mut padded = Vec::new();
-                    let columns = pipe.table.tys.len();
-                    for (i, start) in batch.starts.iter().enumerate() {
-                        let text = text_bytes(columns, part(page.data(), *start as usize, page.data().len()), *column);
-                        let is_match = |t: &[u8]| {
-                            // Bytes that go on with a character aren't counted.
-                            let count = if *width == 0 { 0 } else { t.iter().filter(|&b| b & 0xc0 != 0x80).count() };
-                            if count >= *width {
-                                return matches!(like(t, pattern.as_bytes()), Ok(true));
-                            }
-                            padded.clear();
-                            padded.extend_from_slice(t);
-                            padded.resize(t.len() + width - count, b' ');
-                            matches!(like(&padded, pattern.as_bytes()), Ok(true))
-                        };
-                        if text.as_deref().map(is_match).is_some_and(|is_match| is_match != *not) {
-                            rows.push(i as u32);
-                        }
-                    }
-                    rows
-                }
-                Step::Check(x) => {
-                    let mut rows = Vec::new();
-                    for i in 0..count {
-                        if is_true(x, &row(pipe, &batch, i), self.constants)? {
-                            rows.push(i as u32);
-                        }
-                    }
-                    rows
-                }
                 Step::Probe(key, join) => {
-                    let keys = ints(pipe, sides, key, &batch)?;
+                    let keys = ints(pipe, sides, key, &batch, self.constants)?;
                     let side = &at(sides, batch.found.len()).side;
                     let (mut rows, mut found) = (Vec::with_capacity(count), Vec::with_capacity(count));
                     // Neighbours often have the same key.
@@ -1047,6 +1130,7 @@ impl<'a> Exec<'a> {
                     batch.found.push(found);
                     continue;
                 }
+                step => passing(step, (pipe, sides), &batch, self.constants)?,
             };
             if rows.len() < count {
                 batch.pick(&rows);
@@ -1063,28 +1147,35 @@ impl<'a> Exec<'a> {
         aggs: &[Agg],
         sink: &mut dyn FnMut(&Row) -> Res<bool>,
     ) -> Res<Option<bool>> {
-        let mut all: Option<Groups> = None;
+        let mut all: Option<(Groups, Form)> = None;
         match (self.given, branches(input)) {
             (Given::Nothing, Some((append, count))) => {
                 for i in 0..count {
                     let Some(part) = self.with(Given::Branch(append, i)).batch_groups(input, groups, aggs)? else { return Ok(None) };
                     match &mut all {
-                        Some(all) => all.merge(part, aggs),
+                        Some(all) if all.1 == part.1 => all.0.merge(part.0, aggs)?,
+                        Some(_) => return Ok(None),
                         None => all = Some(part),
                     }
-                    if all.as_ref().is_some_and(|a| a.keys.len() > crate::spill::room() / (32 + aggs.len() * size_of::<i128>() * 2)) {
+                    if all.as_ref().is_some_and(|a| a.0.keys.len() > crate::spill::room() / a.0.size()) {
                         return Ok(None);
                     }
                 }
             }
             _ => all = self.batch_groups(input, groups, aggs)?,
         }
-        let Some(all) = all else { return Ok(None) };
+        let Some((all, form)) = all else { return Ok(None) };
         let mut out = Vec::with_capacity(1 + aggs.len());
         for (g, value) in all.keys.iter().enumerate() {
             out.clear();
             if !groups.is_empty() {
-                out.push(value.map_or(Val::Null, Val::Int));
+                out.push(match (value, form) {
+                    (None, _) => Val::Null,
+                    (Some(v), Form::Bool) => Val::Bool(*v != 0),
+                    (Some(v), Form::Date) => Val::Date(*v),
+                    (Some(v), Form::Time) => Val::Time(*v),
+                    (Some(v), _) => Val::Int(*v),
+                });
             }
             for (cells, agg) in all.cells.iter().zip(aggs) {
                 out.push(cells.result(agg, g, self.constants)?);
@@ -1096,24 +1187,25 @@ impl<'a> Exec<'a> {
         Ok(Some(true))
     }
 
-    /// The groups of a plan's rows with their aggregates, or None if this module can't make them.
-    fn batch_groups(&self, input: &'a Plan, groups: &[X], aggs: &[Agg]) -> Res<Option<Groups>> {
+    /// The groups of a plan's rows with their aggregates and what their keys are, or None if this module can't make them.
+    fn batch_groups(&self, input: &'a Plan, groups: &[X], aggs: &[Agg]) -> Res<Option<(Groups, Form)>> {
         let Some(mut pipe) = self.pipe(input) else { return Ok(None) };
         let tys = &pipe.table.tys;
-        let compile = |x: &X| self.ints_of(&self.replace(x, &pipe.columns)?, tys);
+        let compile = |x: &X| self.each_of(&self.replace(x, &pipe.columns)?, &pipe);
         let mut key = None;
+        let mut form = Form::Int;
         match groups {
             [] => {}
             [x] => match compile(x) {
-                Some(v) => key = Some(v),
+                Some(found) => {
+                    form = found.1;
+                    key = Some(found.0);
+                }
                 None => return Ok(None),
             },
             _ => return Ok(None),
         }
         let mut args = Vec::new();
-        if !aggs.iter().all(|a| a.is_simple()) {
-            return Ok(None);
-        }
         // What is never null counts as much as the row does.
         let is_there = |x: &X| match self.replace(x, &pipe.columns) {
             Some(X::Const(v)) => !v.is_null(),
@@ -1121,27 +1213,53 @@ impl<'a> Exec<'a> {
             _ => false,
         };
         for agg in aggs {
-            args.push(match &agg.arg {
-                None => None,
-                Some(x) if agg.func == AggFunc::Count && !agg.distinct && is_there(x) => None,
-                Some(x) => match compile(x) {
-                    Some(v) if !agg.distinct && agg.arg_ty.is_int() => Some(v),
-                    _ => return Ok(None),
-                },
-            });
+            let mut steps = Vec::new();
+            if let Some(x) = &agg.filter {
+                let Some(x) = self.replace(x, &pipe.columns) else { return Ok(None) };
+                if !self.add_filter(&mut steps, tys, x) {
+                    return Ok(None);
+                }
+            }
+            let is_plain = !agg.distinct && !matches!(agg.func, AggFunc::Other(_));
+            let arg = match &agg.arg {
+                None => Arg::Rows,
+                Some(x) if agg.func == AggFunc::Count && is_plain && is_there(x) => Arg::Rows,
+                Some(x) => {
+                    let known = if !is_plain {
+                        None
+                    } else if agg.arg_ty.is_int() {
+                        compile(x).filter(|v| v.1 == Form::Int).map(|v| v.0)
+                    } else if agg.func == AggFunc::Count {
+                        // Which ones are null is all that matters.
+                        match self.replace(x, &pipe.columns) {
+                            Some(X::Col(i)) if i < tys.len() => Some(V::Col(i)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match known {
+                        Some(v) => Arg::Ints(v),
+                        None => match self.agg_of(agg, &pipe) {
+                            Some(agg) => Arg::Each(agg),
+                            None => return Ok(None),
+                        },
+                    }
+                }
+            };
+            args.push((arg, steps));
         }
-        pipe.is_counted = key.is_none() && args.iter().all(|a: &Option<V>| a.is_none()) && pipe.steps.len() == pipe.own;
+        pipe.is_counted = key.is_none() && args.iter().all(|a| matches!(a.0, Arg::Rows) && a.1.is_empty()) && pipe.steps.len() == pipe.own;
         let Some(sides) = self.hash_sides(&pipe)? else { return Ok(None) };
         // With too many groups for the memory, the row-wise way takes over, which can use files.
         // Each thread may meet all of them, so a small share would rule out what is no problem.
         let room = crate::spill::room();
-        let most = (room / threads()).max(room.min(16 << 20)) / (32 + aggs.len() * size_of::<i128>() * 2);
+        let most = (room / threads()).max(room.min(16 << 20)) / Groups::new(aggs, &args, true).size();
         let is_full = AtomicBool::new(false);
-        let parts = self.drive(&pipe, &sides, &|| Groups::new(aggs, key.is_some()), &|state: &mut Groups, batch| {
-            let count = batch.starts.len();
-            let mut groups = Vec::new();
+        let parts = self.drive(&pipe, &sides, &|| Groups::new(aggs, &args, key.is_some()), &|state: &mut Groups, batch| {
+            let mut all = Vec::new();
             if let Some(key) = &key {
-                groups = state.groups(&ints(&pipe, &sides, key, batch)?, aggs);
+                all = state.groups(&ints(&pipe, &sides, key, batch, self.constants)?, aggs);
                 if state.keys.len() > most {
                     is_full.store(true, Memory::Relaxed);
                 }
@@ -1149,37 +1267,48 @@ impl<'a> Exec<'a> {
                     return err("53200", "too many groups".to_string());
                 }
             }
-            let first = groups.first().copied().unwrap_or(0);
-            let is_one = groups.iter().all(|&g| g == first);
-            for ((cells, arg), agg) in state.cells.iter_mut().zip(&args).zip(aggs) {
+            let first = all.first().copied().unwrap_or(0);
+            let is_one = all.iter().all(|&g| g == first);
+            for ((cells, (arg, steps)), agg) in state.cells.iter_mut().zip(&args).zip(aggs) {
+                let (some, chosen);
+                let (groups, batch) = if steps.is_empty() { (&all, batch) } else {
+                    let (rows, left) = held(steps, (&pipe, &sides), batch, self.constants)?;
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    (chosen, some) = (if all.is_empty() { Vec::new() } else { gather(&all, &rows) }, left);
+                    (&chosen, &some)
+                };
+                let count = batch.starts.len();
                 match arg {
-                    None if is_one => *at_mut(&mut cells.counts, first as usize) += count as i64,
-                    None => {
-                        for &g in &groups {
+                    Arg::Rows if is_one => *at_mut(&mut cells.counts, first as usize) += count as i64,
+                    Arg::Rows => {
+                        for &g in groups {
                             *at_mut(&mut cells.counts, g as usize) += 1;
                         }
                     }
-                    Some(x) => {
-                        let ints = ints(&pipe, &sides, x, batch)?;
+                    Arg::Each(agg) => cells.take_rows(agg, groups, (&pipe, batch), self.constants)?,
+                    Arg::Ints(x) => {
+                        let ints = ints(&pipe, &sides, x, batch, self.constants)?;
                         if is_one {
                             cells.add_all(agg.func, first as usize, &ints);
                         } else {
-                            cells.add_each(agg.func, &groups, &ints);
+                            cells.add_each(agg.func, groups, &ints);
                         }
                     }
                 }
             }
             Ok(())
         });
-        if is_full.load(Memory::Relaxed) {
+        if is_full.load(Memory::Relaxed) || parts.as_ref().is_err_and(|e| e.code == ODD) {
             return Ok(None);
         }
         let mut parts = parts?.into_iter();
-        let mut all = parts.next().unwrap_or_else(|| Groups::new(aggs, key.is_some()));
+        let mut all = parts.next().unwrap_or_else(|| Groups::new(aggs, &args, key.is_some()));
         for part in parts {
-            all.merge(part, aggs);
+            all.merge(part, aggs)?;
         }
-        Ok(Some(all))
+        Ok(Some((all, form)))
     }
 
     /// The rows of a plan of which the first `most` in an order are among, or None if this module can't tell.
@@ -1203,7 +1332,7 @@ impl<'a> Exec<'a> {
             let mut kept: Vec<u32> = Vec::new();
             match (&key, best.last().and_then(|row| rank(at(row, first.column)))) {
                 (Some(key), Some(last)) => {
-                    let ints = ints(&pipe, &[], key, batch)?;
+                    let ints = ints(&pipe, &[], key, batch, self.constants)?;
                     for (i, &v) in ints.values.iter().enumerate() {
                         if (if first.desc { v >= last } else { v <= last }) || ints.is_null(i) {
                             kept.push(i as u32);
@@ -1271,8 +1400,78 @@ fn row<'p>(pipe: &'p Pipe, batch: &Batch<'p>, i: usize) -> Row<'p> {
     Row::Stored(&pipe.table.tys, part(data, *at(&batch.starts, i) as usize, data.len()))
 }
 
+/// The rows of a batch that a condition holds for.
+fn passing(step: &Step, (pipe, sides): (&Pipe, &[Hashed]), batch: &Batch, c: &Ctx) -> Res<Vec<u32>> {
+    let (count, data) = (batch.starts.len(), batch.page.data());
+    Ok(match step {
+        Step::Compare(op, a, b) => {
+            let (a, b) = (ints(pipe, sides, a, batch, c)?, ints(pipe, sides, b, batch, c)?);
+            match op {
+                Op::Eq => matching(&a, &b, |a, b| a == b),
+                Op::Ne => matching(&a, &b, |a, b| a != b),
+                Op::Lt => matching(&a, &b, |a, b| a < b),
+                Op::Le => matching(&a, &b, |a, b| a <= b),
+                Op::Gt => matching(&a, &b, |a, b| a > b),
+                _ => matching(&a, &b, |a, b| a >= b),
+            }
+        }
+        Step::Among(a, values, not) => {
+            let ints = ints(pipe, sides, a, batch, c)?;
+            let has = |v: i64| if values.len() <= 8 { values.contains(&v) } else { values.binary_search(&v).is_ok() };
+            (0..count).filter(|&i| !ints.is_null(i) && has(*at(&ints.values, i)) != *not).map(|i| i as u32).collect()
+        }
+        Step::Like(column, pattern, not, width) => {
+            let mut rows = Vec::new();
+            let mut padded = Vec::new();
+            let columns = pipe.table.tys.len();
+            for (i, start) in batch.starts.iter().enumerate() {
+                let text = text_bytes(columns, part(data, *start as usize, data.len()), *column);
+                let is_match = |t: &[u8]| {
+                    // Bytes that go on with a character aren't counted.
+                    let count = if *width == 0 { 0 } else { t.iter().filter(|&b| b & 0xc0 != 0x80).count() };
+                    if count >= *width {
+                        return matches!(like(t, pattern.as_bytes()), Ok(true));
+                    }
+                    padded.clear();
+                    padded.extend_from_slice(t);
+                    padded.resize(t.len() + width - count, b' ');
+                    matches!(like(&padded, pattern.as_bytes()), Ok(true))
+                };
+                if text.as_deref().map(is_match).is_some_and(|is_match| is_match != *not) {
+                    rows.push(i as u32);
+                }
+            }
+            rows
+        }
+        Step::Check(x) => {
+            let mut rows = Vec::new();
+            for i in 0..count {
+                if is_true(x, &row(pipe, batch, i), c)? {
+                    rows.push(i as u32);
+                }
+            }
+            rows
+        }
+        Step::Probe(..) => return err("XX000", "a join isn't a condition".to_string()),
+    })
+}
+
+/// The rows of a batch that all conditions hold for, and those as a batch.
+fn held<'p>(steps: &[Step], (pipe, sides): (&Pipe, &[Hashed]), batch: &Batch<'p>, c: &Ctx) -> Res<(Vec<u32>, Batch<'p>)> {
+    let mut rows: Vec<u32> = (0..len32(batch.starts.len())).collect();
+    let mut left = Batch { page: batch.page, starts: batch.starts.clone(), found: batch.found.clone() };
+    for step in steps {
+        let found = passing(step, (pipe, sides), &left, c)?;
+        if found.len() < rows.len() {
+            rows = gather(&rows, &found);
+            left.pick(&found);
+        }
+    }
+    Ok((rows, left))
+}
+
 /// Evaluates an expression for each row of a batch.
-fn ints(pipe: &Pipe, sides: &[Hashed], v: &V, batch: &Batch) -> Res<Ints> {
+fn ints(pipe: &Pipe, sides: &[Hashed], v: &V, batch: &Batch, c: &Ctx) -> Res<Ints> {
     Ok(match v {
         V::Col(i) if *i < pipe.table.tys.len() => batch.load(*i, pipe.table.tys.len()),
         V::Real(i) => {
@@ -1303,19 +1502,59 @@ fn ints(pipe: &Pipe, sides: &[Hashed], v: &V, batch: &Batch) -> Res<Ints> {
             }
             out
         }
+        V::Each(x) => {
+            let mut out = Ints { values: Vec::with_capacity(batch.starts.len()), nulls: Vec::new() };
+            for i in 0..batch.starts.len() {
+                let v = eval(x, &row(pipe, batch, i), c)?;
+                let number = rank(&v);
+                if number.is_none() && !v.is_null() {
+                    return err(ODD, "a value isn't of its type".to_string());
+                }
+                out.push(number);
+            }
+            out
+        }
+        V::Case(ways) => {
+            let count = batch.starts.len();
+            let mut out = Ints { values: vec![0; count], nulls: vec![true; count] };
+            // The rows that no condition has held for yet, and where they are.
+            let (mut places, mut rest) = held(&[], (pipe, sides), batch, c)?;
+            for (steps, v) in ways {
+                let (rows, some) = held(steps, (pipe, sides), &rest, c)?;
+                if let (Some(v), false) = (v, rows.is_empty()) {
+                    let values = ints(pipe, sides, v, &some, c)?;
+                    for (i, &r) in rows.iter().enumerate() {
+                        let place = *at(&places, r as usize) as usize;
+                        *at_mut(&mut out.values, place) = *at(&values.values, i);
+                        *at_mut(&mut out.nulls, place) = values.is_null(i);
+                    }
+                }
+                let mut left: Vec<u32> = Vec::with_capacity(places.len() - rows.len());
+                let mut next = 0;
+                for i in 0..len32(places.len()) {
+                    if rows.get(next) == Some(&i) { next += 1 } else { left.push(i) }
+                }
+                places = gather(&places, &left);
+                rest.pick(&left);
+            }
+            if !out.nulls.contains(&true) {
+                out.nulls.clear();
+            }
+            out
+        }
         V::Const(i) => Ints { values: vec![*i; batch.starts.len()], nulls: Vec::new() },
         V::Neg(ty, a) => {
-            let mut a = ints(pipe, sides, a, batch)?;
+            let mut a = ints(pipe, sides, a, batch, c)?;
             each(&mut a, *ty, |_, a| a.checked_neg())?;
             a
         }
         V::Fit(ty, a) => {
-            let mut a = ints(pipe, sides, a, batch)?;
+            let mut a = ints(pipe, sides, a, batch, c)?;
             each(&mut a, *ty, |_, a| Some(a))?;
             a
         }
         V::Divide(is_remainder, ty, a, by) => {
-            let mut a = ints(pipe, sides, a, batch)?;
+            let mut a = ints(pipe, sides, a, batch, c)?;
             let by = *by;
             if *is_remainder {
                 each(&mut a, *ty, |_, a| Some(by.remainder(a)))?;
@@ -1325,7 +1564,7 @@ fn ints(pipe: &Pipe, sides: &[Hashed], v: &V, batch: &Batch) -> Res<Ints> {
             a
         }
         V::Arith(op, ty, a, b) => {
-            let (mut a, b) = (ints(pipe, sides, a, batch)?, ints(pipe, sides, b, batch)?);
+            let (mut a, b) = (ints(pipe, sides, a, batch, c)?, ints(pipe, sides, b, batch, c)?);
             if a.nulls.is_empty() {
                 a.nulls = b.nulls.clone();
             } else if !b.nulls.is_empty() {
