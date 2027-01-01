@@ -72,3 +72,20 @@ update versions set b = 'changed' where a % 100 = 0;
 begin; insert into versions values (702, 'x'); savepoint s; insert into versions values (703, 'y'); rollback to s; insert into versions values (704, 'z'); commit;
 vacuum versions;
 update versions set b = 'again' where a = 5;
+-- Conditions of indexes that are written otherwise in the catalog than in a query.
+create table conditions(id int, s text, v varchar(9), n numeric, r int4range, a int[]);
+create unique index conditions_in on conditions(id) where s in ('a', 'b');
+create index conditions_not_in on conditions(id) where n not in (1, 2.5);
+create index conditions_like on conditions(id) where v like 'a%';
+create index conditions_ilike on conditions(id) where s not ilike 'a%';
+create index conditions_same on conditions(id) where s is not distinct from 'x';
+create index conditions_constant on conditions(id) where r && int4range(1, 3) and a @> array[1, 2];
+create index conditions_similar on conditions(id) where s similar to 'a%';
+create index conditions_key on conditions((s in ('a', 'b')));
+-- Calls that other functions could be taken for since.
+create schema calls; create function calls.f(a int, b int default 5) returns int language sql immutable as 'select a + b';
+create function calls.g(a anyelement) returns text language sql immutable as $$select 'any'$$;
+create table calls.t(a int, b int default calls.f(1), c text default calls.g(1), check (calls.f(a) > 5)); create index on calls.t(calls.f(a));
+create view calls.v as select calls.f(a) as f, calls.g(a) as g from calls.t; insert into calls.t values (1);
+create function calls.f(a int) returns int language sql immutable as 'select -1';
+create function calls.g(a int) returns text language sql immutable as $$select 'int'$$;

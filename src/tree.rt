@@ -5,14 +5,15 @@
 
 use crate::heap::{Heap, NONE, Page, PageRef, Tid};
 use crate::lists::{Filler, Lists, Pending};
-use crate::safe::{at as item, bug, hold, len32, part};
+use crate::maps::Info;
+use crate::safe::{at as item, at_mut, bug, hold, len32, part};
 use crate::store::{Entry, Frame, Stored};
 use crate::types::Res;
 use crate::wal::{u32_at, u64_at};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 /// One `NOT NULL` integer column is by far the most common key, so it has its own form.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Drop)]
@@ -247,10 +248,92 @@ struct Root {
     is_int: bool,
     /// Whether it has been filled, or read from a checkpoint.
     is_ready: bool,
-    /// Each leaf, by an entry that none of its own comes before.
-    leaves: BTreeMap<(Key, Tid), PageRef>,
+    /// Where each leaf is among the heap's pages, by an entry that none of its own comes before.
+    leaves: BTreeMap<(Key, Tid), u32>,
     /// What the next leaf is called.
     next: usize,
+    /// Where leaves were that have gone.
+    free: Vec<u32>,
+    asleep: Asleep,
+    weight: Weight,
+}
+
+/// Stretches of leaves of which only the file says where they are, each by the entry that its first leaf begins with, and
+/// with how many it has. All other leaves are before or after.
+#[derive(Default)]
+struct Asleep(BTreeMap<(Key, Tid), (u32, Info)>);
+
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            crate::store::leave_parts(self.0.values().map(|p| p.1.clone()).collect());
+        }
+    }
+}
+
+/// How many leaves were counted for the memory that lists of pages take.
+#[derive(Default)]
+struct Weight(usize);
+
+/// The directory's part takes about as much as this many pages of a table.
+const HEAVY: usize = 3;
+
+impl Weight {
+    fn set(&mut self, leaves: usize) {
+        crate::maps::count(leaves * HEAVY, self.0 * HEAVY);
+        self.0 = leaves;
+    }
+}
+
+impl Drop for Weight {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+impl Root {
+    /// The stretch in which an entry belongs, if one that sleeps has it.
+    fn below(&self, entry: &(Key, Tid)) -> Option<(Key, Tid)> {
+        let to = (Bound::Unbounded, Bound::Included(entry));
+        let asleep = self.asleep.0.range(to).next_back()?.0;
+        self.leaves.range(to).next_back().is_none_or(|l| l.0 < asleep).then(|| asleep.clone())
+    }
+
+    /// The first stretch that sleeps and has leaves which entries from `from` on and before `to` may be in.
+    fn within(&self, from: &(Key, Tid), to: &(Key, Tid)) -> Option<(Key, Tid)> {
+        let rest = || self.asleep.0.range((Bound::Excluded(from), Bound::Excluded(to))).next().map(|p| p.0.clone());
+        self.below(from).or_else(|| if from < to { rest() } else { None })
+    }
+
+    /// The entry that the next leaf after one begins with.
+    fn after(&self, entry: &(Key, Tid)) -> Option<(Key, Tid)> {
+        let from = (Bound::Excluded(entry), Bound::Unbounded);
+        self.leaves.range(from).next().map(|l| l.0).into_iter().chain(self.asleep.0.range(from).next().map(|p| p.0)).min().cloned()
+    }
+
+    fn first(&self) -> Option<&(Key, Tid)> {
+        self.leaves.keys().next().into_iter().chain(self.asleep.0.keys().next()).min()
+    }
+}
+
+/// Keeps a tree's leaves awake as long as it is there.
+#[derive(Drop)]
+pub struct Awake<'a>(#[allow(dead_code)] Busy<'a>);
+
+/// Counts someone who needs many of a tree's leaves awake at the same time.
+struct Busy<'a>(&'a AtomicUsize);
+
+impl<'a> Busy<'a> {
+    fn new(count: &'a AtomicUsize) -> Busy<'a> {
+        count.fetch_add(1, Ordering::AcqRel);
+        Busy(count)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 const UNIQUES: usize = 16;
@@ -266,6 +349,7 @@ pub struct Tree {
     /// Has the leaves as its pages, for whoever looks for some to drop from memory.
     pub heap: Arc<Heap>,
     root: RwLock<Root>,
+    busy: AtomicUsize,
     count: AtomicUsize,
     /// Held while a key is looked for and then entered, each for some of the keys.
     uniques: Vec<Mutex<()>>,
@@ -300,13 +384,22 @@ pub struct Shape {
     pub is_int: bool,
     pub count: usize,
     pub next: usize,
-    pub leaves: Vec<(Key, Tid, PageRef, Stored, Option<Arc<Leaf>>)>,
+    pub stretches: Vec<Stretch>,
+}
+
+/// Some leaves one after the other.
+#[derive(Drop)]
+pub enum Stretch {
+    #[allow(clippy::type_complexity)]
+    Here(Vec<(Key, Tid, Stored, Option<(PageRef, Arc<Leaf>)>)>),
+    /// Those that only the file knows: what the first begins with, and how many they are.
+    Away((Key, Tid), u32, Info),
 }
 
 /// The leaf where an entry belongs.
 #[inline]
-fn floor<'a>(root: &'a Root, entry: &(Key, Tid)) -> Option<&'a PageRef> {
-    Some(root.leaves.range((Bound::Unbounded, Bound::Included(entry))).next_back()?.1)
+fn floor(root: &Root, entry: &(Key, Tid)) -> Option<u32> {
+    Some(*root.leaves.range((Bound::Unbounded, Bound::Included(entry))).next_back()?.1)
 }
 
 fn least(is_int: bool) -> (Key, Tid) {
@@ -320,7 +413,158 @@ impl Tree {
         for _ in 0..UNIQUES {
             uniques.push(Mutex::new(()));
         }
-        Tree { heap, root: RwLock::new(Root::default()), count: AtomicUsize::new(0), uniques, pending: Mutex::default(), near: RwLock::new(None), entering: RwLock::new(()), tending: Mutex::new(()), since: Default::default() }
+        Tree { heap, root: RwLock::new(Root::default()), busy: AtomicUsize::new(0), count: AtomicUsize::new(0), uniques, pending: Mutex::default(), near: RwLock::new(None), entering: RwLock::new(()), tending: Mutex::new(()), since: Default::default() }
+    }
+
+    /// The heap then knows whose leaves it has.
+    pub fn shared(self) -> Arc<Tree> {
+        let tree = Arc::new(self);
+        let _ = tree.heap.tree.set(Arc::downgrade(&tree));
+        tree
+    }
+
+    /// The directory, once no stretch sleeps that `wants` names.
+    #[inline]
+    fn reading(&self, wants: impl Fn(&Root) -> Option<(Key, Tid)> + Drop) -> RwLockReadGuard<'_, Root> {
+        let root = self.root.read();
+        if root.asleep.0.is_empty() || wants(&root).is_none() {
+            return root;
+        }
+        drop(root);
+        self.reading_more(&wants)
+    }
+
+    #[inline(never)]
+    fn reading_more(&self, wants: &dyn Fn(&Root) -> Option<(Key, Tid)>) -> RwLockReadGuard<'_, Root> {
+        let _busy = Busy::new(&self.busy);
+        loop {
+            let root = self.root.read();
+            let Some(first) = wants(&root) else { return root };
+            let info = root.asleep.0.get(&first).map(|p| p.1.clone());
+            drop(root);
+            // Others needn't wait for the file.
+            let known = info.and_then(|info| Some((info.bytes()?, info.sum)));
+            self.wake(&mut self.root.write(), &first, known);
+        }
+    }
+
+    /// Wakes the stretches that `wants` names.
+    fn rouse(&self, root: &mut Root, wants: &dyn Fn(&Root) -> Option<(Key, Tid)>) {
+        while !root.asleep.0.is_empty() {
+            let Some(first) = wants(root) else { return };
+            self.wake(root, &first, None);
+        }
+    }
+
+    /// Has a stretch of leaves in the directory again. Its bytes may be known from the file with their sum.
+    fn wake(&self, root: &mut Root, first: &(Key, Tid), known: Option<(Vec<u8>, crate::maps::Sum)>) {
+        let Some((_, info)) = root.asleep.0.get(first) else { return };
+        let bytes = known.filter(|k| k.1 == info.sum).map(|k| k.0).or_else(|| info.bytes());
+        let Some(bytes) = bytes else { bug(&format!("the data file is damaged: a list of pages at {:#x} isn't as it was written", info.place)) };
+        root.asleep.0.remove(first);
+        let mut pages = self.heap.pages.write();
+        for (key, tid, number, place) in crate::maps::leaves(&bytes, root.is_int) {
+            root.leaves.insert((key, tid), len32(pages.len()));
+            pages.push(Entry::stored(number, place, u64::MAX));
+            pages.others = pages.others.saturating_sub(1);
+        }
+        drop(pages);
+        root.weight.set(root.leaves.len());
+    }
+
+    /// Wakes all leaves and keeps them so.
+    pub fn awake(&self) -> Awake<'_> {
+        let busy = Busy::new(&self.busy);
+        self.rouse(&mut self.root.write(), &|r| r.asleep.0.keys().next().cloned());
+        Awake(busy)
+    }
+
+    /// Wakes those stretches of which something is so, and keeps all awake for a time.
+    pub fn wake_some(&self, is_so: &dyn Fn(&Info) -> bool) -> Awake<'_> {
+        let busy = Busy::new(&self.busy);
+        self.rouse(&mut self.root.write(), &|r| r.asleep.0.iter().find(|p| is_so(&p.1.1)).map(|p| p.0.clone()));
+        Awake(busy)
+    }
+
+    /// Notes where a checkpoint has put pieces of the directory.
+    pub fn settle_at(&self, pieces: &[crate::maps::Piece]) {
+        let mut root = self.root.write();
+        for piece in pieces {
+            let (Some(first), Some((info, _))) = (&piece.first, &piece.apart) else { continue };
+            if let Some((_, own)) = root.asleep.0.get_mut(first).filter(|p| p.1.sum == info.sum) {
+                own.place = info.place;
+            }
+        }
+    }
+
+    /// Leaves stretches to the file that the last checkpoint wrote as they are, and of which no leaf is in memory, unless
+    /// someone is busy with it.
+    pub fn leave(&self, may: &dyn Fn() -> bool) {
+        // Giving up a page's place waits for others who may wait for the pages.
+        let mut unused: Vec<Entry> = Vec::new();
+        let Ok(mut root) = self.root.try_write() else { return };
+        let Ok(mut pages) = self.heap.pages.try_write() else { return };
+        if self.busy.load(Ordering::Acquire) > 0 || !may() {
+            return;
+        }
+        let maps = self.heap.maps.lock();
+        if maps.is_empty() {
+            return;
+        }
+        let root = &mut *root;
+        let mut gone: Vec<((Key, Tid), u32, Info)> = Vec::new();
+        let mut kept = Vec::new();
+        {
+            // The leaves of a stretch, where each is in the list, and whether all are only in the file.
+            let (mut some, mut places, mut is_away) = (Vec::new(), Vec::new(), true);
+            let mut finish = |some: &mut Vec<(&Key, Tid, usize, crate::store::Place)>, places: &mut Vec<u32>, is_away: bool| {
+                let info = if is_away && crate::maps::is_worth(some.len()) { crate::maps::away_leaves(self.heap.id, root.is_int, some, &maps) } else { None };
+                match (info, some.first()) {
+                    (Some(info), Some(first)) => gone.push(((first.0.clone(), first.1), len32(some.len()), info)),
+                    _ => kept.extend_from_slice(places),
+                }
+                some.clear();
+                places.clear();
+            };
+            let mut asleep = root.asleep.0.keys().peekable();
+            for (entry, at) in &root.leaves {
+                let Some(page) = pages.get(*at as usize) else { bug("an index lacks a page") };
+                let stored = page.stand().0;
+                let is_cut = asleep.next_if(|a| *a < entry).is_some();
+                while asleep.next_if(|a| *a < entry).is_some() {}
+                if is_cut || crate::maps::is_next(some.len(), stored.number) {
+                    finish(&mut some, &mut places, is_away);
+                    is_away = true;
+                }
+                is_away &= page.held().is_none();
+                some.push((&entry.0, entry.1, stored.number, stored.place));
+                places.push(*at);
+            }
+            finish(&mut some, &mut places, is_away);
+        }
+        if gone.is_empty() {
+            return;
+        }
+        // All others move together.
+        let all = pages.len() + pages.others;
+        let mut old: Vec<Option<Entry>> = pages.take_all().into_iter().map(Some).collect();
+        let mut places = vec![u32::MAX; old.len()];
+        for at in &kept {
+            if let Some(page) = at_mut(&mut old, *at as usize).take() {
+                *at_mut(&mut places, *at as usize) = len32(pages.len());
+                pages.push(page);
+            }
+        }
+        // Those that aren't in use any more may have been written. The others keep their places.
+        unused.extend(root.free.drain(..).filter_map(|at| old.get_mut(at as usize)?.take()));
+        Entry::let_go(old.into_iter().flatten().collect());
+        root.leaves.retain(|_, at| {
+            *at = *item(&places, *at as usize);
+            *at != u32::MAX
+        });
+        pages.others = all.saturating_sub(pages.len());
+        root.asleep.0.extend(gone.into_iter().map(|(first, count, info)| (first, (count, info))));
+        root.weight.set(root.leaves.len());
     }
 
     pub fn is_int(&self) -> bool {
@@ -337,7 +581,7 @@ impl Tree {
 
     /// About how much room it takes.
     pub fn size(&self) -> usize {
-        self.heap.pages.read().len() * 8192
+        self.heap.page_count() * 8192
     }
 
     /// Below all entries, where a walk over the leaves begins.
@@ -345,12 +589,41 @@ impl Tree {
         least(self.is_int())
     }
 
+    /// The leaf at some place.
+    #[inline]
+    fn page(&self, at: u32) -> PageRef {
+        self.heap.page(at as usize)
+    }
+
+    /// The leaf where an entry belongs.
+    #[inline]
+    fn floor(&self, root: &Root, entry: &(Key, Tid)) -> Option<PageRef> {
+        Some(self.page(floor(root, entry)?))
+    }
+
+    /// Has some leaves read that aren't in memory.
+    fn expect_all(&self, places: impl Iterator<Item = u32> + Drop) {
+        let pages = self.heap.pages.read();
+        crate::store::expect(places.filter_map(|at| pages.get(at as usize)?.away()));
+    }
+
+    /// Takes a leaf out, whose place is for others then.
+    fn drop_leaf(&self, root: &mut Root, from: &(Key, Tid)) {
+        if let Some(at) = root.leaves.remove(from) {
+            // Whoever looks at all pages finds an empty one.
+            let empty = Entry::Here(Arc::new(Frame::new(0, Page::leaf(Arc::new(Leaf::new(root.is_int))))));
+            let old = self.heap.pages.write().get_mut(at as usize).map(|page| std::mem::replace(page, empty));
+            root.free.push(at);
+            root.weight.set(root.leaves.len());
+            drop(old);
+        }
+    }
+
     /// The leaf where an entry belongs, as it is now, and where the next one begins.
     pub fn leaf_at(&self, entry: &(Key, Tid)) -> Option<(Arc<Leaf>, Option<(Key, Tid)>)> {
-        let root = self.root.read();
-        let leaf = floor(&root, entry)?.read().leaf_ref().clone();
-        let next = root.leaves.range((Bound::Excluded(entry), Bound::Unbounded)).next().map(|l| l.0.clone());
-        Some((leaf, next))
+        let root = self.reading(|r| r.below(entry));
+        let leaf = self.floor(&root, entry)?.read().leaf_ref().clone();
+        Some((leaf, root.after(entry)))
     }
 
     /// How many new entries of an inverted index wait.
@@ -377,8 +650,22 @@ impl Tree {
     fn add_leaf(&self, root: &mut Root, from: (Key, Tid), leaf: Leaf) {
         let frame = Arc::new(Frame::new(root.next, Page::leaf(Arc::new(leaf))));
         root.next += 1;
-        self.heap.pages.write().push(Entry::Here(frame.clone()));
-        root.leaves.insert(from, frame);
+        let mut pages = self.heap.pages.write();
+        let at = match root.free.pop() {
+            Some(at) => {
+                match pages.get_mut(at as usize) {
+                    Some(page) => *page = Entry::Here(frame),
+                    None => bug("an index lacks a page"),
+                }
+                at
+            }
+            None => {
+                pages.push(Entry::Here(frame));
+                len32(pages.len() - 1)
+            }
+        };
+        root.leaves.insert(from, at);
+        root.weight.set(root.leaves.len());
     }
 
     /// Puts the entries there that `give` passes on, which are in order, in place of all that it had.
@@ -407,7 +694,7 @@ impl Tree {
     /// Has the leaves read where some entries belong.
     pub fn expect<'a>(&self, entries: &mut dyn Iterator<Item = &'a (Key, Tid)>) {
         let root = self.root.read();
-        crate::store::expect(entries.filter_map(|e| floor(&root, e)?.away()));
+        self.expect_all(entries.filter_map(|e| floor(&root, e)));
     }
 
     /// Enters many rows, and has the leaves read that the next of them need.
@@ -427,8 +714,8 @@ impl Tree {
         let entry = (key, tid);
         loop {
             {
-                let root = self.root.read();
-                let Some(frame) = floor(&root, &entry) else { bug("an index has no place for a key") };
+                let root = self.reading(|r| r.below(&entry));
+                let Some(frame) = self.floor(&root, &entry) else { bug("an index has no place for a key") };
                 let mut page = frame.write();
                 let leaf = page.leaf_mut();
                 let at = leaf.before(&entry.0, tid);
@@ -450,7 +737,8 @@ impl Tree {
     #[inline(never)]
     fn split(&self, entry: &(Key, Tid)) {
         let mut root = self.root.write();
-        let Some(frame) = floor(&root, entry) else { return };
+        self.rouse(&mut root, &|r| r.below(entry));
+        let Some(frame) = self.floor(&root, entry) else { return };
         let mut page = frame.write();
         let leaf = page.leaf_mut();
         // Someone else may have split it.
@@ -479,8 +767,8 @@ impl Tree {
         if from >= to {
             return;
         }
-        let root = self.root.read();
-        let Some(frame) = floor(&root, from) else { return };
+        let root = self.reading(|r| r.below(from));
+        let Some(frame) = self.floor(&root, from) else { return };
         // Most searches end in the leaf that they start in.
         let is_done = {
             let page = frame.read();
@@ -492,8 +780,18 @@ impl Tree {
         if is_done {
             return;
         }
-        crate::store::expect(root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))).take(1024).filter_map(|l| l.1.away()));
-        for (_, frame) in root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))) {
+        if !root.asleep.0.is_empty() {
+            // Not all of them have to be awake at the same time.
+            let mut next = root.after(from).filter(|n| n < to);
+            drop(root);
+            while let Some(from) = next {
+                next = self.step(&from, to, false, out);
+            }
+            return;
+        }
+        self.expect_all(root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))).take(1024).map(|l| *l.1));
+        for (_, at) in root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))) {
+            let frame = self.page(*at);
             let page = frame.read();
             let leaf = page.leaf_ref();
             out.extend_from_slice(part(leaf.tids(), 0, leaf.before(&to.0, to.1)));
@@ -517,13 +815,18 @@ impl Tree {
         if from >= to {
             return None;
         }
-        let root = self.root.read();
+        let root = self.reading(|r| {
+            if !is_back {
+                return r.below(from);
+            }
+            let last = r.asleep.0.range((Bound::Unbounded, Bound::Excluded(to))).next_back()?.0;
+            r.leaves.range((Bound::Unbounded, Bound::Excluded(to))).next_back().is_none_or(|l| l.0 < last).then(|| last.clone())
+        });
         let (frame, next) = if is_back {
-            let (first, frame) = root.leaves.range((Bound::Unbounded, Bound::Excluded(to))).next_back()?;
-            (frame, (first > from).then(|| first.clone()))
+            let (first, at) = root.leaves.range((Bound::Unbounded, Bound::Excluded(to))).next_back()?;
+            (self.page(*at), (first > from).then(|| first.clone()))
         } else {
-            let next = root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))).next().map(|l| l.0.clone());
-            (floor(&root, from)?, next)
+            (self.floor(&root, from)?, root.after(from).filter(|n| n < to))
         };
         let leaf = frame.read().leaf_ref().clone();
         let start = leaf.before(&from.0, from.1);
@@ -564,8 +867,9 @@ impl Tree {
         let mut start = 0;
         while let Some((key, tid)) = pending.entry(start) {
             let entry = (Key::Bytes(key.to_vec()), tid);
-            let Some(frame) = floor(root, &entry).cloned() else { bug("an index has no place for a key") };
-            let next = root.leaves.range((Bound::Excluded(&entry), Bound::Unbounded)).next().map(|l| l.0.clone());
+            self.rouse(root, &|r| r.below(&entry));
+            let Some(frame) = self.floor(root, &entry) else { bug("an index has no place for a key") };
+            let next = root.after(&entry);
             let mut end = start + 1;
             while let Some((key, tid)) = pending.entry(end) {
                 let is_past = match &next {
@@ -623,15 +927,15 @@ impl Tree {
 
     /// Gives the leaves that may have such keys, and at last those entries that wait.
     fn lists(&self, from: &[u8], to: Option<&[u8]>, give: &mut dyn FnMut(Part<'_>)) {
-        let root = self.root.read();
         let low = (Key::Bytes(from.to_vec()), 0);
         let high = to.map_or((low.0.clone(), NONE), |to| (Key::Bytes(to.to_vec()), 0));
         if low >= high {
             return;
         }
+        let root = self.reading(|r| r.within(&low, &high));
         let first = floor(&root, &low);
-        for frame in first.into_iter().chain(root.leaves.range((Bound::Excluded(&low), Bound::Excluded(&high))).map(|l| l.1)) {
-            if let Leaf::Lists(l) = &**frame.read().leaf_ref() {
+        for at in first.into_iter().chain(root.leaves.range((Bound::Excluded(&low), Bound::Excluded(&high))).map(|l| *l.1)) {
+            if let Leaf::Lists(l) = &**self.page(at).read().leaf_ref() {
                 give(Part::Leaf(l));
             }
         }
@@ -646,31 +950,29 @@ impl Tree {
         let Some(middles) = &mut *near else { return false };
         let Some(change) = with(middles) else { return false };
         let mut root = self.root.write();
-        if root.leaves.is_empty() {
+        if root.first().is_none() {
             return false;
         }
         self.settle(&mut root);
         for (from, to) in &change.gone {
             let (low, high) = ((Key::Bytes(from.clone()), 0), (Key::Bytes(to.clone()), 0));
+            self.rouse(&mut root, &|r| r.within(&low, &high));
             let own = root.leaves.range((Bound::Unbounded, Bound::Included(&low))).next_back();
-            let own: Vec<((Key, Tid), PageRef)> = own.into_iter().chain(root.leaves.range((Bound::Excluded(&low), Bound::Excluded(&high)))).map(|l| (l.0.clone(), l.1.clone())).collect();
-            let first = root.leaves.keys().next().cloned();
-            let mut empty = HashSet::new();
-            for (key, frame) in own {
+            let own: Vec<((Key, Tid), u32)> = own.into_iter().chain(root.leaves.range((Bound::Excluded(&low), Bound::Excluded(&high)))).map(|l| (l.0.clone(), *l.1)).collect();
+            let first = root.first().cloned();
+            for (key, at) in own {
+                let frame = self.page(at);
                 let mut page = frame.write();
                 let Leaf::Lists(old) = &**page.leaf_ref() else { bug("an index that isn't inverted was read as one") };
                 let left = old.outside(from, to);
                 self.count.fetch_sub(old.count() - left.count(), Ordering::Relaxed);
                 if left.data().is_empty() && first.as_ref() != Some(&key) {
-                    empty.insert(frame.number);
-                    root.leaves.remove(&key);
+                    drop(page);
+                    self.drop_leaf(&mut root, &key);
                     continue;
                 }
                 *page.leaf_mut() = Arc::new(Leaf::Lists(left));
                 page.is_dirty.store(true, Ordering::Relaxed);
-            }
-            if !empty.is_empty() {
-                *self.heap.pages.write() = root.leaves.values().map(|f| Entry::Here(f.clone())).collect();
             }
         }
         let mut pending = self.pending.lock();
@@ -704,13 +1006,19 @@ impl Tree {
 
     /// How many leaves have entries from `from` on and before `to`.
     pub fn breadth(&self, from: &(Key, Tid), to: &(Key, Tid)) -> usize {
-        if from >= to { 0 } else { 1 + self.root.read().leaves.range((Bound::Excluded(from), Bound::Excluded(to))).count() }
+        if from >= to { 0 } else { 1 + self.some_leaves(from, to, usize::MAX) }
+    }
+
+    /// About how many leaves begin after an entry and before another. It needn't count more than `most`.
+    fn some_leaves(&self, from: &(Key, Tid), to: &(Key, Tid), most: usize) -> usize {
+        let (root, some) = (self.root.read(), (Bound::Excluded(from), Bound::Excluded(to)));
+        root.leaves.range(some).take(most).count() + root.asleep.0.range(some).take(most).map(|p| p.1.0 as usize).sum::<usize>()
     }
 
     /// Whether no more than two leaves have the keys from `from` on and before `to`.
     pub fn is_small(&self, from: &[u8], to: &[u8]) -> bool {
         let (from, to) = ((Key::Bytes(from.to_vec()), 0), (Key::Bytes(to.to_vec()), 0));
-        self.root.read().leaves.range((Bound::Excluded(from), Bound::Excluded(to))).nth(1).is_none()
+        from >= to || self.some_leaves(&from, &to, 2) < 2
     }
 
     /// The rows with a key.
@@ -734,18 +1042,21 @@ impl Tree {
         }
         let mut next = Some(least(self.is_int()));
         while let Some(from) = next.take() {
-            let mut root = self.root.write();
-            next = self.remove_some(&mut root, &dead, &from, LEAVES);
+            next = self.remove_some(&mut self.root.write(), &dead, &from, LEAVES);
+            if let Some(store) = crate::store::get() {
+                store.leave_lists();
+            }
         }
     }
 
     /// Takes the entries of a few rows out of a range, and leaves that have none any more.
     pub fn forget(&self, from: &(Key, Tid), to: &(Key, Tid), dead: &HashSet<Tid>) {
-        let root = self.root.read();
+        let root = self.reading(|r| r.within(from, to));
         let Some(first) = floor(&root, from).filter(|_| from < to && !dead.is_empty()) else { return };
-        let others = root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))).map(|l| l.1);
+        let others = root.leaves.range((Bound::Excluded(from), Bound::Excluded(to))).map(|l| *l.1);
         let mut has_empty = false;
-        for frame in std::iter::once(first).chain(others) {
+        for at in std::iter::once(first).chain(others) {
+            let frame = self.page(at);
             let mut page = frame.write();
             let leaf = page.leaf_mut();
             let left = leaf.only(|i| !dead.contains(item(leaf.tids(), i)));
@@ -763,15 +1074,13 @@ impl Tree {
         }
         // Whoever goes on along the index would come by all of them each time.
         let mut root = self.root.write();
+        self.rouse(&mut root, &|r| r.within(from, to));
         let start = root.leaves.range((Bound::Unbounded, Bound::Included(from))).next_back().map_or(from.clone(), |l| l.0.clone());
         let own = root.leaves.range((Bound::Included(&start), Bound::Excluded(to)));
-        let empty: Vec<((Key, Tid), PageRef)> = own.filter(|l| l.1.read().leaf_ref().tids().is_empty()).map(|l| (l.0.clone(), l.1.clone())).collect();
-        let first = root.leaves.keys().next().cloned();
-        for (key, frame) in empty {
-            if first.as_ref() != Some(&key) {
-                root.leaves.remove(&key);
-                self.heap.pages.write().retain(|p| !p.held().is_some_and(|f| Arc::ptr_eq(f, &frame)));
-            }
+        let empty: Vec<(Key, Tid)> = own.filter(|l| self.page(*l.1).read().leaf_ref().tids().is_empty()).map(|l| l.0.clone()).collect();
+        let first = root.first().cloned();
+        for key in empty.iter().filter(|key| first.as_ref() != Some(key)) {
+            self.drop_leaf(&mut root, key);
         }
     }
 
@@ -779,10 +1088,20 @@ impl Tree {
     fn remove_some(&self, root: &mut Root, dead: &crate::lists::Dead, start: &(Key, Tid), count: usize) -> Option<(Key, Tid)> {
         let mut empty = Vec::new();
         let mut removed = 0;
-        let is_first = |from: &(Key, Tid)| root.leaves.keys().next() == Some(from);
-        let next = root.leaves.range((Bound::Included(start), Bound::Unbounded)).nth(count).map(|l| l.0.clone());
-        crate::store::expect(root.leaves.range((Bound::Included(start), Bound::Unbounded)).take(count).filter_map(|l| l.1.away()));
-        for (from, frame) in root.leaves.range((Bound::Included(start), Bound::Unbounded)).take(count) {
+        // It begins with a leaf that is awake, and ends before one that isn't.
+        self.rouse(root, &|r| {
+            r.below(start).or_else(|| {
+                let asleep = r.asleep.0.range((Bound::Included(start), Bound::Unbounded)).next()?.0;
+                r.leaves.range((Bound::Included(start), Bound::Unbounded)).next().is_none_or(|l| l.0 > asleep).then(|| asleep.clone())
+            })
+        });
+        let is_first = |from: &(Key, Tid)| root.first() == Some(from);
+        let end = root.asleep.0.range((Bound::Excluded(start), Bound::Unbounded)).next().map(|p| p.0);
+        let own = (Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded));
+        let next = root.leaves.range(own).nth(count).map(|l| l.0).or(end).cloned();
+        self.expect_all(root.leaves.range(own).take(count).map(|l| *l.1));
+        for (from, at) in root.leaves.range(own).take(count) {
+            let frame = self.page(*at);
             let old = frame.read().leaf_ref().clone();
             if let Leaf::Lists(l) = &*old {
                 if let Some(left) = l.without(dead) {
@@ -810,10 +1129,7 @@ impl Tree {
             }
         }
         for from in &empty {
-            root.leaves.remove(from);
-        }
-        if !empty.is_empty() {
-            *self.heap.pages.write() = root.leaves.values().map(|f| Entry::Here(f.clone())).collect();
+            self.drop_leaf(root, from);
         }
         self.count.fetch_sub(removed, Ordering::Relaxed);
         next
@@ -825,11 +1141,27 @@ impl Tree {
         if self.pending.lock().len() > 0 {
             self.settle(&mut root);
         }
-        let leaves = root.leaves.iter().map(|((key, tid), frame)| {
-            let (place, leaf) = frame.look();
-            (key.clone(), *tid, frame.clone(), place, leaf)
-        });
-        let shape = Shape { is_int: root.is_int, count: self.len(), next: root.next, leaves: leaves.collect() };
+        let pages = self.heap.pages.read();
+        let (mut stretches, mut some) = (Vec::new(), Vec::new());
+        let mut asleep = root.asleep.0.iter().peekable();
+        for ((key, tid), at) in &root.leaves {
+            while let Some((first, (count, info))) = asleep.next_if(|a| (&a.0.0, a.0.1) < (key, *tid)) {
+                if !some.is_empty() {
+                    stretches.push(Stretch::Here(std::mem::take(&mut some)));
+                }
+                stretches.push(Stretch::Away(first.clone(), *count, info.clone()));
+            }
+            let Some(entry) = pages.get(*at as usize) else { bug("an index lacks a page") };
+            let (stored, leaf) = entry.held().map_or_else(|| (entry.stand().0, None), |frame| {
+                let (stored, leaf) = frame.look();
+                (stored, leaf.map(|l| (frame.clone(), l)))
+            });
+            some.push((key.clone(), *tid, stored, leaf));
+        }
+        stretches.push(Stretch::Here(some));
+        stretches.extend(asleep.map(|(first, (count, info))| Stretch::Away(first.clone(), *count, info.clone())));
+        let shape = Shape { is_int: root.is_int, count: self.len(), next: root.next, stretches };
+        drop(pages);
         seen();
         shape
     }
@@ -842,13 +1174,14 @@ impl Tree {
         if self.pending.lock().len() > 0 {
             self.settle(&mut root);
         }
-        let mut leaves = Vec::with_capacity(root.leaves.len());
-        for ((key, tid), frame) in &root.leaves {
+        self.rouse(&mut root, &|r| r.asleep.0.keys().next().cloned());
+        let leaves = root.leaves.iter().map(|((key, tid), at)| {
+            let frame = self.page(*at);
             let base = frame.base_for(self.heap.id, &mut |_| None);
-            leaves.push((key.clone(), *tid, Arc::new(Frame::made_of(frame.number, base))));
-        }
+            (key.clone(), *tid, Entry::Here(Arc::new(Frame::made_of(frame.number, base))))
+        });
         let new = Tree::new(heap);
-        new.restore(root.is_int, self.len(), root.next, leaves);
+        new.restore(root.is_int, self.len(), root.next, leaves, Vec::new());
         new
     }
 
@@ -861,15 +1194,19 @@ impl Tree {
     }
 
     /// Goes back to what a checkpoint has.
-    pub fn restore(&self, is_int: bool, count: usize, next: usize, leaves: Vec<(Key, Tid, PageRef)>) {
+    pub fn restore(&self, is_int: bool, count: usize, next: usize, leaves: impl Iterator<Item = (Key, Tid, Entry)> + Drop, asleep: Vec<((Key, Tid), u32, Info)>) {
         *self.near.write() = None;
         let mut root = self.root.write();
         *root = Root { is_int, is_ready: true, next, ..Root::default() };
         let mut pages = self.heap.pages.write();
-        for (key, tid, frame) in leaves {
-            pages.push(Entry::Here(frame.clone()));
-            root.leaves.insert((key, tid), frame);
+        for (key, tid, entry) in leaves {
+            root.leaves.insert((key, tid), len32(pages.len()));
+            pages.push(entry);
         }
+        pages.others = asleep.iter().map(|a| a.1 as usize).sum();
+        root.asleep.0.extend(asleep.into_iter().map(|(first, count, info)| (first, (count, info))));
+        let count_here = root.leaves.len();
+        root.weight.set(count_here);
         self.count.store(count, Ordering::Relaxed);
     }
 }
@@ -931,14 +1268,17 @@ mod tests {
         set.retain(|e| !dead.contains(&e.1));
         check(&set, least(is_int), (key(999), NONE));
         assert_eq!(tree.len(), set.len());
-        for (_, _, frame, _, leaf) in tree.shape(|| ()).leaves {
+        let stretches = tree.shape(|| ()).stretches;
+        let leaves = stretches.into_iter().flat_map(|s| if let Stretch::Here(leaves) = s { leaves } else { Vec::new() });
+        for (_, _, _, changed) in leaves {
+            let Some((frame, leaf)) = changed else { panic!("all are new") };
             let page = frame.read();
             let mut image = Vec::new();
             page.leaf_ref().write(&mut image);
             let again = Leaf::read(&image, Some(Leaf::new(true)));
             assert_eq!(again.tids(), page.leaf_ref().tids());
             assert!((0..again.tids().len()).all(|i| again.key(i) == page.leaf_ref().key(i)));
-            assert!(leaf.is_some());
+            assert_eq!(leaf.tids(), again.tids());
         }
     }
 

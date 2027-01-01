@@ -19,7 +19,7 @@ bench() {
 start() {
   "$@" "$binary" -D "$data/db" -p "$port" ${MEMORY:+-m "$MEMORY"} 2>> "$data/server.log" & server=$!
   for _ in $(seq 100); do sql 'select 1' > /dev/null 2>&1 && return; sleep 0.1; done
-  echo "the server didn't start"; cat "$data/server.log"; exit 1
+  echo "FAILED: the server didn't start"; cat "$data/server.log"; [ -z "${KEEP:-}" ] || cp -a "$data" /out/; exit 1
 }
 start
 churn() {
@@ -101,4 +101,19 @@ for round in $(seq "$rounds"); do
   [ "$told" -gt 0 ] || { echo FAILED; exit 1; }
   before=${sums##*|}
 done
+# A crash while a checkpoint has made the next log file, but not yet written all of this one.
+sql "insert into whole values (-1, 'kept')"
+kill -9 $server; wait $server 2> /dev/null || true
+last=$(ls "$data/db/pg_wal" | sed -n 's/^wal\.//p' | sort -n | tail -n 1)
+printf 'a record that was cut short' >> "$data/db/pg_wal/wal.$last"
+: > "$data/db/pg_wal/wal.$((last + 1))"
+start
+[ "$(sql 'select t from whole where id = -1')" = kept ] || { echo "FAILED: a torn log before an empty one"; exit 1; }
+# An index whose function no longer works mustn't keep the server from starting.
+sql "create function half(a int) returns int language sql immutable as 'select a / 2'" > /dev/null
+sql "create table halves(a int); create index halves_by on halves(half(a)); insert into halves values (1), (4)" > /dev/null
+sql "create or replace function half(a int) returns int language plpgsql immutable as 'begin raise ''no''; end'" > /dev/null
+kill -9 $server; wait $server 2> /dev/null || true
+start
+[ "$(sql "select count(*), (select indisvalid from pg_index where indexrelid = 'halves_by'::regclass) from halves")" = '2|f' ] || { echo "FAILED: an index that can't be made"; exit 1; }
 echo "crash: passed"

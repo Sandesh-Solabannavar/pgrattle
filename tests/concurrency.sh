@@ -68,8 +68,12 @@ for has in 0 1 2 3 4 5 6 7; do
   wait
 done > /tmp/locks.$$
 is 'each lock keeps out as many as it should' "$(paste -sd' ' /tmp/locks.$$)" '1 2 4 5 5 6 7 8'
+held=/tmp/held.$$
+awaited() { for _ in $(seq 500); do [ -e "$held" ] && return; sleep 0.02; done; }
 tried() { # What someone holds, and what another then does: `ok` if it doesn't wait.
-  (printf '%s\n' 'begin;' "$1;" '\! sleep 0.8' 'commit;' | db > /dev/null) & sleep 0.3
+  rm -f "$held"
+  (printf '%s\n' 'begin;' "$1;" "\\! touch $held; sleep 0.8" 'commit;' | db > /dev/null) &
+  awaited
   db -c "set lock_timeout = '100ms'" -c "$2" 2>&1 | grep -c 'lock timeout' | sed 's/0/ok/; s/1/waits/' || true; wait
 }
 is 'reading goes on beside a new index' "$(tried 'create index on w (a)' 'select a from w')" ok
@@ -96,7 +100,8 @@ db -c 'drop materialized view wm, we' -c 'drop table wk, wd, ws'
 # Rows that another session changes while a query waits to lock them are looked at again, and no others are.
 db -c 'drop table if exists ra, rb' 2> /dev/null; db -c 'create table ra (id int primary key, n int)' -c 'create table rb (id int primary key, n int)' -c 'insert into ra select i, 0 from generate_series(1, 4) i' -c 'insert into rb select i, 0 from generate_series(1, 4) i'
 locked() { # What a query gives that waits for these changes.
-  (printf '%s\n' 'begin;' "$1" '\! sleep 0.6' 'commit;' | db > /dev/null) & sleep 0.3
+  rm -f "$held"
+  (printf '%s\n' 'begin;' "$1" "\\! touch $held; sleep 0.6" 'commit;' | db > /dev/null) & awaited
   db -c "$2" | paste -sd' '; wait
 }
 is 'a changed row keeps its place, beside others as they were' "$(locked 'update ra set n = 7 where id = 2; update rb set n = 9;' 'select a.id, a.n, b.n from ra a join rb b using (id) order by id for update of a')" '1|0|0 2|7|0 3|0|0 4|0|0'
@@ -341,6 +346,6 @@ add() {
 }
 for n in 1 2 3 4 5 6; do add "$n" & done; wait
 is 'numbers follow each other' "$(db -c 'select count(*), count(distinct n), min(n), max(n) from y')" '241|241|0|240'
-rm -f /tmp/pair.$$
+rm -f /tmp/pair.$$ "$held"
 db -c 'drop table w, y'
 echo 'concurrency: passed'

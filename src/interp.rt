@@ -1,6 +1,6 @@
 //! Runs functions: those in PL/pgSQL statement by statement, and those in SQL.
 
-use crate::ast::{Expr, Stmt as Sql};
+use crate::ast::{Expr, Op, Stmt as Sql};
 use crate::catalog::{self, Context};
 use crate::db::Function;
 use crate::collation::DEFAULT;
@@ -8,10 +8,11 @@ use crate::derive::{UNKNOWN, is_collatable};
 use crate::eval::{CallInfo, Ctx, Env, NO_ROW, eval};
 use crate::plain::{Simple, simple};
 use crate::events::EVENT_TRIGGER;
-use crate::expr::{X, calls_routine, walk};
+use crate::expr::{X, walk, wants_session};
+use crate::heap::{Table, Tid};
 use crate::locals::{self, Locals, Place, Prefer, RowSet, Shape};
-use crate::modify::{DELETE, Event, INSERT, TRUNCATE, UPDATE};
-use crate::plan::Binder;
+use crate::modify::{DELETE, Event, INSERT, NOWHERE, TRUNCATE, UPDATE};
+use crate::plan::{Binder, SYSTEM_AT, SYSTEM_COLUMNS};
 use crate::put::{self, shape_of};
 use crate::plpgsql::{self, Block, Body, Code, Decl, Kind, Move, Raise, Source, Step, Stmt, Target};
 use crate::roles;
@@ -105,7 +106,9 @@ pub struct Ready {
 struct Unit {
     body: Body,
     /// The forms of the variables that are rows of a certain type.
-    shapes: Vec<Option<Arc<Shape>>>,
+    shapes: Rc<Vec<Option<Arc<Shape>>>>,
+    /// The variables' types.
+    tys: Rc<Vec<Ty>>,
     /// What it is called in messages, for a search path and a role.
     shown: RefCell<Option<(Arc<Vec<String>>, String, Rc<str>)>>,
     /// What a call wants that is declared to give a type.
@@ -117,13 +120,35 @@ struct Unit {
     outs: Vec<usize>,
     /// The statements of a function in SQL.
     sql: Vec<Code>,
+    /// Whether PostgreSQL puts the function's query into the statement that calls it, so that nothing tells of a call.
+    is_inlined: bool,
 }
 
-/// By the function, the table of a trigger, the arguments' types, and the call's collation.
-type Key = (u32, u32, Vec<Ty>, u32);
+/// shortcut: one that gives rows is only put into a statement's FROM, but counts as put anywhere here.
+fn is_inlined(f: &Function, code: &[Code]) -> bool {
+    let [one] = code else { return false };
+    if f.language != "sql" || f.is_definer || f.is_strict || f.is_procedure || !f.settings.is_empty() {
+        return false;
+    }
+    if f.gives_set {
+        return f.volatile != b'v';
+    }
+    let read = sql::parse(&one.text).unwrap_or_default();
+    let [Sql::Select(s)] = read.as_slice() else { return false };
+    let is_plain = s.items.len() == 1 && s.values.is_empty() && s.from.is_empty() && s.filter.is_none() && s.groups.is_empty() && s.having.is_none() && s.set.is_none() && s.order.is_empty() && s.limit.is_none();
+    f.ret != Ty::Record(2249) && is_plain && one.text.to_ascii_lowercase().matches("select").count() == 1
+}
+
+const ARRAY_APPEND: u32 = 378;
+const ARRAY_CAT: u32 = 383;
+
+/// By the function, the table of a trigger, and the call's collation, for each kind of arguments.
+type Units = HashMap<(u32, u32, u32), Vec<(Vec<Ty>, Arc<Function>, u64, Rc<Unit>)>>;
 
 thread_local! {
-    static UNITS: RefCell<HashMap<Key, (Arc<Function>, u64, Rc<Unit>)>> = RefCell::new(HashMap::new());
+    static UNITS: RefCell<Units> = RefCell::new(HashMap::new());
+    /// The last one that was looked for.
+    static LAST: RefCell<Option<(Arc<Function>, u64, (u32, u32), Vec<Ty>, Rc<Unit>)>> = const { RefCell::new(None) };
     /// For functions with settings or rights of their own, the version of the catalog and the settings around one, and those in it.
     static DRESSED: RefCell<HashMap<u32, (u64, Arc<settings::Settings>, Arc<settings::Settings>)>> = RefCell::new(HashMap::new());
     static MADE: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
@@ -144,7 +169,8 @@ pub struct Want {
 #[derive(Drop)]
 pub struct Gave {
     pub value: Val<'static>,
-    pub rows: Shelf,
+    /// Boxed, as most functions have none.
+    pub rows: Option<Box<Shelf>>,
     /// The values of the variables that are its results.
     pub outs: Vec<Val<'static>>,
 }
@@ -167,6 +193,7 @@ enum Turn {
 
 const INLINED: &str = "inlined";
 const CASTING: &str = "while casting return value to function's return type";
+const LEAVING: &str = "during function exit";
 
 /// Where a function is, for messages.
 #[derive(Drop)]
@@ -188,8 +215,8 @@ impl Frame {
             return format!("PL/pgSQL function {}", self.shown);
         }
         // A result is turned after the last statement.
-        if self.doing.get() == CASTING {
-            return format!("PL/pgSQL function {} {CASTING}", self.shown);
+        if matches!(self.doing.get(), CASTING | LEAVING) {
+            return format!("PL/pgSQL function {} {}", self.shown, self.doing.get());
         }
         format!("PL/pgSQL function {} line {} {}", self.shown, self.line.get(), self.doing.get())
     }
@@ -197,14 +224,15 @@ impl Frame {
 
 /// The places of the functions that run, the innermost first.
 fn places() -> String {
-    places_of(false)
+    places_of(false, 0)
 }
 
 /// The same for a warning or the like, which may come from the statement in SQL that the innermost function runs.
-pub fn places_of(is_told: bool) -> String {
+/// `skipped` is how many of the innermost ones to leave out.
+pub fn places_of(is_told: bool, skipped: usize) -> String {
     let mut out = Vec::new();
     FRAMES.with(|f| {
-        for (i, frame) in f.borrow().iter().rev().enumerate() {
+        for (i, frame) in f.borrow().iter().rev().enumerate().skip(skipped) {
             if frame.doing.get() == INLINED {
                 continue;
             }
@@ -226,12 +254,14 @@ struct Run<'s> {
     frame: Rc<Frame>,
     is_sql: bool,
     vals: Vec<Val<'static>>,
-    tys: Vec<Ty>,
-    shapes: Vec<Option<Arc<Shape>>>,
+    tys: Rc<Vec<Ty>>,
+    shapes: Rc<Vec<Option<Arc<Shape>>>>,
     tables: Vec<RowSet>,
+    /// The table of a trigger, and where its new row and its old one are.
+    event: Option<(Arc<Table>, [Tid; 2])>,
     want: Rc<Want>,
     result: Option<(Val<'static>, Ty)>,
-    rows: Shelf,
+    rows: Option<Box<Shelf>>,
     gives_set: bool,
     has_outs: bool,
     is_steady: bool,
@@ -291,12 +321,12 @@ fn in_text<T>(result: Res<T>, text: &str, what: &str, shift: usize) -> Res<T> {
         Err(e) if e.code == "42P22" && e.at == 0 => Err(e),
         Err(mut e) => {
             let mut place = std::mem::take(&mut e.at);
-            // It turns up only when the expression is evaluated.
-            if e.code == "55000" && e.msg.ends_with("is not assigned yet") {
+            // These turn up only when the expression is evaluated.
+            if e.code == "55000" && e.msg.ends_with("is not assigned yet") || e.code == "42703" && e.msg.starts_with("record \"") && e.msg.contains("\" has no field \"") {
                 place = 0;
             }
             let inner = e.inner();
-            if place > 0 && inner.query.is_empty() && inner.context.is_empty() {
+            if place > 0 && inner.query.is_empty() && !inner.context.iter().any(|c| c.starts_with("PL/pgSQL") || c.starts_with("SQL ")) {
                 inner.query = text.to_string();
                 // `SELECT` was put before an expression.
                 inner.at = place.saturating_sub(if shift == usize::MAX { 0 } else { shift });
@@ -312,6 +342,12 @@ fn in_text<T>(result: Res<T>, text: &str, what: &str, shift: usize) -> Res<T> {
 const SELECT: &str = "SELECT ";
 const MANY_ROWS: &str = "query returned more than one row";
 const ONE_ROW: &str = "Make sure the query returns a single row, or use LIMIT 1.";
+
+/// What `ROW_COUNT` is after a statement without a plan.
+fn counted(tag: &str, answer: &session::Answer) -> i64 {
+    let count = ["SELECT ", "COPY ", "INSERT 0 ", "UPDATE ", "DELETE "].iter().find_map(|word| tag.strip_prefix(word)).and_then(|n| n.parse().ok());
+    count.unwrap_or(answer.rows.len() as i64)
+}
 
 fn shown_params(params: impl Iterator<Item = (String, Val<'static>, Ty)> + Drop) -> String {
     let shown: Vec<String> = params.map(|(name, v, ty)| if v.is_null() { format!("{name} = NULL") } else { format!("{name} = '{}'", text_of(&v, ty).replace('\'', "''")) }).collect();
@@ -337,12 +373,13 @@ fn no_rows<T>(text: &str, is_returned: bool) -> Res<T> {
 }
 
 impl<'s> Run<'s> {
+    // So that it is made where it stays.
+    #[inline(always)]
     fn new(s: &'s mut Session, unit: Rc<Unit>, shown: Rc<str>, want: Rc<Want>) -> Run<'s> {
         let count = unit.body.vars.len();
         let mut vals: Vec<Val<'static>> = (0..count).map(|_| Val::Null).collect();
         *at_mut(&mut vals, unit.body.found) = Val::Bool(false);
-        let tys = unit.body.vars.iter().map(|v| v.ty).collect();
-        let shapes = unit.shapes.clone();
+        let (tys, shapes) = (unit.tys.clone(), unit.shapes.clone());
         let frame = Rc::new(Frame { shown, line: Cell::new(0), doing: Cell::new(""), sql: RefCell::new((String::new(), "")) });
         FRAMES.with(|f| f.borrow_mut().push(frame.clone()));
         Run {
@@ -354,9 +391,10 @@ impl<'s> Run<'s> {
             tys,
             shapes,
             tables: Vec::new(),
+            event: None,
             want,
             result: None,
-            rows: Shelf::default(),
+            rows: None,
             gives_set: false,
             has_outs: false,
             is_steady: false,
@@ -381,9 +419,21 @@ impl<'s> Run<'s> {
     fn value(&self, place: Place) -> Val<'static> {
         match (at(&self.vals, place.0), place.1) {
             (v, None) => v.clone(),
+            (_, Some(i)) if i >= SYSTEM_AT => self.system_value(place.0, i - SYSTEM_AT),
             (Val::List(l), Some(i)) => l.vals.get(i).cloned().unwrap_or(Val::Null),
             _ => Val::Null,
         }
+    }
+
+    /// A system column of a trigger's row.
+    fn system_value(&self, slot: usize, column: usize) -> Val<'static> {
+        let Some((table, places)) = &self.event else { return Val::Null };
+        let (Some(at), false) = (places.get(slot).copied(), at(&self.vals, slot).is_null()) else { return Val::Null };
+        // One that isn't stored yet isn't of any table either.
+        let Some((_, xmin, xmax)) = (if at == NOWHERE { None } else { table.heap.version(at) }) else {
+            return [Val::Int(0), Val::Int((u32::MAX as i64) << 16), Val::Int(0), Val::Int(0), Val::Int(0), Val::Int(0)].get(column).cloned().unwrap_or(Val::Null);
+        };
+        crate::exec::system_values(table, at, xmin, xmax).get(column).cloned().unwrap_or(Val::Null)
     }
 
     fn locals(&self, code: &Code) -> Locals {
@@ -400,7 +450,17 @@ impl<'s> Run<'s> {
             };
             kinds.push(locals::Kind { name: var.name.clone(), ty, coll, shape });
         }
-        Locals { names: code.names.clone(), kinds, prefers: self.unit.body.prefers, args: self.unit.args.clone(), tables: self.tables.clone(), used: Vec::new(), values: Vec::new() }
+        Locals { names: code.names.clone(), kinds, prefers: self.unit.body.prefers, args: self.unit.args.clone(), tables: self.tables.clone(), used: Vec::new(), values: Vec::new(), has_places: self.event.is_some() }
+    }
+
+    /// The variables together with their values, for a statement that is planned only for those.
+    fn known_locals(&self, code: &Code) -> Locals {
+        let mut l = self.locals(code);
+        for (i, kind) in l.kinds.iter().enumerate() {
+            let fields = kind.shape.as_ref().map_or(0, |s| s.names.len());
+            l.values.extend(std::iter::once(None).chain((0..fields).map(Some)).map(|f| ((i, f), self.value((i, f)))));
+        }
+        l
     }
 
     fn set(&mut self, slot: usize, v: Val<'static>, from: Ty) -> Res<()> {
@@ -416,7 +476,7 @@ impl<'s> Run<'s> {
                 if !v.is_null() && !matches!(v, Val::List(_)) {
                     return err("42804", "cannot assign non-composite value to a record variable".to_string());
                 }
-                *at_mut(&mut self.shapes, slot) = shape_of(from, &v);
+                *at_mut(Rc::make_mut(&mut self.shapes).as_mut_slice(), slot) = shape_of(from, &v);
                 v
             }
             to @ Ty::Record(_) => match (v, at(&self.shapes, slot).clone()) {
@@ -437,7 +497,7 @@ impl<'s> Run<'s> {
                 _ => return err("42804", "cannot assign non-composite value to a row variable".to_string()),
             },
             Ty::Unknown => {
-                *at_mut(&mut self.tys, slot) = if from == Ty::Unknown { Ty::Text } else { from };
+                *at_mut(Rc::make_mut(&mut self.tys).as_mut_slice(), slot) = if from == Ty::Unknown { Ty::Text } else { from };
                 v
             }
             to => self.turned(v, from, to)?,
@@ -447,6 +507,30 @@ impl<'s> Run<'s> {
         }
         *at_mut(&mut self.vals, slot) = new;
         Ok(())
+    }
+
+    /// Assigns what an expression gave. That a part of a variable can't have it is a mistake of the expression.
+    fn assign_part(&mut self, target: &Target, v: Val<'static>, from: Ty, code: &Code) -> Res<()> {
+        let result = self.assign(target, v, from);
+        let Err(mut e) = result else { return Ok(()) };
+        let value = text_part(&code.text, code.skip, code.text.len());
+        // What a value of the type has to keep to is seen only as the statement runs.
+        if target.steps.is_empty() && (matches!(e.code, "22001" | "22004" | "23502" | "23514") || e.msg == "numeric field overflow" || code.skip == 0) {
+            return Err(e);
+        }
+        if e.msg.starts_with("cannot assign to system column") {
+            return Err(e);
+        }
+        if e.msg.starts_with("cannot assign to field") {
+            e.at = 1;
+        } else if e.code != "42703" && !(e.code == "55000" && e.msg.ends_with("is not assigned yet")) {
+            // That a literal isn't one of the part's type shows before the statement runs, and everything else only then.
+            if !e.inner().context.is_empty() || !matches!(sql::parse_expr(value), Ok(crate::ast::Expr::Lit(_, Ty::Unknown, _))) {
+                return Err(e);
+            }
+            e.at = 1 + code.skip + value.len() - value.trim_start().len();
+        }
+        in_code(Err(e), code, usize::MAX)
     }
 
     fn assign(&mut self, target: &Target, v: Val<'static>, from: Ty) -> Res<()> {
@@ -503,6 +587,15 @@ impl<'s> Run<'s> {
         }
         let unit = self.unit.clone();
         let (cur, name) = (at_mut(&mut self.vals, target.slot), &at(&unit.body.vars, target.slot).name);
+        if let Some(put::Part::Field(field)) = parts.first() {
+            let known = if shape.is_some() { None } else { shape_of(ty, cur) };
+            if shape.as_deref().or(known.as_deref()).is_some_and(|s| !s.names.contains(field)) {
+                if SYSTEM_COLUMNS.iter().any(|c| c.0 == field) {
+                    return err("0A000", format!("cannot assign to system column \"{field}\""));
+                }
+                return err("42703", format!("record \"{name}\" has no field \"{field}\""));
+            }
+        }
         if matches!(ty, Ty::Domain(_)) {
             return self.s.lend(|| put::put_in(cur, name, ty, shape.as_ref(), &parts, v, from));
         }
@@ -534,7 +627,7 @@ impl<'s> Run<'s> {
                 let v = List::row(shape.tys.clone(), vals);
                 if ty == Ty::Record(2249) {
                     *at_mut(&mut self.vals, target.slot) = v;
-                    *at_mut(&mut self.shapes, target.slot) = Some(shape.clone());
+                    *at_mut(Rc::make_mut(&mut self.shapes).as_mut_slice(), target.slot) = Some(shape.clone());
                     return Ok(());
                 }
                 return self.set(target.slot, v, Ty::Record(2249));
@@ -639,7 +732,7 @@ impl<'s> Run<'s> {
                 shapes.push((*slot, at(&self.shapes, *slot).clone()));
             }
         }
-        let slot = |n: usize| used.get(n).copied();
+        let slot = |n: usize| used.get(n).copied().filter(|p| p.1.is_none_or(|i| i < SYSTEM_AT));
         let simple = if let How::Simple(x, _, _, _) = &how { simple(x, &slot) } else { None };
         let r = Rc::new(Ready { version, path: now.path.clone(), user: now.user.clone(), settings: RefCell::new(now), simple, used, shapes, how });
         // The rows of a trigger's tables are in the plan.
@@ -657,7 +750,7 @@ impl<'s> Run<'s> {
                 let mut is_simple = true;
                 walk(&x, &mut |x| is_simple &= !matches!(x, X::Sub(_, _, _)));
                 if is_simple {
-                    let calls = calls_routine(&x);
+                    let calls = wants_session(&x);
                     let used = b.locals.map_or(Vec::new(), |l| l.used);
                     return Ok((used, How::Simple(x, ty, calls, b.uses)));
                 }
@@ -688,6 +781,25 @@ impl<'s> Run<'s> {
         Ok((std::mem::take(&mut plan.used), How::Plan(Arc::new(plan))))
     }
 
+    /// How a query of a function in SQL runs that is only an expression of the function's type. That needs no plan.
+    fn lone(&mut self, stmt: &Sql, code: &Code) -> Option<(Vec<Place>, How)> {
+        let Sql::Select(s) = stmt else { return None };
+        let [crate::ast::Item::Expr(e, _)] = s.items.as_slice() else { return None };
+        let has_more = !s.with.ctes.is_empty() || !s.from.is_empty() || !s.values.is_empty() || !s.groups.is_empty() || !s.order.is_empty() || !s.windows.is_empty() || !s.locks.is_empty();
+        let is_cut = s.distinct.is_some() || s.filter.is_some() || s.having.is_some() || s.set.is_some() || s.limit.is_some() || s.offset.is_some();
+        if !self.is_sql || self.gives_set || self.has_outs || has_more || is_cut || settings::ask(|s| s.watched != 0) {
+            return None;
+        }
+        let mut b = Binder::new(self.s.db, Vec::new());
+        b.locals = Some(self.locals(code));
+        // What fails here fails again, with the right message, when it is planned.
+        let (x, ty) = b.bind_alone(e).ok().filter(|x| x.1 == self.want.ret && !is_row(x.1))?;
+        let mut is_simple = true;
+        walk(&x, &mut |x| is_simple &= !matches!(x, X::Sub(_, _, _)));
+        let calls = wants_session(&x);
+        is_simple.then(|| (b.locals.map_or(Vec::new(), |l| l.used), How::Simple(x, ty, calls, b.uses)))
+    }
+
     fn ready_statement(&mut self, code: &Code) -> Res<(Vec<Place>, How)> {
         let found = sql::parse(&code.text).and_then(|mut stmts| {
             let count = stmts.len();
@@ -697,6 +809,9 @@ impl<'s> Run<'s> {
             }
             if !is_planned(&stmt) {
                 return Ok((Vec::new(), How::Other(Rc::new(stmt))));
+            }
+            if let Some(found) = self.lone(&stmt, code) {
+                return Ok(found);
             }
             let mut plan = if code.is_cursor { self.s.compile_cursor(&stmt, Some(self.locals(code)))? } else { self.s.compile_in(&stmt, &[], Some(self.locals(code)))? };
             Ok((std::mem::take(&mut plan.used), How::Plan(Arc::new(plan))))
@@ -727,7 +842,7 @@ impl<'s> Run<'s> {
     }
 
     fn check_steady(&self, plan: &Compiled) -> Res<()> {
-        if self.is_steady && plan.writes { err("0A000", format!("{} is not allowed in a non-volatile function", plan.verb)) } else { Ok(()) }
+        if self.is_steady && plan.writes { err("0A000", format!("{} is not allowed in a non-volatile function", if plan.locks_rows && plan.verb == "SELECT" { "SELECT FOR UPDATE" } else { plan.verb })) } else { Ok(()) }
     }
 
     /// Runs a statement's plan. Gives how many rows it was for.
@@ -735,7 +850,12 @@ impl<'s> Run<'s> {
         self.check_steady(plan)?;
         let watch = self.watch(code, &r.used);
         let params = r.used.iter().map(|p| self.value(*p)).collect();
-        let tag = self.s.run(plan, params, out)?;
+        if plan.makes.is_some() {
+            self.s.vars = Some(self.known_locals(code));
+        }
+        let tag = self.s.run(plan, params, out);
+        self.s.vars = None;
+        let tag = tag?;
         statements::note(&tag);
         watch.done();
         Ok(tag.rsplit(' ').next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0))
@@ -755,6 +875,10 @@ impl<'s> Run<'s> {
             }
             None => self.locked(code, true)?,
         };
+        self.eval_ready(code, &r)
+    }
+
+    fn eval_ready(&mut self, code: &Code, r: &Ready) -> Res<(Val<'static>, Ty)> {
         match &r.how {
             How::Simple(x, ty, calls, uses) => {
                 for u in uses {
@@ -763,23 +887,11 @@ impl<'s> Run<'s> {
                 if let Some(v) = r.simple.as_ref().and_then(|x| x.run(&self.vals)) {
                     return Ok((v.val(), *ty));
                 }
-                let params = r.used.iter().map(|p| self.value(*p));
-                if !calls {
-                    let v = Env::alone(self.s.began, params, |env| eval(x, &NO_ROW, &Ctx { env, vars: &[] }).map(|v| v.into_owned()));
-                    // PostgreSQL finds what is wrong with constants when it plans.
-                    let v = if v.is_err() && r.used.is_empty() { in_code(v, code, usize::MAX) } else { v };
-                    return Ok((v?, *ty));
-                }
-                let params = params.collect();
-                let (snap, is_kept) = self.s.snapshot()?;
-                let env = Env::new(params, snap, self.s.began, 0, None);
-                let v = self.s.lend(|| eval(x, &NO_ROW, &Ctx { env: &env, vars: &[] }).map(|v| v.into_owned()));
-                self.s.unsee(is_kept);
-                Ok((v?, *ty))
+                Ok((self.eval_simple(code, r, x, *calls, None)?, *ty))
             }
             How::Plan(plan) => {
                 let mut rows = First(Vec::new(), 2);
-                let result = self.run_plan(code, &r, plan, &mut rows);
+                let result = self.run_plan(code, r, plan, &mut rows);
                 in_code(result, code, 1)?;
                 if rows.0.len() > 1 {
                     return noted(err("21000", "query returned more than one row".to_string()), format!("query: {}", code.text));
@@ -789,6 +901,97 @@ impl<'s> Run<'s> {
             }
             How::Other(_) => unsupported("this expression"),
         }
+    }
+
+    /// Works out an expression, or a part of it that goes without one of the variables.
+    fn eval_simple(&mut self, code: &Code, r: &Ready, x: &X, calls: bool, without: Option<usize>) -> Res<Val<'static>> {
+        let params = r.used.iter().map(|p| if Some(p.0) == without { Val::Null } else { self.value(*p) });
+        if !calls {
+            let v = Env::alone(self.s.began, params, |env| eval(x, &NO_ROW, &Ctx { env, vars: &[] }).map(|v| v.into_owned()));
+            // PostgreSQL finds what is wrong with constants when it plans.
+            return if v.is_err() && r.used.is_empty() { in_code(v, code, usize::MAX) } else { v };
+        }
+        let params = params.collect();
+        let (snap, is_kept) = self.s.snapshot()?;
+        let env = Env::new(params, snap, self.s.began, 0, None);
+        let v = self.s.lend(|| eval(x, &NO_ROW, &Ctx { env: &env, vars: &[] }).map(|v| v.into_owned()));
+        self.s.unsee(is_kept);
+        v
+    }
+
+    /// Does `a := a || b` for a text or an array by adding to what the variable has. Gives whether it could. Loops that build
+    /// something large would copy it each time otherwise.
+    fn grow(&mut self, target: &Target, code: &Code) -> Res<bool> {
+        let (slot, ty) = (target.slot, *at(&self.tys, target.slot));
+        let has_some = match at(&self.vals, slot) {
+            Val::Text(_) => ty == Ty::Text,
+            Val::List(l) => matches!(ty, Ty::Array(_)) && l.dims.len() == 1,
+            _ => false,
+        };
+        if !has_some || !target.steps.is_empty() || !self.s.has_txn() {
+            return Ok(false);
+        }
+        let Some(r) = self.known(code) else { return Ok(false) };
+        let How::Simple(x, of, calls, uses) = &r.how else { return Ok(false) };
+        let (mut first, mut rest) = (x, Vec::new());
+        match x {
+            X::Arith(Op::Concat, _, _, _) => {
+                while let X::Arith(Op::Concat, _, a, b) = first {
+                    first = a;
+                    rest.push(&**b);
+                }
+            }
+            X::Call(info, args) if matches!(info.proc, ARRAY_APPEND | ARRAY_CAT) => match args.as_slice() {
+                [a, b] => (first, rest) = (a, vec![b]),
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+        let is_it = |x: &X| matches!(x, X::Param(n) if r.used.get(*n).is_some_and(|p| p.0 == slot));
+        let mut is_apart = *of == ty && is_it(first) && matches!(first, X::Param(n) if r.used.get(*n) == Some(&(slot, None)));
+        rest.iter().for_each(|x| walk(x, &mut |x| is_apart &= !is_it(x)));
+        if !is_apart {
+            return Ok(false);
+        }
+        uses.iter().try_for_each(roles::check_use)?;
+        self.frame.sql.borrow_mut().0.clear();
+        let mut more = Vec::with_capacity(rest.len());
+        for x in rest.into_iter().rev() {
+            more.push(self.eval_simple(code, &r, x, *calls, Some(slot))?);
+        }
+        if ty == Ty::Text && more.iter().any(|v| v.is_null()) {
+            self.assign_part(target, Val::Null, ty, code)?;
+            return Ok(true);
+        }
+        match at_mut(&mut self.vals, slot) {
+            Val::Text(all) => {
+                let len: usize = more.iter().map(|v| if let Val::Text(t) = v { t.len() } else { 0 }).sum();
+                crate::funcs::fits(all.len() + len)?;
+                let all = all.to_mut();
+                more.iter().for_each(|v| if let Val::Text(t) = v { all.push_str(t) });
+            }
+            Val::List(all) => {
+                let (X::Call(info, _), Some(new)) = (x, more.pop()) else { return Ok(false) };
+                let new = match new {
+                    new if info.proc == ARRAY_APPEND => vec![new],
+                    Val::Null => return Ok(true),
+                    Val::List(l) if l.dims.len() <= 1 => l.vals.clone(),
+                    new => {
+                        let v = (info.f)(info, &Ctx::plain(), &[Val::List(all.clone()), new])?.into_owned();
+                        self.assign_part(target, v, ty, code)?;
+                        return Ok(true);
+                    }
+                };
+                crate::funcs::fits_array(all.vals.len() + new.len())?;
+                let all = put::owned(all);
+                if let Some(d) = all.dims.first_mut() {
+                    d.0 += new.len() as i64;
+                }
+                all.vals.extend(new);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn is_true(&mut self, code: &Code) -> Res<bool> {
@@ -818,7 +1021,7 @@ impl<'s> Run<'s> {
     }
 
     /// Runs the text of statements with values for `$1` and so on. Gives how many rows the last was for, and its columns.
-    fn dynamic(&mut self, text: &Code, args: &[Code], out: &mut dyn Output) -> Res<(i64, Option<Shape>)> {
+    fn dynamic(&mut self, text: &Code, args: &[Code], out: &mut dyn Output, by_cursor: bool) -> Res<(i64, Option<Shape>)> {
         let (v, ty) = self.eval(text)?;
         if v.is_null() {
             return err("22004", "query string argument of EXECUTE is null".to_string());
@@ -829,45 +1032,68 @@ impl<'s> Run<'s> {
             self.params = shown_params(vals.iter().zip(&tys).enumerate().map(|(i, (v, ty))| (format!("${}", i + 1), v.clone(), *ty)));
         }
         *self.frame.sql.borrow_mut() = (text.clone(), "SQL statement");
-        let result = self.dynamic_text(&text, vals, &tys, out);
+        let result = self.dynamic_text(&text, vals, &tys, out, by_cursor);
+        if by_cursor && self.frame.sql.borrow().0.is_empty() {
+            return result;
+        }
         in_text(result, &text, "SQL statement", 0)
     }
 
-    fn dynamic_text(&mut self, text: &str, vals: Vec<Val<'static>>, tys: &[Ty], out: &mut dyn Output) -> Res<(i64, Option<Shape>)> {
+    fn dynamic_text(&mut self, text: &str, vals: Vec<Val<'static>>, tys: &[Ty], out: &mut dyn Output, by_cursor: bool) -> Res<(i64, Option<Shape>)> {
         let mut last = (0, None);
         let mut places = if settings::ask(|s| s.watched == 0) { Vec::new() } else { statements::pieces(text) }.into_iter();
-        sql::each(text, &mut |stmt| {
+        sql::each_told(text, &mut |stmt| {
             let watch = statements::enter(text, places.next(), tys.len());
-            if !is_planned(&stmt) {
-                if matches!(stmt, Sql::Begin(_) | Sql::Commit(_) | Sql::Rollback(_) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_)) {
+            let mut given = None;
+            let mut stmt = stmt;
+            if let Sql::Execute { name, args } = &stmt {
+                match self.s.named(name, args)? {
+                    session::Named::Nothing => return Ok(()),
+                    session::Named::Planned(plan, params) => given = Some((plan, params)),
+                    session::Named::Other(other, bound) => {
+                        self.s.bound = bound;
+                        stmt = Sql::clone(&other);
+                    }
+                }
+            }
+            if given.is_none() && !is_planned(&stmt) {
+                if matches!(stmt, Sql::Begin(..) | Sql::Commit(_) | Sql::Rollback(_) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_)) {
                     return unsupported("EXECUTE of transaction commands");
                 }
-                let (tag, answer) = self.other(&stmt)?;
+                let done = self.other(&stmt);
+                self.s.bound.clear();
+                let (tag, answer) = done?;
                 statements::note(&tag);
                 watch.done();
+                last = (counted(&tag, &answer), None);
                 answer.rows.each(&mut |row| out.row(&crate::eval::Row::Vals(&row)))?;
-                last = (tag.rsplit(' ').next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0), None);
                 if !answer.names.is_empty() {
                     last.1 = Some(Shape { names: answer.names, tys: answer.tys });
                 }
                 return Ok(());
             }
-            let plan = if self.tables.is_empty() {
-                self.s.fresh_plan(&stmt, tys, None)?
+            let is_named = given.is_some();
+            let (plan, vals) = if let Some(given) = given {
+                given
+            } else if self.tables.is_empty() {
+                (self.s.fresh_plan(&stmt, tys, None)?, vals.clone())
             } else {
-                let locals = || Locals { names: Arc::new(crate::locals::Names { label: String::new(), vars: Vec::new(), outer: None }), kinds: Vec::new(), prefers: self.unit.body.prefers, args: Vec::new(), tables: self.tables.clone(), used: Vec::new(), values: Vec::new() };
+                let locals = || Locals { names: Arc::new(crate::locals::Names { label: String::new(), vars: Vec::new(), outer: None }), kinds: Vec::new(), prefers: self.unit.body.prefers, args: Vec::new(), tables: self.tables.clone(), used: Vec::new(), values: Vec::new(), has_places: self.event.is_some() };
                 self.s.txn();
                 let mut plan = self.s.compile_in(&stmt, tys, Some(locals()))?;
                 while !self.s.lock_plan(&plan)? {
                     plan = self.s.compile_in(&stmt, tys, Some(locals()))?;
                 }
-                Arc::new(plan)
+                (Arc::new(plan), vals.clone())
             };
-            if plan.params.len() > tys.len() && !matches!(&stmt, Sql::Explain(_, o) if o.is_generic) {
+            if !is_named && plan.params.len() > tys.len() && !matches!(&stmt, Sql::Explain(_, o) if o.is_generic) {
                 return err("42P02", format!("there is no parameter ${}", tys.len() + 1));
             }
             self.check_steady(&plan)?;
-            let tag = self.s.run(&plan, vals.clone(), out)?;
+            if by_cursor && plan.has_rows {
+                self.fetches(&plan);
+            }
+            let tag = self.s.run(&plan, vals, out)?;
             statements::note(&tag);
             watch.done();
             let count = tag.rsplit(' ').next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0);
@@ -889,15 +1115,28 @@ impl<'s> Run<'s> {
 
     /// Runs a statement without a plan.
     fn other(&mut self, stmt: &Sql) -> Res<(String, session::Answer)> {
-        if matches!(stmt, Sql::Begin(_) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_) | Sql::Commit(_) | Sql::Rollback(_)) {
+        if matches!(stmt, Sql::Begin(..) | Sql::Savepoint(_) | Sql::Release(_) | Sql::RollbackTo(_) | Sql::Commit(_) | Sql::Rollback(_)) {
+            if self.is_sql {
+                let tag = crate::events::tag_of(stmt).unwrap_or_else(|| {
+                    let tag = match stmt {
+                        Sql::Begin(_, true) => "START TRANSACTION",
+                        Sql::Begin(..) => "BEGIN",
+                        Sql::Savepoint(_) => "SAVEPOINT",
+                        Sql::Release(_) => "RELEASE",
+                        Sql::Commit(_) => "COMMIT",
+                        _ => "ROLLBACK",
+                    };
+                    tag.to_string()
+                });
+                return err("0A000", format!("{tag} is not allowed in an SQL function"));
+            }
             return err("0A000", "unsupported transaction command in PL/pgSQL".to_string());
         }
         if self.is_steady && !matches!(stmt, Sql::Show(_) | Sql::Fetch { .. } | Sql::Declare { .. } | Sql::Close(_)) {
             return crate::events::refuse(stmt);
         }
         if let Some(count) = self.s.copy_file(stmt)? {
-            self.row_count = count as i64;
-            return Ok((String::new(), Default::default()));
+            return Ok((format!("COPY {count}"), Default::default()));
         }
         self.s.utility(stmt).map_err(|e| self.not_a_table(e, false))
     }
@@ -916,7 +1155,7 @@ impl<'s> Run<'s> {
     fn rows_to(&mut self, source: &Source, is_returned: bool, out: &mut dyn Output) -> Res<Shape> {
         Ok(match source {
             Source::Query(code) => self.query(code, out, is_returned)?,
-            Source::Dynamic(text, args) => match self.dynamic(text, args, out)?.1 {
+            Source::Dynamic(text, args) => match self.dynamic(text, args, out, !is_returned)?.1 {
                 Some(shape) => shape,
                 None => {
                     let text = self.frame.sql.borrow().0.clone();
@@ -936,12 +1175,23 @@ impl<'s> Run<'s> {
         })
     }
 
+    /// Whether PostgreSQL would run a query as its rows are fetched, and then not name it if something goes wrong.
+    /// What is wrong with constants it finds before.
+    fn fetches(&self, plan: &Compiled) -> bool {
+        let is_so = !plan.is_constant();
+        if is_so {
+            self.frame.sql.borrow_mut().0.clear();
+        }
+        is_so
+    }
+
     fn query(&mut self, code: &Code, out: &mut dyn Output, is_returned: bool) -> Res<Shape> {
         let r = self.locked(code, false)?;
         match &r.how {
             How::Plan(plan) if plan.has_rows => {
+                let by_cursor = !is_returned && self.fetches(plan);
                 let result = self.run_plan(code, &r, plan, out);
-                in_code(result, code, 0)?;
+                if by_cursor { result? } else { in_code(result, code, 0)? };
                 Ok(Shape { names: plan.names.clone(), tys: plan.tys.clone() })
             }
             _ => no_rows(&code.text, is_returned),
@@ -1014,8 +1264,11 @@ impl<'s> Run<'s> {
         match &stmt.kind {
             Kind::Block(block) => return self.block(block),
             Kind::Assign(target, code) => {
+                if self.grow(target, code)? {
+                    return Ok(Flow::Next);
+                }
                 let (v, ty) = self.eval(code)?;
-                self.assign(target, v, ty)?;
+                self.assign_part(target, v, ty, code)?;
             }
             Kind::If(arms, other) => {
                 for (test, body) in arms {
@@ -1111,6 +1364,7 @@ impl<'s> Run<'s> {
                 let mut out = Flow::Next;
                 let (mut some, mut count) = (Vec::new().into_iter(), 0);
                 loop {
+                    self.here(stmt);
                     if some.len() == 0 {
                         some = rows.take(count)?.into_iter();
                         count += some.len();
@@ -1122,7 +1376,6 @@ impl<'s> Run<'s> {
                     }
                     self.s.peer.check()?;
                     found = true;
-                    self.here(stmt);
                     self.into(targets, &shape, Some(row))?;
                     match Self::turn(self.body(body)?, label) {
                         Turn::On => {}
@@ -1148,7 +1401,7 @@ impl<'s> Run<'s> {
                 self.set_found(found);
                 return Ok(out);
             }
-            Kind::Foreach { label, targets, slice, list, body } => return self.foreach(label, targets, *slice, list, body),
+            Kind::Foreach { label, targets, slice, list, body } => return self.foreach(stmt, label, targets, *slice, list, body),
             Kind::Exit { goes_on, label, when } => {
                 if let Some(when) = when {
                     if !self.is_true(when)? {
@@ -1159,7 +1412,11 @@ impl<'s> Run<'s> {
             }
             Kind::Return(code) => {
                 if let Some(code) = code {
-                    self.result = Some(self.eval(code)?);
+                    let (v, ty) = self.eval(code)?;
+                    if is_row(self.want.ret) && !is_row(ty) && !v.is_null() && !self.has_outs {
+                        return err("42804", "cannot return non-composite value from function returning composite type".to_string());
+                    }
+                    self.result = Some((v, ty));
                 } else {
                     self.result = Some((Val::Null, Ty::Unknown));
                 }
@@ -1204,10 +1461,10 @@ impl<'s> Run<'s> {
             }
             Kind::Execute { text, args, into, is_strict } => {
                 if into.is_empty() {
-                    self.row_count = self.dynamic(text, args, &mut Nowhere)?.0;
+                    self.row_count = self.dynamic(text, args, &mut Nowhere, false)?.0;
                 } else {
                     let mut rows = First(Vec::new(), if *is_strict { 2 } else { 1 });
-                    let (_, shape) = self.dynamic(text, args, &mut rows)?;
+                    let (_, shape) = self.dynamic(text, args, &mut rows, false)?;
                     let Some(shape) = shape else { return err("42601", "INTO used with a command that cannot return data".to_string()) };
                     self.row_count = rows.0.len() as i64;
                     let detail = if *is_strict && rows.0.len() != 1 { std::mem::take(&mut self.params) } else { String::new() };
@@ -1277,7 +1534,9 @@ impl<'s> Run<'s> {
             self.frame.line.set(var.line);
             self.frame.doing.set("during statement block local variable initialization");
             *at_mut(&mut self.vals, *slot) = Val::Null;
-            *at_mut(&mut self.shapes, *slot) = at(&unit.shapes, *slot).clone();
+            if var.ty == Ty::Record(2249) {
+                *at_mut(Rc::make_mut(&mut self.shapes).as_mut_slice(), *slot) = at(&unit.shapes, *slot).clone();
+            }
             if let Some(code) = &var.default {
                 let (v, ty) = self.eval(code)?;
                 self.set(*slot, v, ty)?;
@@ -1327,7 +1586,7 @@ impl<'s> Run<'s> {
         self.frame.place()
     }
 
-    fn foreach(&mut self, label: &str, targets: &[Target], slice: usize, list: &Code, body: &[Stmt]) -> Res<Flow> {
+    fn foreach(&mut self, stmt: &Stmt, label: &str, targets: &[Target], slice: usize, list: &Code, body: &[Stmt]) -> Res<Flow> {
         let (v, ty) = self.eval(list)?;
         if v.is_null() {
             return err("22004", "FOREACH expression must not be null".to_string());
@@ -1350,6 +1609,7 @@ impl<'s> Run<'s> {
         let mut out = Flow::Next;
         let mut found = false;
         for part in l.vals.chunks(size) {
+            self.here(stmt);
             self.s.peer.check()?;
             found = true;
             let v = match part {
@@ -1379,15 +1639,23 @@ impl<'s> Run<'s> {
     }
 
     /// Changes rows of the catalog, for which the function's variables may count.
-    fn set_catalog(&mut self, code: &Code, c: &crate::ast::Change) -> Res<usize> {
-        let query = Sql::Select(Box::new(crate::stats::catalog_query(c)));
+    fn set_catalog(&mut self, code: &Code, stmt: &Sql) -> Res<Option<String>> {
+        let query = match stmt {
+            Sql::Change(c) => crate::stats::catalog_query(c),
+            Sql::Insert(i) => crate::stats::added_query(i),
+            _ => return Ok(None),
+        };
+        let query = Sql::Select(Box::new(query));
         let locals = self.locals(code);
         let plan = self.s.compile_in(&query, &[], Some(locals))?;
         self.check_steady(&plan)?;
         let params = plan.used.iter().map(|p| self.value(*p)).collect();
         let mut kept = session::Kept::default();
         self.s.run(&plan, params, &mut kept)?;
-        self.s.set_catalog_to(c, &kept.0)
+        Ok(Some(match stmt {
+            Sql::Change(c) => format!("{} {}", if c.sets.is_none() { "DELETE" } else { "UPDATE" }, self.s.set_catalog_to(c, &kept.0)?),
+            _ => format!("INSERT 0 {}", self.s.add_to_catalog(&kept.0)?),
+        }))
     }
 
     /// Runs a statement in SQL, and gives its first row to variables.
@@ -1409,11 +1677,20 @@ impl<'s> Run<'s> {
                     return in_code(result, code, 0);
                 }
                 let watch = self.watch(code, &r.used);
-                let done = if let Sql::Change(c) = &**stmt { self.set_catalog(code, c).map(|n| (format!("UPDATE {n}"), Default::default())) } else { self.other(stmt) };
+                let done = if let Some(done) = self.set_catalog(code, stmt).transpose() { done.map(|tag| (tag, Default::default())) } else {
+                    self.s.vars = match &**stmt {
+                        Sql::CreateTable(c) if c.source.is_some() => Some(self.known_locals(code)),
+                        Sql::CreateView { is_materialized: true, .. } => Some(self.locals(code)),
+                        _ => None,
+                    };
+                    let done = self.other(stmt);
+                    self.s.vars = None;
+                    done
+                };
                 let (tag, mut answer) = in_code(done, code, 0)?;
                 statements::note(&tag);
                 watch.done();
-                self.row_count = answer.rows.len() as i64;
+                self.row_count = counted(&tag, &answer);
                 if !into.is_empty() {
                     let shape = Shape { names: answer.names, tys: answer.tys };
                     self.into(into, &Arc::new(shape), answer.rows.get(0)?)?;
@@ -1424,6 +1701,9 @@ impl<'s> Run<'s> {
         };
         if into.is_empty() {
             if plan.has_rows {
+                // What fails in it, or what it does, comes first.
+                let result = self.run_plan(code, &r, plan, &mut Nowhere);
+                in_code(result, code, 0)?;
                 let e = err("42601", "query has no destination for result data".to_string());
                 return match (e, plan.verb) {
                     (Err(mut e), "SELECT") => {
@@ -1572,7 +1852,13 @@ impl<'s> Run<'s> {
                 "message_text" => last.map_or(String::new(), |e| e.msg.clone()),
                 "pg_exception_detail" => last.and_then(|e| e.detail.clone()).unwrap_or_default(),
                 "pg_exception_hint" => last.and_then(|e| e.hint.clone()).unwrap_or_default(),
-                "pg_exception_context" => last.and_then(|e| e.inner.as_ref()).map_or(String::new(), |i| i.context.join("\n")),
+                "pg_exception_context" if last.is_some() => {
+                    let mut all = last.and_then(|e| e.inner.as_ref()).map_or(Vec::new(), |i| i.context.clone());
+                    // Those that called this function aren't noted in the error yet.
+                    all.push(places_of(false, 1));
+                    all.retain(|c| !c.is_empty());
+                    all.join("\n")
+                }
                 "schema_name" => about(0),
                 "table_name" => about(1),
                 "column_name" => about(2),
@@ -1680,19 +1966,19 @@ impl<'s> Run<'s> {
         let columns = self.want.columns.clone();
         check_shape(shape, &columns, what)?;
         let is_same = shape.tys.iter().zip(&columns).all(|(a, b)| *a == b.1);
-        if is_same && self.rows.is_empty() {
-            self.rows = rows;
+        if is_same && self.rows.as_ref().is_none_or(|r| r.is_empty()) {
+            self.rows = Some(Box::new(rows));
             return Ok(());
         }
         rows.each(&mut |row| {
             if is_same {
-                return self.rows.push_row(row).map(|()| true);
+                return self.rows.get_or_insert_default().push_row(row).map(|()| true);
             }
             let mut out = Vec::with_capacity(row.len());
             for ((v, from), (_, to)) in row.into_iter().zip(&shape.tys).zip(&columns) {
                 out.push(self.turned(v, *from, *to)?);
             }
-            self.rows.push_row(out).map(|()| true)
+            self.rows.get_or_insert_default().push_row(out).map(|()| true)
         })?;
         Ok(())
     }
@@ -1700,7 +1986,7 @@ impl<'s> Run<'s> {
     fn return_next(&mut self, code: Option<&Code>) -> Res<()> {
         let Some(code) = code else {
             let row = self.out_values()?;
-            return self.rows.push_row(row);
+            return self.rows.get_or_insert_default().push_row(row);
         };
         let (v, ty) = self.eval(code)?;
         let columns = self.want.columns.clone();
@@ -1710,17 +1996,18 @@ impl<'s> Run<'s> {
                 return err("42804", "wrong result type supplied in RETURN NEXT".to_string());
             }
             let v = self.turned(v, ty, to)?;
-            return self.rows.push_row(vec![v]);
+            return self.rows.get_or_insert_default().push_row(vec![v]);
         }
         match v {
             Val::List(l) if is_row(ty) => {
                 let shape = Shape { names: Vec::new(), tys: l.tys.clone() };
                 let mut one = Shelf::default();
                 one.push_row(l.vals.clone())?;
-                self.give_rows(&shape, one, "wrong record type supplied in RETURN NEXT")
+                let is_name = code.text.trim().chars().all(|c| c.is_alphanumeric() || c == '_');
+                self.give_rows(&shape, one, if is_name { "wrong record type supplied in RETURN NEXT" } else { "returned record type does not match expected record type" })
             }
             Val::Null => {
-                self.rows.push_row(columns.iter().map(|_| Val::Null).collect())
+                self.rows.get_or_insert_default().push_row(columns.iter().map(|_| Val::Null).collect())
             }
             _ => err("42804", "cannot return non-composite value from function returning composite type".to_string()),
         }
@@ -1794,7 +2081,12 @@ impl<'s> Run<'s> {
         let last = unit.sql.len();
         for (i, code) in unit.sql.iter().enumerate() {
             self.frame.line.set(i + 1);
-            let r = self.locked(code, false)?;
+            let mut r = self.locked(code, false)?;
+            if matches!(r.how, How::Simple(_, _, _, _)) && settings::ask(|s| s.watched != 0) {
+                // Whoever watches statements wants a plan.
+                *code.ready.borrow_mut() = None;
+                r = self.locked(code, false)?;
+            }
             let is_result = i + 1 == last && !matches!(self.want.ret, Ty::Void);
             match &r.how {
                 How::Plan(plan) if is_result && plan.has_rows => {
@@ -1827,7 +2119,10 @@ impl<'s> Run<'s> {
                     }
                     watch.done();
                 }
-                How::Simple(_, _, _, _) => {}
+                How::Simple(_, _, _, _) => {
+                    let found = self.eval_ready(code, &r)?;
+                    self.result = Some(found).filter(|_| is_result);
+                }
             }
         }
         Ok(())
@@ -1852,8 +2147,8 @@ impl<'s> Run<'s> {
         if columns.is_empty() && !is_whole && !rows.is_empty() {
             Rc::make_mut(&mut self.want).columns = shape.names.iter().cloned().zip(shape.tys.iter().copied()).collect();
         }
-        if !is_whole && self.rows.is_empty() && shape.tys.iter().zip(&columns).all(|(a, b)| *a == b.1) {
-            self.rows = rows;
+        if !is_whole && self.rows.as_ref().is_none_or(|r| r.is_empty()) && shape.tys.iter().zip(&columns).all(|(a, b)| *a == b.1) {
+            self.rows = Some(Box::new(rows));
             return Ok(());
         }
         rows.each(&mut |row| {
@@ -1877,7 +2172,7 @@ impl<'s> Run<'s> {
                 }
                 out
             };
-            self.rows.push_row(row).map(|()| true)
+            self.rows.get_or_insert_default().push_row(row).map(|()| true)
         })?;
         Ok(())
     }
@@ -1885,9 +2180,8 @@ impl<'s> Run<'s> {
 
 fn check_shape(shape: &Shape, columns: &[(String, Ty)], what: &str) -> Res<()> {
     for (i, (from, (name, to))) in shape.tys.iter().zip(columns).enumerate() {
-        let from = if *from == Ty::Unknown { Ty::Text } else { *from };
-        if from.oid() != to.oid() && !(is_row(from) && is_row(*to)) {
-            let detail = format!("Returned type {} does not match expected type {} in column \"{name}\" (position {}).", from.name(), to.name(), i + 1);
+        if from.oid() != to.oid() && !(is_row(*from) && is_row(*to)) {
+            let detail = format!("Returned type {} does not match expected type {} in column \"{name}\" (position {}).", from.full_name(), to.full_name(), i + 1);
             return err_detail("42804", what.to_string(), detail);
         }
     }
@@ -2002,6 +2296,9 @@ fn read(f: &Function, actual: &[Ty], table: u32) -> Res<Unit> {
             outs.push(slot);
         }
     }
+    if f.language == "plpgsql" && outs.is_empty() && routine::is_any(f.ret) {
+        given.push(("$0".to_string(), real_type(f, f.ret, actual)));
+    }
     if table != 0 || f.ret == routine::TRIGGER {
         for name in ["new", "old"] {
             given.push((name.to_string(), Ty::Record(if table == 0 { 2249 } else { table + 1 })));
@@ -2036,16 +2333,24 @@ fn read(f: &Function, actual: &[Ty], table: u32) -> Res<Unit> {
         plpgsql::read(&f.body, &f.name, given, &aliases, !outs.is_empty() && !f.is_procedure, f.gives_set, is_void)?
     };
     let shapes = body.vars.iter().map(|v: &Decl| if v.ty == Ty::Record(2249) { None } else { shape_of(v.ty, &Val::Null) }).collect();
-    Ok(Unit { body, shapes, shown: RefCell::default(), want: RefCell::default(), coll: 0, args, outs, sql: code })
+    let tys = Rc::new(body.vars.iter().map(|v| v.ty).collect());
+    let is_inlined = is_inlined(f, &code);
+    Ok(Unit { body, shapes: Rc::new(shapes), tys, shown: RefCell::default(), want: RefCell::default(), coll: 0, args, outs, sql: code, is_inlined })
 }
 
 fn unit(s: &Session, f: &Arc<Function>, actual: &[Ty], table: u32, coll: u32) -> Res<Rc<Unit>> {
     let version = s.db.version.load(Ordering::Acquire);
     // One that wasn't decided is as none.
     let coll = if matches!(coll, UNKNOWN | DEFAULT) { 0 } else { coll };
-    let key = (f.id, table, actual.to_vec(), coll);
-    let known = UNITS.with(|u| u.borrow().get(&key).filter(|u| u.1 == version && Arc::ptr_eq(&u.0, f)).map(|u| u.2.clone()));
+    let is_last = |l: &(Arc<Function>, u64, (u32, u32), Vec<Ty>, Rc<Unit>)| l.1 == version && l.2 == (table, coll) && Arc::ptr_eq(&l.0, f) && l.3 == actual;
+    let last = LAST.with(|l| l.borrow().as_ref().filter(|l| is_last(l)).map(|l| l.4.clone()));
+    if let Some(unit) = last {
+        return Ok(unit);
+    }
+    let key = (f.id, table, coll);
+    let known = UNITS.with(|u| u.borrow().get(&key)?.iter().find(|u| u.2 == version && u.0 == actual && Arc::ptr_eq(&u.1, f)).map(|u| u.3.clone()));
     if let Some(unit) = known {
+        LAST.with(|l| *l.borrow_mut() = Some((f.clone(), version, (table, coll), actual.to_vec(), unit.clone())));
         return Ok(unit);
     }
     let unit = Rc::new(match read(f, actual, table) {
@@ -2064,7 +2369,9 @@ fn unit(s: &Session, f: &Arc<Function>, actual: &[Ty], table: u32, coll: u32) ->
         if u.len() > 1000 {
             u.clear();
         }
-        u.insert(key, (f.clone(), version, unit.clone()));
+        let of = u.entry(key).or_default();
+        of.retain(|o| o.2 == version && o.0 != actual);
+        of.push((actual.to_vec(), f.clone(), version, unit.clone()));
     });
     Ok(unit)
 }
@@ -2120,6 +2427,7 @@ pub fn check(s: &mut Session, f: &Arc<Function>) -> Res<()> {
         }
         last = match &r.how {
             How::Plan(plan) if plan.has_rows => Some(plan.tys.clone()),
+            How::Simple(_, ty, _, _) => Some(vec![*ty]),
             _ => None,
         };
     }
@@ -2160,10 +2468,10 @@ fn within<T: Drop>(s: &mut Session, f: Option<&Function>, fixed: Option<Snapshot
         let hint = "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.";
         return err_hint("54001", "stack depth limit exceeded".to_string(), hint);
     }
-    let old = settings::current();
     let changed = f.filter(|f| f.is_definer || !f.settings.is_empty());
+    let old = changed.map(|_| settings::current());
     let noted = changed.filter(|f| !f.settings.is_empty()).map(|_| session::noted());
-    let own = changed.map(|f| dressed(s, f, &old)).transpose();
+    let own = changed.zip(old.as_ref()).map(|(f, old)| dressed(s, f, old)).transpose();
     if let Some((locals, _)) = &noted {
         session::note((locals.clone(), Vec::new()));
     }
@@ -2172,7 +2480,7 @@ fn within<T: Drop>(s: &mut Session, f: Option<&Function>, fixed: Option<Snapshot
     s.is_atomic = is_atomic;
     s.depth += 1;
     let frames = FRAMES.with(|f| f.borrow().len());
-    let counted = f.filter(|f| old.counts_calls > (f.language == "sql") as u8).map(|f| (f.id, crate::tally::enter_call(), crate::explain::clock()));
+    let counted = f.filter(|f| settings::ask(|s| s.counts_calls) > (f.language == "sql") as u8).map(|f| (f.id, crate::tally::enter_call(), crate::explain::clock()));
     let result = go(s);
     if let Some((id, before, start)) = counted {
         crate::tally::leave_call(id, before, crate::explain::since(start));
@@ -2181,25 +2489,14 @@ fn within<T: Drop>(s: &mut Session, f: Option<&Function>, fixed: Option<Snapshot
     s.depth -= 1;
     (s.is_atomic, s.fixed) = was;
     let is_untouched = own.as_ref().is_some_and(settings::is_now);
-    if let Some(f) = changed.filter(|_| !is_untouched) {
+    if let Some((f, old)) = changed.filter(|_| !is_untouched).zip(old.as_ref()) {
         if f.is_definer {
             settings::change(&mut |s| (s.user, s.bounds) = (old.user.clone(), old.bounds));
         }
-        // What the function has set to last stays, unless it failed.
-        let (mut locals, mut kept) = session::noted();
-        for (name, _) in &f.settings {
-            let name = catalog::setting(name).map_or(name.as_str(), |s| s.name);
-            if result.is_err() || !kept.iter().any(|k| k == name) {
-                session::apply(name, old.given(name).map(|v| v.as_str()), false)?;
-                locals.retain(|l| l.0 != name);
-                locals.extend(noted.iter().flat_map(|n| &n.0).filter(|l| l.0 == name).cloned());
-            }
+        if let Some(noted) = noted {
+            session::take_back(&mut f.settings.iter().map(|s| s.0.as_str()), old, noted, result.is_ok())?;
         }
-        if let Some((_, lasting)) = noted {
-            kept.retain(|k| !lasting.contains(k));
-            session::note((locals, [lasting, kept].concat()));
-        }
-    } else if own.is_some() {
+    } else if let Some(old) = old {
         settings::enter(old);
         noted.map_or((), session::note);
     }
@@ -2248,8 +2545,7 @@ pub fn invoke(s: &mut Session, f: &Arc<Function>, args: Vec<Val<'static>>, info:
         let mut run = Run::new(s, unit.clone(), unit.shown(f), want);
         (run.is_sql, run.id) = (is_sql, f.id);
         if is_sql {
-            // PostgreSQL puts one with a single query into the statement that calls it.
-            run.frame.doing.set(if unit.sql.len() == 1 { INLINED } else { "statement" });
+            run.frame.doing.set(if unit.is_inlined { INLINED } else { "statement" });
         }
         run.gives_set = f.gives_set;
         run.is_steady = f.volatile != b'v';
@@ -2264,6 +2560,8 @@ pub fn invoke(s: &mut Session, f: &Arc<Function>, args: Vec<Val<'static>>, info:
                 if e.at > 0 {
                     let text = unit.sql.get(run.frame.line.get().wrapping_sub(1)).map_or(String::new(), |c| c.text.clone());
                     let place = std::mem::take(&mut e.at);
+                    // It is shown in all of the function's text.
+                    let (text, place) = f.body.find(&text).filter(|_| !f.is_bare).map_or((text, place), |i| (f.body.clone(), i + place));
                     let inner = e.inner();
                     (inner.query, inner.at) = (text, place);
                 }
@@ -2285,7 +2583,7 @@ impl Run<'_> {
     fn finish(&mut self, f: &Function) -> Res<Gave> {
         if f.is_procedure {
             let outs = self.out_values()?;
-            return Ok(Gave { value: Val::Null, rows: Shelf::default(), outs });
+            return Ok(Gave { value: Val::Null, rows: None, outs });
         }
         if f.gives_set {
             return Ok(Gave { value: Val::Null, rows: std::mem::take(&mut self.rows), outs: Vec::new() });
@@ -2294,24 +2592,27 @@ impl Run<'_> {
             self.frame.doing.set(CASTING);
         }
         let value = self.one_value()?;
-        Ok(Gave { value, rows: Shelf::default(), outs: Vec::new() })
+        Ok(Gave { value, rows: None, outs: Vec::new() })
     }
 
     fn sql_result(&mut self) -> Res<Gave> {
-        let mut rows = std::mem::take(&mut self.rows);
+        let rows = std::mem::take(&mut self.rows);
         if self.gives_set {
             return Ok(Gave { value: Val::Null, rows, outs: Vec::new() });
         }
         if self.want.ret == Ty::Void {
-            return Ok(Gave { value: Val::text(String::new()), rows: Shelf::default(), outs: Vec::new() });
+            return Ok(Gave { value: Val::text(String::new()), rows: None, outs: Vec::new() });
         }
-        let row = rows.get(0)?;
+        if let Some((value, _)) = self.result.take() {
+            return Ok(Gave { value, rows: None, outs: Vec::new() });
+        }
+        let row = rows.map(|mut r| r.get(0)).transpose()?.flatten();
         let value = match &row {
             None => Val::Null,
             Some(row) if is_row(self.want.ret) => List::row(self.want.columns.iter().map(|c| c.1).collect(), row.clone()),
             Some(row) => row.first().cloned().unwrap_or(Val::Null),
         };
-        Ok(Gave { value, rows: Shelf::default(), outs: row.unwrap_or_default() })
+        Ok(Gave { value, rows: None, outs: row.unwrap_or_default() })
     }
 }
 
@@ -2323,7 +2624,8 @@ pub fn run_block(s: &mut Session, text: &str) -> Res<()> {
         Err(e) => return Err(at_source(s, e, text, name)),
     };
     let shapes = body.vars.iter().map(|v| if v.ty == Ty::Record(2249) { None } else { shape_of(v.ty, &Val::Null) }).collect();
-    let unit = Rc::new(Unit { body, shapes, shown: RefCell::default(), want: RefCell::default(), coll: 0, args: Vec::new(), outs: Vec::new(), sql: Vec::new() });
+    let tys = Rc::new(body.vars.iter().map(|v| v.ty).collect());
+    let unit = Rc::new(Unit { body, shapes: Rc::new(shapes), tys, shown: RefCell::default(), want: RefCell::default(), coll: 0, is_inlined: false, args: Vec::new(), outs: Vec::new(), sql: Vec::new() });
     let is_atomic = if s.depth > 0 { s.is_atomic } else { s.is_explicit() };
     within(s, None, None, is_atomic, |s| {
         let mut run = Run::new(s, unit.clone(), name.into(), Rc::new(Want { ret: Ty::Void, columns: Vec::new() }));
@@ -2346,8 +2648,10 @@ pub fn at_source(s: &Session, e: Box<PgErr>, body: &str, name: &str) -> Box<PgEr
         return e;
     }
     let text = s.peer.doing.lock().query.clone();
+    // PostgreSQL tells no place for these.
+    let is_unplaced = e.msg.ends_with("parameters specified for RAISE");
     match text.find(body) {
-        Some(start) if s.depth == 0 && !body.is_empty() => e.at = start + place,
+        Some(start) if s.depth == 0 && !body.is_empty() && !is_unplaced => e.at = start + place,
         _ => {
             let line = text_part(body, 0, (place - 1).min(body.len())).bytes().filter(|b| *b == b'\n').count() + 1;
             e.inner().context.push(format!("compilation of PL/pgSQL function \"{name}\" near line {line}"));
@@ -2436,6 +2740,7 @@ fn fire_deeper(s: &mut Session, event: &Event) -> Res<Option<Vec<Val<'static>>>>
     within(s, Some(&f), None, true, |s| {
         let mut run = Run::new(s, unit.clone(), unit.shown(&f), Rc::new(Want { ret: Ty::Record(2249), columns: Vec::new() }));
         run.id = f.id;
+        run.event = Some((table.clone(), [event.places.1, event.places.0]));
         let row = |r: &Option<Vec<Val<'static>>>| r.as_ref().map_or(Val::Null, |r| List::row(table.tys.clone(), r.clone()));
         let mut new = event.new.clone();
         if let (b'b', Some(new)) = (t.timing, &mut new) {
@@ -2464,7 +2769,7 @@ fn fire_deeper(s: &mut Session, event: &Event) -> Res<Option<Vec<Val<'static>>>>
             word(&table.name),
             Val::text(catalog::schema_name(table.schema).unwrap_or_default()),
             Val::Int(args.len() as i64),
-            Val::List(Arc::new(List { tys: vec![Ty::Text], dims: if args.is_empty() { Vec::new() } else { vec![(args.len() as i64, 0)] }, vals: args })),
+            if args.is_empty() { Val::Null } else { Val::List(Arc::new(List { tys: vec![Ty::Text], dims: vec![(args.len() as i64, 0)], vals: args })) },
         ];
         for (i, v) in given.into_iter().enumerate() {
             *at_mut(&mut run.vals, i) = v;
@@ -2501,6 +2806,7 @@ impl Run<'_> {
             Val::List(l) if is_row(ty) => l,
             _ => return err("42804", "cannot return non-composite value from function returning composite type".to_string()),
         };
+        self.frame.doing.set(LEAVING);
         let columns: Vec<(String, Ty)> = event.table.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
         let shape = Shape { names: Vec::new(), tys: l.tys.clone() };
         check_shape(&shape, &columns, "returned row structure does not match the structure of the triggering table")?;

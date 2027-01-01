@@ -37,3 +37,4 @@ copy settings "select name, setting, unit, category, short_desc, context, vartyp
 copy waits "select type, name, description from pg_wait_events order by type collate \"C\", name collate \"C\""
 copy keywords "select * from pg_get_keywords() order by 1"
 copy defaults "select oid, pg_get_expr(proargdefaults, 0) from pg_proc where pronargdefaults > 0 order by 1"
+copy bodies "select oid, pg_get_function_sqlbody(oid) from pg_proc where prosqlbody is not null order by 1"

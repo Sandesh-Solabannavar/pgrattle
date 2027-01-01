@@ -1,0 +1,88 @@
+-- Definitions of views as PostgreSQL prints them, and what views and tables refuse to hold.
+\set VERBOSITY terse
+create sequence s1;
+select last_value,is_called from s1;
+create table ct1 as select row(1,2);
+create view v3 as select row(1,2) r;
+create view v4 as with x as (insert into ct2 values(1) returning *) select * from x;
+create table j1(i int, t text); create table j2(i int, k int); insert into j1 values(1,'one'); insert into j2 values(1,2);
+create view v5 as select row_to_json(x.*) from j1 join j2 using(i) as x; select * from v5;
+\d+ v5
+create view v6 as select row(row(row(1))) = any (select row(row(1))) q; select * from v6; select row(row(row(1))) = any (select row(row(1))); 
+\d+ v6
+select n from (values ('a'::name),('B'),('b'),('A')) v(n) order by n::text;
+select max(n::text) from (values ('a'::name),('B'),('b'),('A')) v(n);
+select n from (values ('a'::name),('B'),('b'),('A')) v(n) order by n;
+create table cc as select 'a'::name::text as x, 'a'::name y; \d cc
+create view v11 as select a.x, b.x from (select 1 x, 2 y) a, (select 1 x) b;
+create table g(a int,b int,c int); insert into g values(1,1,1),(1,2,3),(2,2,3);
+select row(a,b), count(*) from g group by row(a,b) order by 1;
+select a, count(*) from g group by row(a,b) order by 1;
+select a,b, count(*) from g group by grouping sets((a,(a,b)),c) order by 1,2,3;
+select a,b, count(*) from g group by grouping sets(row(a,b)) order by 1,2;
+select a,b, grouping(a,b),count(*) from g group by rollup((a,(b,c))) order by 1,2,3,4;
+select a,b, grouping(a,b),count(*) from g group by (a,(b,c)) order by 1,2;
+select a,b, count(*) from g group by a,b,grouping sets(a) order by 1,2;
+select a,grouping(a), count(*) from g group by grouping sets(a) order by 1,2;
+create view vg as select a,grouping(a), count(*) from g group by grouping sets(a);
+create view vg2 as select a,grouping(a), count(*) from g group by grouping sets(());
+create view vg3 as select count(*) from g group by grouping sets(());
+create view vg4 as select count(*) from g group by distinct a, grouping sets(b,b);
+create view vg5 as select count(*) from g group by a, ();
+create view vg6 as select count(*) from g group by rollup((a,(b,c)),(c)), cube(a,(b));
+select pg_get_viewdef('vg'); select pg_get_viewdef('vg3'); select pg_get_viewdef('vg4'); select pg_get_viewdef('vg5'); select pg_get_viewdef('vg6');
+create table e1(id int, code text);
+create view y1 as select 1 from e1 full join (select * from e1 t1 join e1 t2 join e1 t3 on t2.id = t3.id on true where false) s on true where false;
+select pg_get_viewdef('y1');
+create view y2 as SELECT count(*) FROM (SELECT DISTINCT id, code, id FROM e1) ss; select pg_get_viewdef('y2');
+create type ct as (r float8, i float8); create domain dct as ct;
+create function mkc(r float8, i float8) returns dct language sql as 'select row(r,i)';
+create view y3 as select * from mkc(1,2) m; select pg_get_viewdef('y3');
+create view y4 as select m, m is not null from mkc(1,2) m; select pg_get_viewdef('y4');
+create view y5 as WITH RECURSIVE y (id) AS (VALUES (1)), x (id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5) SELECT * FROM x; select pg_get_viewdef('y5');
+create view y8 as select '-2562047788:00:54.775808'::interval i, interval '-178956970 years -7 mons -2147483648 days -2562047788:00:54.775808' j; select pg_get_viewdef('y8');
+create view y9 as select distinct on (r.id) r.* from e1 r order by r.id, r.code; select pg_get_viewdef('y9');
+create view y10 as select * from (values (row(1,'a'),2)) v(a,b), lateral (select 1) s; 
+create view y12 as with t(a) as materialized (values (row(1,2)),(row(null,null))) select a is null q from t; select pg_get_viewdef('y12'); select * from y12;
+create view y13 as with recursive t(id,path) as (values(1,array[]::integer[]) union all select id+1, path||id from t where id<4) select * from t; select pg_get_viewdef('y13');
+create table l1(a numeric, b text); create view y14 as select a, a::numeric(16,4) as a1, b::char(14), b::varchar(3)||'x' from l1; select pg_get_viewdef('y14');
+\d y14
+set intervalstyle=postgres_verbose; set datestyle='postgres, mdy';
+create view y15 as select interval '1 day -2:03:04.5' a, interval '-1 year -2 mons +3 days' b, timestamptz '2020-01-02 03:04:05.67+00' c, interval(3) '1.23456' d;
+select * from y15; select pg_get_viewdef('y15'); set intervalstyle=sql_standard; create view y16 as select interval '1 day -2:03:04.5' a, interval '-1 year -2 mons +3 days' b, interval '1 year -3 days' c; select * from y16;
+set intervalstyle=iso_8601; create view y17 as select interval '1 day -2:03:04.5' a, interval '-1 year -2 mons +3 days' b, interval '1 year -3 days' c; select * from y16; reset intervalstyle; select * from y17; select * from y16; select * from y15;
+select pg_get_viewdef('y16');
+create type wcomp as (r float8, i float8);
+select pg_typeof(m), m, m is not null from wmk(1,2) m;
+create view wv1 as select m, m is not null from wmk(1,2) m;
+\d wv1
+create table wt(q1 int8, q2 int8);
+insert into wt values (123,456),(1,2);
+create view wv2 as select * from wt i8 where i8 in (row(123,456)::wt, '(4567890123456789,123)');
+select pg_get_viewdef('wv2'); select * from wv2;
+prepare wp(wt) as select * from wt i8 where i8 in ($1, '(1,2)');
+execute wp('(123,456)');
+create domain wjs as text;
+create view wv4 as select null::int, 42 as b union all select null, 43 union all select 'a'::text::int as c, q1 from wt;
+select pg_get_viewdef('wv4');
+create view wv5 as select x from (select null::int as x union all select null union all select 5::int) s;
+select pg_get_viewdef('wv5');
+create function wdf(variadic a int[] default array[]::int[]) returns int language sql as 'select cardinality($1)';
+create view wv6 as select wdf(), wdf(1,2);
+select pg_get_viewdef('wv6'); select * from wv6;
+create view wv7 as select first_value(q1) over (order by q1::float4 range between 'inf' preceding and 1.1 following) from wt;
+select pg_get_viewdef('wv7');
+create view wv8 as select 'infinity'::float4 + 1, xmlelement(name foo, xmlattributes(q1 as a)), xmlserialize(content q1::text::xml as text) from wt;
+select pg_get_viewdef('wv8');
+create type one1 as (a int); create function of1() returns one1 language sql as 'select row(5)::one1';
+create function ofs() returns setof one1 language sql as 'select row(g)::one1 from generate_series(1,2) g';
+create function take(one1) returns int language sql as 'select $1.a * 10';
+select m, pg_typeof(m), take(m), m.a, (m).a from of1() m; select m, pg_typeof(m), take(m) from ofs() m; select m, pg_typeof(m) from ofs() with ordinality m;
+select m, m is null from generate_series(1,2) g left join of1() m on g = 2 order by g;
+create view ov as select m, take(m) as t from ofs() m; select * from ov; select pg_get_viewdef('ov');
+select row_to_json(m) from ofs() m; select m from jsonb_populate_record(null::one1, '{"a":7}') m; select pg_typeof(m) from jsonb_populate_record(null::one1, '{"a":7}') m;
+drop type one1 cascade;
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING varchar(3) DEFAULT 'toolong'::varchar(10) ON EMPTY);
+create view jv2 as SELECT JSON_QUERY(jsonb '"aaa"', '$.a' RETURNING char(2) OMIT QUOTES DEFAULT '"bb"'::jsonb ON EMPTY); select * from jv2; select pg_get_viewdef('jv2');
+select -1e7/3, -5e0/2, -5./2, -(1e2)/3, -0x10/3, - 7/2, pg_typeof(-1e2), pg_typeof(-5.), 2-1e0/2;
+create view neg as select -1e7/3 as a, -5e0/2 as b, -5./2 as c, - 7/2 as d, -(1e2) as e; select * from neg; select pg_get_viewdef('neg');

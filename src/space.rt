@@ -1,6 +1,5 @@
-//! Tablespaces, as far as they are defined, and which relations are said to be in one.
-// shortcut: all rows stay in the server's own folder, whatever a tablespace's location. Give each heap a file there if
-// someone has to spread a database over several disks.
+//! Tablespaces, and which relations are in one. Each has one file for the pages of all of them, in its folder, which a link
+//! in the data folder leads to. Pages move there at the next checkpoint, whoever has asked for that.
 
 use crate::ast::{Kind, Name};
 use crate::catalog;
@@ -10,12 +9,26 @@ use crate::roles;
 use crate::session::Session;
 use crate::settings;
 use crate::things::{self, Sort, Thing};
-use crate::types::{Res, err, err_detail, err_hint, unsupported};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::store::Store;
+use crate::types::{PgErr, Res, err, err_detail, err_hint, unsupported};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Whether any tablespace was ever made. Until then, everything is where it always is.
 pub static HAS_SPACES: AtomicBool = AtomicBool::new(false);
+
+/// What PostgreSQL calls its folder in a tablespace, by its version.
+pub const OWN: &str = "PG_18_202506291";
+
+/// Held while a tablespace is made or dropped, so that no checkpoint takes its files for those of one that has gone.
+static DOOR: Mutex<()> = Mutex::new(());
+
+/// Links from the last start without a file, which are those of tablespaces that a crash kept from being made, or of older ones.
+static LEFT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 pub const DEFAULT: u32 = 1663;
 const GLOBAL: u32 = 1664;
@@ -40,7 +53,7 @@ pub struct MoveAll {
     pub to: String,
 }
 
-fn needed(name: &str) -> Res<u32> {
+pub fn needed(name: &str) -> Res<u32> {
     things::needed(Sort::Space, &Name::plain(name))
 }
 
@@ -57,6 +70,11 @@ pub fn check_setting(name: &str, value: &str) -> Res<()> {
         "default_table_access_method" if value.is_empty() => bad(format!("\"{name}\" cannot be empty.")),
         "default_table_access_method" if things::find(Sort::Method, None, value)?.is_none() => bad(format!("Table access method \"{value}\" does not exist.")),
         "default_table_access_method" => table_method(value).map(|_| ()),
+        "temp_tablespaces" => settings::split_path(value).iter().filter(|n| !n.is_empty()).try_for_each(|n| match needed(n)? {
+            GLOBAL => not_shared(),
+            id if id == usual() => Ok(()),
+            id => roles::check(id, b'C', 0),
+        }),
         "default_tablespace" if !value.is_empty() && things::find(Sort::Space, None, value)?.is_none() => bad(format!("Tablespace \"{value}\" does not exist.")),
         _ => Ok(()),
     }
@@ -75,6 +93,12 @@ fn plain(id: u32) -> u32 {
     if id == usual() { 0 } else { id }
 }
 
+/// Has something new go to a tablespace's file right away.
+fn go_to(heap: &crate::heap::Heap, space: u32) {
+    let space = if space == 0 { usual() } else { space };
+    heap.go_to(crate::store::get().map_or(0, |s| s.area(space)));
+}
+
 fn name_of(id: u32) -> String {
     match if id == 0 { usual() } else { id } {
         DEFAULT => "pg_default".to_string(),
@@ -88,17 +112,30 @@ fn not_shared<T: Drop>() -> Res<T> {
 }
 
 fn where_is(t: &Thing) -> String {
-    let link = format!("pg_tblspc/{}", t.id);
-    if t.part("location").is_empty() {
-        return link;
-    }
     // A backup may have been told to put it elsewhere, which is what its link then says.
-    let folder = db::cluster().map_or("", |c| c.folder.as_str());
-    std::fs::read_link(format!("{folder}/{link}")).map_or(t.part("location").to_string(), |p| p.to_string_lossy().to_string())
+    target(t.id).unwrap_or(if t.part("location").is_empty() { format!("pg_tblspc/{}", t.id) } else { t.part("location").to_string() })
 }
 
-/// All that users made, and where each is.
+/// Where a tablespace's link leads.
+#[unconfined]
+fn target(id: u32) -> Option<String> {
+    let folder = db::cluster().map_or("", |c| c.folder.as_str());
+    fs::read_link(format!("{folder}/pg_tblspc/{id}")).ok().map(|p| p.to_string_lossy().to_string())
+}
+
+/// All that a backup needs, and where each is: those that users made, and those that were dropped while someone still needs
+/// their files.
 pub fn every() -> Vec<(u32, String)> {
+    let mut out = known();
+    for area in crate::store::get().map_or(Vec::new(), |s| s.areas()) {
+        if !out.iter().any(|s| s.0 == area.id) {
+            out.push((area.id, target(area.id).unwrap_or(format!("pg_tblspc/{}", area.id))));
+        }
+    }
+    out
+}
+
+fn known() -> Vec<(u32, String)> {
     db::the().all().into_iter().filter_map(|o| if let Object::Thing(t) = o { Some(t) } else { None }).filter(|t| t.sort == Sort::Space).map(|t| (t.id, where_is(&t))).collect()
 }
 
@@ -126,6 +163,174 @@ fn with_options(old: &str, options: &[(String, Option<String>)]) -> Res<String> 
         }
     }
     Ok(if all.is_empty() { String::new() } else { format!("{{{}}}", all.join(",")) })
+}
+
+/// The folder for a tablespace's file, by way of the link.
+fn folder_of(data: &str, id: u32) -> String {
+    format!("{data}/pg_tblspc/{id}/{OWN}")
+}
+
+/// Goes on with all files that tablespaces have.
+#[unconfined]
+pub fn open(data: &str, store: &Store) -> Res<()> {
+    let failed = |e: io::Error| PgErr::new("58030", format!("could not open the files of the tablespaces: {e}"));
+    let links = match fs::read_dir(format!("{data}/pg_tblspc")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        links => links.map_err(failed)?,
+    };
+    for link in links {
+        let Ok(id) = link.map_err(failed)?.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let folder = folder_of(data, id);
+        let mut has_file = false;
+        // If a file is missing that has pages, that is found out soon.
+        for file in fs::read_dir(&folder).into_iter().flatten() {
+            let name = file.map_err(failed)?.file_name().to_string_lossy().to_string();
+            if let Some(number) = name.strip_prefix("pages-").and_then(|n| n.parse::<usize>().ok()) {
+                has_file = true;
+                store.open_area(id, &folder, Some(number)).or_else(|e| err("58030", format!("could not open file \"{folder}/{name}\": {e}")))?;
+            }
+        }
+        HAS_SPACES.store(true, Ordering::Relaxed);
+        if !has_file {
+            LEFT.lock().push(id);
+        }
+    }
+    Ok(())
+}
+
+/// Makes a tablespace's folder, the link to it and its file.
+#[unconfined]
+fn make(data: &str, id: u32, location: &str, is_new: bool) -> Res<()> {
+    let Some(store) = crate::store::get() else { return Ok(()) };
+    let failed = |what: &str, path: &str, e: io::Error| PgErr::new(if e.kind() == io::ErrorKind::PermissionDenied { "42501" } else { "58030" }, format!("could not {what} \"{path}\": {}", crate::system::os_error(&e)));
+    let all = format!("{data}/pg_tblspc");
+    let link = format!("{all}/{id}");
+    let has_link = fs::symlink_metadata(&link).is_ok();
+    let place = if location.is_empty() || has_link { link.clone() } else { location.to_string() };
+    let own = format!("{place}/{OWN}");
+    let make_folder = |path: &str| fs::DirBuilder::new().mode(0o700).create(path);
+    if !fs::exists(&all).unwrap_or(false) {
+        make_folder(&all).map_err(|e| failed("create directory", &all, e))?;
+    }
+    // A backup brings an empty one.
+    let is_there = fs::exists(&own).unwrap_or(false);
+    if is_there && (is_new || fs::read_dir(&own).is_ok_and(|mut f| f.next().is_some())) {
+        return err("55006", format!("directory \"{own}\" already in use as a tablespace"));
+    }
+    // The link comes first, so that after a crash the next start finds what there is.
+    let result = (|| {
+        if location.is_empty() && !has_link {
+            make_folder(&link).map_err(|e| failed("create directory", &link, e))?;
+        } else if !has_link {
+            std::os::unix::fs::symlink(location, &link).map_err(|e| failed("create symbolic link", &link, e))?;
+        }
+        File::open(&all).and_then(|f| crate::store::keep(&f)).map_err(|e| failed("fsync file", &all, e))?;
+        if !is_there {
+            make_folder(&own).map_err(|e| failed("create directory", &own, e))?;
+        }
+        File::open(&place).and_then(|f| crate::store::keep(&f)).map_err(|e| failed("fsync file", &place, e))?;
+        store.open_area(id, &folder_of(data, id), None).map_err(|e| failed("create a file in", &own, e))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir(&own);
+        if !has_link {
+            let _ = unlink(&link);
+        }
+    }
+    result
+}
+
+/// Takes away what leads to a tablespace, which may be the folder itself.
+#[unconfined]
+fn unlink(link: &str) -> io::Result<()> {
+    fs::remove_file(link).or_else(|_| fs::remove_dir(link))
+}
+
+/// Takes away the file and folder of a tablespace that has no pages any more. Says whether there are none.
+#[unconfined]
+fn unmake(store: &Store, data: &str, id: u32) -> bool {
+    let Some(area) = store.close_area(id) else { return store.area(id) == 0 };
+    let link = format!("{data}/pg_tblspc/{id}");
+    let gone = area.file.remove().and_then(|()| fs::remove_dir(&area.folder)).and_then(|()| unlink(&link));
+    if let Err(e) = gone.and_then(|()| crate::store::keep(&File::open(format!("{data}/pg_tblspc"))?)) {
+        crate::journal::report("WARNING", &PgErr::new("58030", format!("could not remove directory \"{}\": {e}", area.folder)));
+    }
+    true
+}
+
+/// Has each table and index go to the file of the tablespace that it is in now. A checkpoint begins with that.
+pub fn settle(cluster: &db::Cluster) {
+    // Those whose files couldn't be made. That is told once.
+    static WITHOUT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let Some(store) = crate::store::get().filter(|_| HAS_SPACES.load(Ordering::Relaxed)) else { return };
+    let _door = DOOR.lock();
+    let (mut areas, mut usual) = (HashMap::new(), HashMap::new());
+    let all: Vec<Object> = cluster.shared_objects();
+    for o in &all {
+        match o {
+            Object::Thing(t) if t.sort == Sort::Space => {
+                if store.area(t.id) == 0 && !WITHOUT.lock().contains(&t.id) {
+                    if let Err(e) = make(&cluster.folder, t.id, t.part("location"), false) {
+                        WITHOUT.lock().push(t.id);
+                        let detail = format!("What is in tablespace \"{}\" stays in the data directory.", t.name);
+                        crate::journal::report("WARNING", &PgErr { detail: Some(detail), ..*e });
+                    }
+                }
+                areas.insert(t.id, store.area(t.id));
+            }
+            Object::Database(d) => _ = usual.insert(d.id, d.space),
+            _ => {}
+        }
+    }
+    let area = |space: u32| areas.get(&space).copied().unwrap_or(0);
+    for db in cluster.databases() {
+        let own = usual.get(&db.id).copied().unwrap_or(0);
+        for (t, places) in db.placed_tables() {
+            let mut places = places.into_iter().map(|p| area(if p == 0 { own } else { p }));
+            t.heap.go_to(places.next().unwrap_or(0));
+            t.indexes.iter().zip(places).for_each(|(i, area)| i.tree.heap.go_to(area));
+        }
+    }
+}
+
+/// Removes the files of tablespaces that have gone. A checkpoint ends with that.
+#[unconfined]
+pub fn tidy(cluster: &db::Cluster) {
+    let Some(store) = crate::store::get().filter(|_| HAS_SPACES.load(Ordering::Relaxed)) else { return };
+    let _door = DOOR.lock();
+    let known: HashSet<u32> = cluster.shared_objects().iter().map(|o| o.id()).collect();
+    for area in store.areas().iter().filter(|a| !known.contains(&a.id)) {
+        unmake(store, &cluster.folder, area.id);
+    }
+    for id in std::mem::take(&mut *LEFT.lock()).into_iter().filter(|id| !known.contains(id)) {
+        let _ = fs::remove_dir(folder_of(&cluster.folder, id));
+        let _ = unlink(&format!("{}/pg_tblspc/{id}", cluster.folder));
+    }
+}
+
+/// How many bytes a tablespace that a user made has on disk.
+pub fn size(id: u32) -> Option<i64> {
+    let areas = crate::store::get()?.areas();
+    areas.iter().find(|a| a.id == id).map(|a| a.file.about().map_or(0, |a| a.0.cast_signed()))
+}
+
+/// The next of the tablespaces for what is temporary, or 0 for the database's.
+fn temporary() -> u32 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if !HAS_SPACES.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let names = settings::split_path(&settings::current().get("temp_tablespaces").unwrap_or_default());
+    let known = names.iter().filter_map(|n| things::find(Sort::Space, None, n).ok().flatten()).filter(|id| *id != GLOBAL);
+    let may: Vec<u32> = known.map(plain).filter(|id| *id == 0 || roles::check(*id, b'C', 0).is_ok()).collect();
+    may.get(NEXT.fetch_add(1, Ordering::Relaxed) % may.len().max(1)).copied().unwrap_or(0)
+}
+
+/// The folder for a temporary file, unless it is the data folder.
+pub fn temporary_folder() -> Option<String> {
+    let id = Some(temporary()).filter(|id| *id != 0)?;
+    crate::store::get()?.areas().iter().find(|a| a.id == id).map(|a| a.folder.clone())
 }
 
 impl Session {
@@ -182,6 +387,16 @@ impl Session {
             parts.push(("spcoptions", options));
         }
         let id = self.db.new_oids(1);
+        if !is_in_place {
+            if let Err(e) = fs::set_permissions(location, fs::Permissions::from_mode(0o700)) {
+                return err("42501", format!("could not set permissions on directory \"{location}\": {}", crate::system::os_error(&e)));
+            }
+            if std::path::Path::new(location).starts_with(&self.db.folder) {
+                self.tell("WARNING", "42P17", "tablespace location should not be inside the data directory".to_string());
+            }
+        }
+        let _door = DOOR.lock();
+        make(&self.db.folder, id, location, true)?;
         let parts = parts.into_iter().map(|(n, v)| (n.to_string(), v)).collect();
         self.add(Object::Thing(Arc::new(Thing { id, sort: Sort::Space, schema: 0, name: name.to_string(), owner, parts, needs: Vec::new(), with: Vec::new(), rights: None })))?;
         Ok(tag)
@@ -199,6 +414,9 @@ impl Session {
             self.notice(format!("{msg}, skipping"));
             return Ok(tag);
         };
+        if self.hold(id, ALONE)? && self.db.object(id).is_none() {
+            return err("42704", format!("tablespace \"{name}\" does not exist"));
+        }
         let Some(o) = self.db.object(id).filter(|_| id >= FIRST_OID) else { return err("42501", format!("permission denied for tablespace {name}")) };
         self.check_owns(&o)?;
         // Partitioned relations have no rows that would be there.
@@ -213,6 +431,22 @@ impl Session {
         if !inside.is_empty() || self.db.all().into_iter().any(is_usual) {
             return err("55000", format!("tablespace \"{name}\" is not empty"));
         }
+        // What was moved out of it or dropped may still have pages there.
+        for _ in 0..2 {
+            let is_done = {
+                let _door = DOOR.lock();
+                let is_done = crate::store::get().is_none_or(|store| unmake(store, &self.db.folder, id));
+                if is_done {
+                    self.remove(id)?;
+                }
+                is_done
+            };
+            if is_done {
+                return Ok(tag);
+            }
+            self.db.checkpoint(true).or_else(|e| err("58030", format!("could not make a checkpoint: {e}")))?;
+        }
+        // A backup or an older transaction needs them, so its file goes when a later checkpoint finds none.
         self.remove(id)?;
         Ok(tag)
     }
@@ -255,8 +489,24 @@ impl Session {
     }
 
     pub fn put_into_space(&mut self, relation: u32, space: u32) -> Res<()> {
-        let is_there = self.db.place_of(relation) == space;
-        if is_there { Ok(()) } else { self.set_comment(PLACE, relation, 0, Some(space.to_string()).filter(|_| space != 0).as_deref()) }
+        if self.db.place_of(relation) == space {
+            return Ok(());
+        }
+        if self.hold(space, crate::heap::READ)? && self.db.object(space).is_none() {
+            return err("42704", format!("tablespace with OID {space} does not exist"));
+        }
+        self.set_comment(PLACE, relation, 0, Some(space.to_string()).filter(|_| space != 0).as_deref())
+    }
+
+    /// Has an index go to where it will be before it is built, so that nothing of it has to move.
+    pub fn lead(&self, index: &crate::heap::Index, said: Option<&str>, is_temporary: bool) -> Res<()> {
+        if HAS_SPACES.load(Ordering::Relaxed) && !is_temporary {
+            go_to(&index.tree.heap, match said {
+                Some(name) => self.space_for(name, false)?,
+                None => self.usual_space(0, false)?,
+            });
+        }
+        Ok(())
     }
 
     /// Finds the places of a table and its indexes, as far as they are new, and forgets what was noted of indexes that
@@ -293,18 +543,20 @@ impl Session {
             let parent = new.kin.parents.first().filter(|_| new.kin.bound.is_some()).map_or(0, |p| self.db.place_of(*p));
             let space = match said(0) {
                 Some(name) => self.space_for(name, is_split)?,
-                None if new.is_temporary => 0,
+                None if new.is_temporary => temporary(),
                 None => self.usual_space(parent, is_split)?,
             };
             self.put_into_space(new.id, space)?;
+            go_to(&new.heap, space);
         }
         for index in new.indexes.iter().filter(|i| !old.as_ref().is_some_and(|o| o.indexes.iter().any(|n| n.id == i.id))) {
             let space = match said(index.id) {
                 Some(name) => self.space_for(name, is_split)?,
-                None if new.is_temporary => 0,
+                None if new.is_temporary => temporary(),
                 None => self.usual_space(self.db.place_of(index.parent), is_split)?,
             };
             self.put_into_space(index.id, space)?;
+            go_to(&index.tree.heap, space);
         }
         Ok(())
     }

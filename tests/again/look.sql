@@ -46,3 +46,15 @@ select * from noted where id = 2500;
 select count(*), max(id), count(distinct m) from noted;
 \c postgres
 select xmin, count(*), min(a), max(a) from versions group by xmin order by min(a);
+set enable_seqscan = off; set enable_bitmapscan = off;
+explain (costs off) select * from conditions where s in ('a', 'b') order by id;
+explain (costs off) select * from conditions where n not in (1, 2.5) order by id;
+explain (costs off) select * from conditions where v like 'a%' order by id;
+explain (costs off) select * from conditions where s not ilike 'a%' order by id;
+explain (costs off) select * from conditions where s is not distinct from 'x' order by id;
+explain (costs off) select * from conditions where r && int4range(1, 3) and a @> array[1, 2] order by id;
+explain (costs off) select * from conditions where s similar to 'a%' order by id;
+explain (costs off) select * from conditions order by (s in ('a', 'b'));
+begin; insert into conditions values (1, 'a') on conflict (id) where s in ('a', 'b') do nothing; rollback;
+select * from calls.v; begin; insert into calls.t values (2) returning *; rollback;
+select pg_get_viewdef('calls.v'::regclass), pg_get_indexdef('calls.t_f_idx'::regclass);

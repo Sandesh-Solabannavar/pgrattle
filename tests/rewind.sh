@@ -46,6 +46,9 @@ is "a new copy is as good" "$(copy $a 5543)" ""; start 5543; reached $a 5543; is
 at $b -c "select pg_promote()" > /dev/null; at $a -c "insert into log(b) values ('lost')" -c checkpoint; stop $a
 is "a checkpoint came after" "$(rewind $a $b | sed 's/[0-9A-F]*\/[0-9A-F]*/X/g; s/timeline [0-9]*/timeline N/')" $'pgrattle: the target server made a checkpoint at X on timeline N, after the servers diverged at X, so what it had there is gone\nMake a new copy of the source server with pg_basebackup.'
 start $a; is "and nothing changed" "$(at $a -c "select count(*) from log where b = 'lost'")" 1
+# What the old primary wrote after they parted is no base for an incremental backup of the new one.
+rm -rf "$d/5543"; is "a copy of the old one" "$(copy $a 5543)" ""
+is "nothing goes on from it" "$("$bin/pg_basebackup" -h 127.0.0.1 -p $b -U postgres -D "$d/more" -i "$d/5543/backup_manifest" 2>&1 | sed -n 's/.*ERROR/ERROR/; s/[0-9A-F]*\/[0-9A-F]*/X/g; s/timeline [0-9]*/timeline N/; 1p')" "ERROR:  manifest requires WAL from final timeline N ending at X, but this server switched timelines at X"
 rm -rf "$d/5543"; "$binary" init "$d/5543" > /dev/null 2>&1; is "another system" "$(rewind 5543 $b)" "pgrattle: source and target clusters are from different systems"
 grep -a "panicked\|LOSSY\|PANIC" "$d"/*.log && failed=1
 [[ $failed == 0 ]] && echo "rewind: passed" || { echo FAILED; exit 1; }

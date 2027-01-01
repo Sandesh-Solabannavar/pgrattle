@@ -8,7 +8,7 @@ use crate::derive::{Finish, State, UNKNOWN, is_collatable, keyed, marked, peeled
 use crate::eval::{CallInfo, F};
 use crate::funcs::{self, AggF, SetF};
 use crate::locals::Prefer;
-use crate::plan::{Binder, Level, Query};
+use crate::plan::{Binder, Level, Plan, Query};
 use crate::safe::{at, at_mut, check_stack, part};
 use crate::types::{FULL, NUMERIC, REGCLASS, Res, Ty, Val, cast, err, err_detail, err_hint, is_same_value, placed, unsupported};
 use std::sync::Arc;
@@ -27,6 +27,34 @@ pub enum Pick {
     /// `pg_column_size` and `pg_column_compression` of a column, which look at how its row has it.
     Size(Ty),
     Method,
+    /// The second of two, in which the first one's value stands for each `Held` of the same number.
+    Once(u32),
+    Held(u32),
+}
+
+/// Something that is used several times, and what to do with what that makes. A value that may change is computed only once.
+fn held(x: X) -> (X, impl FnOnce(X) -> Res<X> + Drop) {
+    let (shown, kept) = if is_volatile(&x) { (X::Pick(Pick::Held(0), Vec::new()), Some(x)) } else { (x, None) };
+    (shown, move |whole| {
+        let Some(x) = kept else { return Ok(whole) };
+        // The number is above those of any within, and the same each time, so that `GROUP BY` finds the same expression.
+        let mut n = 0;
+        [&x, &whole].iter().for_each(|x| walk(x, &mut |x| if let X::Pick(Pick::Once(m), _) = x { n = n.max(*m) }));
+        let whole = put_held(&whole, 0, &X::Pick(Pick::Held(n + 1), Vec::new()))?;
+        Ok(X::Pick(Pick::Once(n + 1), vec![x, whole]))
+    })
+}
+
+/// Puts something in the place of each `Held` of a number.
+pub fn put_held(whole: &X, n: u32, value: &X) -> Res<X> {
+    rewrite(whole, &mut |x| {
+        Ok(match x {
+            X::Pick(Pick::Held(m), _) if *m == n => Some(value.clone()),
+            // A function's argument may have come to be in one of the same number, but has nothing of it.
+            X::Pick(Pick::Once(m), _) if *m == n => Some(x.clone()),
+            _ => None,
+        })
+    })
 }
 
 #[derive(Clone, Debug, Drop)]
@@ -252,6 +280,8 @@ pub struct Scope {
     pub star: Vec<(String, X, Ty)>,
     /// Each table's name, first column, number of columns and row type.
     pub tables: Vec<(String, usize, usize, u32)>,
+    /// The type of the rows of functions that give a composite type, by their first column.
+    pub rows: Vec<(usize, Ty)>,
     /// The first column of each relation, how many it has, and the relation, or what the columns of a query are.
     pub origins: Vec<(usize, usize, u32, Vec<Traced>)>,
     /// The table that a stored expression is about, whose rows come without their system columns.
@@ -282,6 +312,8 @@ pub struct Scope {
     /// The columns that virtual ones are made of, and all that were asked for by their names, even if nothing is left of them.
     pub sources: Vec<usize>,
     pub asked: std::cell::RefCell<Vec<usize>>,
+    /// Where columns were named that can't be there without a group.
+    pub spots: std::cell::RefCell<Vec<(usize, usize)>>,
     /// The columns before this one have no names.
     pub hidden: usize,
     /// From which column up to which one there are joins, whose tables' system columns need the table's name.
@@ -347,6 +379,13 @@ impl Scope {
         out
     }
 
+    /// Notes where a column was named, outside of any aggregate.
+    fn spot(&self, x: &X, place: usize) {
+        if let (X::Col(c), true) = (x, self.aggs.is_some()) {
+            self.spots.borrow_mut().push((*c, place));
+        }
+    }
+
     /// What a column stands for.
     pub fn value(&self, column: usize) -> X {
         self.asked.borrow_mut().push(column);
@@ -356,7 +395,7 @@ impl Scope {
         };
         match self.colls.iter().find(|c| c.0 == column) {
             Some((_, coll)) => marked(x, State::Implicit(*coll)),
-            None if self.columns.get(column).is_some_and(|c| crate::system::collation(c.ty) == crate::collation::C) && !crate::collation::is_bytes(0) => marked(x, State::Implicit(crate::collation::C)),
+            None if self.columns.get(column).is_some_and(|c| crate::system::collation(c.ty) == crate::collation::C) && crate::derive::is_told() => marked(x, State::Implicit(crate::collation::C)),
             None => x,
         }
     }
@@ -540,6 +579,19 @@ pub fn columns_of(x: &X, out: &mut Vec<usize>) {
     });
 }
 
+/// The same but for the columns of which `SET a[1] = ..` only changes a part. That needs no right to read them.
+pub fn columns_read(x: &X, out: &mut Vec<usize>) {
+    let without = rewrite(x, &mut |x| match x {
+        X::Call(info, args) if info.name == "assignment" && matches!(args.first(), Some(X::Col(_))) => {
+            let mut args = args.clone();
+            *at_mut(&mut args, 0) = X::Const(Val::Null);
+            Ok(Some(X::Call(info.clone(), args)))
+        }
+        _ => Ok(None),
+    });
+    columns_of(without.as_ref().unwrap_or(x), out);
+}
+
 /// The row of the table that starts at a column, which is null where the table has none.
 fn gated(scope: &Scope, start: usize, whole: X) -> X {
     match scope.gates.iter().find(|g| g.0 == start) {
@@ -569,7 +621,57 @@ pub fn places_of(items: &[Expr]) -> Vec<usize> {
 pub fn unmatched<T: Drop>(what: &str, tys: &[Ty], places: &[usize]) -> Res<T> {
     let i = (1..tys.len()).find(|i| common_type(part(tys, 0, i + 1)).is_none()).unwrap_or(0);
     let before = common_type(part(tys, 0, i)).unwrap_or(Ty::Text);
+    if i > 0 && catalog::category(before.oid()).0 == catalog::category(at(tys, i).oid()).0 {
+        let msg = format!("{what} could not convert type {} to {}", at(tys, i).name(), before.name());
+        return placed(err("42846", msg), places.get(i).copied().unwrap_or(0));
+    }
     placed(err("42804", format!("{what} types {} and {} cannot be matched", before.name(), at(tys, i).name())), places.get(i).copied().unwrap_or(0))
+}
+
+/// Fails unless a row's values can be cast to the columns of a type.
+fn fits_row(x: &X, to: Ty, context: Context) -> Res<()> {
+    let X::Row(tys, _) = x else { return Ok(()) };
+    let Some(columns) = catalog::row_columns(to.base().oid()) else { return Ok(()) };
+    let wrong = tys.iter().zip(&columns).position(|(from, (_, wanted))| *from != Ty::Unknown && !can_cast(from.oid(), wanted.oid(), context));
+    let detail = match wrong {
+        Some(i) => format!("Cannot cast type {} to {} in column {}.", at(tys, i).name(), at(&columns, i).1.name(), i + 1),
+        None if tys.len() < columns.len() => "Input has too few columns.".to_string(),
+        None if tys.len() > columns.len() => "Input has too many columns.".to_string(),
+        None => return Ok(()),
+    };
+    err_detail("42846", format!("cannot cast type record to {}", to.name()), detail)
+}
+
+/// Whether the literals in a row can be what a composite type has there.
+fn check_literals(x: &X, to: Ty) -> Res<()> {
+    let X::Row(tys, list) = x else { return Ok(()) };
+    let Some(columns) = catalog::row_columns(to.base().oid()).filter(|c| c.len() == list.len()) else { return Ok(()) };
+    for ((x, from), (_, to)) in list.iter().zip(tys).zip(columns) {
+        match x {
+            X::Const(v) if *from == Ty::Unknown && !matches!(v, Val::Null) => {
+                let _unused = literal(v.clone(), to, true)?;
+            }
+            x => check_literals(x, to)?,
+        }
+    }
+    Ok(())
+}
+
+/// Where in a written row the item is that can't be what a composite type has there, or `place`.
+pub fn place_in_row(e: &Expr, x: &X, to: Ty, place: usize) -> usize {
+    let (Expr::Row(items), X::Row(tys, list)) = (e, x) else { return place };
+    let Some(columns) = catalog::row_columns(to.base().oid()).filter(|c| c.len() == list.len() && c.len() == items.len()) else { return place };
+    for (((e, x), from), (_, to)) in items.iter().zip(list).zip(tys).zip(columns) {
+        let is_wrong = match x {
+            X::Const(v) if *from == Ty::Unknown && !matches!(v, Val::Null) => literal(v.clone(), to, true).is_err(),
+            X::Row(..) => check_literals(x, to).is_err(),
+            _ => *from != Ty::Unknown && !can_cast(from.oid(), to.oid(), Context::Explicit),
+        };
+        if is_wrong {
+            return place_in_row(e, x, to, place_of(e));
+        }
+    }
+    place
 }
 
 /// Whether a default was written as a literal without a type, which is kept as `text`.
@@ -582,6 +684,7 @@ pub fn is_volatile(x: &X) -> bool {
     walk(x, &mut |x| match x {
         X::Call(info, _) => found |= info.is_volatile,
         X::Sub(plan, _, _) => found |= !plan.is_steady,
+        X::Pick(Pick::Held(_), _) => found = true,
         _ => {}
     });
     found
@@ -593,6 +696,8 @@ pub fn is_changing(x: &X) -> bool {
     walk(x, &mut |x| match x {
         X::Call(info, _) => found |= catalog::proc(info.proc).is_some_and(|p| p.volatile != b'i'),
         X::Json(run, args) => found |= crate::sqljson::is_mutable(run, args),
+        // A label can be renamed.
+        X::Cast(_, Ty::Enum(_), to, _) => found |= to.is_text(),
         // How values are written depends on settings.
         X::Xml(run, _) => found |= run.kind != crate::ast::XmlKind::IsDocument,
         _ => {}
@@ -702,14 +807,53 @@ pub fn is_same(a: &X, b: &X) -> bool {
         (X::IsNull(a, x), X::IsNull(b, y)) => x == y && is_same(a, b),
         (X::Cast(a, f, t, x), X::Cast(b, g, u, y)) => x == y && f == g && t == u && is_same(a, b),
         (X::Call(f, a), X::Call(g, b)) => (Arc::ptr_eq(f, g) || f.proc == g.proc && f.name == g.name && f.coll == g.coll && f.args == g.args && f.ret == g.ret) && all(a, b),
+        (X::In(..), X::AnyOf(..)) => as_list(b).is_some_and(|b| is_same(a, &b)),
+        (X::AnyOf(..), X::In(..)) => as_list(a).is_some_and(|a| is_same(&a, b)),
         // Copies of one keep its number.
         (X::Sub(s, a, None), X::Sub(t, b, None)) => all(a, b) && (s.id == t.id || format!("{s:?}") == format!("{t:?}")),
         _ => std::mem::discriminant(a) == std::mem::discriminant(b) && format!("{a:?}") == format!("{b:?}"),
     }
 }
 
+/// `= ANY` or `<> ALL` of an array whose items are there as the list that it is. A stored condition has that for `IN`.
+pub fn as_list(x: &X) -> Option<X> {
+    let X::AnyOf(a, list, test, is_all) = x else { return None };
+    let X::Cmp(op, l, r) = &**test else { return None };
+    if *op != (if *is_all { Op::Ne } else { Op::Eq }) || !matches!((&**l, &**r), (X::Col(0), X::Col(1))) {
+        return None;
+    }
+    let items = match &**list {
+        X::Array(_, items, false) => items.clone(),
+        // PostgreSQL doesn't look into longer ones either.
+        X::Const(Val::List(l)) if l.vals.len() <= 100 => l.vals.iter().map(|v| X::Const(v.clone())).collect(),
+        _ => return None,
+    };
+    Some(X::In(a.clone(), items, *is_all))
+}
+
+/// An untyped literal as a type. What only its length or precision doesn't allow fails once it is used, as a default may never be.
+fn literal(v: Val<'static>, to: Ty, is_explicit: bool) -> Res<X> {
+    // PostgreSQL's input functions of rows and arrays also run the checks of domains in them right here.
+    if crate::domain::runs_functions(to) && (matches!(to, Ty::Domain(_)) || !crate::session::can_call()) {
+        return Ok(X::Cast(Box::new(X::Const(v)), Ty::Text, to, is_explicit));
+    }
+    let failure = match cast(crate::eval::borrow(&v), Ty::Text, to, is_explicit) {
+        Ok(v) => return Ok(X::Const(v.owned())),
+        Err(e) => e,
+    };
+    if to == to.plain() || matches!(to, Ty::Interval(_)) {
+        return Err(failure);
+    }
+    cast(crate::eval::borrow(&v), Ty::Text, to.plain(), is_explicit)?;
+    Ok(X::Cast(Box::new(X::Const(v)), Ty::Text, to, is_explicit))
+}
+
 /// Casts a value now, unless that fails or depends on a setting.
 fn cast_const(v: Val<'static>, from: Ty, to: Ty, is_explicit: bool) -> X {
+    // What a check does has to happen once, when the statement runs: it may change what is planned with.
+    if crate::domain::runs_functions(to) {
+        return X::Cast(Box::new(X::Const(v)), from, to, is_explicit);
+    }
     match cast(v.clone(), from, to, is_explicit) {
         Ok(v) if to != Ty::Other(crate::xml::XML) || v.is_null() => X::Const(v.owned()),
         _ => X::Cast(Box::new(X::Const(v)), from, to, is_explicit),
@@ -850,20 +994,44 @@ fn is_null(e: &Expr) -> bool {
     matches!(e, Expr::Lit(Val::Null, _, _))
 }
 
+/// Where a query or an expression first names a column, or 0. Its text form has the names with their places.
+pub fn place_of_name(e: &impl std::fmt::Debug, name: &str) -> usize {
+    named_in(&format!("{e:?}"), &format!("{name:?}], "))
+}
+
+/// Where a query first reads a table by its name alone.
+pub fn place_of_table(e: &impl std::fmt::Debug, name: &str) -> usize {
+    named_in(&format!("{e:?}"), &format!("Table(Name {{ schema: None, name: {name:?}, at: "))
+}
+
+fn named_in(text: &str, key: &str) -> usize {
+    let after = text.split_once(key).map_or("", |t| t.1);
+    after.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
 pub fn place_of(e: &Expr) -> usize {
     match e {
+        // A constant that was written as text is where that is.
+        Expr::Cast(a, _, _) if matches!(&**a, Expr::Lit(_, Ty::Unknown, _)) => place_of(a),
+        // Another cast is where its value is, if that comes first.
+        Expr::Cast(a, _, at) => match place_of(a) {
+            0 => *at,
+            first => first.min(*at),
+        },
         Expr::Lit(_, _, at)
         | Expr::Param(_, at)
         | Expr::Col(_, at)
         | Expr::AllOf(_, at)
         | Expr::Unary(_, _, at)
-        | Expr::Array(_, at)
-        | Expr::Cast(_, _, at) => *at,
+        | Expr::Array(_, at) => *at,
         // An operation is where its left side is, as a whole.
         Expr::Bin(_, a, _, _) | Expr::Collate(a, _) | Expr::Index(a, _) | Expr::Field(a, _, _) | Expr::IsNull(a, _) => place_of(a),
         Expr::Call(call) => call.at,
         Expr::Json(call) => call.at,
         Expr::Xml(call) => call.at,
+        Expr::Exists(q) | Expr::Scalar(q) | Expr::ArrayQuery(q) => q.at,
+        Expr::InQuery(a, ..) | Expr::AnyQuery(a, ..) | Expr::In(a, ..) | Expr::AnyOf(a, ..) => place_of(a),
+        Expr::And(all) | Expr::Or(all) => all.first().map_or(0, place_of),
         _ => 0,
     }
 }
@@ -871,13 +1039,30 @@ pub fn place_of(e: &Expr) -> usize {
 /// A function's name as the call has it.
 fn shown_call(call: &Call) -> String {
     match &call.schema {
-        Some(schema) => format!("{schema}.{}", call.name),
+        Some(schema) => format!("{}.{}", schema.split(catalog::PIN).next().unwrap_or(schema), call.name),
         None => call.name.clone(),
     }
 }
 
+/// Where a function's arguments are in a call.
+pub fn arg_places(call: &Call, function: u32) -> Vec<usize> {
+    let given: Vec<usize> = call.args.iter().map(place_of).collect();
+    match catalog::proc(function) {
+        Some(p) if call.names.iter().any(|n| n.is_some()) => {
+            let by_name = |i: usize| {
+                let name = p.arg_names.get(i)?;
+                given.get(call.names.iter().position(|n| n.as_ref() == Some(name))?)
+            };
+            let is_first = |i: &usize| call.names.get(*i).is_some_and(|n| n.is_none());
+            (0..p.args.len()).map(|i| Some(i).filter(is_first).and_then(|i| given.get(i)).or_else(|| by_name(i)).copied().unwrap_or(call.at)).collect()
+        }
+        _ if given.is_empty() => vec![call.at],
+        _ => given,
+    }
+}
+
 /// A call with the types of its arguments, and the names that some are given by.
-fn signature(call: &Call, tys: &[Ty]) -> String {
+pub fn signature(call: &Call, tys: &[Ty]) -> String {
     let name_of = |i: usize| call.names.get(i).and_then(|n| n.as_ref()).map_or(String::new(), |n| format!("{n} => "));
     let list: Vec<String> = tys.iter().enumerate().map(|(i, ty)| format!("{}{}", name_of(i), ty.name())).collect();
     format!("{}({})", shown_call(call), list.join(", "))
@@ -900,12 +1085,58 @@ fn is_own(proc: u32) -> bool {
 /// Whether an expression calls a function that a user wrote, for which the session has to be at hand.
 pub fn calls_routine(x: &X) -> bool {
     let mut found = false;
-    walk(x, &mut |x| found |= matches!(x, X::Call(info, _) if info.proc >= db::FIRST_OID && !is_own(info.proc)));
+    walk(x, &mut |x| {
+        found |= match x {
+            X::Call(info, _) if info.proc >= db::FIRST_OID => !is_own(info.proc),
+            X::Call(info, _) => info.name.contains("json") && info.args.iter().any(|ty| crate::json::runs_functions(*ty)),
+            X::Json(run, _) => crate::domain::runs_functions(run.ret) || run.tys.iter().any(|ty| crate::json::runs_functions(*ty)),
+            X::Cast(_, _, to, _) => crate::domain::runs_functions(*to),
+            _ => false,
+        }
+    });
+    found
+}
+
+/// Whether an expression has to be given the session and a snapshot, when it isn't part of a query.
+pub fn wants_session(x: &X) -> bool {
+    let mut found = calls_routine(x);
+    walk(x, &mut |x| {
+        if let X::Call(info, _) = x {
+            let name = &info.name;
+            let is_plain = ["nextval", "setval", "currval", "lastval", "random", "timestamp", "timeofday", "sleep", "set_config"].iter().any(|n| name.contains(n));
+            found |= info.is_volatile && !is_plain || ["xact_id", "txid", "snapshot", "xid_age", "_to_xml"].iter().any(|n| name.contains(n));
+        }
+    });
     found
 }
 
 const NO_OPERATOR: &str = "No operator matches the given name and argument types. You might need to add explicit type casts.";
 const NO_FUNCTION: &str = "No function matches the given name and argument types. You might need to add explicit type casts.";
+
+/// Has an error name the operator that was written, instead of one that stands for it.
+fn shown_as<T: Drop>(result: Res<T>, used: &str, written: &str) -> Res<T> {
+    result.map_err(|mut e| {
+        if used != written && e.code == "42883" {
+            e.msg = e.msg.replace(&format!(" {used} "), &format!(" {written} "));
+        }
+        e
+    })
+}
+
+/// What tells whether a query has rows, if that is less than the query. What its values do or fail with doesn't happen then.
+fn without_values(mut plan: &Plan) -> Option<&Plan> {
+    let mut is_less = false;
+    while let Plan::Project(input, _) | Plan::Sort { input, .. } | Plan::Distinct(input, _) = plan {
+        is_less |= matches!(plan, Plan::Project(_, list) if list.iter().any(|x| !matches!(x, X::Col(_) | X::Const(_))));
+        plan = input;
+    }
+    if is_less && !matches!(plan, Plan::Agg { .. } | Plan::Window { .. } | Plan::Expand { .. }) { Some(plan) } else { None }
+}
+
+/// Whether an item of a row stands for several.
+fn stands_for_more(e: &Expr) -> bool {
+    matches!(e, Expr::AllOf(..)) || matches!(e, Expr::Field(_, name, _) if name == "*")
+}
 
 fn no_operator<T>(op: &str, a: Option<Ty>, b: Ty, is_ambiguous: bool, at: usize) -> Res<T> {
     let shown = match a {
@@ -1012,6 +1243,7 @@ impl Binder<'_> {
 
     /// Notes the object that a constant of a type such as `regclass` is.
     fn note_named(&mut self, v: &Val, to: Ty) {
+        self.has_role |= to.oid() == 4096 && !matches!(v, Val::Null);
         if let (Val::Int(id), 24 | 2202..=2206 | 3734 | 3769 | 4089 | 4191) = (v, to.oid()) {
             self.also.extend(u32::try_from(*id).ok().filter(|id| *id >= db::FIRST_OID));
         }
@@ -1028,7 +1260,7 @@ impl Binder<'_> {
                 let given = [(x, base), (X::Const(Val::Int(to.typmod() as i64)), Ty::Int4), (X::Const(Val::Bool(is_explicit)), Ty::Bool)];
                 let args = p.args.iter().map(|a| Ty::from_oid(*a)).collect();
                 let chosen = Chosen { oper: 0, proc: how.function, args, ret: Ty::from_oid(p.ret), gathered: None, is_spread: false };
-                self.call(chosen, given.into_iter().take(p.args.len()).collect(), 0)?.0
+                self.call(chosen, given.into_iter().take(p.args.len()).collect(), &[0])?.0
             }
             b'i' => {
                 // By the type's own form, whatever cast to text there may be, which could be this one.
@@ -1053,7 +1285,7 @@ impl Binder<'_> {
         let x = if is_explicit { self.explicit(x.clone(), from, base)?.0 } else { self.coerce(x.clone(), from, base)? };
         // A null stays as it is until it is used, since a default may be left unused.
         Ok(Some(match x {
-            X::Const(v) if !v.is_null() => match cast(v.clone(), base, to, is_explicit) {
+            X::Const(v) if !v.is_null() && !crate::domain::runs_functions(to) => match cast(v.clone(), base, to, is_explicit) {
                 Ok(v) => X::Const(v.owned()),
                 // It fails once it is used, and a condition that calls a function has to wait as well.
                 Err(_) => X::Cast(Box::new(X::Const(v)), base, to, is_explicit),
@@ -1071,6 +1303,9 @@ impl Binder<'_> {
     pub fn assign(&mut self, x: X, from: Ty, to: Ty, column: &str, place: usize) -> Res<X> {
         let x = self.bare(x);
         let x = if matches!(x, X::Row(..)) { placed(self.enter_row(x, to), place)? } else { x };
+        if from == Ty::Record(2249) && matches!(to.base(), Ty::Record(_)) {
+            placed(fits_row(&x, to, Context::Assignment), place)?;
+        }
         self.note_type(from, to);
         if !can_cast(from.oid(), to.oid(), Context::Assignment) {
             let (from, to) = (from.name(), to.name());
@@ -1095,11 +1330,13 @@ impl Binder<'_> {
         }
         match x {
             X::Const(v) => {
-                let from = if from == Ty::Unknown { Ty::Text } else { from };
-                match cast(crate::eval::borrow(&v), from, to, false) {
+                let known = if from == Ty::Unknown { Ty::Text } else { from };
+                match cast(crate::eval::borrow(&v), known, to, false) {
+                    Ok(v) => Ok(X::Const(v.owned())),
                     // What is too long fails only once it is used, as a default may never be.
-                    Err(e) if e.code == "22001" => Ok(X::Cast(Box::new(X::Const(v)), from, to, false)),
-                    found => placed(found.map(|v| X::Const(v.owned())), place),
+                    Err(e) if e.code == "22001" => Ok(X::Cast(Box::new(X::Const(v)), known, to, false)),
+                    // PostgreSQL has no place for what is wrong only for the length, or for a value that has a type.
+                    Err(e) => placed(Err(e), if from == Ty::Unknown && literal(v, to, false).is_err() { place } else { crate::types::NOWHERE }),
                 }
             }
             X::Array(Ty::Unknown, _, _) => self.coerce(x, from, to),
@@ -1209,13 +1446,15 @@ impl Binder<'_> {
         }
         let (_, start, width, row) = scope.tables.iter().find(|t| t.0 == table && scope.may_use(t.1))?;
         let columns = scope.columns.get(*start..start + width)?;
+        let own_row = scope.rows.iter().find(|r| r.0 == *start).map(|r| r.1);
         // A function's lone column is the function's value itself.
-        if let (true, [one]) = (*row == 0, columns) {
+        if let (true, [one]) = (*row == 0 && own_row.is_none(), columns) {
             return Some((scope.value(*start), one.ty));
         }
         let own: Vec<usize> = (0..columns.len()).filter(|i| !at(columns, *i).is_system).collect();
         let tys = own.iter().map(|i| at(columns, *i).ty).collect();
         let ty = match *row {
+            0 | 2249 if own_row.is_some() => own_row?,
             0 | 2249 => catalog::shape(own.iter().map(|i| (at(columns, *i).name.clone(), at(columns, *i).ty)).collect()),
             row => Ty::Record(row),
         };
@@ -1309,11 +1548,13 @@ impl Binder<'_> {
 
     pub fn table_column(&mut self, parts: &[String], scope: &Scope, place: usize) -> Res<(X, Ty)> {
         if let Some(found) = self.find(parts, scope, place)? {
+            scope.spot(&found.0, place);
             return Ok(found);
         }
         for i in (0..self.levels.len()).rev() {
             let level = at(&self.levels, i);
             if let Some((x, ty)) = self.find(parts, &level.scope, place)? {
+                level.scope.spot(&x, place);
                 return Ok((self.capture(i, x), ty));
             }
         }
@@ -1352,12 +1593,18 @@ impl Binder<'_> {
                 let msg = format!("column \"{name}\" does not exist");
                 match scope.columns.iter().enumerate().find(|(i, c)| is_out(*i) && c.name == *name && !c.is_system) {
                     Some((_, c)) => err_detail("42703", msg, format!("There is a column named \"{name}\" in table \"{}\", {NOT_HERE}", c.table)),
+                    None if self.behind().1.iter().any(|c| c.0 == *name) => err_detail("42703", msg, format!("There is a column named \"{name}\" in table \"{}\", {NOT_HERE}", self.behind().0)),
+                    // The caller goes on with the variable, so that nobody reads a hint.
+                    None if self.locals.as_ref().is_some_and(|l| matches!(l.find(parts), Ok(Some(_)))) => err("42703", msg),
                     None => self.unknown_column(msg, None, name, scope),
                 }
             }
             // What a join of two has made of them is all that its own name leads to.
             [table, name] if scope.using.iter().any(|u| u.0 == *table) => err("42703", format!("column {table}.{name} does not exist")),
             [.., table, _] if scope.tables.iter().any(|t| is_out(t.1) && t.0 == *table) || !scope.tables.iter().any(|t| t.0 == *table) && scope.covered.iter().any(|t| t.0 == *table) => {
+                err_detail("42P01", format!("invalid reference to FROM-clause entry for table \"{table}\""), format!("There is an entry for table \"{table}\", {NOT_HERE}"))
+            }
+            [table, _] if self.behind().0 == *table && !scope.tables.iter().any(|t| t.0 == *table) => {
                 err_detail("42P01", format!("invalid reference to FROM-clause entry for table \"{table}\""), format!("There is an entry for table \"{table}\", {NOT_HERE}"))
             }
             [.., table, name] => {
@@ -1381,39 +1628,48 @@ impl Binder<'_> {
         placed(result, place)
     }
 
+    /// What the target of an `INSERT` is called, and its columns.
+    fn behind(&self) -> (&str, Vec<(String, Ty)>) {
+        self.behind.as_ref().map_or(("", Vec::new()), |b| (b.1.as_str(), catalog::row_columns(b.0).unwrap_or_default()))
+    }
+
     /// The error for a column that isn't there, with a hint of those that are called nearly the same.
     fn unknown_column<T>(&self, msg: String, table: Option<&str>, name: &str, scope: &Scope) -> Res<T> {
         // The least distance so far, and what has it. None of three or more is worth to be named.
         let mut least = 4;
         let mut found: Option<Vec<String>> = Some(Vec::new());
+        let mut look = |shown: &str, column: &str| {
+            let penalty = table.map_or(0, |t| crate::extra::edits(t, shown));
+            if penalty > least || column.is_empty() {
+                return;
+            }
+            let own = crate::extra::edits(column, name);
+            let distance = own.saturating_add(penalty);
+            if own > name.len() / 2 || distance > least {
+                return;
+            }
+            let column = format!("the column \"{shown}.{column}\"");
+            if distance < least {
+                least = distance;
+                found = Some(vec![column]);
+            } else if let Some(all) = &mut found {
+                match all.len() {
+                    0 => {}
+                    1 => all.push(column),
+                    _ => found = None,
+                }
+            }
+        };
         for s in [scope].into_iter().chain(self.levels.iter().rev().map(|l| &l.scope)) {
             for (shown, start, count, _) in &s.tables {
-                let penalty = table.map_or(0, |t| crate::extra::edits(t, shown));
-                for c in s.columns.iter().skip(*start).take(*count) {
-                    // The old and new rows of a statement are the table's again.
-                    let is_again = c.is_merged && shown != "excluded";
-                    if penalty > least || c.name.is_empty() || is_again {
-                        continue;
-                    }
-                    let own = crate::extra::edits(&c.name, name);
-                    let distance = own.saturating_add(penalty);
-                    if own > name.len() / 2 || distance > least {
-                        continue;
-                    }
-                    let column = format!("the column \"{shown}.{}\"", c.name);
-                    if distance < least {
-                        least = distance;
-                        found = Some(vec![column]);
-                    } else if let Some(all) = &mut found {
-                        match all.len() {
-                            0 => {}
-                            1 => all.push(column),
-                            _ => found = None,
-                        }
-                    }
+                // The old and new rows of a statement are the table's again.
+                for c in s.columns.iter().skip(*start).take(*count).filter(|c| !c.is_merged) {
+                    look(shown, &c.name);
                 }
             }
         }
+        let (shown, columns) = self.behind();
+        columns.iter().for_each(|c| look(shown, &c.0));
         match found.filter(|f| !f.is_empty()) {
             Some(all) => err_hint("42703", msg, &format!("Perhaps you meant to reference {}.", all.join(" or "))),
             None => err("42703", msg),
@@ -1447,12 +1703,13 @@ impl Binder<'_> {
 
     /// Binds a query in an expression, which some places can't have.
     fn within(&mut self, q: &Select, scope: &mut Scope) -> Res<(Query, Vec<X>)> {
-        const NONE: [&str; 10] = [
+        const NONE: [&str; 11] = [
+            "CALL arguments",
             "check constraints", "DEFAULT expressions", "index expressions", "index predicates", "transform expressions", "EXECUTE parameters",
             "trigger WHEN conditions", "partition bound", "partition key expressions", "column generation expressions",
         ];
         if NONE.contains(&scope.clause) || scope.clause == "COPY FROM WHERE conditions" {
-            return err("0A000", format!("cannot use subquery in {}", scope.clause.trim_end_matches('s')));
+            return placed(err("0A000", format!("cannot use subquery in {}", scope.clause.trim_end_matches('s'))), q.at);
         }
         self.nested(scope, &mut |b| b.select(q))
     }
@@ -1460,7 +1717,11 @@ impl Binder<'_> {
     fn exists(&mut self, q: &Select, scope: &mut Scope) -> Res<X> {
         self.gives_raw = true;
         let (query, args) = self.within(q, scope)?;
-        let query = self.made_known(query)?;
+        let mut query = self.made_known(query)?;
+        // Nobody wants its values, so what these do or fail with doesn't happen.
+        if let Some(plan) = without_values(&query.plan) {
+            query.plan = plan.clone();
+        }
         Ok(self.sub(query, args, None, SubKind::Exists))
     }
 
@@ -1484,13 +1745,31 @@ impl Binder<'_> {
         }
     }
 
+    /// Binds `r.*`, whose values come by themselves if it is `split`.
+    fn whole_star(&mut self, parts: &[String], place: usize, scope: &mut Scope, split: bool) -> Res<(X, Ty)> {
+        if let Some(row) = self.outer_row(parts.last().map_or("", |p| p.as_str()), scope) {
+            return Ok(row);
+        }
+        let found = self.locals.as_ref().map(|l| l.find(parts)).transpose()?.flatten();
+        if let Some((slot, None)) = found.filter(|_| !split) {
+            // As a whole it still has its type, and so the names of its columns.
+            if self.locals.as_ref().and_then(|l| l.kinds.get(slot)).is_some_and(|k| matches!(k.ty, Ty::Record(_))) {
+                return self.local((slot, None), place);
+            }
+        }
+        if let Some(fields) = self.local_fields(parts, place)? {
+            return Ok((X::Row(fields.iter().map(|f| f.2).collect(), fields.into_iter().map(|f| f.1).collect()), Ty::Record(2249)));
+        }
+        placed(err("42P01", format!("missing FROM-clause entry for table \"{}\"", parts.join("."))), place)
+    }
+
     /// Binds a row's values, of which `r.*` gives as many as `r` has columns.
     pub fn bind_list(&mut self, items: &[Expr], scope: &mut Scope) -> Res<Vec<(X, Ty)>> {
         let mut out = Vec::new();
         for e in items {
             let whole = match e {
                 Expr::AllOf(parts, place) => {
-                    let row = self.bind(e, scope)?;
+                    let row = self.whole_star(parts, *place, scope, true)?;
                     if let (Ty::Record(oid), 0) = (row.1, self.views) {
                         let table = parts.iter().map(|p| crate::catalog::quote_name(p)).collect::<Vec<_>>().join(".");
                         let names: Vec<String> = catalog::row_columns(oid).unwrap_or_default().iter().map(|c| format!("{table}.{}", crate::catalog::quote_name(&c.0))).collect();
@@ -1500,7 +1779,7 @@ impl Binder<'_> {
                 }
                 Expr::Field(inner, name, _) if name == "*" => self.bind(inner, scope)?,
                 _ => {
-                    out.push(self.bind(e, scope)?);
+                    out.push(self.bind_kept(e, scope)?);
                     continue;
                 }
             };
@@ -1533,9 +1812,29 @@ impl Binder<'_> {
         let (x, ty) = self.bind_written(e, scope)?;
         // What has no collation doesn't show those of its parts either.
         let x = if self.has_marks && !is_collatable(ty) && !matches!(ty, Ty::Unknown | Ty::Record(_)) { self.bare(x) } else { x };
-        let x = if self.folds { folded(x) } else { x };
+        let x = if self.folds { let x = self.called(x); folded(x) } else { x };
         self.note_long(&x, ty);
         Ok((x, ty))
+    }
+
+    /// The value of a call of a user's function that never gives another one for the same arguments, which are constants.
+    /// If it fails, that happens when the statement runs.
+    fn called(&mut self, x: X) -> X {
+        let X::Call(info, args) = &x else { return x };
+        let is_plain = info.proc >= db::FIRST_OID && !is_own(info.proc) && args.iter().all(|a| matches!(a, X::Const(_))) && !matches!(info.ret.base(), Ty::Record(_) | Ty::Void);
+        if !is_plain || !catalog::proc(info.proc).is_some_and(|p| p.volatile == b'i' && !p.gives_set) || !crate::session::can_call() {
+            return x;
+        }
+        if crate::roles::check(info.proc, b'X', 0).is_err() {
+            return x;
+        }
+        let known = self.computed.iter().position(|c| is_same(&c.0, &x));
+        let i = known.unwrap_or_else(|| {
+            let value = crate::eval::eval(&x, &crate::eval::NO_ROW, &crate::eval::Ctx::plain()).map(|v| v.into_owned()).ok();
+            self.computed.push((x.clone(), value.filter(|v| !matches!(v, Val::Text(t) if t.len() > 1 << 20))));
+            self.computed.len() - 1
+        });
+        at(&self.computed, i).1.clone().map_or(x, X::Const)
     }
 
     /// Notes a whole number that is a `bigint` or `smallint` itself, which `EXPLAIN` shows with its type.
@@ -1590,16 +1889,10 @@ impl Binder<'_> {
                     self.meet(&x, *place);
                     Ok((x, ty))
                 }
+                Err(e) if e.code == "42703" && at(parts, 0) == "$0" => placed(err("42P02", "there is no parameter $0".to_string()), *place),
                 found => found,
             },
-            Expr::AllOf(parts, place) => match self.outer_row(parts.last().map_or("", |p| p.as_str()), scope) {
-                Some(row) => Ok(row),
-                None if self.locals.is_some() => match self.local_fields(parts, *place)? {
-                    Some(fields) => Ok((X::Row(fields.iter().map(|f| f.2).collect(), fields.into_iter().map(|f| f.1).collect()), Ty::Record(2249))),
-                    None => placed(err("42P01", format!("missing FROM-clause entry for table \"{}\"", parts.join("."))), *place),
-                },
-                None => placed(err("42P01", format!("missing FROM-clause entry for table \"{}\"", parts.join("."))), *place),
-            },
+            Expr::AllOf(parts, place) => self.whole_star(parts, *place, scope, false),
             Expr::Bin(op, a, b, place) => {
                 if *op == "=" && (is_null(a) || is_null(b)) && crate::settings::current().get("transform_null_equals").as_deref() == Some("on") {
                     return self.bind(&Expr::IsNull(if is_null(b) { a.clone() } else { b.clone() }, false), scope);
@@ -1609,6 +1902,16 @@ impl Binder<'_> {
                 }
                 if let (Expr::Row(_), Expr::Scalar(q)) = (&**a, &**b) {
                     return self.compare_one(op, a, q, scope, *place);
+                }
+                // Stored expressions have `LIKE` as the operator that it stands for.
+                if let Some((not, fold)) = match &**op {
+                    "~~" => Some((false, false)),
+                    "!~~" => Some((true, false)),
+                    "~~*" => Some((false, true)),
+                    "!~~*" => Some((true, true)),
+                    _ => None,
+                } {
+                    return self.bind_written(&Expr::Like(a.clone(), b.clone(), None, not, fold, *place), scope);
                 }
                 let left = self.bind_kept(a, scope)?;
                 let right = self.bind_kept(b, scope)?;
@@ -1641,21 +1944,41 @@ impl Binder<'_> {
                 }
                 Ok((if is_and { X::And(out) } else { X::Or(out) }, Ty::Bool))
             }
-            Expr::Not(a) => Ok((X::Not(Box::new(self.condition(a, scope, "NOT")?)), Ty::Bool)),
+            Expr::Not(a) => Ok((
+                match self.condition(a, scope, "NOT")? {
+                    X::IsDistinct(a, b, not) => X::IsDistinct(a, b, !not),
+                    x => X::Not(Box::new(x)),
+                },
+                Ty::Bool,
+            )),
             Expr::IsNull(a, not) => {
                 let bound = self.bind(a, scope)?;
                 let bound = self.known_loosely(bound)?;
                 Ok((X::IsNull(Box::new(bound.0), *not), Ty::Bool))
             }
             Expr::IsBool(a, value, not) => {
-                let what = match value {
-                    Some(true) => "IS TRUE",
-                    Some(false) => "IS FALSE",
-                    None => "IS UNKNOWN",
+                let what = match (value, not) {
+                    (Some(true), false) => "IS TRUE",
+                    (Some(true), true) => "IS NOT TRUE",
+                    (Some(false), false) => "IS FALSE",
+                    (Some(false), true) => "IS NOT FALSE",
+                    (None, false) => "IS UNKNOWN",
+                    (None, true) => "IS NOT UNKNOWN",
                 };
                 Ok((X::IsBool(Box::new(self.condition(a, scope, what)?), *value, *not), Ty::Bool))
             }
             Expr::IsDistinct(a, b, not, place) => {
+                if let (Expr::Row(a), Expr::Row(b)) = (&**a, &**b) && !a.iter().chain(b).any(stands_for_more) {
+                    if a.len() != b.len() {
+                        return placed(err("42601", "unequal number of entries in row expressions".to_string()), *place);
+                    }
+                    let mut out = Vec::new();
+                    for (a, b) in a.iter().zip(b) {
+                        out.push(self.bind(&Expr::IsDistinct(Box::new(a.clone()), Box::new(b.clone()), false, *place), scope)?.0);
+                    }
+                    let any = X::Or(out);
+                    return Ok((if *not { X::Not(Box::new(any)) } else { any }, Ty::Bool));
+                }
                 let (left, right) = (self.bind(a, scope)?, self.bind(b, scope)?);
                 let nulls = [&left.0, &right.0].map(|x| X::IsNull(Box::new(x.clone()), false));
                 match self.operate("=", left, right, (a, b), *place)?.0 {
@@ -1672,7 +1995,8 @@ impl Binder<'_> {
                 if matches!(**a, Expr::Row(_)) {
                     let mut out = Vec::new();
                     for item in list {
-                        out.push(self.bind(&Expr::Bin("=", a.clone(), Box::new(item.clone()), *place), scope)?.0);
+                        let test = self.bind(&Expr::Bin("=", a.clone(), Box::new(item.clone()), *place), scope);
+                        out.push(shown_as(test, "=", if *not { "<>" } else { "=" })?.0);
                     }
                     let any = X::Or(out);
                     return Ok((if *not { X::Not(Box::new(any)) } else { any }, Ty::Bool));
@@ -1704,7 +2028,8 @@ impl Binder<'_> {
                     // Without a common type, each item is compared by itself.
                     let mut out = Vec::new();
                     for (item, e) in items.into_iter().zip(list) {
-                        out.push(self.operate("=", left.clone(), item, (a, e), *place)?.0);
+                        let test = self.operate("=", left.clone(), item, (a, e), *place);
+                        out.push(shown_as(test, "=", if *not { "<>" } else { "=" })?.0);
                     }
                     let any = X::Or(out);
                     return Ok((if *not { X::Not(Box::new(any)) } else { any }, Ty::Bool));
@@ -1712,7 +2037,7 @@ impl Binder<'_> {
                 let (is_name, ty) = (ty == Ty::Name, compared_as(ty));
                 if !catalog::can_sort(ty) {
                     let other = if let [only] = items.as_slice() { only.1 } else { ty };
-                    return no_operator("=", Some(left.1), other, false, *place);
+                    return no_operator(if *not { "<>" } else { "=" }, Some(left.1), other, false, *place);
                 }
                 let x = self.coerce_at(left, ty, a)?;
                 let mut out = Vec::new();
@@ -1831,7 +2156,7 @@ impl Binder<'_> {
             Expr::Exists(q) => Ok((self.exists(q, scope)?, Ty::Bool)),
             Expr::Scalar(q) => {
                 let (mut query, args) = self.within(q, scope)?;
-                let ty = self.one_column(&query, "subquery must return only one column")?;
+                let ty = placed(self.one_column(&query, "subquery must return only one column"), q.at)?;
                 let known = if ty == Ty::Unknown { Ty::Text } else { ty };
                 self.settle(&mut query, 0, known)?;
                 query.convert(0, *at(&query.tys, 0), known);
@@ -1840,7 +2165,7 @@ impl Binder<'_> {
             }
             Expr::ArrayQuery(q) => {
                 let (mut query, args) = self.within(q, scope)?;
-                let ty = self.one_column(&query, "subquery must return only one column")?;
+                let ty = placed(self.one_column(&query, "subquery must return only one column"), q.at)?;
                 self.settle(&mut query, 0, Ty::Text)?;
                 let ty = if ty == Ty::Unknown { Ty::Text } else { ty };
                 let gives = if matches!(ty, Ty::Array(_)) { ty } else { Ty::Array(catalog::item_of(ty)) };
@@ -1882,6 +2207,7 @@ impl Binder<'_> {
                 Ok((X::Row(tys, out), Ty::Record(2249)))
             }
             Expr::Index(a, parts) => self.index(a, parts, scope),
+            Expr::Field(a, name, _) if name == "*" => placed(err("0A000", "row expansion via \"*\" is not supported here".to_string()), place_of(a)),
             Expr::Field(a, name, place) => {
                 let (x, ty) = self.bind(a, scope)?;
                 if let (X::Row(tys, items), Ty::Record(2249)) = (&x, ty) {
@@ -1895,13 +2221,18 @@ impl Binder<'_> {
                         return placed(err("42703", format!("could not identify column \"{name}\" in record data type")), place_of(a));
                     }
                     Ty::Record(_) => fields_of(&x, ty),
-                    _ => return placed(err("42809", format!("column notation .{name} applied to type {}, which is not a composite type", ty.name())), *place),
+                    _ => return placed(err("42809", format!("column notation .{name} applied to type {}, which is not a composite type", ty.name())), place_of(a)),
                 };
-                match columns.and_then(|c| c.iter().position(|c| c.0 == *name).map(|i| (i, at(&c, i).1))) {
+                match columns.and_then(|c| c.iter().position(|c| c.0 == *name).map(|i| (i, at(&c, i).1))).filter(|f| !catalog::is_hidden(ty, f.0)) {
                     Some((i, field)) => Ok((X::Field(Box::new(x), i), field)),
                     None => {
-                        let missing = err("42703", format!("column \"{name}\" not found in data type {}", ty.name()));
-                        placed(missing.or_else(|e| self.computed(a, name, scope, *place, e)), *place)
+                        let missing = match &**a {
+                            Expr::Col(parts, _) if matches!(parts.as_slice(), [t] if scope.tables.iter().any(|x| x.0 == *t) && !scope.columns.iter().any(|c| c.name == *t)) => {
+                                err("42703", format!("column {}.{name} does not exist", parts.join(".")))
+                            }
+                            _ => err("42703", format!("column \"{name}\" not found in data type {}", ty.name())),
+                        };
+                        placed(missing.or_else(|e| self.computed(a, name, scope, *place, e)), place_of(a))
                     }
                 }
             }
@@ -1911,6 +2242,7 @@ impl Binder<'_> {
                 if let Some(escape) = escape {
                     let args = vec![right, self.bind(escape, scope)?];
                     right = self.call_named("like_escape", args, *place)?;
+                    right.0 = if self.folds { folded(right.0) } else { right.0 };
                 }
                 let is_text = |ty: Ty| ty.is_text() || matches!(ty, Ty::Unknown | Ty::Name);
                 // Blanks at the end of a `char(n)` count, but not by a collation of its own.
@@ -1947,23 +2279,40 @@ impl Binder<'_> {
                 let mut tests = Vec::new();
                 let mut values = Vec::new();
                 let around = std::mem::replace(&mut scope.no_sets, "CASE");
-                for (test, value) in arms {
-                    tests.push(match subject {
-                        Some(s) => self.bind(&Expr::Bin("=", s.clone(), Box::new(test.clone()), place_of(test)), scope)?.0,
-                        None => self.condition(test, scope, "CASE/WHEN")?,
+                let (mut same, mut whole) = (None, None);
+                if let Some(s) = subject.as_deref().filter(|s| !matches!(s, Expr::Row(_))) {
+                    let bound = self.bind_kept(s, scope)?;
+                    let (x, ty) = self.known(bound)?;
+                    let state = self.state(std::slice::from_ref(&x))?;
+                    let (x, close) = held(x);
+                    same = Some((if self.has_marks && is_collatable(ty) { crate::derive::marked(self.bare(x), state) } else { x }, ty));
+                    whole = Some(close);
+                }
+                for (test, value, at) in arms {
+                    tests.push(match (subject, &same) {
+                        (Some(s), Some(same)) => {
+                            let other = self.bind_kept(test, scope)?;
+                            self.operate("=", same.clone(), other, (s, test), *at)?.0
+                        }
+                        (Some(s), None) => self.bind(&Expr::Bin("=", s.clone(), Box::new(test.clone()), *at), scope)?.0,
+                        (None, _) => self.condition(test, scope, "CASE/WHEN")?,
                     });
                     values.push(self.bind_kept(value, scope)?);
                 }
                 let mut places: Vec<usize> = arms.iter().map(|a| place_inside(&a.1)).collect();
                 // The default counts first for the type.
-                if let Some(e) = other {
-                    values.insert(0, self.bind_kept(e, scope)?);
-                    places.insert(0, place_inside(e));
-                }
+                let first = other.as_ref().map_or(Ok((X::Const(Val::Null), Ty::Unknown)), |e| self.bind_kept(e, scope))?;
+                values.insert(0, first);
+                places.insert(0, other.as_ref().map_or(0, |e| place_inside(e)));
                 scope.no_sets = around;
+                // One whose first condition always holds is only that value, with the length of its type.
+                let only = values.get(1).map(|v| v.1).filter(|_| self.folds && matches!(tests.first(), Some(X::Const(Val::Bool(true)))));
                 let (mut values, ty) = self.same_type(values, "CASE", &places)?;
-                let other = if other.is_some() { Some(Box::new(values.remove(0))) } else { None };
-                Ok((X::Case(tests.into_iter().zip(values).collect(), other), ty))
+                let ty = only.filter(|o| o.plain() == ty.plain()).unwrap_or(ty);
+                let first = values.remove(0);
+                let other = other.as_ref().map(|_| Box::new(first));
+                let case = X::Case(tests.into_iter().zip(values).collect(), other);
+                Ok((if let Some(whole) = whole { whole(case)? } else { case }, ty))
             }
             Expr::Cast(a, to, place) => {
                 let (x, from) = match &**a {
@@ -1979,7 +2328,14 @@ impl Binder<'_> {
                 if matches!((&**a, to), (Expr::Array(..), Ty::Vector(_))) {
                     return Ok((x, *to));
                 }
-                let (x, ty) = placed(self.explicit(x, from, *to), if from == Ty::Unknown { place_of(a) } else { *place })?;
+                let written = matches!(**a, Expr::Row(_)).then(|| x.clone());
+                let (x, ty) = self.explicit(x, from, *to).map_err(|mut e| {
+                    if e.at == 0 {
+                        let place = if from == Ty::Unknown { place_of(a) } else { *place };
+                        e.at = written.as_ref().filter(|_| e.code != "42846").map_or(place, |x| place_in_row(a, x, *to, place));
+                    }
+                    e
+                })?;
                 if self.has_marks && *to == Ty::Name {
                     let state = crate::derive::named(self.state(std::slice::from_ref(&x))?, *to);
                     return Ok((self.remarked(x, state), ty));
@@ -2095,6 +2451,9 @@ impl Binder<'_> {
                 return Ok((if to == to.plain() { x } else { X::Cast(Box::new(x), to.plain(), to, true) }, to));
             }
         }
+        if from == Ty::Record(2249) {
+            fits_row(&x, to, Context::Explicit)?;
+        }
         let is_row_list = from == Ty::Array(2287) || from.elem() == Some(Ty::Record(2249));
         if !can_cast(from.oid(), to.oid(), Context::Explicit) && !(is_row_list && matches!(to.elem(), Some(Ty::Record(_)))) {
             return err("42846", format!("cannot cast type {} to {}", from.name(), to.name()));
@@ -2118,9 +2477,11 @@ impl Binder<'_> {
             // What isn't a literal fails once it is used.
             X::Const(v) if from != Ty::Unknown => Ok((cast_const(v, known, to, true), to)),
             X::Const(v) => {
-                let v = cast(v, known, to, true)?.into_owned();
-                self.note_named(&v, to);
-                Ok((X::Const(v), to))
+                let x = literal(v, to, true)?;
+                if let X::Const(v) = &x {
+                    self.note_named(v, to);
+                }
+                Ok((x, to))
             }
             X::Array(Ty::Unknown, _, false) if matches!(to, Ty::Array(_)) => Ok((self.coerce(x, from, to)?, to)),
             X::Array(elem, items, false) if matches!(to, Ty::Array(_)) => {
@@ -2166,6 +2527,7 @@ impl Binder<'_> {
 
     /// Gives the untyped parameters in a row that is made one of a table's or another known form their types from there.
     fn enter_row(&mut self, x: X, to: Ty) -> Res<X> {
+        check_literals(&x, to)?;
         let (X::Row(mut tys, mut list), false) = (x.clone(), self.loose.is_empty()) else { return Ok(x) };
         let Some(columns) = catalog::row_columns(to.base().oid()).filter(|c| c.len() == list.len()) else { return Ok(x) };
         for ((x, ty), (_, wanted)) in list.iter_mut().zip(tys.iter_mut()).zip(columns) {
@@ -2192,7 +2554,10 @@ impl Binder<'_> {
         if ty == Ty::Jsonb {
             let mut path = Vec::new();
             for part in parts {
-                let Subscript::One(e) = part else { return err("0A000", "jsonb subscript does not support slices".to_string()) };
+                let e = match part {
+                    Subscript::One(e) => e,
+                    Subscript::Slice(low, high) => return placed(err("0A000", "jsonb subscript does not support slices".to_string()), high.as_ref().or(low.as_ref()).map_or(0, place_of)),
+                };
                 let (key, from) = self.bind(e, scope)?;
                 if from != Ty::Unknown && !from.is_text() && !catalog::can_cast(from.oid(), 23, Context::Implicit) {
                     let hint = "jsonb subscript must be coercible to either integer or text.";
@@ -2228,6 +2593,9 @@ impl Binder<'_> {
         for part in parts {
             let mut bind = |e: &Expr| -> Res<X> {
                 let bound = self.bind(e, scope)?;
+                if bound.1 != Ty::Unknown && !catalog::can_cast(bound.1.base().oid(), Ty::Int4.oid(), catalog::Context::Assignment) {
+                    return placed(err("42804", "array subscript must have type integer".to_string()), place_of(e));
+                }
                 self.coerce_at(bound, Ty::Int4, e)
             };
             out.push(match part {
@@ -2257,7 +2625,6 @@ impl Binder<'_> {
     /// Compares two rows of expressions, field by field.
     fn compare_rows(&mut self, op: &'static str, a: &[Expr], b: &[Expr], scope: &mut Scope, place: usize) -> Res<(X, Ty)> {
         // Those that stand for several are the same as if each had been named.
-        let stands_for_more = |e: &Expr| matches!(e, Expr::AllOf(..)) || matches!(e, Expr::Field(_, name, _) if name == "*");
         let spread = if a.iter().chain(b).any(stands_for_more) { Some((self.bind_list(a, scope)?, self.bind_list(b, scope)?)) } else { None };
         let (count, others) = spread.as_ref().map_or((a.len(), b.len()), |s| (s.0.len(), s.1.len()));
         if count != others {
@@ -2300,12 +2667,12 @@ impl Binder<'_> {
                     let mut all = Vec::new();
                     for j in 0..i {
                         // The other way round, which tells it from what a query says itself.
-                        all.push(match pair("=", j)? {
+                        all.push(match shown_as(pair("=", j), "=", op)? {
                             X::Cmp(Op::Eq, a, b) => X::Cmp(Op::Eq, b, a),
                             x => x,
                         });
                     }
-                    all.push(pair(if i + 1 == count { op } else { strict }, i)?);
+                    all.push(shown_as(pair(if i + 1 == count { op } else { strict }, i), strict, op)?);
                     out.push(X::And(all));
                 }
                 Ok((X::Or(out), Ty::Bool))
@@ -2366,7 +2733,12 @@ impl Binder<'_> {
 
     /// Compares a row with the only one of a query.
     fn compare_one(&mut self, op: &'static str, a: &Expr, q: &Select, scope: &mut Scope, place: usize) -> Res<(X, Ty)> {
-        let (query, args) = self.within(q, scope)?;
+        let (query, args) = self.within(q, scope).map_err(|mut e| {
+            if e.msg.starts_with("cannot use subquery") {
+                e.at = place;
+            }
+            e
+        })?;
         let lefts = if let Expr::Row(items) = a { self.bind_list(items, scope)? } else { Vec::new() };
         if lefts.len() != query.tys.len() {
             let what = if lefts.len() < query.tys.len() { "many" } else { "few" };
@@ -2390,8 +2762,8 @@ impl Binder<'_> {
         let tys: Vec<Ty> = values.iter().map(|v| v.1).collect();
         let Some(ty) = common_type(&tys) else { return unmatched(what, &tys, places) };
         let mut out = Vec::new();
-        for (x, from) in values {
-            out.push(self.coerce(x, from, ty)?);
+        for (i, (x, from)) in values.into_iter().enumerate() {
+            out.push(placed(self.coerce(x, from, ty), places.get(i).copied().unwrap_or(0))?);
         }
         Ok((out, ty))
     }
@@ -2479,6 +2851,12 @@ impl Binder<'_> {
                 return Ok((marked(X::Arith(op, ty, left, right), state), ty));
             }
         }
+        // Where a literal isn't one of the operator's type, that is its place.
+        let as_literal = |b: &mut Self, x: (X, Ty), ty: Ty, e: &Expr| -> Res<(X, Ty)> {
+            let is_plain = x.1 == Ty::Unknown && matches!(x.0, X::Const(_)) && !crate::routine::is_any(ty) && !matches!(ty, Ty::Unknown | Ty::Char(_));
+            if is_plain { Ok((b.coerce_at(x, ty, e)?, ty)) } else { Ok(x) }
+        };
+        let (a, b) = (as_literal(self, a, wa, sides.0)?, as_literal(self, b, wb, sides.1)?);
         self.call_operator(chosen, vec![a, b], place)
     }
 
@@ -2488,11 +2866,12 @@ impl Binder<'_> {
                 self.uses(id, b'X');
             }
         }
-        self.call(chosen, args, place)
+        self.call(chosen, args, &[place])
     }
 
-    /// Calls a function that was found, on arguments of the types that it was found by.
-    pub fn call(&mut self, chosen: Chosen, args: Vec<(X, Ty)>, place: usize) -> Res<(X, Ty)> {
+    /// Calls a function that was found, on arguments of the types that it was found by. They are at `places`, or all at one.
+    pub fn call(&mut self, chosen: Chosen, args: Vec<(X, Ty)>, places: &[usize]) -> Res<(X, Ty)> {
+        let place = places.first().copied().unwrap_or(0);
         let Some(p) = catalog::proc(chosen.proc) else { return err("XX000", "a function is missing".to_string()) };
         self.note_kept(p.oid);
         // One that gives a set isn't run by this.
@@ -2507,7 +2886,7 @@ impl Binder<'_> {
             let (x, from) = if is_any { self.known_loosely((x, from))? } else { (x, from) };
             // Most functions of the system for `char(n)` take no notice of the blanks at the end.
             let to = if *to == Ty::Char(0) && is_bare { crate::types::BARE } else { *to };
-            out.push(placed(self.coerce(x, from, to), place)?);
+            out.push(placed(self.coerce(x, from, to), places.get(i).copied().unwrap_or(place))?);
         }
         let state = self.state(&out)?;
         let coll = match needs_collation(p.name) {
@@ -2539,7 +2918,7 @@ impl Binder<'_> {
         }
         if chosen.is_spread {
             if !matches!(chosen.args.last(), Some(Ty::Array(_))) {
-                return placed(err("42804", "VARIADIC argument must be an array".to_string()), place);
+                return placed(err("42804", "VARIADIC argument must be an array".to_string()), places.last().copied().unwrap_or(place));
             }
             if let Some(info) = Arc::get_mut(&mut info) {
                 info.is_spread = true;
@@ -2611,6 +2990,17 @@ impl Binder<'_> {
             }
             if crate::routine::is_any(to) {
                 let (x, from) = self.known((x, from))?;
+                let before = crate::safe::part(&p.args, 0, i).iter().any(|a| crate::routine::is_any(Ty::from_oid(*a)));
+                if !before {
+                    out.push(x);
+                    tys.push(from);
+                    continue;
+                }
+                if let (Some(actual), 2283 | 2776 | 3500) = (catalog::actual_type(to.oid(), crate::safe::part(&p.args, 0, i), tys).filter(|t| *t != Ty::Unknown), to.oid()) {
+                    if actual.oid() != from.oid() {
+                        return err_detail("42804", "arguments declared \"anyelement\" are not all alike".to_string(), format!("{} versus {}", actual.name(), from.name()));
+                    }
+                }
                 out.push(x);
                 tys.push(from);
                 continue;
@@ -2625,7 +3015,7 @@ impl Binder<'_> {
     pub fn call_named(&mut self, name: &str, args: Vec<(X, Ty)>, place: usize) -> Res<(X, Ty)> {
         let tys: Vec<Ty> = args.iter().map(|a| a.1).collect();
         match find_proc(Some("pg_catalog"), name, &tys, false) {
-            Ok(chosen) => self.call(chosen, args, place),
+            Ok(chosen) => self.call(chosen, args, &[place]),
             Err(is_ambiguous) => no_function(name, &tys, is_ambiguous, place),
         }
     }
@@ -2696,17 +3086,24 @@ impl Binder<'_> {
             }
             if pick == Pick::NullIf {
                 // The two are compared as `=` does, but the result keeps the first one's type.
-                let (first, second) = (at(&args, 0).clone(), at(&args, 1).clone());
+                let ((first, ty), second) = (at(&args, 0).clone(), at(&args, 1).clone());
+                let (first, whole) = held(first);
+                let first = (first, ty);
                 let as_what = find_oper("=", Some(first.1), second.1).ok().and_then(|c| c.args.first().copied());
                 let test = self.operate("=", first.clone(), second, (at(&call.args, 0), at(&call.args, 1)), call.at)?.0;
                 // It has the type that the operator takes, as `text` for a `char(n)` that is compared with one.
                 let first = match as_what {
+                    Some(to) if to == first.1 => first,
                     Some(ty) if ty != first.1.base().plain() && !matches!(first.1.base(), Ty::Enum(_) | Ty::Record(_) | Ty::Array(_)) => (self.coerce(first.0, first.1, ty)?, ty),
+                    _ if matches!(first.1, Ty::Domain(_)) && !matches!(first.1.base(), Ty::Record(_)) => (first.0, first.1.base().plain()),
                     _ => first,
                 };
-                return Ok((X::Case(vec![(test, X::Const(Val::Null))], Some(Box::new(first.0))), first.1));
+                return Ok((whole(X::Case(vec![(test, X::Const(Val::Null))], Some(Box::new(first.0))))?, first.1));
             }
             let (args, ty) = placed(self.same_type(args, &name.to_ascii_uppercase(), &places_of(&call.args)), call.at)?;
+            if pick != Pick::Coalesce && !catalog::can_sort(ty) {
+                return err("42883", format!("could not identify a comparison function for type {}", ty.name()));
+            }
             return Ok((self.most(pick, args, ty)?, ty));
         }
         let procs = catalog::procs_in(call.schema.as_deref(), name);
@@ -2723,8 +3120,12 @@ impl Binder<'_> {
             return self.bind_agg(call, scope);
         }
         if call.distinct || call.star || call.filter.is_some() || call.within || !call.order.is_empty() {
-            if procs.is_empty() {
-                return no_function(name, &[], false, call.at);
+            let mut plain = Call { args: call.args.clone(), names: call.names.clone(), starts: call.starts.clone(), schema: call.schema.clone(), name: call.name.clone(), at: call.at, variadic: call.variadic, ..Call::default() };
+            if call.within {
+                plain.args.extend(call.order.iter().map(|o| o.expr.clone()));
+            }
+            if let Err(tys) = self.resolve(&plain, scope)? {
+                return no_match(&plain, &tys);
             }
             let what = if call.distinct { "DISTINCT" } else if call.filter.is_some() { "FILTER" } else if call.within { "WITHIN GROUP" } else if call.star { "(*)" } else { "ORDER BY" };
             let shown = if call.star { format!("{name}(*) specified, but {name}") } else { format!("{what} specified, but {name}") };
@@ -2796,7 +3197,7 @@ impl Binder<'_> {
                 let (x, from) = args.remove(0);
                 args.insert(0, (placed(self.coerce(x, from, REGCLASS), place_of(at(&call.args, 0)))?, REGCLASS));
             }
-            return self.call(chosen, args, call.at);
+            return self.call(chosen, args, &[call.at]);
         }
         if let Some(p) = catalog::proc(chosen.proc) {
             if p.kind == b'p' {
@@ -2804,8 +3205,8 @@ impl Binder<'_> {
             }
             self.note_routine(p, call);
         }
-        let first = call.args.first().map_or(call.at, place_of);
-        self.call(chosen, args, first)
+        let places = arg_places(call, chosen.proc);
+        self.call(chosen, args, &places)
     }
 
     /// Binds a call's arguments and finds its function. The inner error has the arguments' types.
@@ -2824,7 +3225,7 @@ impl Binder<'_> {
         if call.names.iter().any(|n| n.is_some()) {
             for (i, name) in call.names.iter().enumerate() {
                 if let (Some(n), true) = (name, call.names.iter().take(i).any(|o| o == name)) {
-                    return placed(err("42601", format!("argument name \"{n}\" used more than once")), call.args.get(i).map_or(call.at, place_of));
+                    return placed(err("42601", format!("argument name \"{n}\" used more than once")), call.starts.get(i).copied().unwrap_or(call.at));
                 }
             }
             given = args.iter().map(|a| a.1).collect();
@@ -2856,7 +3257,12 @@ impl Binder<'_> {
     /// Puts named arguments in their order, and defaults where none is given.
     fn by_name(&mut self, call: &Call, args: Vec<(X, Ty)>) -> Res<Result<Vec<(X, Ty)>, Vec<Ty>>> {
         let tys: Vec<Ty> = args.iter().map(|a| a.1).collect();
+        let mut found: Vec<(u32, Vec<(X, Ty)>)> = Vec::new();
         for p in catalog::procs_in(call.schema.as_deref(), &call.name) {
+            // The values that such a function gathers have no names.
+            if p.variadic != 0 && !call.variadic {
+                continue;
+            }
             let mut slots: Vec<Option<(X, Ty)>> = p.args.iter().map(|_| None).collect();
             let mut fits = true;
             for (i, (arg, name)) in args.iter().zip(&call.names).enumerate() {
@@ -2891,9 +3297,34 @@ impl Binder<'_> {
                     }
                 });
             }
-            return Ok(Ok(out));
+            found.push((p.oid, out));
         }
-        Ok(Err(tys))
+        if found.len() > 1 {
+            // They are told apart by the arguments that were given.
+            let wants = |f: &(u32, Vec<(X, Ty)>)| -> Vec<u32> {
+                let Some(p) = catalog::proc(f.0) else { return Vec::new() };
+                let place = |i: usize| call.names.get(i).and_then(|n| n.as_ref()).map_or(Some(i), |name| p.arg_names.iter().position(|n| n == name));
+                (0..tys.len()).map(|i| place(i).and_then(|i| p.args.get(i)).copied().unwrap_or(0)).collect()
+            };
+            // One of a schema that is further on in the path is hidden.
+            let schema = |oid: u32| catalog::proc(oid).map(|p| p.schema);
+            let mut seen: Vec<(Vec<u32>, Option<u32>)> = Vec::new();
+            found.retain(|f| {
+                let own = (wants(f), schema(f.0));
+                let is_hidden = seen.iter().any(|s| s.0 == own.0 && s.1 != own.1);
+                seen.push(own);
+                !is_hidden
+            });
+            match catalog::pick_named(&tys, found.iter().map(wants).collect()) {
+                Ok(i) => return Ok(Ok(found.swap_remove(i).1)),
+                Err(true) => {
+                    let hint = "Could not choose a best candidate function. You might need to add explicit type casts.";
+                    return placed(err_hint("42725", format!("function {} is not unique", signature(call, &tys)), hint), call.at);
+                }
+                Err(false) => return Ok(Err(tys)),
+            }
+        }
+        Ok(found.pop().map(|f| f.1).ok_or(tys))
     }
 
     /// Binds a set-returning function.
@@ -2906,6 +3337,9 @@ impl Binder<'_> {
         if p.kind == b'p' {
             return is_procedure(call, &args);
         }
+        if p.kind == b'a' {
+            return placed(err("42803", "aggregate functions are not allowed in functions in FROM".to_string()), call.at);
+        }
         self.note_routine(p, call);
         let Some(f) = funcs::find_set(p) else {
             return placed(unsupported(&format!("the function {}", catalog::reg_name(2202, p.oid))), call.at);
@@ -2914,7 +3348,8 @@ impl Binder<'_> {
             // Its arguments are as in any other call.
             let ret = chosen.ret;
             let keeps = std::mem::replace(&mut self.keeps_calls, true);
-            let called = self.call(chosen, args, call.at);
+            let places = arg_places(call, chosen.proc);
+            let called = self.call(chosen, args, &places);
             self.keeps_calls = keeps;
             let (X::Call(info, args), _) = peeled(called?.0) else { return err("XX000", "a call is not a call".to_string()) };
             let Some(made) = db::the().function(p.oid) else { return err("XX000", "a function is missing".to_string()) };
@@ -2960,8 +3395,8 @@ impl Binder<'_> {
         if is_regex(p) {
             check_regex(coll)?;
         }
-        if chosen.ret.oid() == 2277 && p.outs.is_empty() {
-            return placed(err("42804", format!("function \"{}\" in FROM has unsupported return type anyarray", call.name)), call.at);
+        if matches!(chosen.ret.oid(), 2277 | 2279 | 3838) && p.outs.is_empty() {
+            return placed(err("42804", format!("function \"{}\" in FROM has unsupported return type {}", call.name, chosen.ret.name())), call.at);
         }
         out = out.into_iter().map(|x| self.bare(x)).collect();
         let mut info = call_info(p.oid, tys, chosen.ret, funcs::grouping);
@@ -3112,8 +3547,8 @@ impl Binder<'_> {
         for o in &call.order {
             let bound = self.bind(&o.expr, scope)?;
             let (x, ty) = self.known(bound)?;
-            check_order(ty)?;
-            order.push((self.sort_key(x, ty)?, o.desc, o.nulls_first));
+            let (x, way) = way_key(self, x, ty, o)?;
+            order.push((x, way.desc, way.nulls_first));
         }
         let Some(p) = catalog::proc(chosen.proc) else { return err("XX000", "a function is missing".to_string()) };
         self.note_routine(p, &call);
@@ -3121,7 +3556,7 @@ impl Binder<'_> {
             for (o, (x, _, _)) in call.order.iter().zip(&order) {
                 let of = self.bind(&o.expr, scope)?.1;
                 // A cast that was written makes it another one, even if it does nothing.
-                let is_it = |(a, ty): &(X, Ty)| (*ty == of || *ty == Ty::Unknown) && self.sort_key(a.clone(), *ty).is_ok_and(|a| is_same(&a, x));
+                let is_it = |(a, ty): &(X, Ty)| (*ty == of || *ty == Ty::Unknown) && way_key(self, a.clone(), *ty, o).is_ok_and(|a| is_same(&a.0, x));
                 if !args.iter().any(is_it) {
                     let msg = "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list";
                     return placed(err("42P10", msg.to_string()), place_of(&o.expr));
@@ -3185,9 +3620,19 @@ impl Binder<'_> {
             out = out.into_iter().map(|x| keyed(x, first, 0)).collect::<Res<Vec<X>>>()?;
             first = Ty::Bytea;
         }
+        if call.distinct && fast == Some(AggFunc::Count) && crate::classes::order_of(first).is_some() {
+            out = out.into_iter().map(|x| crate::derive::ranked(x, first, 0)).collect::<Res<Vec<X>>>()?;
+            first = Ty::Bytea;
+        }
         self.finish = finish;
-        if call.distinct && !catalog::can_group(first) {
-            return placed(err("42883", format!("could not identify an equality operator for type {}", first.name())), call.args.first().map_or(0, place_of));
+        if call.distinct {
+            // shortcut: such values are put in order only as a whole, and other aggregates would need the values with it.
+            crate::classes::check_default(first)?;
+            placed(check_group(first), call.args.first().map_or(0, place_of))?;
+            if !catalog::can_sort(first) {
+                let msg = format!("could not identify an ordering operator for type {}", first.name());
+                return placed(err_detail("42883", msg, "Aggregates with DISTINCT must be able to sort their inputs.".to_string()), call.args.first().map_or(0, place_of));
+            }
         }
         if call.within && matches!(name, "rank" | "dense_rank" | "percent_rank" | "cume_dist") {
             // What is given has to be of the ordered columns' types.
@@ -3284,50 +3729,60 @@ impl Binder<'_> {
     fn whole_window(&self, window: &Window, scope: &Scope) -> Res<Window> {
         let Some(base) = &window.base else { return Ok(window.clone()) };
         let Some((_, named)) = scope.windows.iter().find(|w| w.0 == *base) else {
-            return err("42704", format!("window \"{base}\" does not exist"));
+            return placed(err("42704", format!("window \"{base}\" does not exist")), window.at);
         };
         let mut out = self.whole_window(named, scope)?;
         if window.is_name {
             return Ok(out);
         }
+        out.at = window.at;
         if !window.partition.is_empty() {
-            return err("42P20", format!("cannot override PARTITION BY clause of window \"{base}\""));
+            return placed(err("42P20", format!("cannot override PARTITION BY clause of window \"{base}\"")), window.at);
         }
         if !window.order.is_empty() {
             if !out.order.is_empty() {
-                return err("42P20", format!("cannot override ORDER BY clause of window \"{base}\""));
+                return placed(err("42P20", format!("cannot override ORDER BY clause of window \"{base}\"")), window.at);
             }
             out.order = window.order.clone();
         }
         if out.frame.is_some() {
-            return err("42P20", format!("cannot copy window \"{base}\" because it has a frame clause"));
+            let msg = format!("cannot copy window \"{base}\" because it has a frame clause");
+            let is_bare = window.order.is_empty() && window.frame.is_none();
+            let e = if is_bare { err_hint("42P20", msg, "Omit the parentheses in this OVER clause.") } else { err("42P20", msg) };
+            return placed(e, window.at);
         }
         out.frame = window.frame.clone();
         Ok(out)
     }
 
     fn over_parts(&mut self, call: &Call, window: &Window, is_agg: bool, scope: &mut Scope) -> Res<(Over, Ty)> {
+        if !is_agg && call.filter.is_some() {
+            return placed(err("0A000", "FILTER is not implemented for non-aggregate window functions".to_string()), call.at);
+        }
         let name = window.base.clone().filter(|_| window.is_name);
         let window = self.whole_window(window, scope)?;
         let mut partition = Vec::new();
         for e in &window.partition {
             let bound = self.bind(e, scope)?;
             let (x, ty) = self.known(bound)?;
-            check_order(ty)?;
+            placed(check_group(ty), place_of(e))?;
+            if !catalog::can_sort(ty) {
+                return err_detail("0A000", "could not implement window PARTITION BY".to_string(), "Window partitioning columns must be of sortable datatypes.".to_string());
+            }
             partition.push(self.same_key(x, ty)?);
         }
         let (mut order, mut order_ty) = (Vec::new(), Ty::Unknown);
-        for OrderBy { expr, desc, nulls_first, .. } in &window.order {
-            let bound = self.bind(expr, scope)?;
+        for o in &window.order {
+            let bound = self.bind(&o.expr, scope)?;
             let (x, ty) = self.known(bound)?;
-            check_order(ty)?;
-            order.push((self.sort_key(x, ty)?, *desc, *nulls_first));
+            let (x, way) = placed(way_key(self, x, ty, o), place_of(&o.expr))?;
+            order.push((x, way.desc, way.nulls_first));
             order_ty = ty;
         }
         let whole = Frame { mode: FrameMode::Range, start: Bound::First, end: Bound::Current, is_between: true, exclude: Exclude::Nothing };
         let frame = window.frame.as_ref().unwrap_or(&whole);
         if frame.mode == FrameMode::Groups && order.is_empty() {
-            return err("42P20", "GROUPS mode requires an ORDER BY clause".to_string());
+            return placed(err("42P20", "GROUPS mode requires an ORDER BY clause".to_string()), window.at);
         }
         let mut edges = Vec::new();
         for bound in [&frame.start, &frame.end] {
@@ -3336,15 +3791,17 @@ impl Binder<'_> {
                 let mut to = Ty::Int8;
                 if frame.mode == FrameMode::Range {
                     if order.len() != 1 {
-                        return err("42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string());
+                        return placed(err("42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string()), window.at);
                     }
                     to = match order_ty {
                         Ty::Date | Ty::Timestamp(_) | Ty::Timestamptz(_) | Ty::Time(_) | Ty::Timetz(_) => crate::types::INTERVAL,
-                        ty if ty.is_int() => Ty::Int8,
+                        ty if ty.is_int() => if bound.1 == Ty::Unknown { ty } else { Ty::Int8 },
                         ty if ty.is_number() => ty.plain(),
                         Ty::Interval(_) => crate::types::INTERVAL,
-                        Ty::Varchar(_) => return err("0A000", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type text".to_string()),
-                        ty => return err("0A000", format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}", ty.name())),
+                        ty => {
+                            let name = if let Ty::Varchar(_) = ty { Ty::Text } else { ty }.name();
+                            return placed(err("0A000", format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {name}")), place_of(e));
+                        }
                     };
                     let is_near = to == Ty::Float4 && bound.1 == Ty::Float8;
                     if !is_near && !can_cast(bound.1.oid(), to.oid(), Context::Implicit) {
@@ -3413,10 +3870,12 @@ impl Binder<'_> {
             "first_value" => WinFunc::FirstValue,
             "last_value" => WinFunc::LastValue,
             "nth_value" => WinFunc::NthValue,
-            name if catalog::is_proc_named(name) => {
-                return placed(err("42809", format!("OVER specified, but {name} is not a window function nor an aggregate function")), call.at);
+            name => {
+                return match self.resolve(call, scope)? {
+                    Ok(_) => placed(err("42809", format!("OVER specified, but {name} is not a window function nor an aggregate function")), call.at),
+                    Err(tys) => no_match(call, &tys),
+                }
             }
-            name => return no_function(name, &[], false, call.at),
         };
         let (args, chosen) = match self.resolve(call, scope)? {
             Ok(found) => found,
@@ -3486,9 +3945,72 @@ pub fn any_value(x: X) -> Agg {
     Agg { func: AggFunc::Other(AggF::AnyValue), arg: Some(x), arg_ty: Ty::Text, distinct: false, filter: None, more: Vec::new(), order: Vec::new(), info: Some(info), keeps_nulls: false, direct: 0, own: None }
 }
 
+/// How an `ORDER BY` sorts.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub desc: bool,
+    pub nulls_first: bool,
+    /// The function of a user that compares, if it isn't the type's own order.
+    by: Option<u32>,
+    /// The operator, if it isn't the type's own.
+    pub oper: u32,
+}
+
+impl Way {
+    /// What a value of a query's own column is sorted by, if that isn't the value itself.
+    pub fn key(self, b: &Binder, x: X, ty: Ty, coll: u32) -> Res<Option<X>> {
+        match self.by {
+            Some(proc) => Ok(Some(crate::derive::in_order(x, ty, proc))),
+            None if crate::derive::has_key(ty) || !crate::collation::is_bytes(crate::derive::way(coll, ty)) => b.order_key(x, ty, coll).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+/// What an `ORDER BY` sorts by, if it can.
+pub fn way_key(b: &Binder, x: X, ty: Ty, o: &OrderBy) -> Res<(X, Way)> {
+    let way = check_way(ty, o)?;
+    let x = match way.by {
+        Some(proc) => crate::derive::in_order(b.settled(x)?.0, ty, proc),
+        None if o.is_by_bytes() => b.order_key(b.settled(x)?.0, ty, crate::collation::C)?,
+        None => b.sort_key(x, ty)?,
+    };
+    Ok((x, way))
+}
+
+/// Whether values can be sorted as an `ORDER BY` says, and how.
+pub fn check_way(ty: Ty, o: &OrderBy) -> Res<Way> {
+    let plain = Way { desc: o.desc, nulls_first: o.nulls_first, by: None, oper: 0 };
+    let Some((op, at, says_nulls)) = &o.by else { return check_order(ty).map(|_| plain) };
+    let found = match catalog::find_oper(op, Some(ty), ty) {
+        Ok(found) => found,
+        Err(is_ambiguous) => return no_operator(op, Some(ty), ty, is_ambiguous, *at),
+    };
+    let own = if found.oper < db::FIRST_OID { None } else { crate::classes::ordering_of(found.oper) };
+    if own.is_none() && !(found.oper < db::FIRST_OID && matches!(op.trim_start_matches("pg_catalog."), "<" | ">" | "~<~" | "~>~")) {
+        let hint = "Ordering operators must be \"<\" or \">\" members of btree operator families.";
+        return placed(err_hint("42809", format!("operator {op} is not a valid ordering operator"), hint), *at);
+    }
+    if let Some((desc, proc)) = own {
+        let by = Some(proc).filter(|p| crate::classes::is_written(*p));
+        // One of the type's own is a part of its order.
+        let oper = if crate::classes::order_of(ty) == Some(proc) { 0 } else { found.oper };
+        return Ok(Way { desc, nulls_first: if *says_nulls { o.nulls_first } else { desc }, by, oper });
+    }
+    check_order(ty).map(|_| Way { oper: if o.is_by_bytes() { found.oper } else { 0 }, ..plain })
+}
+
+/// Whether a type's values can be put into groups of equal ones.
+pub fn check_group(ty: Ty) -> Res<()> {
+    if !catalog::can_group(ty) {
+        return err("42883", format!("could not identify an equality operator for type {}", ty.name()));
+    }
+    crate::classes::check_parts(ty)
+}
+
 pub fn check_order(ty: Ty) -> Res<()> {
     if catalog::can_sort(ty) {
-        return Ok(());
+        return crate::classes::check_parts(ty);
     }
     let hint = "Use an explicit ordering operator or modify the query.";
     err_hint("42883", format!("could not identify an ordering operator for type {}", ty.name()), hint)
