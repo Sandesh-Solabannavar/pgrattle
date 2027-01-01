@@ -16,6 +16,7 @@ use crate::row;
 use crate::safe::{at as item, at_mut, begin_stack, HELPER_STACK, len32, part, put_at, bug, hold};
 use crate::spill::Sorter;
 use crate::tally;
+use crate::maps::List;
 use crate::store::{Entry, Frame};
 use crate::lists::{Gathered, Mix};
 use crate::locks::{Guard, Tag, bit, covers};
@@ -28,7 +29,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::cell::{Cell, RefCell};
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -798,6 +799,8 @@ pub struct Index {
     pub is_by_text: bool,
     /// Whether it has all rows. While `CREATE INDEX CONCURRENTLY` runs, it hasn't, but those that write enter theirs.
     pub is_valid: bool,
+    /// Whether it isn't only because an administrator said so, and is kept up all the same.
+    pub is_hidden: bool,
     /// For an exclusion constraint, the oids of the operators that no two rows may all fulfil.
     pub operators: Vec<u32>,
     /// What those operators say of a row's keys and those of another that come after them.
@@ -864,8 +867,27 @@ impl Index {
         self.is_btree || self.is_inverted()
     }
 
+    /// The entry that all rows have which can be in a row's way, in an inverted index.
+    fn group_entry(&self, row: &[u8], tys: &[Ty]) -> Res<Vec<u8>> {
+        let mut key = vec![invert::GROUP];
+        key.extend_from_slice(&self.group(row, tys)?.0);
+        Ok(invert::cut(key))
+    }
+
+    /// The entry that finds a row itself among those of a deferrable exclusion constraint.
+    fn whole_entry(sort_key: &[u8]) -> [u8; 9] {
+        let [a, b, c, d, e, f, g, h] = crate::wal::checksum(sort_key).to_be_bytes();
+        [invert::WHOLE, a, b, c, d, e, f, g, h]
+    }
+
     /// The entries of a row in an inverted index.
     fn entries(&self, row: &[u8], tys: &[Ty], give: &mut dyn FnMut(&[u8])) -> Res<()> {
+        if !self.operators.is_empty() {
+            give(&self.group_entry(row, tys)?);
+            if self.is_deferrable {
+                give(&Index::whole_entry(&self.sort_key(row, tys)?.0));
+            }
+        }
         for (i, (x, shown)) in self.keys.iter().zip(&self.shown).enumerate() {
             if shown.kind == invert::Kind::None {
                 continue;
@@ -1039,7 +1061,7 @@ impl Index {
         if !self.is_valid && !self.tree.is_ready() {
             return Ok(Clash::None);
         }
-        if self.is_inverted() {
+        if self.is_inverted() && self.operators.is_empty() {
             self.tree.enter(|give| self.entries(bytes, &table.tys, give), new)?;
             return Ok(Clash::None);
         }
@@ -1049,8 +1071,10 @@ impl Index {
             let group = Key::Bytes(self.group(bytes, &table.tys)?.0);
             let _alone = self.tree.alone(&group);
             let clash = if has_null || self.is_deferrable { Clash::None } else { self.rival(db, table, own, new, bytes)? };
-            if matches!(clash, Clash::None) {
-                self.tree.insert(key, new);
+            match clash {
+                Clash::None if self.is_btree => self.tree.insert(key, new),
+                Clash::None => self.tree.enter(|give| self.entries(bytes, &table.tys, give), new)?,
+                _ => {}
             }
             return Ok(clash);
         }
@@ -1091,14 +1115,41 @@ impl Index {
         !self.is_deferrable && matches!(others.as_slice(), [i] if self.operators.get(*i) == Some(&3888) && is_sorted(*i))
     }
 
+    /// The rows that may be in the way of one with some values, by the entries of an inverted index.
+    fn candidates(&self, table: &Table, mine: &[Val<'static>], bytes: &[u8]) -> Res<Vec<Tid>> {
+        /// So many rows are looked at sooner than an area is searched.
+        const FEW: usize = 64;
+        let group = self.group_entry(bytes, &table.tys)?;
+        if self.tree.is_small(&group, &invert::after(&group)) {
+            let found = self.tree.gather(&group, None);
+            if found.len() <= FEW {
+                return Ok(found);
+            }
+        }
+        let mut needs = vec![invert::Need::One(group.clone())];
+        for (i, ((probe, shown), v)) in self.probes.iter().zip(&self.shown).zip(mine).enumerate() {
+            let value = || X::Const(v.clone());
+            let x = match probe {
+                X::Cmp(op, _, b) => X::Cmp(*op, Box::new(value()), b.clone()),
+                X::Call(info, args) if args.len() == 2 => X::Call(info.clone(), vec![value(), item(args, 1).clone()]),
+                _ => continue,
+            };
+            if let Some((want, _)) = invert::wanted(shown.kind, &X::Col(self.keys.len() + i), &x) {
+                needs.push(invert::in_column(invert::need(shown.kind, want, v)?, invert::column_of(self, i)));
+            }
+        }
+        let found = invert::find(&self.tree, &invert::Need::all(needs), true, table.heap.row_count());
+        Ok(found.map_or_else(|| self.tree.gather(&group, None), |f| f.0))
+    }
+
     /// The row that keeps a new one out of an exclusion constraint, or may do so. The group's lock is held.
-    /// shortcut: apart from ranges that may not overlap, this looks at all rows of the group. A tree of areas, as GiST
-    /// has, would do better if groups get large.
+    /// shortcut: with types that have no areas here, and apart from ranges that may not overlap, this looks at all rows of
+    /// the group.
     fn rival(&self, db: &Storage, table: &Table, own: &Own, skip: Tid, bytes: &[u8]) -> Res<Clash> {
         let mine = self.values(bytes, &table.tys)?;
         let from = self.group(bytes, &table.tys)?.0;
         let mut to = from.clone();
-        let is_apart = self.is_apart();
+        let is_apart = self.is_btree && self.is_apart();
         let range = (0..mine.len()).find(|i| !self.is_equal(*i)).and_then(|i| mine.get(i));
         match range.filter(|_| is_apart).and_then(crate::ranges::past) {
             // Those that begin after its end are not in its way.
@@ -1107,7 +1158,13 @@ impl Index {
         }
         let _looking = table.heap.looking.read();
         let mut found = Vec::new();
-        self.tree.search(&(Key::Bytes(from), 0), &(Key::Bytes(to), 0), &mut found);
+        if self.is_btree {
+            self.tree.search(&(Key::Bytes(from), 0), &(Key::Bytes(to), 0), &mut found);
+        } else {
+            found = self.candidates(table, &mine, bytes)?;
+            // The oldest of several is told, as PostgreSQL does.
+            found.sort_unstable_by(|a, b| b.cmp(a));
+        }
         for old in found.into_iter().rev() {
             if old == skip {
                 continue;
@@ -1148,11 +1205,17 @@ impl Index {
     /// Checks all rows that an exclusion constraint has just got.
     fn check_rivals(&self, table: &Table, txns: &Txns, own: &Own) -> Res<()> {
         let mut all = Vec::new();
-        self.tree.search(&(Key::Bytes(Vec::new()), 0), &(Key::Bytes(invert::PAST.to_vec()), 0), &mut all);
+        if self.is_btree {
+            self.tree.search(&(Key::Bytes(Vec::new()), 0), &(Key::Bytes(invert::PAST.to_vec()), 0), &mut all);
+        } else {
+            all = self.tree.gather(&[invert::GROUP], Some(&[invert::GROUP + 1]));
+        }
         let is_apart = self.is_apart();
+        let me = crate::peers::me();
         let mut group = Vec::new();
         let mut before: Vec<Tid> = Vec::new();
         for t in all {
+            me.check()?;
             let bytes = |t: Tid| {
                 let page = table.heap.page(page_of(t));
                 let page = page.read();
@@ -1162,14 +1225,20 @@ impl Index {
             };
             let Some(row) = bytes(t) else { continue };
             self.check_filled(table, &row)?;
-            let now = self.group(&row, &table.tys)?.0;
-            if now != group {
-                group = now;
-                before.clear();
-            }
             let mine = self.values(&row, &table.tys)?;
+            if self.is_btree {
+                let now = self.group(&row, &table.tys)?.0;
+                if now != group {
+                    group = now;
+                    before.clear();
+                }
+            }
             if mine.iter().any(|v| v.is_null()) {
                 continue;
+            }
+            if !self.is_btree {
+                before = self.candidates(table, &mine, &row)?;
+                before.retain(|o| *o < t);
             }
             for other in &before {
                 let is_older = *other < t;
@@ -1235,7 +1304,8 @@ impl Index {
             };
             let me = {
                 let _looking = table.heap.looking.read();
-                self.tree.with_key(&Key::Bytes(key.clone())).into_iter().find(is_live)
+                let own = if self.is_btree { self.tree.with_key(&Key::Bytes(key.clone())) } else { self.tree.gather(&Index::whole_entry(&key), None) };
+                own.into_iter().find(is_live)
             };
             let Some(me) = me else { return Ok(None) };
             match self.rival(db, table, own, me, bytes)? {
@@ -1248,7 +1318,7 @@ impl Index {
 
     /// Another live row that a row may not be next to, or that has its key. Waits for those that may yet be.
     pub fn is_doubled(&self, db: &Storage, table: &Table, own: &Own, bytes: &[u8]) -> Res<Option<Tid>> {
-        if !self.is_btree || !self.covers(bytes, &table.tys)? {
+        if !self.has_entries() || !self.covers(bytes, &table.tys)? {
             return Ok(None);
         }
         if !self.operators.is_empty() {
@@ -1480,6 +1550,24 @@ pub struct Table {
     /// Where its rows are, if that isn't here.
     pub remote: Option<crate::foreign::Remote>,
     pub guard: Arc<Guard>,
+    /// The numbers of dropped columns, in order. The catalogs never give them again.
+    pub gone: Vec<u16>,
+}
+
+/// The number that the catalogs have for what is the nth column now, from 1, if some were dropped.
+pub fn lasting(gone: &[u16], n: usize) -> usize {
+    gone.iter().fold(n, |n, g| if *g as usize <= n { n + 1 } else { n })
+}
+
+/// The other way round. None for one that was dropped.
+pub fn place_of(gone: &[u16], number: usize) -> Option<usize> {
+    if gone.iter().any(|g| *g as usize == number) { None } else { Some(number - gone.iter().filter(|g| (**g as usize) < number).count()) }
+}
+
+/// Notes that what is the nth column, from 1, goes.
+pub fn let_go(gone: &mut Vec<u16>, n: usize) {
+    gone.push(crate::safe::low16(lasting(gone, n)));
+    gone.sort_unstable();
 }
 
 impl Table {
@@ -1525,7 +1613,11 @@ pub enum Keep {
 pub struct Heap {
     pub id: u32,
     pub keep: Keep,
-    pub pages: RwLock<Vec<Entry>>,
+    /// The number of the file that its pages go to, see `Store::open_area`.
+    area: AtomicUsize,
+    pub pages: RwLock<List>,
+    /// The pieces of its list that the last checkpoint has in the file, by their sums. Only checkpoints use it.
+    pub maps: Mutex<HashMap<crate::maps::Sum, Arc<crate::maps::Kept>>>,
     /// The page for the next row, for each stripe, and last for a session that nobody else is in the way of. So rows that
     /// come one after the other stay in that order, whichever session has them.
     targets: Vec<AtomicUsize>,
@@ -1550,8 +1642,9 @@ pub struct Heap {
     /// How many pages the checkpoint had that a server started from. The log may speak of rows in later ones that a
     /// vacuum has cut off since.
     pub known: AtomicUsize,
-    /// Whether an index has it for its leaves.
+    /// Whether an index has it for its leaves, and which.
     pub has_leaves: AtomicBool,
+    pub tree: OnceLock<Weak<crate::tree::Tree>>,
     /// Held by a vacuum, of which there may be one at a time.
     pub vacuum: Mutex<()>,
     /// Held for reading from when places are found in a unique index until the rows there have been looked at. Others
@@ -1736,7 +1829,9 @@ impl Heap {
         Heap {
             id,
             keep,
-            pages: RwLock::new(Vec::new()),
+            area: AtomicUsize::new(0),
+            pages: RwLock::new(List::default()),
+            maps: Mutex::new(HashMap::new()),
             targets,
             placing: AtomicUsize::new(0),
             roomy: Mutex::new(Vec::new()),
@@ -1749,14 +1844,28 @@ impl Heap {
             missed: AtomicU64::new(0),
             known: AtomicUsize::new(0),
             has_leaves: AtomicBool::new(false),
+            tree: OnceLock::new(),
             vacuum: Mutex::new(()),
             looking: RwLock::new(()),
         }
     }
 
+    pub fn area(&self) -> usize {
+        self.area.load(Ordering::Relaxed)
+    }
+
+    /// Has its pages go to another file. Those that are in one now do at the next checkpoint.
+    pub fn go_to(&self, area: usize) {
+        if self.area.swap(area, Ordering::Relaxed) != area {
+            if let Some(store) = crate::store::get() {
+                store.has_strays.store(true, Ordering::Release);
+            }
+        }
+    }
+
     #[inline]
     pub fn page(&self, i: usize) -> PageRef {
-        if let Entry::Here(page) = item(&self.pages.read(), i) {
+        if let Some(Entry::Here(page)) = self.pages.read().get(i) {
             return page.clone();
         }
         self.bring(i)
@@ -1764,7 +1873,10 @@ impl Heap {
 
     #[inline(never)]
     fn bring(&self, i: usize) -> PageRef {
-        at_mut(&mut self.pages.write(), i).bring(i)
+        match self.pages.write().get_mut(i) {
+            Some(page) => page.bring(),
+            None => bug("a table has fewer pages than it should"),
+        }
     }
 
     /// Stores a new version that indexes will point to, and leaves `spare` bytes of its page free.
@@ -1831,7 +1943,7 @@ impl Heap {
         if let Entry::Here(page) = self.pages.read().get(i)? {
             return Some(page.clone());
         }
-        Some(self.pages.write().get_mut(i)?.bring(i))
+        Some(self.pages.write().get_mut(i)?.bring())
     }
 
     /// The pages from one on and before another, as far as there are any.
@@ -1839,18 +1951,23 @@ impl Heap {
         let count = to.saturating_sub(from);
         {
             let pages = self.pages.read();
-            let held: Vec<PageRef> = pages.iter().skip(from).take(count).map_while(|p| p.held().cloned()).collect();
+            let held: Vec<PageRef> = pages.some(from, count).map_while(|p| p.1.held().cloned()).collect();
             if held.len() == count.min(pages.len().saturating_sub(from)) {
                 return held;
             }
         }
-        self.pages.write().iter_mut().enumerate().skip(from).take(count).map(|(i, p)| p.bring(i)).collect()
+        let mut pages = self.pages.write();
+        (from..to).map_while(|i| Some(pages.get_mut(i)?.bring())).collect()
     }
 
     /// How many rows some of the pages have that everyone sees, and the numbers of the pages where one has to look.
     pub fn rows_of(&self, from: usize, to: usize) -> (usize, Vec<usize>) {
         let (mut rows, mut others) = (0, Vec::new());
-        for (i, page) in self.pages.read().iter().enumerate().take(to).skip(from) {
+        let pages = self.pages.read();
+        if let Some(n) = pages.info(from).filter(|_| to - from == crate::maps::SOME).and_then(|i| i.rows) {
+            return (n as usize, others);
+        }
+        for (i, page) in pages.some(from, to - from) {
             match page.rows() {
                 Some(n) => rows += n as usize,
                 None => others.push(i),
@@ -1863,10 +1980,7 @@ impl Heap {
     /// the list, since who asks must not wait.
     pub fn held_pages(&self, from: usize, count: usize) -> (usize, Vec<PageRef>) {
         match self.pages.try_read() {
-            Ok(pages) => {
-                let some = pages.iter().skip(from).take(count);
-                (some.len(), some.filter_map(|p| p.held().cloned()).collect())
-            }
+            Ok(pages) => pages.held(from, count),
             Err(_) => (0, Vec::new()),
         }
     }
@@ -2111,7 +2225,7 @@ impl Heap {
     pub fn is_cold(&self) -> bool {
         let pages = self.pages.read();
         let step = pages.len() / 16;
-        step > 3 && pages.iter().step_by(step).filter(|p| p.away().is_some()).count() > 3
+        step > 3 && (0..pages.len()).step_by(step).filter(|i| pages.held(*i, 1).1.first().is_none_or(|p| p.is_out())).count() > 3
     }
 
     /// Has the pages read that some rows are on, which someone wants soon.
@@ -2137,7 +2251,7 @@ impl Heap {
     pub fn expect_next(&self, number: usize) {
         let step = if number < 4 * STRETCH { STRETCH } else { 4 * STRETCH };
         if number % step == 0 {
-            crate::store::expect(self.pages.read().iter().skip(number).take(2 * step).filter_map(|p| p.away()));
+            crate::store::expect(self.pages.read().some(number, 2 * step).filter_map(|p| p.1.away()));
         }
     }
 
@@ -2299,7 +2413,7 @@ impl Heap {
         };
         let frames = old.some_pages(0, old.page_count());
         let pages: Vec<Entry> = frames.iter().map(|f| Entry::Here(Arc::new(Frame::made_of(f.number, f.base_for(old.id, &mut join))))).collect();
-        *self.pages.write() = pages;
+        *self.pages.write() = List::from(pages);
         *self.roomy.lock() = old.roomy.lock().clone();
         self.dead.store(old.dead.load(Ordering::Relaxed), Ordering::Relaxed);
         self.follow(old);
@@ -2345,7 +2459,10 @@ impl Heap {
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.read().len()
+        {
+            let pages = self.pages.read();
+            pages.len() + pages.others
+        }
     }
 }
 
@@ -2708,15 +2825,28 @@ impl Table {
         let (mut roomy, mut again) = (Vec::new(), Vec::new());
         // Most of a large table's pages are only in the file, and nothing has changed on them since they were looked at.
         let mut wanted = Vec::new();
-        for (i, page) in self.heap.pages.read().iter().take(count).enumerate() {
-            match page.is_done() {
-                Some((rows, size)) => {
-                    live += rows;
-                    if size < PAGE as u64 / 2 {
-                        roomy.push(i);
+        let mut at = 0;
+        while at < count {
+            let pages = self.heap.pages.read();
+            if let Some(rows) = pages.info(at).and_then(|i| i.rows) {
+                live += rows;
+            } else {
+                for (i, page) in pages.some(at, crate::maps::SOME.min(count - at)) {
+                    match page.is_done() {
+                        Some((rows, size)) => {
+                            live += rows;
+                            if size < PAGE as u64 / 2 {
+                                roomy.push(i);
+                            }
+                        }
+                        None => wanted.push(i),
                     }
                 }
-                None => wanted.push(i),
+            }
+            drop(pages);
+            at += crate::maps::SOME;
+            if let Some(store) = crate::store::get() {
+                store.leave_lists();
             }
         }
         for (n, i) in wanted.iter().copied().enumerate() {
@@ -2912,7 +3042,8 @@ impl Table {
             return crate::near::keep(self, index);
         }
         if index.is_inverted() {
-            return self.build_lists(index, txns, own);
+            self.build_lists(index, txns, own)?;
+            return if index.operators.is_empty() || own.xid == 0 { Ok(()) } else { index.check_rivals(self, txns, own) };
         }
         let is_int = index.has_int_key(self);
         // Integers get a key whose bytes sort as they do.
@@ -3085,7 +3216,8 @@ impl Table {
 
     /// Brings the indexes that a checkpoint had up to date with what the log did after it: `freed` are the slots that
     /// a vacuum let go of, and `added` those that got a version.
-    pub fn enter_again(&self, freed: Option<&HashSet<Tid>>, added: &[Tid]) -> Res<()> {
+    /// Indexes whose keys can't be made, as when a function of theirs was replaced, are added to `failed`.
+    pub fn enter_again(&self, freed: Option<&HashSet<Tid>>, added: &[Tid], failed: &mut Vec<(u32, Box<crate::types::PgErr>)>) -> Res<()> {
         let mut indexes: Vec<(&Arc<Index>, bool, Vec<(Key, Tid)>)> = Vec::new();
         for index in self.indexes.iter().filter(|i| i.has_entries() && i.tree.is_ready()) {
             if let Some(freed) = freed {
@@ -3105,13 +3237,21 @@ impl Table {
                     let page = page.read();
                     let Some(at) = page.chain(page_of(*t), slot_of(*t)).first().copied() else { continue };
                     for (index, is_int, keys) in &mut indexes {
-                        if !index.covers(page.row(at), &self.tys)? {
+                        if failed.iter().any(|f| f.0 == index.id) {
                             continue;
                         }
-                        if index.is_inverted() {
-                            index.tree.enter(|give| index.entries(page.row(at), &self.tys, give), *t)?;
-                        } else {
+                        let mut enter = || {
+                            if !index.covers(page.row(at), &self.tys)? {
+                                return Ok(());
+                            }
+                            if index.is_inverted() {
+                                return index.tree.enter(|give| index.entries(page.row(at), &self.tys, give), *t);
+                            }
                             keys.push((index.key(page.row(at), &self.tys, *is_int)?.0, *t));
+                            Ok(())
+                        };
+                        if let Err(e) = enter() {
+                            failed.push((index.id, e));
                         }
                     }
                 }

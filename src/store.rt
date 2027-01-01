@@ -6,14 +6,15 @@
 
 use crate::heap::{Heap, Page, Storage, freeze, leaf_image};
 use crate::reshape::Reshape;
+use crate::maps::{Forms, Info, Kept, List, Piece, SOME};
 use crate::pages::Pages;
-use crate::safe::{at as item, bug};
+use crate::safe::{at as item, at_mut, bug, len32};
 use crate::summary::Written;
 use crate::tally;
-use crate::tree::{Leaf, Shape, Tree};
+use crate::tree::{Leaf, Shape, Stretch, Tree};
 use crate::txn::Txns;
 use crate::types::Res;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::num::NonZeroU64;
@@ -30,6 +31,8 @@ const STRETCH: u64 = 1024;
 
 /// As much has to be free all the time before the file gets shorter.
 const IDLE: u64 = 16 << 10;
+/// This much may be lost of files, see `Gaps`.
+const MOST_LOST: u64 = 16 << 10;
 /// How much a checkpoint moves at most for that, unless a sixteenth of the file is more.
 const MOST_MOVED: u64 = 512 << 10;
 
@@ -37,6 +40,11 @@ const MOST_MOVED: u64 = 512 << 10;
 pub type Place = u64;
 /// A row has at most 1 GB, which are 2^20 units.
 const LEN: u32 = 24;
+/// The highest bits of a first unit say which file it is in: 0 is the server's own, and the others are tablespaces'. Each has
+/// at most 16 TB.
+const AREA: u32 = 34;
+/// How many files there can be.
+const AREAS: usize = 1 << (64 - LEN - AREA);
 
 /// Free stretches of the file.
 #[derive(Default, Drop)]
@@ -46,6 +54,8 @@ struct Space {
     /// How many units those are together, and how many it were at least since the last checkpoint.
     gaps: u64,
     least: u64,
+    /// How many aren't there though no page has them, as the checkpoint of the last start couldn't tell.
+    lost: u64,
     /// Where the file is to end after the checkpoint that runs.
     cut: Option<u64>,
     /// Whether the last checkpoint made it shorter, so that the next one may do more.
@@ -53,13 +63,60 @@ struct Space {
     end: u64,
     /// The stretch that is being filled: where it goes on, and how much is left.
     current: (u64, u64),
+}
+
+/// The free stretches of all files.
+#[derive(Default, Drop)]
+struct Spaces {
+    /// By the files' numbers. None is no file, or one that takes no more pages.
+    all: Vec<Option<Space>>,
     /// Counts the checkpoints' looks at where the pages are.
     generation: u32,
     /// Places that an earlier look saw, and when they were given up.
     waiting: Vec<(u32, Place)>,
 }
 
+pub fn area_of(at: u64) -> usize {
+    (at >> AREA) as usize
+}
+
+impl Spaces {
+    fn give(&mut self, at: u64, len: u64) {
+        if let Some(Some(space)) = self.all.get_mut(area_of(at)) {
+            space.give(at & ((1 << AREA) - 1), len);
+        }
+    }
+
+    /// Takes a place in a file, or in the server's own if that isn't there.
+    fn take(&mut self, area: usize, len: u64) -> u64 {
+        let area = if matches!(self.all.get(area), Some(Some(_))) { area } else { 0 };
+        let Some(Some(space)) = self.all.get_mut(area) else { bug("there is no data file") };
+        (area as u64) << AREA | space.take(len)
+    }
+
+    /// From where on each file isn't needed after the checkpoint that runs.
+    fn cuts(&self) -> Vec<Option<u64>> {
+        self.all.iter().map(|s| s.as_ref().and_then(|s| s.cut)).collect()
+    }
+
+    /// Finds out from where on each file isn't needed, see `Space::plan`.
+    fn plan(&mut self) -> Vec<Option<u64>> {
+        let mut cuts = Vec::new();
+        for (area, space) in self.all.iter_mut().enumerate() {
+            let mut beyond = Vec::new();
+            cuts.push(space.as_mut().and_then(|s| s.plan(&mut beyond)));
+            self.waiting.extend(beyond.into_iter().map(|p| (self.generation, (area as u64) << (AREA + LEN) | p)));
+        }
+        cuts
+    }
+}
+
 impl Space {
+    /// Whether no page is there, nor any that a checkpoint still needs.
+    fn is_empty(&self) -> bool {
+        self.gaps + self.current.1 + self.lost + 1 == self.end
+    }
+
     fn give(&mut self, at: u64, len: u64) {
         let (mut at, mut len) = (at, len);
         self.gaps += len;
@@ -97,7 +154,7 @@ impl Space {
 
     /// Finds out from where on the file isn't needed if the pages there move to gaps before that. Until those are free,
     /// nothing else goes there.
-    fn plan(&mut self) -> Option<u64> {
+    fn plan(&mut self, later: &mut Vec<Place>) -> Option<u64> {
         (self.cut, self.is_shorter) = (None, false);
         let idle = self.least;
         if idle < IDLE || idle < self.end / 8 {
@@ -136,7 +193,7 @@ impl Space {
             let (mut from, end) = (at.max(cut), at + len);
             while from < end {
                 let some = (end - from).min((1 << LEN) - 1);
-                self.waiting.push((self.generation, from << LEN | some));
+                later.push(from << LEN | some);
                 from += some;
             }
         }
@@ -188,7 +245,11 @@ impl Space {
 #[derive(Drop)]
 pub struct Store {
     pub file: Pages,
-    space: Mutex<Space>,
+    /// The files of tablespaces, by their numbers.
+    areas: RwLock<Vec<Option<Arc<Area>>>>,
+    space: Mutex<Spaces>,
+    /// Whether tables may have pages in another file than they should.
+    pub has_strays: AtomicBool,
     /// How many bytes of pages may be in memory, and how many are.
     pub limit: usize,
     used: AtomicUsize,
@@ -197,11 +258,88 @@ pub struct Store {
     heaps: Mutex<Vec<Weak<Heap>>>,
     /// Where the search for pages to drop goes on: a heap's place in the list, and a page.
     hand: Mutex<(usize, usize)>,
+    /// Of how many pages the places may be in memory, and of how many they have to be before someone looks for some that
+    /// needn't.
+    parts: usize,
+    most_parts: AtomicUsize,
+    /// Where that goes on: a heap's place in the list, and a part.
+    lists_hand: Mutex<(usize, usize)>,
+    /// Whether a checkpoint has looked at the lists and not noted yet what is in the file of them.
+    is_looking: AtomicBool,
+    /// Parts of lists that are gone, but whose pages still have their places, each with when it went.
+    away: Mutex<Vec<(u32, Info)>>,
     /// What was written, for backups that leave out what earlier ones have.
     pub written: Mutex<Written>,
     /// Pages of tables and of indexes that were dropped, whose memory the next ones take. If each thread took its own,
     /// the pages would be spread over the memory of all those that there ever were.
     spares: [Mutex<Vec<Page>>; 2],
+}
+
+/// The free stretches of a file, and where it ends.
+#[derive(Default, Drop)]
+pub struct Gap {
+    pub area: usize,
+    pub end: u64,
+    /// How much isn't in `free` though nobody has it.
+    pub lost: u64,
+    pub free: Vec<(u64, u64)>,
+}
+
+/// Those of all files, and whether `lost` isn't exact.
+#[derive(Default, Drop)]
+pub struct Gaps {
+    pub all: Vec<Gap>,
+    pub is_mixed: bool,
+}
+
+impl Gaps {
+    /// Whether something is noted as free that some places have.
+    pub fn has_some(&self, used: &[Place]) -> bool {
+        used.iter().filter(|p| **p != 0).any(|p| {
+            let (at, len) = units(*p);
+            let from = at & ((1 << AREA) - 1);
+            self.all.iter().find(|g| g.area == area_of(at)).is_some_and(|g| {
+                let next = g.free.partition_point(|f| f.0 + f.1 <= from);
+                g.free.get(next).is_some_and(|f| f.0 < from + len)
+            })
+        })
+    }
+
+    /// Whether so much is lost that it is worth it to look at all lists for it, or it isn't known when a tablespace's file is
+    /// empty. `more` is what else is lost, and `areas` where.
+    pub fn is_poor(&self, more: u64, areas: u64) -> bool {
+        if self.all.len() > 1 && self.is_mixed || areas > 1 {
+            return true;
+        }
+        let lost = self.all.iter().map(|g| g.lost).sum::<u64>() + more;
+        lost > MOST_LOST && lost > self.all.iter().map(|g| g.end).sum::<u64>() / 16
+    }
+}
+
+/// A checkpoint between its first look at a list of pages and when all of them are noted that are in the file.
+pub struct Looking<'a>(&'a Store);
+
+impl<'a> Looking<'a> {
+    pub fn new(store: &'a Store) -> Looking<'a> {
+        store.is_looking.store(true, Ordering::Release);
+        Looking(store)
+    }
+}
+
+impl Drop for Looking<'_> {
+    fn drop(&mut self) {
+        self.0.is_looking.store(false, Ordering::Release);
+    }
+}
+
+/// A tablespace's file.
+#[derive(Drop)]
+pub struct Area {
+    /// The tablespace, and the folder there that is ours.
+    pub id: u32,
+    pub folder: String,
+    pub file: Pages,
+    pub name: String,
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -218,14 +356,26 @@ pub fn buffers() -> i64 {
 }
 
 pub fn open(folder: &str, limit: usize) -> io::Result<()> {
+    // A place takes about 24 bytes, for 8 kB of a table.
+    let parts = match crate::config::get("pgrattle.listed_pages").parse() {
+        Ok(parts) => parts,
+        Err(_) => (limit / 16).max(64 << 20) / 24,
+    };
     let store = Store {
-        file: Pages::open(folder)?,
-        space: Mutex::new(Space { end: 1, generation: 1, ..Space::default() }),
+        file: Pages::open(folder, "pages")?,
+        areas: RwLock::new(vec![None]),
+        space: Mutex::new(Spaces { all: vec![Some(Space { end: 1, ..Space::default() })], generation: 1, waiting: Vec::new() }),
+        has_strays: AtomicBool::new(true),
         limit,
         used: AtomicUsize::new(0),
         pins: AtomicUsize::new(0),
         heaps: Mutex::new(Vec::new()),
         hand: Mutex::new((0, 0)),
+        parts,
+        most_parts: AtomicUsize::new(parts),
+        lists_hand: Mutex::new((0, 0)),
+        is_looking: AtomicBool::new(false),
+        away: Mutex::new(Vec::new()),
         written: Mutex::new(Written::default()),
         spares: Default::default(),
     };
@@ -241,22 +391,32 @@ pub fn expect(places: impl Iterator<Item = Place> + Drop) {
     for place in places {
         let (at, len) = units(place);
         if at != to {
-            store.file.expect(from * UNIT, (to - from) * UNIT);
+            store.expect(from, to - from);
             from = at;
         }
         to = at + len;
     }
-    store.file.expect(from * UNIT, (to - from) * UNIT);
+    store.expect(from, to - from);
 }
 
-fn units(place: Place) -> (u64, u64) {
+/// Some place in a file, given by its number.
+pub fn first_of(area: u64) -> Place {
+    area << (AREA + LEN)
+}
+
+pub fn units(place: Place) -> (u64, u64) {
     (place >> LEN, place & ((1 << LEN) - 1))
 }
 
-/// Whether some of a page is behind a place in the file.
-fn is_beyond(place: Place, cut: u64) -> bool {
+/// Whether some of a page is behind where its file is to end.
+fn is_beyond(place: Place, cuts: &[Option<u64>]) -> bool {
     let (at, len) = units(place);
-    at + len > cut
+    cuts.get(area_of(at)).copied().flatten().is_some_and(|cut| (at & ((1 << AREA) - 1)) + len > cut)
+}
+
+/// Whether a page has to go elsewhere: because its file gets shorter, or as its table is in another one now.
+fn is_wrong(place: Place, area: usize, cuts: &[Option<u64>]) -> bool {
+    place != 0 && (area_of(units(place).0) != area || is_beyond(place, cuts))
 }
 
 /// A place as versions up to 0.10.2 noted it, with 16 bits for how many units it has.
@@ -265,20 +425,156 @@ pub fn from_old(place: Place) -> Place {
 }
 
 impl Store {
+    /// What is free in each file for whoever starts from the checkpoint that first looked in a generation, and how much
+    /// is lost to them as neither that nor the checkpoint has it, which consists of `pieces`.
+    pub fn gaps<'a>(&self, generation: u32, pieces: impl Iterator<Item = &'a Piece> + Drop, is_shared: bool) -> Gaps {
+        let (mut used, mut is_mixed) = (vec![0; AREAS], is_shared);
+        for piece in pieces {
+            let (areas, units) = piece.used;
+            is_mixed |= areas.count_ones() > 1;
+            *at_mut(&mut used, areas.trailing_zeros() as usize % AREAS) += units;
+            *at_mut(&mut used, 0) += piece.apart.as_ref().map_or(0, |a| self::units(a.0.place).1);
+        }
+        let spaces = self.space.lock();
+        let mut out: Vec<Gap> = Vec::new();
+        for (area, space) in spaces.all.iter().enumerate() {
+            let Some(space) = space else { continue };
+            let mut free: Vec<(u64, u64)> = space.free.iter().map(|f| (*f.0, *f.1)).collect();
+            free.extend(Some(space.current).filter(|c| c.1 > 0));
+            out.push(Gap { area, end: space.end, lost: 0, free });
+        }
+        for (_, place) in spaces.waiting.iter().filter(|w| w.0 <= generation) {
+            let (at, len) = self::units(*place);
+            if let Some(gap) = out.iter_mut().find(|g| g.area == area_of(at)) {
+                gap.free.push((at & ((1 << AREA) - 1), len));
+            }
+        }
+        for gap in &mut out {
+            gap.free.sort_unstable();
+            gap.lost = (gap.end - 1).saturating_sub(gap.free.iter().map(|f| f.1).sum::<u64>() + item(&used, gap.area));
+            gap.free.dedup_by(|next, last| {
+                let goes_on = last.0 + last.1 == next.0;
+                last.1 += if goes_on { next.1 } else { 0 };
+                goes_on
+            });
+        }
+        Gaps { all: out, is_mixed }
+    }
+
+    /// Takes over what a checkpoint noted as free, if that is nearly all.
+    pub fn take_gaps(&self, gaps: &Gaps) {
+        let mut spaces = self.space.lock();
+        for gap in &gaps.all {
+            let Some(Some(space)) = spaces.all.get_mut(gap.area) else { continue };
+            (space.end, space.lost) = (gap.end, gap.lost);
+            gap.free.iter().for_each(|(at, len)| space.give(*at, *len));
+        }
+    }
+
     /// Takes note of the places that are in use. All others are free.
     pub fn claim(&self, mut places: Vec<Place>) {
         places.retain(|p| *p != 0);
         places.sort();
-        let mut space = self.space.lock();
-        space.end = places.last().map_or(1, |p| units(*p).0 + units(*p).1);
-        let mut at = 1;
-        for place in places {
-            let (start, len) = units(place);
-            if start > at {
-                space.give(at, start - at);
+        let mut spaces = self.space.lock();
+        for own in places.chunk_by(|a, b| area_of(units(*a).0) == area_of(units(*b).0)) {
+            let first = units(*item(own, 0)).0 >> AREA << AREA;
+            let Some(Some(space)) = spaces.all.get_mut(area_of(first)) else { continue };
+            space.end = own.last().map_or(1, |p| units(*p).0 - first + units(*p).1);
+            let mut at = 1;
+            for place in own {
+                let (start, len) = (units(*place).0 - first, units(*place).1);
+                if start > at {
+                    space.give(at, start - at);
+                }
+                at = at.max(start + len);
             }
-            at = at.max(start + len);
         }
+    }
+
+    /// Does something with the file that a unit is in, and says where that is there.
+    fn with_file<T: Drop>(&self, at: u64, f: impl FnOnce(&Pages, u64) -> io::Result<T> + Drop) -> io::Result<T> {
+        if area_of(at) == 0 {
+            return f(&self.file, at * UNIT);
+        }
+        let area = self.areas.read().get(area_of(at)).cloned().flatten();
+        match area {
+            Some(area) => f(&area.file, (at & ((1 << AREA) - 1)) * UNIT),
+            None => Err(io::Error::other("the file of its tablespace is missing")),
+        }
+    }
+
+    fn expect(&self, at: u64, len: u64) {
+        let _ = self.with_file(at, |file, from| {
+            file.expect(from, len * UNIT);
+            Ok(())
+        });
+    }
+
+    /// Whether some of these places are in a file that isn't there.
+    pub fn lacks(&self, places: impl Iterator<Item = Place> + Drop) -> bool {
+        let areas = self.areas.read();
+        let mut places = places;
+        places.any(|p| area_of(units(p).0) != 0 && !matches!(areas.get(area_of(units(p).0)), Some(Some(_))))
+    }
+
+    /// The number of a tablespace's file, or 0.
+    pub fn area(&self, id: u32) -> usize {
+        self.areas.read().iter().position(|a| a.as_ref().is_some_and(|a| a.id == id)).unwrap_or(0)
+    }
+
+    /// All tablespaces' files.
+    pub fn areas(&self) -> Vec<Arc<Area>> {
+        self.areas.read().iter().flatten().cloned().collect()
+    }
+
+    /// Goes on with a file for a tablespace, which has the number that its name says, or makes a new one.
+    #[unconfined]
+    pub fn open_area(&self, id: u32, folder: &str, number: Option<usize>) -> io::Result<()> {
+        // In this order, as `publish` cuts a file with the places locked.
+        let mut spaces = self.space.lock();
+        let mut areas = self.areas.write();
+        // A new one can't have the number of one from which pages are still given up.
+        let is_free = |n: &usize| !matches!(areas.get(*n), Some(Some(_))) && !spaces.waiting.iter().any(|w| area_of(units(w.1).0) == *n);
+        let Some(n) = number.or_else(|| (1..AREAS).find(is_free)).filter(|n| (1..AREAS).contains(n)) else {
+            return Err(io::Error::other(format!("there can only be {} tablespaces with files", AREAS - 1)));
+        };
+        if matches!(areas.get(n), Some(Some(_))) {
+            return Err(io::Error::other(format!("two tablespaces have a file with the number {n}")));
+        }
+        let name = format!("pages-{n}");
+        if number.is_none() {
+            keep(&OpenOptions::new().write(true).create_new(true).open(format!("{folder}/{name}"))?)?;
+            keep(&File::open(folder)?)?;
+        }
+        let file = Pages::open(folder, &name)?;
+        if !file.hold() {
+            return Err(io::Error::other("another server uses it"));
+        }
+        while areas.len() <= n {
+            areas.push(None);
+        }
+        while spaces.all.len() <= n {
+            spaces.all.push(None);
+        }
+        *at_mut(&mut areas, n) = Some(Arc::new(Area { id, folder: folder.to_string(), file, name }));
+        *at_mut(&mut spaces.all, n) = Some(Space { end: 1, ..Space::default() });
+        Ok(())
+    }
+
+    /// Goes on without a tablespace's file if no page is there. Gives it, so that it can be removed.
+    pub fn close_area(&self, id: u32) -> Option<Arc<Area>> {
+        let n = self.area(id);
+        let mut spaces = self.space.lock();
+        let mut areas = self.areas.write();
+        if n == 0 || self.pins.load(Ordering::Acquire) > 0 || spaces.waiting.iter().any(|w| area_of(units(w.1).0) == n) {
+            return None;
+        }
+        let space = spaces.all.get_mut(n)?;
+        if space.as_ref().is_none_or(|s| !s.is_empty()) {
+            return None;
+        }
+        *space = None;
+        areas.get_mut(n)?.take()
     }
 
     /// Which of some pages aren't where they should be. Each is given with the heap and number that its image names, and
@@ -291,7 +587,7 @@ impl Store {
         let is_bad = |p: &&&(Place, u32, usize, u32)| {
             let (at, len) = units(p.0);
             image.resize((len * UNIT) as usize, 0);
-            self.file.read_exact_at(&mut image, at * UNIT).is_err() || !Page::is_image(&image, p.1, p.2)
+            self.with_file(at, |file, from| file.read_exact_at(&mut image, from)).is_err() || !Page::is_image(&image, p.1, p.2)
         };
         pages.iter().filter(is_bad).map(|p| (p.3, p.2)).collect()
     }
@@ -314,18 +610,21 @@ impl Store {
 
     /// Writes an image to a new place.
     #[unconfined]
-    fn write(&self, image: &[u8]) -> io::Result<Place> {
+    fn write(&self, area: usize, image: &[u8]) -> io::Result<Place> {
         let len = (image.len() as u64).div_ceil(UNIT);
         if len >> LEN != 0 {
             return Err(io::Error::other("a row is too long"));
         }
-        let at = self.space.lock().take(len);
-        if let Err(e) = self.file.write_all_at(image, at * UNIT) {
+        let at = self.space.lock().take(area, len);
+        if let Err(e) = self.with_file(at, |file, from| file.write_all_at(image, from)) {
             self.space.lock().give(at, len);
             return Err(e);
         }
         // Only now, so that a checkpoint in between can't take it for something older.
-        self.written.lock().note(at * UNIT, len * UNIT);
+        // Backups have tablespaces' files as a whole.
+        if area_of(at) == 0 {
+            self.written.lock().note(at * UNIT, len * UNIT);
+        }
         tally::count_file(None, tally::WRITES, 1);
         tally::count_file(None, tally::WRITE_BYTES, image.len() as u64);
         Ok(at << LEN | len)
@@ -342,7 +641,7 @@ impl Store {
     fn load(&self, frame: &Frame) -> Page {
         let (at, len) = units(frame.place.load(Ordering::Acquire));
         let mut image = vec![0; (len * UNIT) as usize];
-        if let Err(e) = self.file.read_exact_at(&mut image, at * UNIT) {
+        if let Err(e) = self.with_file(at, |file, from| file.read_exact_at(&mut image, from)) {
             bug(&format!("could not read a page: {e}"));
         }
         tally::miss();
@@ -367,6 +666,7 @@ impl Store {
 
     /// Drops pages from memory if there are too many. It never waits for a page, since its caller may have some locked.
     pub fn make_room(&self, txns: &Txns) {
+        self.leave_lists();
         let used = self.used.load(Ordering::Relaxed);
         if used <= self.limit {
             return;
@@ -401,10 +701,10 @@ impl Store {
             hand.1 += count;
             for frame in &frames {
                 if is_idle(frame) {
-                    self.drop_page(heap.id, frame, txns, oldest);
+                    self.drop_page(heap.id, heap.area(), frame, txns, oldest);
                 }
                 if let Some(base) = frame.base().filter(|b| is_idle(&b.frame)) {
-                    self.drop_page(base.heap, &base.frame, txns, oldest);
+                    self.drop_page(base.heap, heap.area(), &base.frame, txns, oldest);
                 }
             }
             self.fold(&heap, from, count, frames);
@@ -420,16 +720,16 @@ impl Store {
         }
         // Who asks may have pages locked, so this doesn't wait.
         let Ok(mut pages) = heap.pages.try_write() else { return };
-        pages.iter_mut().skip(from).take(count).for_each(|p| p.fold());
+        pages.change(from, count, &mut |p| p.fold());
     }
 
-    fn drop_page(&self, heap: u32, frame: &Frame, txns: &Txns, oldest: u64) {
+    fn drop_page(&self, heap: u32, area: usize, frame: &Frame, txns: &Txns, oldest: u64) {
         let Ok(mut page) = frame.page.try_write() else { return };
         if page.is_out {
             return;
         }
         if page.is_dirty.load(Ordering::Relaxed) || frame.place.load(Ordering::Relaxed) == 0 && frame.base().is_none() {
-            if let Err(e) = self.save(heap, frame, &page, txns, oldest) {
+            if let Err(e) = self.save(heap, area, frame, &page, txns, oldest) {
                 bug(&format!("could not write a page: {e}"));
             }
         }
@@ -455,14 +755,14 @@ impl Store {
     /// Drops a page from memory now, unless someone uses it. Says whether it had to be written for that.
     pub fn evict(&self, heap: &Heap, frame: &Frame, txns: &Txns) -> Option<bool> {
         let (is_dirty, _) = frame.held()?;
-        self.drop_page(heap.id, frame, txns, txns.oldest());
+        self.drop_page(heap.id, heap.area(), frame, txns, txns.oldest());
         if frame.held().is_some() { None } else { Some(is_dirty) }
     }
 
     /// Writes a page that nobody is changing.
-    fn save(&self, heap: u32, frame: &Frame, page: &Page, txns: &Txns, oldest: u64) -> io::Result<()> {
+    fn save(&self, heap: u32, area: usize, frame: &Frame, page: &Page, txns: &Txns, oldest: u64) -> io::Result<()> {
         let (image, first) = page.image(heap, frame.number, txns, oldest);
-        self.move_to(frame, self.write(&image)?);
+        self.move_to(frame, self.write(area, &image)?);
         frame.oldest.store(first, Ordering::Relaxed);
         frame.let_go();
         self.count(frame, page.size());
@@ -477,6 +777,13 @@ impl Store {
             let mut i = 0;
             // Its last pages may go meanwhile.
             loop {
+                if heap.pages.read().info(i).is_some_and(|info| info.least >= limit) {
+                    i += SOME;
+                    continue;
+                }
+                if i % SOME == 0 {
+                    self.leave_lists();
+                }
                 let is_later = match heap.pages.read().get(i) {
                     Some(Entry::Away(a)) => a.oldest >= limit,
                     Some(Entry::Here(_)) => false,
@@ -501,11 +808,7 @@ impl Store {
         let mut at = 0;
         loop {
             // All that aren't there are as the file has them.
-            let (count, frames) = {
-                let pages = heap.pages.read();
-                let some = pages.iter().skip(at).take(256);
-                (some.len(), some.filter_map(|p| p.held().cloned()).collect::<Vec<Arc<Frame>>>())
-            };
+            let (count, frames) = heap.pages.read().held(at, SOME);
             if count == 0 {
                 return Ok(());
             }
@@ -518,7 +821,7 @@ impl Store {
                     if page.is_out || !page.is_dirty.load(Ordering::Relaxed) {
                         continue;
                     }
-                    self.save(id, frame, &page, &db.txns, oldest)?;
+                    self.save(id, heap.area(), frame, &page, &db.txns, oldest)?;
                     drop(page);
                     pace()?;
                 }
@@ -528,35 +831,47 @@ impl Store {
 
     /// Whether much of the file was free for some time, so that a checkpoint can make it shorter, and whether the last one did.
     pub fn is_loose(&self) -> (bool, bool) {
-        let space = self.space.lock();
-        let is_loose = space.least >= IDLE && space.least >= space.end / 8 && self.pins.load(Ordering::Acquire) == 0;
-        (is_loose, is_loose && space.is_shorter)
+        let spaces = self.space.lock();
+        let (mut is_loose, mut is_shorter) = (false, false);
+        for space in spaces.all.iter().flatten().filter(|s| s.least >= IDLE && s.least >= s.end / 8 && self.pins.load(Ordering::Acquire) == 0) {
+            (is_loose, is_shorter) = (true, is_shorter || space.is_shorter);
+        }
+        (is_loose, is_shorter)
     }
 
-    /// Moves pages from the end of the file to gaps before, if there are more of those than anyone needed since the last
-    /// checkpoint. The file gets shorter once this one is done.
-    pub fn pack(&self, pace: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
-        if self.pins.load(Ordering::Acquire) > 0 {
+    /// Moves pages from the end of a file to gaps before, if there are more of those than anyone needed since the last
+    /// checkpoint. The file gets shorter once this one is done. Pages of tables that are in another tablespace now go there.
+    pub fn pack(&self, packs: bool, pace: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        let cuts = if packs && self.pins.load(Ordering::Acquire) == 0 { self.space.lock().plan() } else { Vec::new() };
+        let has_strays = self.has_strays.swap(false, Ordering::AcqRel);
+        if !has_strays && cuts.iter().all(|c| c.is_none()) {
             return Ok(());
         }
-        let Some(cut) = self.space.lock().plan() else { return Ok(()) };
         let heaps: Vec<Arc<Heap>> = self.heaps.lock().iter().filter_map(|h| h.upgrade()).collect();
         for heap in heaps {
-            let mut at = 0;
+            let (area, mut at) = (heap.area(), 0);
+            let is_right = |i: &Info| i.areas & !(1 << area) == 0 && !is_beyond(i.highest, &cuts);
+            let tree = heap.tree.get().and_then(|t| t.upgrade());
+            let _awake = tree.as_ref().map(|t| t.wake_some(&|i| !is_right(i)));
             loop {
                 let (count, far) = {
                     let pages = heap.pages.read();
-                    let some = pages.iter().enumerate().skip(at).take(256);
-                    (some.len(), some.filter(|p| is_beyond(p.1.stand().0.place, cut)).map(|p| p.0).collect::<Vec<usize>>())
+                    if pages.info(at).is_some_and(is_right) {
+                        at += SOME;
+                        continue;
+                    }
+                    let count = SOME.min(pages.len().saturating_sub(at));
+                    (count, pages.some(at, count).filter(|p| is_wrong(p.1.stand().0.place, area, &cuts)).map(|p| p.0).collect::<Vec<usize>>())
                 };
                 if count == 0 {
                     break;
                 }
+                self.leave_lists();
                 let frames: Vec<Arc<Frame>> = far.into_iter().filter_map(|i| heap.some_page(i)).collect();
                 for frame in &frames {
                     let base = frame.base();
                     for frame in base.iter().map(|b| &b.frame).chain([frame]) {
-                        self.shift(frame, cut)?;
+                        self.shift(frame, area, &cuts)?;
                     }
                     pace()?;
                 }
@@ -567,23 +882,23 @@ impl Store {
         Ok(())
     }
 
-    /// Copies a page to another place if it is behind some.
+    /// Copies a page to another place if it is to have one.
     #[unconfined]
-    fn shift(&self, frame: &Frame, cut: u64) -> io::Result<()> {
+    fn shift(&self, frame: &Frame, area: usize, cuts: &[Option<u64>]) -> io::Result<()> {
         // Nobody else gives it a place as long as it is locked.
         let _page = frame.page.read();
         let place = frame.place.load(Ordering::Acquire);
-        if !is_beyond(place, cut) {
+        if !is_wrong(place, area, cuts) {
             return Ok(());
         }
         let (at, len) = units(place);
         let mut image = vec![0; (len * UNIT) as usize];
-        if let Err(e) = self.file.read_exact_at(&mut image, at * UNIT) {
+        if let Err(e) = self.with_file(at, |file, from| file.read_exact_at(&mut image, from)) {
             // Checkpoints have to go on, and whoever needs the page is told.
             crate::journal::log(format!("could not read a page to move it: {e}"));
             return Ok(());
         }
-        self.move_to(frame, self.write(&image)?);
+        self.move_to(frame, self.write(area, &image)?);
         Ok(())
     }
 
@@ -591,13 +906,14 @@ impl Store {
     pub fn save_tree(&self, tree: &Tree, pace: &mut dyn FnMut() -> io::Result<()>) -> io::Result<Shape> {
         // Whatever is in a place that this sees has to stay there, so nobody may think that no checkpoint knows it.
         let mut shape = tree.shape(|| self.space.lock().generation += 1);
-        for (_, _, frame, stored, leaf) in &mut shape.leaves {
-            let Some(leaf) = leaf.take() else { continue };
+        let leaves = shape.stretches.iter_mut().filter_map(|s| if let Stretch::Here(leaves) = s { Some(leaves) } else { None });
+        for (_, _, stored, changed) in leaves.flatten() {
+            let Some((frame, leaf)) = changed.take() else { continue };
             let place = &mut stored.place;
-            *place = self.write(&leaf_image(tree.heap.id, frame.number, &leaf))?;
+            *place = self.write(tree.heap.area(), &leaf_image(tree.heap.id, frame.number, &leaf))?;
             let page = frame.page.read();
             if if page.is_out { frame.base().is_some() } else { Arc::ptr_eq(page.leaf_ref(), &leaf) } {
-                self.move_to(frame, *place);
+                self.move_to(&frame, *place);
                 frame.let_go();
                 page.is_dirty.store(false, Ordering::Relaxed);
                 frame.made.store(0, Ordering::Relaxed);
@@ -616,48 +932,145 @@ impl Store {
         self.space.lock().generation
     }
 
-    /// Where the pages of some heaps are now, each with its oldest transaction id.
-    pub fn look(&self, heaps: &[Arc<Heap>]) -> Vec<Stand> {
+    /// Where the pages of some heaps are now, for each heap in pieces and with its oldest transaction id.
+    pub fn look(&self, heaps: &[Arc<Heap>], forms: &mut Forms) -> Vec<(Vec<Piece>, u64)> {
         let mut space = self.space.lock();
+        let cuts = space.cuts();
         let mut out = Vec::new();
         for heap in heaps {
             let pages = heap.pages.read();
             // It may have become an index's since someone asked for the heaps.
-            let count = if heap.has_leaves.load(Ordering::Acquire) { 0 } else { pages.len() };
-            let mut stand = Stand { pages: Vec::with_capacity(count), bases: Vec::new() };
-            for (i, page) in pages.iter().take(count).enumerate() {
-                let (stored, oldest) = page.stand();
-                stand.pages.push((stored.place, oldest));
-                stand.bases.extend(stored.base.map(|b| (i, b)));
-            }
-            out.push(stand);
+            let none = List::default();
+            let list = if heap.has_leaves.load(Ordering::Acquire) { &none } else { &*pages };
+            out.push(crate::maps::of_table(heap.id, list, forms, &heap.maps.lock(), &|p| is_beyond(p, &cuts)));
         }
         space.generation += 1;
         out
     }
 
+    /// An index's list in pieces.
+    pub fn look_at(&self, heap: &Heap, shape: &Shape, forms: &mut Forms) -> Vec<Piece> {
+        let cuts = self.space.lock().cuts();
+        crate::maps::of_index(heap.id, shape, forms, &heap.maps.lock(), &|p| is_beyond(p, &cuts))
+    }
+
+    /// Writes the pieces of a heap's list that go into the file and aren't there. The others that are there are free once
+    /// the checkpoint is done that first looked in a generation.
+    pub fn save_pieces(&self, heap: &Heap, pieces: &mut [Piece], generation: u32) -> io::Result<()> {
+        let mut now = HashMap::new();
+        for piece in pieces {
+            let Some((info, kept)) = &mut piece.apart else { continue };
+            let kept = match kept {
+                Some(kept) => kept,
+                None => {
+                    // Not with a tablespace's pages, whose file goes once it has none.
+                    info.place = self.write(0, &std::mem::take(&mut piece.bytes))?;
+                    kept.insert(Arc::new(Kept(info.place)))
+                }
+            };
+            now.insert(info.sum, kept.clone());
+        }
+        let old = std::mem::replace(&mut *heap.maps.lock(), now);
+        for kept in old.into_values() {
+            if let Ok(kept) = Arc::try_unwrap(kept) {
+                leave(kept.0, Some(generation));
+                std::mem::forget(kept);
+            }
+        }
+        Ok(())
+    }
+
+    /// Has parts of tables' lists be only in the file, if there are many in memory. It never waits for a list.
+    pub fn leave_lists(&self) {
+        if crate::maps::here() <= self.most_parts.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(mut hand) = self.lists_hand.try_lock() else { return };
+        let heaps: Vec<Arc<Heap>> = self.heaps.lock().iter().filter_map(|h| h.upgrade()).collect();
+        for _ in 0..=heaps.len() {
+            let Some(heap) = heaps.get(hand.0) else {
+                *hand = (0, 0);
+                continue;
+            };
+            // A checkpoint that has looked at the lists may have others in the file soon.
+            let may = || !self.is_looking.load(Ordering::Acquire);
+            if let Some(tree) = heap.tree.get().and_then(|t| t.upgrade()) {
+                tree.leave(&may);
+                *hand = (hand.0 + 1, 0);
+                if crate::maps::here() <= self.parts / 4 * 3 {
+                    break;
+                }
+                continue;
+            }
+            let more = match heap.pages.try_write() {
+                Ok(mut pages) if !heap.has_leaves.load(Ordering::Relaxed) && may() => {
+                    pages.leave(heap.id, hand.1, &heap.maps.lock(), &|| crate::maps::here() <= self.parts / 4 * 3)
+                }
+                _ => None,
+            };
+            if let Some(at) = more {
+                hand.1 = at;
+                break;
+            }
+            *hand = (hand.0 + 1, 0);
+        }
+        // Those that are left are in use, so looking at all again soon would be in vain.
+        self.most_parts.store(self.parts.max(crate::maps::here() + self.parts / 8), Ordering::Relaxed);
+    }
+
+    /// Gives up the places of pages whose lists only the file has and that nobody needs any more.
+    pub fn leave_pages(&self) {
+        let away = std::mem::take(&mut *self.away.lock());
+        let mut places = Vec::new();
+        for (when, info) in away {
+            match info.places() {
+                Some(own) => places.extend(own.into_iter().filter(|p| *p != 0).map(|p| (when, p))),
+                None => crate::journal::log(format!("could not read a list of pages at {:#x}, so that they stay in the file", info.place)),
+            }
+        }
+        self.space.lock().waiting.extend(places);
+    }
+
+    /// Reads such a piece. None if it isn't as it was.
+    #[unconfined]
+    pub fn piece(&self, place: Place, sum: crate::maps::Sum, len: usize) -> Option<Vec<u8>> {
+        let (at, units) = units(place);
+        let mut bytes = vec![0; len];
+        if len as u64 > units * UNIT || self.with_file(at, |file, from| file.read_exact_at(&mut bytes, from)).is_err() {
+            return None;
+        }
+        Some(bytes).filter(|b| crate::maps::sum(b) == sum)
+    }
+
     /// A checkpoint is on disk that first looked in a generation, so the places that only earlier ones needed are free.
     pub fn publish(&self, generation: u32) {
-        let mut space = self.space.lock();
+        let mut spaces = self.space.lock();
         if self.pins.load(Ordering::Acquire) > 0 {
             return;
         }
-        let waiting = std::mem::take(&mut space.waiting);
+        let waiting = std::mem::take(&mut spaces.waiting);
         for (when, place) in waiting {
             if when <= generation {
                 let (at, len) = units(place);
-                space.give(at, len);
+                spaces.give(at, len);
             } else {
-                space.waiting.push((when, place));
+                spaces.waiting.push((when, place));
             }
         }
-        // Whoever takes a place waits for this, so nobody writes there yet.
-        if space.shorten() {
-            if let Err(e) = self.file.cut(space.end * UNIT) {
-                crate::journal::log(format!("could not make the file for pages shorter: {e}"));
+        for (area, space) in spaces.all.iter_mut().enumerate() {
+            let Some(space) = space else { continue };
+            let is_empty = area > 0 && space.end > 1 && space.is_empty();
+            if is_empty {
+                *space = Space { end: 1, ..Space::default() };
             }
+            // Whoever takes a place waits for this, so nobody writes there yet.
+            if is_empty || space.shorten() {
+                if let Err(e) = self.with_file((area as u64) << AREA, |file, _| file.cut(space.end * UNIT)) {
+                    crate::journal::log(format!("could not make the file for pages shorter: {e}"));
+                }
+            }
+            space.least = space.gaps;
         }
-        space.least = space.gaps;
     }
 
     /// Keeps the places that checkpoints have used from now on, until it is told otherwise.
@@ -669,6 +1082,7 @@ impl Store {
     #[unconfined]
     pub fn sync(&self) -> io::Result<()> {
         tally::count_file(None, tally::SYNCS, 1);
+        self.areas().iter().try_for_each(|a| a.file.sync())?;
         self.file.sync()
     }
 }
@@ -688,7 +1102,26 @@ pub fn keep_data(file: &File) -> io::Result<()> {
     if IS_KEPT.load(Ordering::Relaxed) { file.sync_data() } else { Ok(()) }
 }
 
-fn give_up(space: &mut Space, place: Place, made: u32) {
+/// Gives up a place that a checkpoint may have. If it was one that first looked in a generation, that place is free after it.
+pub fn leave(place: Place, when: Option<u32>) {
+    if let Some(store) = get() {
+        let mut space = store.space.lock();
+        match when {
+            Some(when) => space.waiting.push((when, place)),
+            None => give_up(&mut space, place, 0),
+        }
+    }
+}
+
+/// The same for all pages of some parts of tables' lists that only the file has. The next checkpoint reads which those are.
+pub fn leave_parts(parts: Vec<Info>) {
+    if let Some(store) = get() {
+        let when = store.space.lock().generation;
+        store.away.lock().extend(parts.into_iter().map(|p| (when, p)));
+    }
+}
+
+fn give_up(space: &mut Spaces, place: Place, made: u32) {
     if place == 0 {
         return;
     }
@@ -711,16 +1144,11 @@ pub struct Base {
     pub how: Option<Arc<Reshape>>,
 }
 
-/// Where all pages of a heap are, each with its oldest transaction id, and the numbers of those that are made of others.
-#[derive(Drop)]
-pub struct Stand {
-    pub pages: Vec<(Place, u64)>,
-    pub bases: Vec<(usize, (u32, Option<Arc<Reshape>>))>,
-}
-
 /// Where a page is, and what is to be done with what is there.
 #[derive(Drop)]
 pub struct Stored {
+    /// Which page of a table or index its image says that it is.
+    pub number: usize,
     pub place: Place,
     /// The table or index whose page that is, if it isn't its own.
     pub base: Option<(u32, Option<Arc<Reshape>>)>,
@@ -739,6 +1167,7 @@ pub struct Away {
     // These are as in a `Frame`.
     oldest: u64,
     made: u32,
+    number: u32,
 }
 
 impl Drop for Away {
@@ -753,7 +1182,7 @@ impl Entry {
     /// A page that only the file has.
     pub fn stored(number: usize, place: Place, oldest: u64) -> Entry {
         match NonZeroU64::new(place) {
-            Some(place) => Entry::Away(Away { place, oldest, made: 0 }),
+            Some(place) => Entry::Away(Away { place, oldest, made: 0, number: len32(number) }),
             None => Entry::Here(Arc::new(Frame::stored(number, place, oldest))),
         }
     }
@@ -766,17 +1195,26 @@ impl Entry {
         }
     }
 
-    /// The page with some number, so that it can be read.
-    pub fn bring(&mut self, number: usize) -> Arc<Frame> {
+    /// The page, so that it can be read.
+    pub fn bring(&mut self) -> Arc<Frame> {
         let away = match self {
             Entry::Here(frame) => return frame.clone(),
             Entry::Away(away) => away,
         };
-        let frame = Arc::new(Frame::stored(number, away.place.get(), away.oldest));
+        let frame = Arc::new(Frame::stored(away.number as usize, away.place.get(), away.oldest));
         frame.made.store(away.made, Ordering::Relaxed);
         // The place is the frame's now.
         std::mem::forget(std::mem::replace(self, Entry::Here(frame.clone())));
         frame
+    }
+
+    /// Forgets some that only the file has. The places are still taken.
+    pub fn let_go(pages: Vec<Entry>) {
+        for page in pages {
+            if let Entry::Away(away) = page {
+                std::mem::forget(away);
+            }
+        }
     }
 
     /// Goes back to a note of it if nobody uses it.
@@ -788,7 +1226,7 @@ impl Entry {
         }
         let Some(place) = NonZeroU64::new(*frame.place.get_mut()) else { return };
         let oldest = with_open(*frame.oldest.get_mut(), *frame.open.get_mut());
-        let away = Away { place, oldest, made: *frame.made.get_mut() };
+        let away = Away { place, oldest, made: *frame.made.get_mut(), number: len32(frame.number) };
         *frame.place.get_mut() = 0;
         *self = Entry::Away(away);
     }
@@ -820,10 +1258,10 @@ impl Entry {
     }
 
     /// Where it is, and its oldest transaction id there.
-    fn stand(&self) -> (Stored, u64) {
+    pub fn stand(&self) -> (Stored, u64) {
         match self {
             Entry::Here(frame) => (frame.placed(), frame.oldest()),
-            Entry::Away(a) => (Stored { place: a.place.get(), base: None }, a.oldest),
+            Entry::Away(a) => (Stored { number: a.number as usize, place: a.place.get(), base: None }, a.oldest),
         }
     }
 }
@@ -940,8 +1378,8 @@ impl Frame {
 
     fn placed(&self) -> Stored {
         match self.base() {
-            Some(b) => Stored { place: b.frame.place.load(Ordering::Acquire), base: Some((b.heap, b.how)) },
-            None => Stored { place: self.place.load(Ordering::Acquire), base: None },
+            Some(b) => Stored { number: self.number, place: b.frame.place.load(Ordering::Acquire), base: Some((b.heap, b.how)) },
+            None => Stored { number: self.number, place: self.place.load(Ordering::Acquire), base: None },
         }
     }
 
@@ -988,11 +1426,11 @@ impl Frame {
         if let Some(base) = base {
             let there = base.frame.look();
             // Otherwise it gets a place of its own.
-            return if there.1.is_none() { (Stored { base: Some((base.heap, None)), ..there.0 }, None) } else { there };
+            return (Stored { number: self.number, base: if there.1.is_none() { Some((base.heap, None)) } else { None }, ..there.0 }, there.1);
         }
         let place = self.place.load(Ordering::Acquire);
         let is_there = page.is_out || (place != 0 && !is_dirty);
-        (Stored { place, base: None }, if is_there { None } else { Some(page.leaf_ref().clone()) })
+        (Stored { number: self.number, place, base: None }, if is_there { None } else { Some(page.leaf_ref().clone()) })
     }
 
     #[inline]
@@ -1078,7 +1516,7 @@ mod tests {
         assert_eq!(size_of::<Entry>(), 24);
         for (oldest, is_open) in [(u64::MAX, false), (u64::MAX, true), (77, false), (77, true)] {
             let mut entry = Entry::stored(5, 9 << LEN | 8, oldest);
-            let frame = entry.bring(5);
+            let frame = entry.bring();
             frame.open.store(if is_open { 8 } else { 0 }, Ordering::Relaxed);
             frame.made.store(3, Ordering::Relaxed);
             entry.fold();
@@ -1090,8 +1528,8 @@ mod tests {
             assert_eq!((stored.place, old), (9 << LEN | 8, if is_open { u64::MAX - 8 } else { oldest }));
             assert_eq!(Entry::stored(5, 9 << LEN | 8, old).is_done(), is_open.then_some((7, 8192)));
             assert_eq!(entry.is_done(), is_open.then_some((7, 8192)));
-            let frame = entry.bring(5);
-            assert_eq!((frame.oldest(), frame.made.load(Ordering::Relaxed), entry.is_open()), (old, 3, is_open));
+            let frame = entry.bring();
+            assert_eq!((frame.number, frame.oldest(), frame.made.load(Ordering::Relaxed), entry.is_open()), (5, old, 3, is_open));
             // Someone was about to change it, but didn't.
             frame.open.store(0, Ordering::Relaxed);
             drop(frame);
@@ -1102,22 +1540,22 @@ mod tests {
 
     #[test]
     fn shorter() {
-        let mut s = Space { end: 1, generation: 1, ..Space::default() };
+        let (mut s, mut later) = (Space { end: 1, ..Space::default() }, Vec::new());
         let places: Vec<u64> = (0..40 * STRETCH / 8).map(|_| s.take(8)).collect();
-        assert_eq!((s.end, s.plan()), (1 + 40 * STRETCH, None));
+        assert_eq!((s.end, s.plan(&mut later)), (1 + 40 * STRETCH, None));
         // Three of four pages go.
         for at in places.iter().filter(|p| (*p / 8) % 4 != 0) {
             s.give(*at, 8);
         }
         s.least = s.gaps;
-        let cut = s.plan().unwrap();
+        let cut = s.plan(&mut later).unwrap();
         assert!(cut < 20 * STRETCH && cut > 10 * STRETCH, "{cut}");
-        let moved: Vec<u64> = places.iter().filter(|p| (*p / 8) % 4 == 0 && is_beyond(**p << LEN | 8, cut)).map(|_| s.take(8)).collect();
+        let moved: Vec<u64> = places.iter().filter(|p| (*p / 8) % 4 == 0 && is_beyond(**p << LEN | 8, &[Some(cut)])).map(|_| s.take(8)).collect();
         assert!(!moved.is_empty() && moved.iter().all(|m| m + 8 <= cut), "all fit before it");
-        for at in places.iter().filter(|p| (*p / 8) % 4 == 0 && is_beyond(**p << LEN | 8, cut)) {
+        for at in places.iter().filter(|p| (*p / 8) % 4 == 0 && is_beyond(**p << LEN | 8, &[Some(cut)])) {
             s.give(*at, 8);
         }
-        for (_, place) in std::mem::take(&mut s.waiting) {
+        for place in later {
             let (at, len) = units(place);
             s.give(at, len);
         }

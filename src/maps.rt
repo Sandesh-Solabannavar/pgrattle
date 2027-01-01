@@ -1,0 +1,566 @@
+//! The lists of where the pages of tables and indexes are, which each checkpoint needs whole.
+//!
+//! They are cut into pieces. A full piece goes into the file for pages by itself, and the checkpoints after that only
+//! name it as long as it is the same, so that they don't write more the larger the database is.
+
+use crate::db::{Out, Reader};
+use crate::reshape::Reshape;
+use crate::store::{Entry, Frame, Place};
+use crate::tree::{Key, Shape, Stretch};
+use crate::heap::Tid;
+use crate::safe::{at_mut, bug, len32, part};
+use crate::wal::u64_at;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// How many of a table's pages a piece has. With its head it is just under four kilobytes.
+pub const SOME: usize = 254;
+/// About how many of an index's pages a piece has, how many at most, and with how few it isn't worth a place of its own.
+const LEAVES: usize = 128;
+const MOST: usize = 512;
+const FEW: usize = 32;
+
+/// What tells one piece from all others: two sums that are made in different ways.
+pub type Sum = (u64, u64);
+
+pub fn sum(bytes: &[u8]) -> Sum {
+    let mut other = 0x6a09_e667_f3bc_c909u64 ^ bytes.len() as u64;
+    let mut words = bytes.chunks_exact(8);
+    let mut add = |word: u64| {
+        other = (other.rotate_left(23) ^ word).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        other ^= other >> 29;
+    };
+    for w in &mut words {
+        add(u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]));
+    }
+    words.remainder().iter().for_each(|b| add(*b as u64));
+    (crate::wal::checksum(bytes), other)
+}
+
+/// The place of a piece, which is free again once nobody has this and no checkpoint needs it.
+pub struct Kept(pub Place);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        crate::store::leave(self.0, None);
+    }
+}
+
+/// What became of rows on pages that were made of others, each once. Pages have its number here, from 1, and 0 if they are
+/// their own.
+#[derive(Default, Drop)]
+pub struct Forms {
+    pub list: Vec<(u32, Option<Arc<Reshape>>)>,
+    numbers: HashMap<(u32, Option<usize>), u32>,
+}
+
+impl Forms {
+    pub fn number(&mut self, base: Option<&(u32, Option<Arc<Reshape>>)>) -> u32 {
+        let Some((heap, how)) = base else { return 0 };
+        // It stays where it is, as the list has it too.
+        *self.numbers.entry((*heap, how.as_ref().map(|h| Arc::as_ptr(h).addr()))).or_insert_with(|| {
+            self.list.push((*heap, how.clone()));
+            len32(self.list.len())
+        })
+    }
+}
+
+/// What is known of a piece that is in the file, so that most need not be read.
+#[derive(Clone, PartialEq, Debug, Drop)]
+pub struct Info {
+    pub sum: Sum,
+    /// How long it is, and where.
+    pub len: u32,
+    pub place: Place,
+    /// The oldest transaction id on its pages.
+    pub least: u64,
+    /// The last of its pages' places, and a bit for each file that has some of them.
+    pub highest: Place,
+    pub areas: u64,
+    /// How much its pages take in the files.
+    pub units: u64,
+    /// How many rows it has, if everyone sees all of them and none of its pages has much room.
+    pub rows: Option<i64>,
+    /// Whether it is of an index, and then whether the keys are numbers. Its list says so already.
+    pub is_int: Option<bool>,
+}
+
+impl Info {
+    fn write(&self, out: &mut Out) {
+        out.long(self.sum.0.cast_signed());
+        out.long(self.sum.1.cast_signed());
+        out.num(self.len);
+        for n in [self.place, self.least, self.highest, self.areas, self.units] {
+            out.long(n.cast_signed());
+        }
+        out.long(self.rows.unwrap_or(-1));
+    }
+
+    pub fn read(r: &mut Reader) -> Info {
+        let mut long = || r.long().cast_unsigned();
+        let sum = (long(), long());
+        let len = r.num();
+        let mut long = || r.long().cast_unsigned();
+        let (place, least, highest, areas, units) = (long(), long(), long(), long(), long());
+        Info { sum, len, place, least, highest, areas, units, rows: Some(r.long()).filter(|n| *n >= 0), is_int: None }
+    }
+
+    /// Reads the piece itself.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        crate::store::get()?.piece(self.place, self.sum, self.len as usize)
+    }
+
+    /// Where its pages are.
+    pub fn places(&self) -> Option<Vec<Place>> {
+        if let Some(is_int) = self.is_int {
+            return Some(leaves(&self.bytes()?, is_int).into_iter().map(|l| l.3).collect());
+        }
+        Some(self.bytes()?.get(HEAD..)?.chunks_exact(16).map(|e| u64_at(e, 0)).collect())
+    }
+}
+
+/// How long a table and a number are, with which each piece begins that goes by itself.
+pub const HEAD: usize = 8;
+
+/// Some pages of a table or index, one after the other.
+#[derive(Drop)]
+pub struct Piece {
+    pub count: u32,
+    /// They as they go into the base file, or by themselves. Empty if they are there already.
+    pub bytes: Vec<u8>,
+    /// If they go by themselves, what is to be known of them, and their place if they are there already.
+    pub apart: Option<(Info, Option<Arc<Kept>>)>,
+    /// The first entry of an index's.
+    pub first: Option<(Key, Tid)>,
+    /// In which files its pages are, and how much they take there.
+    pub used: (u64, u64),
+}
+
+impl Piece {
+    fn new(count: usize, bytes: Vec<u8>, is_apart: bool, facts: Info, old: &HashMap<Sum, Arc<Kept>>, is_beyond: &dyn Fn(Place) -> bool) -> Piece {
+        let used = (facts.areas, facts.units);
+        if !is_apart {
+            return Piece { count: len32(count), bytes, apart: None, first: None, used };
+        }
+        let mut info = Info { sum: sum(&bytes), len: len32(bytes.len()), ..facts };
+        let kept = old.get(&info.sum).filter(|k| !is_beyond(k.0)).cloned();
+        info.place = kept.as_ref().map_or(0, |k| k.0);
+        Piece { count: len32(count), bytes: if kept.is_some() { Vec::new() } else { bytes }, apart: Some((info, kept)), first: None, used }
+    }
+
+    pub fn write(&self, out: &mut Out) {
+        out.num(self.count);
+        out.flag(self.apart.is_some());
+        match &self.apart {
+            Some((info, _)) => {
+                info.write(out);
+                if let Some((key, tid)) = &self.first {
+                    write_key(out, key);
+                    out.long(tid.cast_signed());
+                }
+            }
+            None => out.0.extend_from_slice(&self.bytes),
+        }
+    }
+}
+
+/// What is known of some pages from where each is, its oldest transaction id, and if it is only in the file and everyone sees
+/// its rows, how many those are and how many bytes it takes.
+fn facts(pages: impl Iterator<Item = (Place, u64, Option<(i64, u64)>)> + Drop) -> Info {
+    let mut out = Info { sum: (0, 0), len: 0, place: 0, least: u64::MAX, highest: 0, areas: 0, units: 0, rows: Some(0), is_int: None };
+    for (place, oldest, done) in pages {
+        out.least = out.least.min(oldest);
+        if place != 0 {
+            out.highest = out.highest.max(place);
+            out.areas |= 1 << crate::store::area_of(crate::store::units(place).0);
+            out.units += crate::store::units(place).1;
+        }
+        out.rows = out.rows.and_then(|n| Some(n + done.filter(|d| d.1 >= crate::store::PAGE / 2)?.0));
+    }
+    out
+}
+
+/// Some of a table's pages, which are only in the file until someone asks for one of them.
+#[derive(Drop)]
+struct Part {
+    pages: OnceLock<Vec<Entry>>,
+    /// What is in the file if they aren't here.
+    info: Option<Box<Info>>,
+}
+
+/// About how many pages' places are here, in the full parts of all lists. An index's take as much as some.
+static HERE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn count(more: usize, less: usize) {
+    HERE.fetch_add(more, Ordering::Relaxed);
+    HERE.fetch_sub(less, Ordering::Relaxed);
+}
+
+pub fn here() -> usize {
+    HERE.load(Ordering::Relaxed)
+}
+
+impl Part {
+    fn info(&self) -> Option<&Info> {
+        if self.pages.get().is_none() { self.info.as_deref() } else { None }
+    }
+
+    fn pages(&self, i: usize) -> &Vec<Entry> {
+        self.pages.get_or_init(|| {
+            let Some(info) = &self.info else { return Vec::new() };
+            let Some(bytes) = info.bytes() else { bug(&format!("the data file is damaged: a list of pages at {:#x} isn't as it was written", info.place)) };
+            count(SOME, 0);
+            let mut out = Vec::with_capacity(SOME);
+            out.extend(part(&bytes, HEAD, bytes.len()).chunks_exact(16).enumerate().map(|(n, e)| Entry::stored(i * SOME + n, u64_at(e, 0), u64_at(e, 8))));
+            out
+        })
+    }
+
+    fn pages_mut(&mut self, i: usize) -> &mut Vec<Entry> {
+        self.pages(i);
+        match self.pages.get_mut() {
+            Some(pages) => pages,
+            None => bug("a list of pages is missing"),
+        }
+    }
+}
+
+/// The pages of a table, or of an index, whose own list says which is where.
+#[derive(Default)]
+pub struct List {
+    /// All but the last have `SOME` pages.
+    parts: Vec<Part>,
+    len: usize,
+    /// How many more an index has.
+    pub others: usize,
+}
+
+impl List {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&Entry> {
+        let part = self.parts.get(i / SOME)?;
+        part.pages.get().unwrap_or_else(|| part.pages(i / SOME)).get(i % SOME)
+    }
+
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut Entry> {
+        self.parts.get_mut(i / SOME)?.pages_mut(i / SOME).get_mut(i % SOME)
+    }
+
+    pub fn push(&mut self, page: Entry) {
+        if self.len % SOME == 0 {
+            self.parts.push(Part { pages: OnceLock::from(Vec::new()), info: None });
+        }
+        let i = self.len / SOME;
+        at_mut(&mut self.parts, i).pages_mut(i).push(page);
+        self.len += 1;
+        if self.len % SOME == 0 {
+            count(SOME, 0);
+        }
+    }
+
+    /// Adds a part of which only the file has the pages. Nothing but such or full ones may be before.
+    pub fn push_part(&mut self, info: Info) {
+        self.parts.push(Part { pages: OnceLock::new(), info: Some(Box::new(info)) });
+        self.len += SOME;
+    }
+
+    /// Takes out the pages from one on, whose numbers don't matter any more.
+    pub fn split_off(&mut self, from: usize) -> [List; 2] {
+        let mut out = List::default();
+        if from >= self.len {
+            return [out, List::default()];
+        }
+        let first = from.div_ceil(SOME);
+        if from % SOME != 0 {
+            let i = from / SOME;
+            let is_full = i + 1 < self.parts.len() || self.len % SOME == 0;
+            for page in at_mut(&mut self.parts, i).pages_mut(i).split_off(from % SOME) {
+                out.push(page);
+            }
+            if is_full {
+                count(0, SOME);
+            }
+        }
+        let rest = List { len: self.len.saturating_sub(first * SOME), parts: self.parts.split_off(first), others: 0 };
+        self.len = from;
+        [out, rest]
+    }
+
+    /// Takes out all that are here.
+    pub fn take_all(&mut self) -> Vec<Entry> {
+        let mut out = Vec::with_capacity(self.len);
+        for part in &mut self.parts {
+            let pages = part.pages.take().unwrap_or_default();
+            count(0, if pages.len() == SOME { SOME } else { 0 });
+            out.extend(pages);
+        }
+        self.clear();
+        out
+    }
+
+    pub fn clear(&mut self) {
+        *self = List::default();
+    }
+
+    /// Some of the pages with their numbers.
+    pub fn some(&self, from: usize, count: usize) -> impl Iterator<Item = (usize, &Entry)> + Drop {
+        (from..from.saturating_add(count).min(self.len)).filter_map(|i| Some((i, self.get(i)?)))
+    }
+
+    /// What is known of the part that begins with a page, if only the file has it.
+    pub fn info(&self, from: usize) -> Option<&Info> {
+        if from % SOME == 0 { self.parts.get(from / SOME)?.info() } else { None }
+    }
+
+    /// Those of some pages from one on that may be in memory, and how many it looked at, which may be more or less than
+    /// `count` where the file has them.
+    pub fn held(&self, from: usize, count: usize) -> (usize, Vec<Arc<Frame>>) {
+        let (Some(part), rest) = (self.parts.get(from / SOME), SOME - from % SOME) else { return (0, Vec::new()) };
+        if part.info().is_some() {
+            return (rest, Vec::new());
+        }
+        let count = count.min(rest).min(self.len.saturating_sub(from));
+        (count, self.some(from, count).filter_map(|p| p.1.held().cloned()).collect())
+    }
+
+    /// Does something with some pages if they aren't only in the file.
+    pub fn change(&mut self, from: usize, count: usize, f: &mut dyn FnMut(&mut Entry)) {
+        for i in from..from.saturating_add(count).min(self.len) {
+            if let Some(page) = self.parts.get_mut(i / SOME).and_then(|p| p.pages.get_mut()?.get_mut(i % SOME)) {
+                f(page);
+            }
+        }
+    }
+
+    /// Leaves parts to the file that the last checkpoint wrote as they are and of which no page is in memory, until `enough`
+    /// says so. Goes on from a part, and says with which the next time, if there are more.
+    pub fn leave(&mut self, id: u32, from: usize, maps: &HashMap<Sum, Arc<Kept>>, enough: &dyn Fn() -> bool) -> Option<usize> {
+        for (i, part) in self.parts.iter_mut().enumerate().skip(from) {
+            if enough() {
+                return Some(i);
+            }
+            let Some(pages) = part.pages.get().filter(|p| p.len() == SOME && p.iter().all(|p| p.held().is_none())) else { continue };
+            let (bytes, facts) = (bytes(id, i, pages.iter().map(own)), facts_of(pages));
+            let sum = sum(&bytes);
+            let Some(kept) = maps.get(&sum) else { continue };
+            part.info = Some(Box::new(Info { sum, len: len32(bytes.len()), place: kept.0, ..facts }));
+            Entry::let_go(part.pages.take().unwrap_or_default());
+            count(0, SOME);
+        }
+        None
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        let is_here = |p: &&Part| p.pages.get().is_some_and(|p| p.len() == SOME);
+        count(0, self.parts.iter().filter(is_here).count() * SOME);
+        // Their pages' places are free then too, but finding those out takes long.
+        let away: Vec<Info> = self.parts.iter().filter_map(|p| p.info().cloned()).collect();
+        if !away.is_empty() {
+            crate::store::leave_parts(away);
+        }
+    }
+}
+
+impl From<Vec<Entry>> for List {
+    fn from(pages: Vec<Entry>) -> List {
+        let mut out = List::default();
+        pages.into_iter().for_each(|p| out.push(p));
+        out
+    }
+}
+
+/// Where a page is, and its oldest transaction id.
+fn own(page: &Entry) -> (Place, u64) {
+    let (stored, oldest) = page.stand();
+    (stored.place, oldest)
+}
+
+fn bytes(id: u32, i: usize, pages: impl Iterator<Item = (Place, u64)> + Drop) -> Vec<u8> {
+    let mut out = Out(Vec::with_capacity(HEAD + SOME * 16));
+    out.num(id);
+    out.num(len32(i));
+    for (place, oldest) in pages {
+        out.long(place.cast_signed());
+        out.long(oldest.cast_signed());
+    }
+    out.0
+}
+
+fn facts_of(pages: &[Entry]) -> Info {
+    facts(pages.iter().map(|p| {
+        let (place, oldest) = own(p);
+        (place, oldest, p.is_done())
+    }))
+}
+
+/// The pieces of a table's list, and the oldest transaction id on its pages. `old` are those that are in the file, of
+/// which none may stay whose place `is_beyond` what the file is to have.
+pub fn of_table(id: u32, list: &List, forms: &mut Forms, old: &HashMap<Sum, Arc<Kept>>, is_beyond: &dyn Fn(Place) -> bool) -> (Vec<Piece>, u64) {
+    let (mut out, mut least, mut some) = (Vec::with_capacity(list.parts.len()), u64::MAX, Vec::with_capacity(SOME));
+    for (i, part) in list.parts.iter().enumerate() {
+        if let Some((info, kept)) = part.info().and_then(|info| Some((info, old.get(&info.sum).filter(|k| !is_beyond(k.0))?))) {
+            least = least.min(info.least);
+            out.push(Piece { count: len32(SOME), bytes: Vec::new(), apart: Some((info.clone(), Some(kept.clone()))), first: None, used: (info.areas, info.units) });
+            continue;
+        }
+        some.clear();
+        some.extend(part.pages(i).iter().map(|page| {
+            let (stored, oldest) = page.stand();
+            (forms.number(stored.base.as_ref()), stored.place, oldest, page.is_done())
+        }));
+        let facts = facts(some.iter().map(|p| (p.1, p.2, p.3)));
+        least = least.min(facts.least);
+        // shortcut: pages that wait for their new form after an ALTER TABLE are written by each checkpoint until they have
+        // it. If that is too much for large tables, a piece could name its forms.
+        let is_apart = some.len() == SOME && some.iter().all(|p| p.0 == 0);
+        let bytes = if is_apart {
+            bytes(id, i, some.iter().map(|p| (p.1, p.2)))
+        } else {
+            let mut bytes = Out(Vec::with_capacity(some.len() * 20));
+            for (form, place, oldest, _) in &some {
+                bytes.num(*form);
+                bytes.long(place.cast_signed());
+                bytes.long(oldest.cast_signed());
+            }
+            bytes.0
+        };
+        out.push(Piece::new(some.len(), bytes, is_apart, facts, old, is_beyond));
+    }
+    (out, least)
+}
+
+/// Whether another piece of an index's list begins with a page after so many. The pages' numbers say where, so that a new
+/// page only changes the piece that it is in.
+pub fn is_next(count: usize, number: usize) -> bool {
+    count >= MOST || count > 0 && number % LEAVES == 0
+}
+
+/// Whether so many of an index's pages are worth a piece that goes by itself.
+pub fn is_worth(count: usize) -> bool {
+    count >= FEW
+}
+
+/// The pieces of an index's list.
+pub fn of_index(id: u32, shape: &Shape, forms: &mut Forms, old: &HashMap<Sum, Arc<Kept>>, is_beyond: &dyn Fn(Place) -> bool) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for stretch in &shape.stretches {
+        let leaves = match stretch {
+            Stretch::Here(leaves) => leaves,
+            Stretch::Away(first, count, info) => {
+                let kept = old.get(&info.sum).filter(|k| !is_beyond(k.0)).cloned();
+                let bytes = if kept.is_some() { Some(Vec::new()) } else { info.bytes() };
+                let Some(bytes) = bytes else { bug(&format!("the data file is damaged: a list of pages at {:#x} isn't as it was written", info.place)) };
+                out.push(Piece { count: *count, bytes, apart: Some((info.clone(), kept)), first: Some(first.clone()), used: (info.areas, info.units) });
+                continue;
+            }
+        };
+        let mut rest = leaves.as_slice();
+        while !rest.is_empty() {
+            let len = rest.iter().enumerate().position(|(n, l)| is_next(n, l.2.number)).unwrap_or(rest.len());
+            let (some, after) = rest.split_at(len);
+            rest = after;
+            let is_apart = is_worth(len) && some.iter().all(|l| l.2.base.is_none());
+            let bytes = if is_apart {
+                leaf_bytes(id, some.iter().map(|l| (&l.0, l.1, l.2.number, l.2.place)))
+            } else {
+                let mut bytes = Out(Vec::new());
+                for (key, tid, stored, _) in some {
+                    bytes.num(forms.number(stored.base.as_ref()));
+                    leaf(&mut bytes, key, *tid, stored.number, stored.place);
+                }
+                bytes.0
+            };
+            let facts = Info { is_int: Some(shape.is_int), ..facts(some.iter().map(|l| (l.2.place, u64::MAX, None))) };
+            let first = some.first().filter(|_| is_apart).map(|l| (l.0.clone(), l.1));
+            out.push(Piece { first, ..Piece::new(len, bytes, is_apart, facts, old, is_beyond) });
+        }
+    }
+    out
+}
+
+/// What is known of some leaves in the file if they are a piece there.
+pub fn away_leaves(id: u32, is_int: bool, leaves: &[(&Key, Tid, usize, Place)], maps: &HashMap<Sum, Arc<Kept>>) -> Option<Info> {
+    let bytes = leaf_bytes(id, leaves.iter().copied());
+    let sum = sum(&bytes);
+    let kept = maps.get(&sum)?;
+    Some(Info { sum, len: len32(bytes.len()), place: kept.0, is_int: Some(is_int), ..facts(leaves.iter().map(|l| (l.3, u64::MAX, None))) })
+}
+
+fn leaf_bytes<'a>(id: u32, leaves: impl Iterator<Item = (&'a Key, Tid, usize, Place)> + Drop) -> Vec<u8> {
+    let mut out = Out(Vec::new());
+    out.num(id);
+    out.num(0);
+    leaves.for_each(|(key, tid, number, place)| leaf(&mut out, key, tid, number, place));
+    out.0
+}
+
+fn write_key(out: &mut Out, key: &Key) {
+    match key {
+        Key::Int(i) => out.long(*i),
+        Key::Bytes(b) => out.blob(b),
+    }
+}
+
+pub fn read_key(r: &mut Reader, is_int: bool) -> Key {
+    if is_int { Key::Int(r.long()) } else { Key::Bytes(r.blob()) }
+}
+
+fn leaf(out: &mut Out, key: &Key, tid: Tid, number: usize, place: Place) {
+    write_key(out, key);
+    out.long(tid.cast_signed());
+    out.long(number as i64);
+    out.long(place.cast_signed());
+}
+
+/// The leaves of a piece that goes by itself.
+pub fn leaves(bytes: &[u8], is_int: bool) -> Vec<(Key, Tid, usize, Place)> {
+    let mut r = Reader::new(part(bytes, HEAD, bytes.len()));
+    let mut out = Vec::new();
+    while !r.is_over() {
+        out.push((read_key(&mut r, is_int), r.long().cast_unsigned(), r.long() as usize, r.long().cast_unsigned()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Stored;
+
+    fn sums(pieces: &[Piece]) -> Vec<Sum> {
+        pieces.iter().filter_map(|p| p.apart.as_ref().map(|a| a.0.sum)).collect()
+    }
+
+    /// Only what has changed gets another sum.
+    #[test]
+    fn same_pieces() {
+        let list = |changed: usize| List::from((0..SOME * 4 + 3).map(|i| Entry::stored(i, (i as u64 + 1) << 24 | 8, if i == changed { 5 } else { 7 })).collect::<Vec<Entry>>());
+        let (mut forms, none) = (Forms::default(), HashMap::new());
+        let (a, least) = of_table(1, &list(usize::MAX), &mut forms, &none, &|_| false);
+        let (b, less) = of_table(1, &list(SOME + 1), &mut forms, &none, &|_| false);
+        assert_eq!((a.len(), least, less), (5, 7, 5));
+        let (a, b) = (sums(&a), sums(&b));
+        assert_eq!(a.iter().zip(&b).map(|(a, b)| a == b).collect::<Vec<bool>>(), [true, false, true, true]);
+
+        let shape = |numbers: Vec<usize>| {
+            let leaves = numbers.into_iter().enumerate().map(|(i, n)| (Key::Int(i as i64), 0, Stored { number: n, place: (n as u64 + 1) << 24 | 8, base: None }, None)).collect();
+            Shape { is_int: true, count: 1, next: 9999, stretches: vec![Stretch::Here(leaves)] }
+        };
+        let numbers: Vec<usize> = (0..1000).collect();
+        let a = of_index(1, &shape(numbers.clone()), &mut forms, &none, &|_| false);
+        assert_eq!(a.iter().map(|p| p.count as usize).sum::<usize>(), 1000);
+        // A page between others. The keys after it are others here, so only the pieces before are the same.
+        let mut more = numbers;
+        more.insert(300, 5001);
+        let b = of_index(1, &shape(more), &mut forms, &none, &|_| false);
+        assert_eq!(b.iter().map(|p| p.count).collect::<Vec<u32>>(), [128, 128, 129, 128, 128, 128, 128, 104]);
+        assert_eq!(sums(&a).iter().zip(&sums(&b)).filter(|(a, b)| a == b).count(), 2);
+    }
+}

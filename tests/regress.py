@@ -9,7 +9,7 @@ SOURCE = 'run/deps/postgres'
 def paths(test):
     """Its SQL, its expected output, and what came out here, each without the ending."""
     ext, _, t = test.rpartition('/')
-    r = 'run/deps/pgvector/test' if ext == 'vector' else f'{SOURCE}/contrib/{ext}' if ext else f'{SOURCE}/src/test/regress'
+    r = 'run/deps/pgvector/test' if ext == 'vector' else f'{SOURCE}/src/test/modules/{ext}' if ext == 'test_extensions' else f'{SOURCE}/contrib/{ext}' if ext else f'{SOURCE}/src/test/regress'
     return f'{r}/sql/{t}', f'{r}/expected/{t}', f'run/out/contrib/{test}' if ext else f'run/out/regress/{t}'
 
 def pieces(lines, script):

@@ -3,7 +3,7 @@
 # stopped and started again, and once more after it was killed.
 d=$(mktemp -d); ulimit -c 0; bad=0
 q() { psql -X -h 127.0.0.1 -p 5521 -U postgres postgres "$@"; }
-up() { "$1" -D $d/data -p 5521 2>> $d/log & s=$!; for _ in $(seq 100); do q -c 'select 1' > /dev/null 2>&1 && return; sleep .1; done; echo "FAILED: it does not start"; tail -n 3 $d/log; exit 1; }
+up() { "$1" -D $d/data -p 5521 -c autovacuum=off 2>> $d/log & s=$!; for _ in $(seq 100); do q -c 'select 1' > /dev/null 2>&1 && return; sleep .1; done; echo "FAILED: it does not start"; tail -n 3 $d/log; exit 1; }
 look() {
     { pg_dump -h 127.0.0.1 -p 5521 -U postgres postgres | grep -v '^.\(un\)\?restrict'
       for c in class attribute attrdef constraint index inherits trigger rewrite type proc sequence policy partitioned_table depend description statistic_ext; do

@@ -104,7 +104,7 @@ stop $b; stop $a
 start $a -c max_wal_senders=1
 at $a -c "select count(*) from t; delete from t where id < 11" > /dev/null; count="select seq_scan, n_tup_del from pg_stat_user_tables where relname = 't'"
 until_is "statistics" $a "$count" "$(at $a -c "$count" | cut -d '|' -f 1)|10"; was=$(at $a -c "$count")
-is "one sender only" "$(backup -D "$d/no" -X stream | grep -o 'number of requested standby connections.*' | head -1)" "number of requested standby connections exceeds \"max_wal_senders\" (currently 1)"
+is "one sender only" "$(backup -D "$d/no" -T "$d/space=$d/no2" -X stream | grep -o 'number of requested standby connections.*' | head -1)" "number of requested standby connections exceeds \"max_wal_senders\" (currently 1)"
 "$binary" -D "$d/$a" stop > /dev/null; start $a -c max_wal_senders=1; is "statistics after a restart" "$(at $a -c "$count")" "$was"
 at $a -c "create database half; update pg_database set datconnlimit = -2 where datname = 'half'" > /dev/null; at $a -c "create database half"; at $a -c "update pg_database set datconnlimit = -2 where datname = 'half'"
 stop $a; start $a

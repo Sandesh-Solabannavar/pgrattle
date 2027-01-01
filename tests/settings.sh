@@ -74,6 +74,13 @@ is "numbers and money in another language" "$(at -c "$german" -c "select to_char
   $'-1.234.567,89€| 1,234.5|-1234.56\n-1.234,57 €|5.00|15,00 €\nERROR:  invalid input syntax for type money: "$1"\nLINE 1: select \'$1\'::money\n               ^\n1,50 €|1.001,50 €\n3,75 €'
 is "what is kept is the same in each language" "$(at -c "insert into public.paid default values; select * from public.paid, public.pays limit 1; select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'public.paid'::regclass and contype = 'c'" -c "$german; insert into public.paid values ('0,50')" 2>&1 | head -4)" \
   $'$1.50|$1,001.50|$3.75\nCHECK ((a > \'$0.75\'::money))\nERROR:  new row for relation "paid" violates check constraint "paid_a_check"\nDETAIL:  Failing row contains (0,50 €, 1.000,50 €).'
+# What the files name may be gone. That keeps neither the server nor a session from starting.
+at -c "create role gone login" -c "alter role gone set default_tablespace = 'nosuch'" -c "alter role gone set temp_tablespaces = 'nosuch'" > /dev/null; cp "$d/data/postgresql.conf" "$d/conf"
+printf '%s\n' "default_tablespace = nosuch" "temp_tablespaces = nosuch" "default_table_access_method = nosuch" "default_text_search_config = nosuch" >> "$d/data/postgresql.conf"; stop; start
+is "names of what isn't there" "$(at -c "create table public.gone (a int)" -c "create temp table b using heap as select 1 as a; select a from b" -c "select to_tsvector('a')" -c "alter system set default_tablespace = 'nosuch'")" \
+  $'ERROR:  access method "nosuch" does not exist\n1\nERROR:  text search configuration "nosuch" does not exist\nERROR:  invalid value for parameter "default_tablespace": "nosuch"\nDETAIL:  Tablespace "nosuch" does not exist.'
+cp "$d/conf" "$d/data/postgresql.conf"
+is "a session's too" "$(psql -X -qAt -h "$d" -p $port -U gone postgres -c 'show temp_tablespaces' 2>&1)" $'WARNING:  invalid value for parameter "default_tablespace": "nosuch"\nDETAIL:  Tablespace "nosuch" does not exist.\nnosuch'
 stop; : > "$d/log"; start -c allow_alter_system=off -c track_activity_query_size=100 -c external_pid_file="$d/pid" -c unix_socket_group="$(id -g)" -c shared_buffers=16MB -c max_wal_size=2MB -c checkpoint_timeout=30s -h ''
 is "ALTER SYSTEM can be off" "$(at -c "alter system set work_mem = '1MB'")" 'ERROR:  ALTER SYSTEM is not allowed in this environment'
 is "a PID file and the socket's group" "$(cat "$d/pid") $(stat -c %g "$d/.s.PGSQL.$port")" "$server $(id -g)"

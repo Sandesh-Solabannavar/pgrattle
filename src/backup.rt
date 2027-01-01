@@ -7,13 +7,14 @@ use crate::changes::{Log, Pin};
 use crate::crypto::{sha256, to_hex};
 use crate::safe::{at, at_mut, part, part_mut, text_part};
 use crate::sender::{read_place, show_place};
+use crate::store::Area;
 use crate::summary::{self, Earlier, Segment};
 use crate::types::{Res, err, err_detail, err_hint};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How large the files are that the log is in for PostgreSQL's programs.
@@ -84,6 +85,7 @@ pub fn clear_segments(folder: &str) {
 }
 
 const LABEL: &str = "backup_label";
+const MAP: &str = "tablespace_map";
 const BLOCK: usize = 512;
 /// How much is read at once.
 const PIECE: usize = 1 << 17;
@@ -120,6 +122,8 @@ enum Source {
     File(File),
     /// A part of the pages.
     Pages(Segment),
+    /// All pages of a tablespace.
+    Area(Arc<Area>),
 }
 
 impl Source {
@@ -130,6 +134,7 @@ impl Source {
         match self {
             Source::Bytes(b) => return Ok(part(b, from as usize, from as usize + len)),
             Source::File(f) => f.read_exact_at(piece, from)?,
+            Source::Area(a) => a.file.read_exact_at(piece, from)?,
             Source::Pages(s) => {
                 if from < s.head.len() as u64 {
                     // The head ends with a block, or there are none.
@@ -167,11 +172,42 @@ struct Entry {
 #[derive(Drop)]
 pub struct Backup {
     pub start: u64,
-    /// The tablespaces that users made. There are no files in them.
-    pub spaces: Vec<(u32, String)>,
+    /// The tablespaces that users made.
+    pub spaces: Vec<Space>,
     files: Vec<Entry>,
     pin: Pin,
+    began: Instant,
+    sent: u64,
+    /// What the manifest has so far.
+    manifest: String,
 }
+
+/// A tablespace, and its file if it has one.
+#[derive(Drop)]
+pub struct Space {
+    pub id: u32,
+    pub location: String,
+    file: Option<Entry>,
+}
+
+impl Space {
+    fn all() -> Vec<Space> {
+        let areas = crate::store::get().map_or(Vec::new(), |s| s.areas());
+        let file = |id: u32| {
+            let area = areas.iter().find(|a| a.id == id)?;
+            let (size, changed) = area.file.about().ok()?;
+            Some(Entry { name: format!("{}/{}", crate::space::OWN, area.name), size, changed, source: Source::Area(area.clone()) })
+        };
+        crate::space::every().into_iter().map(|(id, location)| Space { id, location, file: file(id) }).collect()
+    }
+
+    pub fn size(&self) -> u64 {
+        self.file.as_ref().map_or(0, |f| f.size)
+    }
+}
+
+/// Whom a backup is sent to.
+type Send<'a> = &'a mut dyn FnMut(&[u8]) -> Res<()>;
 
 /// Counts up a CRC-32C, eight bytes at a time.
 #[derive(Clone, Copy)]
@@ -221,11 +257,6 @@ impl Crc {
 /// The header of a file in a tar archive, or of a folder if it ends so.
 fn header(name: &str, size: u64, changed: i64) -> [u8; BLOCK] {
     entry(name, size, changed, "")
-}
-
-/// What a tablespace has in PostgreSQL's backups, but for the files.
-pub fn empty_space() -> Vec<u8> {
-    [header("PG_18_202506291/", 0, unix_now()).as_slice(), &[0; 2 * BLOCK]].concat()
 }
 
 /// The same for a link too, if it has a target.
@@ -335,8 +366,8 @@ pub fn start(name: &str, is_fast: bool) -> Res<u64> {
     }
 }
 
-/// `pg_backup_stop`. Gives where the log is needed to, and the label.
-pub fn stop(waits: bool) -> Res<(u64, String)> {
+/// `pg_backup_stop`. Gives where the log is needed to, the label, and where the tablespaces are.
+pub fn stop(waits: bool) -> Res<(u64, String, String)> {
     let me = crate::peers::me().pid;
     let found = {
         let mut all = MANUAL.lock();
@@ -360,12 +391,13 @@ pub fn stop(waits: bool) -> Res<(u64, String)> {
         synced.map(|_| "WAL archiving is not enabled; you must ensure that all required WAL segments are copied through other means to complete the backup")
     };
     let (label, pin) = (manual.label, manual.pin);
+    let map = map_of(&crate::space::every().into_iter().filter(is_link).collect::<Vec<_>>());
     pin.release();
     let told = result?;
     if waits {
         crate::session::tell("NOTICE", "00000", told.to_string());
     }
-    Ok((end, format!("{label}NEEDS WAL TO: {}\nCOPY: files\n", show_place(end))))
+    Ok((end, format!("{label}NEEDS WAL TO: {}\nCOPY: files\n", show_place(end)), map))
 }
 
 /// Forgets a backup that a session has begun and not ended.
@@ -390,7 +422,8 @@ impl Backup {
         match Backup::collect(cluster, how, &pin) {
             Ok(Ok((start, files))) => {
                 pin.keep_from(start);
-                Ok(Backup { start, spaces: crate::space::every(), files, pin })
+                let manifest = format!("{{ \"PostgreSQL-Backup-Manifest-Version\": 2,\n\"System-Identifier\": {},\n\"Files\": [", cluster.system_id());
+                Ok(Backup { start, spaces: Space::all(), files, pin, began: Instant::now(), sent: 0, manifest })
             }
             Ok(Err(e)) => {
                 pin.release();
@@ -412,9 +445,17 @@ impl Backup {
         let label = label_of(cluster, &how.label, start, number) + &format!("NEEDS WAL TO: {}\n", show_place(end))
             + &how.earlier.as_ref().map_or(String::new(), |e| format!("INCREMENTAL FROM LSN: {}\nINCREMENTAL FROM TLI: {}\n", show_place(e.start), e.timeline));
         if let Some(e) = &how.earlier {
-            let is_ours = e.timeline == cluster.timeline() || cluster.past.lock().iter().any(|p| p.0 == e.timeline);
-            if !is_ours {
-                return Ok(err("55000", format!("timeline {} found in manifest, but not in this server's history", e.timeline)));
+            let left = cluster.past.lock().iter().find(|p| p.0 == e.timeline).map(|p| p.1);
+            let needs = format!("manifest requires WAL from final timeline {} ending at {}", e.timeline, show_place(e.end));
+            match left {
+                None if e.timeline != cluster.timeline() => return Ok(err("55000", format!("timeline {} found in manifest, but not in this server's history", e.timeline))),
+                // It may have changes that this server never saw.
+                Some(left) if e.end > left => return Ok(err("55000", format!("{needs}, but this server switched timelines at {}", show_place(left)))),
+                _ if e.end > start => {
+                    let hint = "This can happen for incremental backups on a standby if there was little activity since the previous backup.";
+                    return Ok(err_hint("55000", format!("{needs}, but this backup starts at {}", show_place(start)), hint));
+                }
+                _ => {}
             }
         }
         let unix = |file: &File| -> io::Result<(u64, i64)> {
@@ -454,89 +495,107 @@ impl Backup {
         self.files.iter().map(|f| f.size).sum()
     }
 
+    /// Sends some bytes, as fast as is wanted.
+    #[unconfined]
+    fn pass(&mut self, how: &How, bytes: &[u8], send: Send) -> Res<()> {
+        send(bytes)?;
+        self.sent += bytes.len() as u64;
+        crate::peers::progress(&[(2, self.sent.cast_signed())]);
+        if how.rate > 0 {
+            let due = Duration::from_micros((self.sent as f64 / how.rate as f64 / 1024.0 * 1e6) as u64);
+            while self.began.elapsed() < due {
+                crate::peers::me().check()?;
+                std::thread::sleep((due - self.began.elapsed().min(due)).min(Duration::from_millis(100)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a file, and notes it for the manifest as one of a folder.
+    fn give_file(&mut self, folder: &str, file: &Entry, how: &How, send: Send) -> Res<()> {
+        crate::peers::me().check()?;
+        self.pass(how, &header(&file.name, file.size, file.changed), send)?;
+        let (mut crc, mut sha, mut done) = (Crc(u32::MAX), crate::crypto::Sha::new(how.checksums), 0);
+        let mut piece = vec![0u8; PIECE];
+        while done < file.size {
+            let len = (file.size - done).min(PIECE as u64) as usize;
+            let bytes = match file.source.read(done, part_mut(&mut piece, 0, len)) {
+                Ok(bytes) => bytes,
+                Err(e) => return failed(e),
+            };
+            match &mut sha {
+                Some(sha) => sha.add(bytes),
+                None if !how.checksums.is_empty() => crc.add(bytes),
+                None => {}
+            }
+            self.pass(how, bytes, send)?;
+            done += bytes.len() as u64;
+        }
+        self.pass(how, &vec![0; padding(file.size)], send)?;
+        let path = format!("{folder}{}", file.name);
+        let name = if how.encodes { format!("\"Encoded-Path\": \"{}\"", to_hex(path.as_bytes())) } else { format!("\"Path\": \"{path}\"") };
+        self.manifest += &format!("{}\n{{ {name}, \"Size\": {}, \"Last-Modified\": \"{}\"", if self.manifest.ends_with('[') { "" } else { "," }, file.size, show_utc(file.changed));
+        if !how.checksums.is_empty() {
+            let sum = sha.map_or(crc.end().to_vec(), |s| s.end());
+            self.manifest += &format!(", \"Checksum-Algorithm\": \"{}\", \"Checksum\": \"{}\"", how.checksums, to_hex(&sum));
+        }
+        self.manifest += " }";
+        Ok(())
+    }
+
+    /// Gives the archive of a tablespace. All of them come before the main one.
+    pub fn give_space(&mut self, i: usize, how: &How, send: Send) -> Res<()> {
+        self.pass(how, &header(&format!("{}/", crate::space::OWN), 0, unix_now()), send)?;
+        let space = at_mut(&mut self.spaces, i);
+        let (folder, file) = (format!("pg_tblspc/{}/", space.id), space.file.take());
+        if let Some(file) = file {
+            self.give_file(&folder, &file, how, send)?;
+        }
+        self.pass(how, &[0; 2 * BLOCK], send)
+    }
+
     pub fn release(self) {
         self.pin.release();
     }
 
     /// Gives the archive to `send` in pieces, and then the manifest. The result is how far the log has to be read for it.
     #[unconfined]
-    pub fn give(&mut self, how: &How, send: &mut dyn FnMut(&[u8]) -> Res<()>, begin_manifest: &mut dyn FnMut(u64) -> Res<()>) -> Res<u64> {
+    pub fn give(&mut self, how: &How, send: Send, begin_manifest: &mut dyn FnMut(u64) -> Res<()>) -> Res<u64> {
         let Some(cluster) = crate::db::cluster() else { return err("XX000", "no folder is open".to_string()) };
-        let (began, sent) = (Instant::now(), std::cell::Cell::new(0u64));
-        let mut send = |bytes: &[u8]| -> Res<()> {
-            send(bytes)?;
-            sent.set(sent.get() + bytes.len() as u64);
-            crate::peers::progress(&[(2, sent.get().cast_signed())]);
-            if how.rate > 0 {
-                let due = Duration::from_micros((sent.get() as f64 / how.rate as f64 / 1024.0 * 1e6) as u64);
-                while began.elapsed() < due {
-                    crate::peers::me().check()?;
-                    std::thread::sleep((due - began.elapsed().min(due)).min(Duration::from_millis(100)));
-                }
-            }
-            Ok(())
-        };
-        let mut manifest = format!("{{ \"PostgreSQL-Backup-Manifest-Version\": 2,\n\"System-Identifier\": {},\n\"Files\": [", cluster.system_id());
-        crate::peers::progress(&[(0, 3), (1, if how.shows_size { self.size().cast_signed() } else { -1 }), (3, 1)]);
-        send(&header("global/", 0, unix_now()))?;
-        if let Some(place) = self.files.iter().filter(|f| matches!(f.source, Source::Pages(_))).find_map(|f| f.name.rfind('/').map(|i| text_part(&f.name, 0, i + 1))) {
-            send(&header("base/", 0, unix_now()))?;
-            send(&header(place, 0, unix_now()))?;
+        self.pass(how, &header("global/", 0, unix_now()), send)?;
+        if let Some(place) = self.files.iter().filter(|f| matches!(f.source, Source::Pages(_))).find_map(|f| f.name.rfind('/').map(|i| text_part(&f.name, 0, i + 1).to_string())) {
+            self.pass(how, &header("base/", 0, unix_now()), send)?;
+            self.pass(how, &header(&place, 0, unix_now()), send)?;
         }
-        let links: Vec<&(u32, String)> = self.spaces.iter().filter(|s| s.1.starts_with('/')).collect();
-        let map: String = links.iter().filter(|_| how.has_map).map(|(id, target)| format!("{id} {target}\n")).collect();
-        let map = Entry { name: "tablespace_map".to_string(), size: map.len() as u64, changed: unix_now(), source: Source::Bytes(map.into_bytes()) };
-        for (i, file) in self.files.iter().chain(Some(&map).filter(|m| m.size > 0)).enumerate() {
-            crate::peers::me().check()?;
-            send(&header(&file.name, file.size, file.changed))?;
-            let (mut crc, mut sha, mut done) = (Crc(u32::MAX), crate::crypto::Sha::new(how.checksums), 0);
-            let mut piece = vec![0u8; PIECE];
-            while done < file.size {
-                let len = (file.size - done).min(PIECE as u64) as usize;
-                let bytes = match file.source.read(done, part_mut(&mut piece, 0, len)) {
-                    Ok(bytes) => bytes,
-                    Err(e) => return failed(e),
-                };
-                match &mut sha {
-                    Some(sha) => sha.add(bytes),
-                    None if !how.checksums.is_empty() => crc.add(bytes),
-                    None => {}
-                }
-                send(bytes)?;
-                done += bytes.len() as u64;
-            }
-            send(&vec![0; padding(file.size)])?;
-            let name = if how.encodes { format!("\"Encoded-Path\": \"{}\"", to_hex(file.name.as_bytes())) } else { format!("\"Path\": \"{}\"", file.name) };
-            manifest += &format!("{}\n{{ {name}, \"Size\": {}, \"Last-Modified\": \"{}\"", if i > 0 { "," } else { "" }, file.size, show_utc(file.changed));
-            if !how.checksums.is_empty() {
-                let sum = sha.map_or(crc.end().to_vec(), |s| s.end());
-                manifest += &format!(", \"Checksum-Algorithm\": \"{}\", \"Checksum\": \"{}\"", how.checksums, to_hex(&sum));
-            }
-            manifest += " }";
+        let links: Vec<(u32, String)> = self.spaces.iter().map(|s| (s.id, s.location.clone())).filter(is_link).collect();
+        let map = if how.has_map { map_of(&links) } else { String::new() };
+        let map = Entry { name: MAP.to_string(), size: map.len() as u64, changed: unix_now(), source: Source::Bytes(map.into_bytes()) };
+        for file in std::mem::take(&mut self.files).into_iter().chain(Some(map).filter(|m| m.size > 0)) {
+            self.give_file("", &file, how, send)?;
         }
         for folder in ["pg_wal/", "pg_wal/archive_status/", "pg_tblspc/"] {
-            send(&header(folder, 0, unix_now()))?;
+            self.pass(how, &header(folder, 0, unix_now()), send)?;
         }
         for (id, target) in links.into_iter().filter(|_| !how.has_map) {
-            send(&entry(&format!("pg_tblspc/{id}"), 0, unix_now(), target))?;
+            self.pass(how, &entry(&format!("pg_tblspc/{id}"), 0, unix_now(), &target), send)?;
         }
         let wal = &cluster.storage.wal;
         // `pg_basebackup` expects that the log goes on after the start.
         let end = if crate::standby::is_on() { wal.end() } else { crate::standby::log_running(cluster, 0)? };
         wal.sync(end)?;
-        crate::peers::progress(&[(0, 5), (4, 1)]);
+        crate::peers::progress(&[(0, 5), (4, self.spaces.len() as i64 + 1)]);
         if how.has_log {
             for number in self.start / segment_size()..=end / segment_size() {
-                send(&header(&format!("pg_wal/{}", segment(cluster.timeline(), number)), segment_size(), unix_now()))?;
+                self.pass(how, &header(&format!("pg_wal/{}", segment(cluster.timeline(), number)), segment_size(), unix_now()), send)?;
                 let mut log = Log::new(number * segment_size(), 0);
                 let last = (number + 1) * segment_size();
                 while log.at < last.min(end) {
                     let bytes = log.raw(last.min(end), PIECE)?;
-                    send(&bytes)?;
+                    self.pass(how, &bytes, send)?;
                 }
                 while log.at < last {
                     let len = (last - log.at).min(PIECE as u64);
-                    send(&vec![0; len as usize])?;
+                    self.pass(how, &vec![0; len as usize], send)?;
                     log.at += len;
                 }
             }
@@ -546,14 +605,15 @@ impl Backup {
             wal.is_worth_ending();
             let _ = wal.end_segment(segment_size())?;
         }
-        send(&[0; 2 * BLOCK])?;
-        begin_manifest(sent.get())?;
+        self.pass(how, &[0; 2 * BLOCK], send)?;
+        begin_manifest(self.sent)?;
         if how.has_manifest {
+            let mut manifest = std::mem::take(&mut self.manifest);
             manifest += &format!("\n],\n\"WAL-Ranges\": [\n{{ \"Timeline\": {}, \"Start-LSN\": \"{}\", \"End-LSN\": \"{}\" }}\n],\n", cluster.timeline(), show_place(self.start), show_place(end));
             let sum = to_hex(&sha256(manifest.as_bytes()));
             manifest += &format!("\"Manifest-Checksum\": \"{sum}\"}}\n");
             for bytes in manifest.as_bytes().chunks(PIECE) {
-                send(bytes)?;
+                self.pass(how, bytes, send)?;
             }
         }
         Ok(end)
@@ -634,6 +694,7 @@ pub fn restore(folder: &str, recovers: bool) -> io::Result<u64> {
         return Err(io::Error::other("this is an incremental backup, not a data directory. Use pg_combinebackup to reconstruct a valid data directory."));
     }
     summary::unpack(folder)?;
+    link_spaces(folder)?;
     let find = |name: &str| label.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(": "));
     let place = |name: &str| find(name).and_then(|v| read_place(v.split(' ').next()?).ok());
     let (Some(start), Some(least), Some(number)) = (place("START WAL LOCATION"), place("NEEDS WAL TO"), find("LOG FILE")) else {
@@ -669,6 +730,40 @@ pub fn restore(folder: &str, recovers: bool) -> io::Result<u64> {
         sync_logs(folder)?;
     }
     Ok(least)
+}
+
+/// Whether a tablespace is somewhere else than in the data folder.
+fn is_link(space: &(u32, String)) -> bool {
+    space.1.starts_with('/')
+}
+
+/// The text of the file that says where tablespaces are.
+fn map_of(links: &[(u32, String)]) -> String {
+    links.iter().map(|(id, target)| format!("{id} {target}\n")).collect()
+}
+
+/// Makes the links to tablespaces that a backup has in a file, as one in archives does.
+#[unconfined]
+fn link_spaces(folder: &str) -> io::Result<()> {
+    let map = format!("{folder}/{MAP}");
+    let text = match fs::read_to_string(&map) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        text => text?,
+    };
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(format!("{folder}/pg_tblspc"))?;
+    for line in text.lines() {
+        let Some((id, target)) = line.split_once(' ').filter(|l| l.0.parse::<u32>().is_ok()) else {
+            return Err(io::Error::other(format!("invalid data in file \"{MAP}\"")));
+        };
+        let link = format!("{folder}/pg_tblspc/{id}");
+        match fs::remove_file(&link) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => std::os::unix::fs::symlink(target, &link)?,
+        }
+    }
+    crate::store::keep(&File::open(format!("{folder}/pg_tblspc"))?)?;
+    fs::rename(&map, format!("{map}.old"))?;
+    crate::store::keep(&File::open(folder)?)
 }
 
 /// Takes away what someone has copied that isn't the backup's checkpoint, and the log if it was copied too soon to have

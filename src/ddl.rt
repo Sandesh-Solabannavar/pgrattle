@@ -7,7 +7,7 @@ use crate::catalog::{self, PUBLIC, quote_name};
 use crate::db::{self, Comment, Composite, Enum, LABEL_STEP, Label, Object, Relation, Role, Schema, SeqState, Sequence, View, named, schema_for, storing};
 use crate::eval::{Ctx, NO_ROW, Row, eval};
 use crate::family::Split;
-use crate::expr::{X, columns_of, is_changing, is_volatile, walk};
+use crate::expr::{X, columns_of, is_changing, is_volatile, place_of_name, walk};
 use crate::heap::{ALONE, Check, Column, Foreign, Index, IndexKey, Keep, NotNull, QUIET, Right, STILL, Table, TEND};
 use crate::invert;
 use crate::nulls;
@@ -44,6 +44,38 @@ pub enum Dependent {
     Column(u32, usize),
     Check(u32, u32),
     Index(u32, u32),
+}
+
+/// Constraints without the keys that are the same as one before them, which gets their name if it has none.
+fn keys_once<'a>(given: impl Iterator<Item = &'a Constraint> + Drop) -> Vec<Constraint> {
+    let mut out: Vec<Constraint> = Vec::new();
+    for c in given {
+        let is_same = |o: &&mut Constraint| match (&o.rule, &c.rule) {
+            (Rule::Unique { columns: a, include: b, nulls_equal: n, is_temporal: t, .. }, Rule::Unique { columns, include, nulls_equal, is_temporal, .. }) => {
+                (a, b, n, t, o.is_deferrable, o.is_deferred) == (columns, include, nulls_equal, is_temporal, c.is_deferrable, c.is_deferred)
+            }
+            _ => false,
+        };
+        match out.iter_mut().find(is_same) {
+            Some(old) => old.name = old.name.take().or_else(|| c.name.clone()),
+            None => out.push(c.clone()),
+        }
+    }
+    out
+}
+
+/// Fails if a type has no order, or nothing to tell equal values by, for an index that needs it.
+fn check_tree(ty: Ty, method: &str) -> Res<()> {
+    let is_fine = match method {
+        "btree" => catalog::can_sort(ty),
+        "hash" => catalog::can_group(ty),
+        _ => true,
+    };
+    if is_fine {
+        return Ok(());
+    }
+    let hint = "You must specify an operator class for the index or define a default operator class for the data type.";
+    err_hint("42704", format!("data type {} has no default operator class for access method \"{method}\"", ty.name()), hint)
 }
 
 /// PostgreSQL's way of making a name of a table's, a column's and what it is for, in 63 bytes.
@@ -195,6 +227,31 @@ fn own_colls(tys: impl Iterator<Item = Ty> + Drop, colls: &[u32]) -> Vec<u32> {
     tys.zip(colls).map(|(ty, c)| if *c == crate::system::collation(ty.base()) { 0 } else { *c }).collect()
 }
 
+/// Checks the names and types of a new relation's columns.
+fn check_columns(columns: &[(&String, Ty)], is_view: bool) -> Res<()> {
+    let mut count: HashMap<&String, usize> = HashMap::new();
+    columns.iter().for_each(|c| *count.entry(c.0).or_default() += 1);
+    if let Some((name, _)) = columns.iter().find(|c| count.get(c.0) != Some(&1)) {
+        return err("42701", format!("column \"{name}\" specified more than once"));
+    }
+    let is_system = |name: &str| crate::plan::SYSTEM_COLUMNS.iter().any(|s| s.0 == name);
+    if let Some((name, _)) = columns.iter().find(|c| !is_view && is_system(c.0)) {
+        return err("42701", format!("column name \"{name}\" conflicts with a system column name"));
+    }
+    columns.iter().try_for_each(|(name, ty)| check_storable(name, *ty))
+}
+
+/// Refuses a column of a type that no stored value has.
+pub fn check_storable(name: &str, ty: Ty) -> Res<()> {
+    let is_pseudo = match ty {
+        Ty::Void | Ty::Unknown | Ty::Array(2249) => true,
+        Ty::Record(oid) => oid == 2249 || oid >= catalog::SHAPE,
+        Ty::Other(oid) => oid < db::FIRST_OID && catalog::type_row(oid).is_some_and(|t| t.kind == b'p'),
+        _ => false,
+    };
+    if is_pseudo { err("42P16", format!("column \"{name}\" has pseudo-type {}", ty.name())) } else { Ok(()) }
+}
+
 /// A collation as a statement would name it.
 fn name_for(coll: u32) -> Option<Name> {
     let known = crate::collation::known(coll).filter(|_| coll != 0)?;
@@ -229,6 +286,7 @@ pub fn copy_index(i: &Index) -> Index {
         options: i.options.clone(),
         is_by_text: i.is_by_text,
         is_valid: i.is_valid,
+        is_hidden: i.is_hidden,
         operators: i.operators.clone(),
         probes: i.probes.clone(),
         is_temporal: i.is_temporal,
@@ -368,6 +426,7 @@ pub fn check_action(relation: &str, kind: char, action: &Alter) -> Res<()> {
         'f' => "foreign tables",
         'i' => "indexes",
         'I' => "partitioned indexes",
+        'S' => "sequences",
         _ => "tables",
     };
     err_detail("42809", format!("ALTER action {name} cannot be performed on relation \"{relation}\""), format!("This operation is not supported for {what}."))
@@ -453,6 +512,16 @@ fn cut(v: &mut Val<'static>, ty: Ty, id: u32, field: usize) {
     }
 }
 
+/// Whether a default is a null that needs no mention. One of its own hides a domain's default, and PostgreSQL keeps one
+/// that has to be made as long as the column says.
+fn is_no_default(e: &Expr, ty: Ty) -> bool {
+    let is_null = match e {
+        Expr::Cast(e, to, _) => *to == ty && matches!(&**e, Expr::Lit(Val::Null, _, _)),
+        e => matches!(e, Expr::Lit(Val::Null, _, _)),
+    };
+    is_null && !matches!(ty, Ty::Domain(_)) && ty.typmod() == -1
+}
+
 impl Session {
     // Changes of the catalog, which the transaction logs and can take back.
 
@@ -470,6 +539,11 @@ impl Session {
         if let Object::Thing(t) = &o {
             if t.sort == Sort::Large {
                 return self.store_large(t);
+            }
+        }
+        if let Object::Domain(d) = &o {
+            if d.id < db::FIRST_OID {
+                return err("0A000", format!("cannot alter type {} because it is required by the database system", catalog::format_type(d.id, -1)));
             }
         }
         if crate::events::is_watching() {
@@ -493,6 +567,7 @@ impl Session {
 
     /// Puts an object there once nobody else can still take its name, or give it back.
     fn enter(&mut self, o: Object, keeps_name: bool, is_new: bool) -> Res<()> {
+        let rivals = self.new_rivals(&o)?;
         let xid = self.xid();
         let undo = loop {
             if !keeps_name && self.db.wait_for_like(xid, &o)? && self.db.is_there(&o) {
@@ -507,7 +582,18 @@ impl Session {
             break if is_new { self.db.add(o, xid)? } else { self.db.put(o.id(), Some(o), xid) };
         };
         self.txn().undo.push(undo);
-        Ok(())
+        if rivals.is_empty() { Ok(()) } else { self.follow(rivals, &Change::default(), false) }
+    }
+
+    /// What calls functions that a new or changed one could be taken for from now on, so that it says which it means.
+    fn new_rivals(&self, o: &Object) -> Res<Vec<crate::follow::Follower>> {
+        let Object::Function(f) = o else { return Ok(Vec::new()) };
+        let all = self.db.functions_named(catalog::schema_name(f.schema).as_deref(), &f.name);
+        let others = || all.iter().filter(|o| o.id != f.id).map(|o| o.proc);
+        if !catalog::compete(others().chain([f.proc])) {
+            return Ok(Vec::new());
+        }
+        self.namers(f.id, &f.name)
     }
 
     /// Notes a change that `derive_foreigns` may have to do something about.
@@ -522,7 +608,9 @@ impl Session {
         if let Object::Table(t) = &o {
             self.place(t)?;
         }
-        crate::ext::note(o.id());
+        if !matches!(&o, Object::Schema(_)) || !o.is_temporary() {
+            crate::ext::note(o.id());
+        }
         crate::events::touch(&o, true);
         self.enter(o, false, true)
     }
@@ -559,7 +647,7 @@ impl Session {
 
     pub fn store_table(&mut self, mut t: Table) -> Res<Arc<Table>> {
         t.tys = t.columns.iter().map(|c| c.ty).collect();
-        nulls::finish(&mut t);
+        nulls::finish(self.db, &mut t);
         if let Some(split) = &t.kin.split {
             // Its columns may have moved.
             let mut new = Split::clone(split);
@@ -598,11 +686,17 @@ impl Session {
         if known != 0 {
             return Ok(known);
         }
+        // A function whose settings ended with it may have been the first to need one.
+        let name = format!("pg_temp_{}", self.peer.pid);
+        if let Some(id) = catalog::schema_oid(&name) {
+            settings::change(&mut |s| s.temporary = id);
+            return Ok(id);
+        }
         if roles::check(self.db.id, b'T', 0).is_err() {
             return err("42501", format!("permission denied to create temporary tables in database \"{}\"", settings::current().database));
         }
         let id = self.db.new_oids(1);
-        self.add(Object::Schema(Arc::new(Schema { id, name: format!("pg_temp_{}", self.peer.pid), owner: db::FIRST_ROLE, rights: None })))?;
+        self.add(Object::Schema(Arc::new(Schema { id, name, owner: db::FIRST_ROLE, rights: None })))?;
         settings::change(&mut |s| s.temporary = id);
         Ok(id)
     }
@@ -610,6 +704,15 @@ impl Session {
     /// Where a new object goes.
     pub fn schema_to(&mut self, name: Option<&str>) -> Res<u32> {
         if name == Some("pg_temp") { self.temporary_schema() } else { schema_for(self.db, name) }
+    }
+
+    /// Where a new type goes.
+    pub fn schema_of_type(&mut self, name: Option<&str>) -> Res<u32> {
+        let schema = self.schema_to(name)?;
+        if settings::is_restricted() && schema == settings::current().temporary {
+            return err("42501", "cannot create a type in a temporary schema within security-restricted operation".to_string());
+        }
+        Ok(schema)
     }
 
     /// Does what `ON COMMIT` says to the session's temporary tables.
@@ -632,7 +735,7 @@ impl Session {
         }
         for old in all.iter().filter(|t| t.on_commit == b'r' && t.heap.page_count() > 0 && self.db.table_by_id(t.id).is_some()) {
             let mut t = Table::clone(old);
-            t.heap = self.db.new_heap(old.heap.keep);
+            t.heap = self.db.new_heap_for(&old.heap);
             self.fresh_indexes(&mut t)?;
             self.store_table(t)?;
         }
@@ -711,6 +814,7 @@ impl Session {
                 let schema = self.schema_to(name.schema.as_deref())?;
                 self.may_create(schema)?;
                 if *if_not_exists && self.is_taken(schema, &name.name)? {
+                    self.check_passed(schema, &name.name)?;
                     self.notice(format!("relation \"{}\" already exists, skipping", name.name));
                     return Ok("CREATE SEQUENCE".to_string());
                 }
@@ -746,7 +850,8 @@ impl Session {
                 if name.starts_with("pg_") {
                     return err_detail("42939", format!("unacceptable schema name \"{name}\""), "The prefix \"pg_\" is reserved for system schemas.".to_string());
                 }
-                if *if_not_exists && catalog::schema_oid(name).is_some() {
+                if let Some(id) = catalog::schema_oid(name).filter(|_| *if_not_exists) {
+                    self.check_skipped(id)?;
                     self.notice(format!("schema \"{name}\" already exists, skipping"));
                     return Ok("CREATE SCHEMA".to_string());
                 }
@@ -788,12 +893,14 @@ impl Session {
                 Ok("CREATE SCHEMA".to_string())
             }
             Stmt::CreateEnum { name, labels } => {
-                let schema = self.schema_to(name.schema.as_deref())?;
+                let schema = self.schema_of_type(name.schema.as_deref())?;
                 self.may_create(schema)?;
+                self.clear_shell(schema, &name.name)?;
                 for (i, label) in labels.iter().enumerate() {
                     check_label(label)?;
                     if labels.iter().take(i).any(|l| l == label) {
-                        return err("23505", "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"".to_string());
+                        let detail = format!("Key (enumtypid, enumlabel)=({}, {label}) already exists.", self.db.new_oids(1));
+                        return err_detail("23505", "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"".to_string(), detail);
                     }
                 }
                 let id = self.db.new_oids(labels.len() as u32 + 2);
@@ -806,20 +913,22 @@ impl Session {
                 Ok("CREATE TYPE".to_string())
             }
             Stmt::CreateComposite { name, columns } => {
-                let schema = self.schema_to(name.schema.as_deref())?;
+                let schema = self.schema_of_type(name.schema.as_deref())?;
                 self.may_create(schema)?;
+                self.clear_shell(schema, &name.name)?;
                 let mut colls = Vec::new();
-                for (column, ty, collation) in columns {
-                    if *ty == Ty::Unknown {
-                        return err("42P16", format!("column \"{column}\" has pseudo-type unknown"));
+                for (i, (column, ty, collation)) in columns.iter().enumerate() {
+                    if columns.iter().take(i).any(|c| c.0 == *column) {
+                        return err("42701", format!("column \"{column}\" specified more than once"));
                     }
+                    check_storable(column, *ty)?;
                     roles::check_type(*ty)?;
                     colls.push(known_collation(collation.as_ref(), *ty)?);
                 }
                 let columns = columns.iter().map(|c| (c.0.clone(), c.1)).collect();
                 let id = self.db.new_oids(3);
                 let owner = self.user();
-                self.add(Object::Composite(Arc::new(Composite { id, schema, name: name.name.clone(), owner, columns, colls, rights: None })))?;
+                self.add(Object::Composite(Arc::new(Composite { id, schema, name: name.name.clone(), owner, columns, colls, rights: None, gone: Vec::new() })))?;
                 Ok("CREATE TYPE".to_string())
             }
             Stmt::Rare(rare) => self.do_rare(rare),
@@ -832,8 +941,10 @@ impl Session {
             Stmt::AlterDomain { name, change } => self.alter_domain(name, change),
             Stmt::AlterType { name, changes, is_cascade } => self.alter_type(name, changes, *is_cascade),
             Stmt::AddLabel { name, label, if_not_exists, neighbor } => {
-                let Some(Ty::Enum(id)) = catalog::type_named(name.schema.as_deref(), &name.name) else {
-                    return err("42704", format!("type \"{}\" does not exist", name.show()));
+                let id = match catalog::type_named(name.schema.as_deref(), &name.name) {
+                    Some(Ty::Enum(id)) => id,
+                    Some(ty) => return err("42809", format!("{} is not an enum", ty.name())),
+                    None => return err("42704", format!("type \"{}\" does not exist", name.show())),
                 };
                 let _ = self.hold(id, TEND)?;
                 let Some(Object::Enum(old)) = self.db.object(id) else { return err("42704", format!("type \"{}\" does not exist", name.show())) };
@@ -983,6 +1094,9 @@ impl Session {
         if is_index {
             return err_detail("42809", format!("sequence cannot be owned by relation \"{}\"", name.name), "This operation is not supported for indexes.".to_string());
         }
+        if matches!(self.db.lookup(&name), Some(Object::Sequence(_))) {
+            return err_detail("42809", format!("sequence cannot be owned by relation \"{}\"", name.name), "This operation is not supported for sequences.".to_string());
+        }
         let table = match self.db.relation(&name) {
             Ok(Relation::System(_)) => None,
             _ => Some(self.db.table(&name)?),
@@ -1036,7 +1150,7 @@ impl Session {
         new.start = o.start.unwrap_or(new.start);
         new.cache = o.cache.unwrap_or(new.cache);
         new.cycles = o.cycle.unwrap_or(new.cycles);
-        if let Some(is_on) = o.is_unlogged.filter(|on| *on != old.is_unlogged) {
+        if let Some(is_on) = o.is_unlogged.filter(|on| old.is_temporary || *on != old.is_unlogged) {
             if old.is_temporary {
                 return err("42P16", format!("cannot change logged status of table \"{}\" because it is temporary", old.name));
             }
@@ -1071,15 +1185,14 @@ impl Session {
         b.no_columns = "DEFAULT expression";
         let (x, from) = b.bind_in(e, "DEFAULT expressions")?;
         b.assign(x, from, ty, column, 0).map_err(of_default)?;
+        b.check_kept()?;
         default_shown(e, ty)
     }
 
     /// The column of a definition. A generated one is computed from columns that may come later, so it is bound at the end.
     pub fn new_column(&self, def: &ColumnDef) -> Res<Column> {
         roles::check_type(def.ty)?;
-        if matches!(def.ty, Ty::Other(oid) if oid < db::FIRST_OID && catalog::type_row(oid).is_some_and(|t| t.kind == b'p')) || matches!(def.ty, Ty::Void | Ty::Unknown | Ty::Record(2249)) {
-            return err("42P16", format!("column \"{}\" has pseudo-type {}", def.name, def.ty.name()));
-        }
+        check_storable(&def.name, def.ty)?;
         let mut c = Column { not_null: def.not_null, rule: NotNull { is_local: true, ..NotNull::default() }, ..Column::new(def.name.clone(), def.ty) };
         if def.storage.is_some_and(|s| s != b'p') && crate::system::is_plain(c.ty) {
             return err("0A000", format!("column data type {} can only have storage PLAIN", c.ty.name()));
@@ -1094,8 +1207,7 @@ impl Session {
             if def.generated.is_some() {
                 return err("42601", format!("both default and generation expression specified for column \"{}\"", def.name));
             }
-            // A null of its own hides a domain's default.
-            if !matches!(e, Expr::Lit(Val::Null, _, _)) || matches!(def.ty, Ty::Domain(_)) {
+            if !is_no_default(e, def.ty) {
                 c.default = Some(self.default_text(e, def.ty, &def.name)?);
             }
         }
@@ -1118,9 +1230,12 @@ impl Session {
     }
 
     /// Binds the expression of a generated column over the table's.
-    fn finish_generated(&self, t: &mut Table, column: usize) -> Res<()> {
+    fn finish_generated(&self, t: &mut Table, column: usize, given: Option<&Expr>) -> Res<()> {
         let Some(text) = at(&t.columns, column).default.clone() else { return Ok(()) };
-        let e = crate::sql::parse_expr(&text)?;
+        let e = match given {
+            Some(e) => e.clone(),
+            None => crate::sql::parse_expr(&text)?,
+        };
         let (x, ty) = self.db.bind_new(&*t, &named(&t.columns), &e, "column generation expressions")?;
         // A null of no type fits every column.
         let ty = if matches!(x, X::Const(Val::Null)) { at(&t.columns, column).ty } else { ty };
@@ -1135,13 +1250,13 @@ impl Session {
         crate::expr::walk(&x, &mut |x| has_whole |= is_whole(x));
         if has_whole {
             let detail = "This would cause the generated column to depend on its own value.".to_string();
-            return err_detail("42P17", "cannot use whole-row variable in column generation expression".to_string(), detail);
+            return placed(err_detail("42P17", "cannot use whole-row variable in column generation expression".to_string(), detail), place_of_name(&e, &t.name));
         }
         for c in used {
             let c = at(&t.columns, c);
             if c.is_generated {
                 let detail = "A generated column cannot reference another generated column.".to_string();
-                return err_detail("42P17", format!("cannot use generated column \"{}\" in column generation expression", c.name), detail);
+                return placed(err_detail("42P17", format!("cannot use generated column \"{}\" in column generation expression", c.name), detail), place_of_name(&e, &c.name));
             }
         }
         if is_volatile(&x) {
@@ -1203,7 +1318,7 @@ impl Session {
             None => free_name(&t.name, &name, "seq", &|n| db.is_taken(schema, n)),
         };
         let mut new = self.new_sequence(schema, name, options, ty, Some((t.id, column, is_identity)), t.is_temporary)?;
-        new.is_unlogged = t.is_unlogged;
+        new.is_unlogged = options.is_unlogged.unwrap_or(t.is_unlogged);
         if !is_identity {
             at_mut(&mut t.columns, column).default = Some(format!("nextval('{}'::regclass)", new.id));
         }
@@ -1271,6 +1386,7 @@ impl Session {
             of: 0,
             remote: None,
             guard: Arc::default(),
+            gone: Vec::new(),
         }
     }
 
@@ -1318,10 +1434,12 @@ impl Session {
         }
         self.check_writable(if c.source.is_some() { "CREATE TABLE AS" } else { "CREATE TABLE" })?;
         if !is_temporary {
-            placed(self.may_create(schema), c.name.at)?;
+            placed(self.may_create(schema), if c.source.is_some() { 0 } else { c.name.at })?;
         }
-        if self.is_taken(schema, &c.name.name)? {
+        let is_taken = self.is_taken(schema, &c.name.name)?;
+        if is_taken && (c.if_not_exists || c.source.is_some()) {
             if c.if_not_exists {
+                self.check_passed(schema, &c.name.name)?;
                 self.tell("NOTICE", "42P07", format!("relation \"{}\" already exists, skipping", c.name.name));
                 return Ok(if c.source.is_some() { "CREATE TABLE AS" } else { "CREATE TABLE" }.to_string());
             }
@@ -1432,8 +1550,7 @@ impl Session {
             }
             let mut column = self.new_column(&ColumnDef { default: None, ..def.clone() })?;
             if let Some((e, _)) = &def.default {
-                // A null of its own hides a domain's default.
-                if !matches!(e, Expr::Lit(Val::Null, _, _)) || matches!(def.ty, Ty::Domain(_)) {
+                if !is_no_default(e, def.ty) {
                     column.default = Some("NULL".to_string());
                     defaults.push((columns.len(), e));
                 }
@@ -1443,15 +1560,7 @@ impl Session {
             }
             columns.push(column);
         }
-        let mut seen = HashSet::new();
-        for column in &columns {
-            if !seen.insert(column.name.clone()) {
-                return err("42701", format!("column \"{}\" specified more than once", column.name));
-            }
-            if crate::plan::SYSTEM_COLUMNS.iter().any(|s| s.0 == column.name) {
-                return err("42701", format!("column name \"{}\" conflicts with a system column name", column.name));
-            }
-        }
+        check_columns(&columns.iter().map(|c| (&c.name, c.ty)).collect::<Vec<_>>(), false)?;
         let mut inherited = None;
         if !c.parents.is_empty() {
             if c.split.is_some() && c.bound.is_none() {
@@ -1495,6 +1604,10 @@ impl Session {
                 t.kin.bound = Some(Arc::new(bound));
             }
         }
+        // What is wrong with the columns comes first.
+        if is_taken {
+            return err("42P07", format!("relation \"{}\" already exists", c.name.name));
+        }
         // It is known from here on, since what it has may name it.
         let mut early = t.clone();
         early.kin.split = c.split.as_ref().map(|_| Arc::new(Split { strategy: b'l', shown: Vec::new(), keys: Vec::new(), colls: Vec::new() }));
@@ -1503,7 +1616,9 @@ impl Session {
             t.rights = added.rights.clone();
         }
         for i in generated {
-            self.finish_generated(&mut t, i)?;
+            let name = at(&t.columns, i).name.clone();
+            let given = c.columns.iter().find(|d| d.name == name).and_then(|d| if let Some(Generated::Stored(e, ..)) = &d.generated { Some(e) } else { None });
+            self.finish_generated(&mut t, i, given)?;
         }
         for (column, options, is_identity) in &sequences {
             self.column_sequence(&mut t, *column, options, *is_identity)?;
@@ -1542,7 +1657,7 @@ impl Session {
         let is_part = c.bound.is_some();
         // Its own come before the copied ones, whose keys its foreign keys may lead to.
         let is_foreign = |c: &&&Constraint| matches!(c.rule, Rule::Foreign { .. });
-        for constraint in constraints.iter().filter(|c| !is_part && !is_foreign(c)) {
+        for constraint in &keys_once(constraints.iter().filter(|c| !is_part && !is_foreign(c)).copied()) {
             self.add_constraint(&mut t, constraint, true)?;
         }
         let mut told: Vec<(u32, u32, String)> = Vec::new();
@@ -1580,7 +1695,7 @@ impl Session {
         for constraint in constraints.iter().filter(|c| !is_part && is_foreign(c)) {
             self.add_constraint(&mut t, constraint, true)?;
         }
-        nulls::finish(&mut t);
+        nulls::finish(self.db, &mut t);
         let t = Arc::new(t);
         self.store(Object::Table(t.clone()))?;
         self.lock(&t, ALONE)?;
@@ -1649,7 +1764,7 @@ impl Session {
         new.id = self.db.new_oids(2);
         new.tree = self.db.new_tree(t.heap.keep);
         new.is_by_text = false;
-        new.is_valid = true;
+        (new.is_valid, new.is_hidden) = (true, false);
         new.include = index.include.iter().map(|c| t.find_column(&at(&from.columns, *c).name)).collect::<Res<Vec<usize>>>()?;
         if new.constraint != 0 {
             new.constraint = new.id + 1;
@@ -1658,7 +1773,7 @@ impl Session {
         let (db, schema) = (self.db, t.schema);
         let label = if index.is_primary { "pkey" } else if !index.operators.is_empty() && !index.is_temporal { "excl" } else if index.constraint != 0 { "key" } else { "idx" };
         let taken: Vec<String> = t.indexes.iter().map(|i| i.name.clone()).collect();
-        new.name = free_name(&t.name, if index.is_primary { "" } else { &columns }, label, &|n| db.is_taken(schema, n) || taken.iter().any(|t| t == n));
+        new.name = free_name(&t.name, if index.is_primary { "" } else { &columns }, label, &|n| db.is_taken(schema, n) || taken.iter().any(|t| t == n) || index.constraint != 0 && db.has_constraint(schema, n, t.id));
         let new = self.tending(t.owner, |s| s.lend(|| db.bind_index(new, &t.name, &named(&t.columns))))?;
         if new.is_unique {
             self.check_covers(t, &new.columns(), &new.operators, if new.is_primary { "PRIMARY KEY" } else { "UNIQUE" })?;
@@ -1680,21 +1795,30 @@ impl Session {
                 let params = self.arguments(name, args, &plan.params)?;
                 (plan, params)
             }
-            None => (self.fresh_plan(&Stmt::Select(Box::new(query.clone())), &[], None)?, Vec::new()),
+            None => {
+                let stmt = Stmt::Select(Box::new(query.clone()));
+                let plan = crate::derive::keeping(|| match self.vars.take() {
+                    Some(vars) => loop {
+                        let plan = self.compile_in(&stmt, &[], Some(vars.clone()))?;
+                        if self.lock_plan(&plan)? {
+                            break Ok(Arc::new(plan));
+                        }
+                    },
+                    None => self.fresh_plan(&stmt, &[], None),
+                })?;
+                (plan, Vec::new())
+            }
         };
         if given.len() > plan.names.len() {
             return err("42601", "too many column names were specified".to_string());
         }
         let mut columns: Vec<Column> = Vec::new();
         for (i, (name, ty)) in plan.names.iter().zip(&plan.tys).enumerate() {
-            let name = given.get(i).unwrap_or(name).clone();
-            if columns.iter().any(|c| c.name == name) {
-                return err("42701", format!("column \"{name}\" specified more than once"));
-            }
-            columns.push(Column::new(name, *ty));
+            columns.push(Column::new(given.get(i).unwrap_or(name).clone(), *ty));
         }
         let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        crate::derive::decided(&names, &plan.tys, &plan.query.colls)?;
+        crate::derive::decided(&names, &plan.tys, &plan.query.colls, false)?;
+        check_columns(&names.iter().zip(plan.tys.iter().copied()).collect::<Vec<_>>(), false)?;
         for (c, coll) in columns.iter_mut().zip(own_colls(plan.tys.iter().copied(), &plan.query.colls)) {
             c.collation = coll;
         }
@@ -1828,15 +1952,17 @@ impl Session {
     // Constraints and indexes.
 
     /// Binds an index's texts and keeps them in a form that lasts.
-    fn bound_index(&self, t: &Table, index: Index) -> Res<Index> {
+    fn bound_index(&mut self, t: &Table, index: Index) -> Res<Index> {
         let mut index = self.db.bind_index(index, &t.name, &named(&t.columns))?;
         for (key, x) in index.shown.iter_mut().zip(&index.keys) {
             if is_changing(x) {
                 return err("42P17", "functions in index expression must be marked IMMUTABLE".to_string());
             }
-            if (index.operators.is_empty() && matches!(index.method.as_str(), "btree" | "hash")) && index.is_btree && !catalog::can_sort(key.ty) {
-                let hint = "You must specify an operator class for the index or define a default operator class for the data type.";
-                return err_hint("42704", format!("data type {} has no default operator class for access method \"{}\"", key.ty.name(), index.method), hint);
+            if index.operators.is_empty() && index.is_btree {
+                check_tree(key.ty, &index.method)?;
+            }
+            if roles::check_type(key.ty).is_err() {
+                return err("42501", format!("permission denied for type {}", crate::writer::along(&["pg_catalog".to_string()], || key.ty.name())));
             }
             let mut e = crate::sql::parse_expr(&key.text)?;
             // It isn't said that an index has the collation that its column has anyway.
@@ -1848,8 +1974,17 @@ impl Session {
             }
             key.text = kept(t, &e, Want::Any)?;
         }
+        if index.filter.as_ref().is_some_and(is_changing) {
+            return err("42P17", "functions in index predicate must be marked IMMUTABLE".to_string());
+        }
         if let Some(text) = &index.filter_text {
             index.filter_text = Some(kept(t, &crate::sql::parse_expr(text)?, Want::Condition)?);
+        }
+        if index.shown.iter().map(|k| &k.text).chain(&index.filter_text).any(|t| t.contains('(')) {
+            // Functions in it find only the system's names from now on, as at the next start.
+            let db = self.db;
+            let again = self.tending(t.owner, |s| s.lend(|| catalog::trusting(|| db.bind_index(copy_index(&index), &t.name, &named(&t.columns)))))?;
+            (index.keys, index.filter) = (again.keys, again.filter);
         }
         Ok(index)
     }
@@ -1917,10 +2052,11 @@ impl Session {
             options: Vec::new(),
             is_by_text: false,
             is_valid: true,
+            is_hidden: false,
             operators: Vec::new(),
             probes: Vec::new(),
             is_temporal: false,
-            is_btree: true,
+            is_btree: !matches!(works, "gist" | "spgist"),
             tree: self.db.new_tree(t.heap.keep),
         };
         let mut index = self.bound_index(t, index)?;
@@ -1928,7 +2064,16 @@ impl Session {
         for (key, (column, op)) in index.shown.iter_mut().zip(columns) {
             key.class = crate::classes::class_for(column.class.as_ref(), key.ty, method)?;
             key.options = crate::classes::class_options(key, method, &column.options)?;
-            index.operators.push(self.exclusion_operator(&op.name, key.ty, method, op.at)?);
+            let name = op.schema.as_ref().map_or(op.name.clone(), |s| format!("{s}.{}", op.name));
+            index.operators.push(self.exclusion_operator(&name, key.ty, method, op.at)?);
+            if !index.is_btree {
+                key.kind = invert::Kind::of(works, key.class, key.ty);
+            }
+        }
+        // Without entries for any of its columns it only serves the constraint.
+        if !index.is_btree && index.shown.iter().all(|k| k.kind == invert::Kind::None) {
+            index.is_btree = true;
+            index = self.db.bind_index(index, &t.name, &named(&t.columns))?;
         }
         self.check_covers(t, &index.columns(), &index.operators, "EXCLUDE")?;
         let (db, schema) = (self.db, t.schema);
@@ -1938,7 +2083,7 @@ impl Session {
             None => {
                 let parts = key_names(t, &index);
                 let table = &*t;
-                free_name(&t.name, &parts.join("_"), "excl", &|n| db.is_taken(schema, n) || has_constraint(table, n) || n == table.name)
+                free_name(&t.name, &parts.join("_"), "excl", &|n| db.is_taken(schema, n) || db.has_constraint(schema, n, table.id) || has_constraint(table, n) || n == table.name)
             }
         };
         self.enter_index(t, index)
@@ -1974,8 +2119,11 @@ impl Session {
         if is_temporal {
             for k in &mut shown {
                 k.class = crate::classes::class_for(None, k.ty, "gist")?;
+                k.kind = invert::Kind::of("gist", k.class, k.ty);
             }
         }
+        shown.iter().try_for_each(|k| crate::classes::check_default(k.ty))?;
+        let is_btree = shown.iter().all(|k| k.kind == invert::Kind::None);
         let index = Index {
             id,
             name,
@@ -1995,10 +2143,11 @@ impl Session {
             options,
             is_by_text: false,
             is_valid: true,
+            is_hidden: false,
             operators,
             probes: Vec::new(),
             is_temporal,
-            is_btree: true,
+            is_btree,
             tree: self.db.new_tree(t.heap.keep),
         };
         self.enter_index(t, index)
@@ -2006,6 +2155,7 @@ impl Session {
 
     fn enter_index(&mut self, t: &mut Table, index: Index) -> Res<()> {
         let index = self.bound_index(t, index)?;
+        self.lead(&index, None, t.is_temporary)?;
         let own = self.writer().own;
         let db = self.db;
         self.tending(t.owner, |s| s.lend(|| t.build(&index, &db.storage.txns, &own)))?;
@@ -2060,30 +2210,39 @@ impl Session {
             Rule::Foreign { .. } if t.remote.is_some() => placed(err("0A000", "foreign key constraints are not supported on foreign tables".to_string()), c.at),
             Rule::Exclude { .. } => self.exclude(t, c, is_new),
             Rule::Unique { columns, is_primary, using, is_temporal, include, .. } => {
+                let place = if is_new { c.at } else { 0 };
                 if *is_primary && t.indexes.iter().any(|i| i.is_primary) {
-                    return err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name));
+                    return placed(err("42P16", format!("multiple primary keys for table \"{}\" are not allowed", t.name)), place);
                 }
                 if let Some(name) = using {
-                    let Some(i) = t.indexes.iter().position(|i| i.name == *name) else { return err("42704", format!("index \"{name}\" does not exist")) };
+                    if is_new {
+                        return placed(err("0A000", "cannot use an existing index in CREATE TABLE".to_string()), c.at);
+                    }
+                    let Some(i) = t.indexes.iter().position(|i| i.name == *name) else { return placed(err("42704", format!("index \"{name}\" does not exist")), c.at) };
                     let mut index = copy_index(at::<Arc<Index>>(&t.indexes, i));
+                    if index.constraint != 0 {
+                        return placed(err("55000", format!("index \"{name}\" is already associated with a constraint")), c.at);
+                    }
                     if !index.is_valid {
-                        return err("55000", format!("index \"{name}\" is not valid"));
+                        return placed(err("55000", format!("index \"{name}\" is not valid")), c.at);
                     }
-                    if !index.is_unique && index.constraint == 0 {
-                        return err_detail("42809", format!("\"{name}\" is not a unique index"), "Cannot create a primary key or unique constraint using such an index.".to_string());
+                    let unfit = |msg: String| placed(err_detail("42809", msg, "Cannot create a primary key or unique constraint using such an index.".to_string()), c.at);
+                    if !index.is_unique {
+                        return unfit(format!("\"{name}\" is not a unique index"));
                     }
-                    if !index.is_unique || index.filter.is_some() || index.columns().len() != index.keys.len() {
-                        return err("42809", format!("\"{name}\" is not a unique index over columns"));
+                    if index.columns().len() != index.keys.len() {
+                        return unfit(format!("index \"{name}\" contains expressions"));
+                    }
+                    if index.filter.is_some() {
+                        return unfit(format!("\"{name}\" is a partial index"));
                     }
                     if let Some(k) = index.shown.iter().position(|k| k.desc || k.nulls_first) {
-                        let detail = "Cannot create a primary key or unique constraint using such an index.".to_string();
-                        return err_detail("42809", format!("index \"{name}\" column number {} does not have default sorting behavior", k + 1), detail);
+                        return unfit(format!("index \"{name}\" column number {} does not have default sorting behavior", k + 1));
                     }
                     let own = |c: &Column| if c.collation == 0 { crate::system::collation(c.ty.base()) } else { c.collation };
                     let columns = index.columns();
                     if let Some(k) = index.shown.iter().zip(&columns).position(|(k, c)| k.collation != 0 && k.collation != own(at(&t.columns, *c))) {
-                        let detail = "Cannot create a primary key or unique constraint using such an index.".to_string();
-                        return err_detail("42809", format!("index \"{name}\" column number {} does not have default sorting behavior", k + 1), detail);
+                        return unfit(format!("index \"{name}\" column number {} does not have default sorting behavior", k + 1));
                     }
                     if *is_primary && index.nulls_equal {
                         return err("55000", "primary keys cannot use NULLS NOT DISTINCT indexes".to_string());
@@ -2107,7 +2266,7 @@ impl Session {
                 for name in columns {
                     let i = named_key(t, name)?;
                     if places.contains(&i) {
-                        return err("42701", format!("column \"{name}\" appears twice in {} constraint", if *is_primary { "primary key" } else { "unique" }));
+                        return placed(err("42701", format!("column \"{name}\" appears twice in {} constraint", if *is_primary { "primary key" } else { "unique" })), c.at);
                     }
                     places.push(i);
                 }
@@ -2129,7 +2288,7 @@ impl Session {
                     Some(name) => name.clone(),
                     None => {
                         let table = &*t;
-                        let is_taken = |n: &str| db.is_taken(schema, n) || has_constraint(table, n) || n == table.name;
+                        let is_taken = |n: &str| db.is_taken(schema, n) || db.has_constraint(schema, n, table.id) || has_constraint(table, n) || n == table.name;
                         free_name(&t.name, &if *is_primary { String::new() } else { numbered(columns.iter().chain(include).cloned()).join("_") }, if *is_primary { "pkey" } else { "key" }, &is_taken)
                     }
                 };
@@ -2158,8 +2317,8 @@ impl Session {
                     [one] if !["tableoid", ".*"].iter().any(|n| kept(t, e, Want::Condition).is_ok_and(|k| crate::follow::mentions(&k, n))) => at(&t.columns, *one).name.clone(),
                     _ => String::new(),
                 };
-                let table = &*t;
-                let name = c.name.clone().unwrap_or_else(|| free_name(&table.name, &column, "check", &|n| has_constraint(table, n)));
+                let (db, table) = (self.db, &*t);
+                let name = c.name.clone().unwrap_or_else(|| free_name(&table.name, &column, "check", &|n| has_constraint(table, n) || db.has_constraint(table.schema, n, table.id)));
                 if !is_new && !c.not_valid && c.enforced != Some(false) {
                     let env = self.env();
                     crate::session::explain(format!("verifying table \"{}\"", t.name));
@@ -2265,8 +2424,8 @@ impl Session {
                     }
                 }
                 self.show_lock(target.id, 6, false);
-                let table = &*t;
-                let name = c.name.clone().unwrap_or_else(|| free_name(&table.name, &columns.join("_"), "fkey", &|n| has_constraint(table, n)));
+                let (db, table) = (self.db, &*t);
+                let name = c.name.clone().unwrap_or_else(|| free_name(&table.name, &columns.join("_"), "fkey", &|n| has_constraint(table, n) || db.has_constraint(table.schema, n, table.id)));
                 for (a, b) in places.iter().zip(&to) {
                     let (a, b) = (at(&t.columns, *a), at(&target.columns, *b));
                     check_key_types(&name, a, b)?;
@@ -2303,7 +2462,8 @@ impl Session {
                 };
                 if !is_new && !c.not_valid && c.enforced != Some(false) {
                     let env = self.env();
-                    check_foreign(self.db, &Ctx { env: &env, vars: &[] }, t, &new)?;
+                    let db = self.db;
+                    self.lend(|| check_foreign(db, &Ctx { env: &env, vars: &[] }, t, &new))?;
                 }
                 t.foreigns.push(new);
                 // Plans of the target have to learn that rows lead to it.
@@ -2325,6 +2485,14 @@ impl Session {
         let works = crate::classes::known_method(&def.method)?.works.name;
         let mut options = Vec::new();
         crate::params::change(&mut options, works, &def.options)?;
+        let what = match self.db.relation(&def.table) {
+            Ok(Relation::View(_)) => "views",
+            Ok(Relation::Sequence(_)) => "sequences",
+            _ => "",
+        };
+        if !what.is_empty() {
+            return err_detail("42809", format!("cannot create index on relation \"{}\"", def.table.name), format!("This operation is not supported for {what}."));
+        }
         let old = self.lock_named(&def.table, if def.is_concurrent { TEND } else { STILL })?;
         crate::foreign::refuse_action(&old, "cannot create index")?;
         crate::peers::begin_progress("CREATE INDEX", old.id, &[(0, 1 + def.is_concurrent as i64), (9, 2)]);
@@ -2399,6 +2567,7 @@ impl Session {
             options,
             is_by_text: false,
             is_valid: true,
+            is_hidden: false,
             operators: Vec::new(),
             probes: Vec::new(),
             is_temporal: false,
@@ -2412,6 +2581,12 @@ impl Session {
         })?;
         for ((key, of), column) in index.shown.iter_mut().zip(index.keys.iter_mut()).zip(&def.columns) {
             key.class = crate::classes::class_for(column.class.as_ref(), key.ty, &def.method)?;
+            if def.is_unique {
+                if crate::classes::is_foreign(key.class) {
+                    return unsupported("a unique index whose operator class has operators in SQL or PL/pgSQL");
+                }
+                crate::classes::check_default(key.ty)?;
+            }
             if matches!(key.class, 4217..=4219) && crate::collation::is_loose(key.collation) {
                 let name = column.class.as_ref().map_or("", |c| c.name.as_str());
                 return err("0A000", format!("nondeterministic collations are not supported for operator class \"{name}\""));
@@ -2446,6 +2621,9 @@ impl Session {
         let own = self.writer().own;
         let db = self.db;
         let is_beside = def.is_concurrent && !t.is_temporary;
+        if t.kin.split.is_none() {
+            self.lead(&index, def.space.as_deref(), t.is_temporary)?;
+        }
         if is_beside {
             index.is_valid = false;
             t.prepare(&index)?;
@@ -2519,11 +2697,15 @@ impl Session {
         let tag = if *is_materialized { "CREATE MATERIALIZED VIEW" } else { "CREATE VIEW" };
         let old = if self.is_taken(schema, &name.name)? {
             if *if_not_exists {
+                self.check_passed(schema, &name.name)?;
                 self.notice(format!("relation \"{}\" already exists, skipping", name.name));
                 return Ok(tag.to_string());
             }
             match self.db.lookup(&Name { schema: catalog::schema_name(schema), ..name.clone() }) {
-                Some(Object::View(v)) if *or_replace && !*is_materialized => Some(v),
+                Some(Object::View(v)) if *or_replace && !*is_materialized => {
+                    self.check_replaced(v.id)?;
+                    Some(v)
+                }
                 Some(_) if *or_replace => return err("42809", format!("\"{}\" is not a view", name.name)),
                 _ => return err("42P07", format!("relation \"{}\" already exists", name.name)),
             }
@@ -2532,18 +2714,26 @@ impl Session {
         };
         // The text is read by itself, so that places in it are its own.
         let stmts = crate::sql::parse(text)?;
-        let mut b = Binder::new(self.db, Vec::new());
+        let mut b = crate::derive::keeping(|| Binder::new(self.db, Vec::new()));
         (b.skips_policies, b.keeps_calls) = (true, true);
         let (names, tys, colls) = {
-            let bound = b.typed(query)?;
+            b.locals = self.vars.take();
+            let bound = crate::derive::keeping(|| b.typed(query))?;
+            if b.locals.take().is_some_and(|l| !l.used.is_empty()) {
+                return err("0A000", "materialized views may not be defined using bound parameters".to_string());
+            }
             b.stars.clear();
             if let Some(Stmt::Select(s)) = stmts.first() {
                 b.select(s)?;
             }
             (bound.names.clone(), bound.tys.clone(), bound.colls.clone())
         };
+        if query.with.ctes.iter().any(|c| !matches!(&*c.stmt, Stmt::Select(_))) {
+            return err("0A000", if *is_materialized { "materialized views must not use" } else { "views must not contain" }.to_string() + " data-modifying statements in WITH");
+        }
+        b.check_kept()?;
         if !b.params.is_empty() {
-            return err("42P02", "there is no parameter $1".to_string());
+            return placed(err("42P02", "there is no parameter $1".to_string()), b.param_places.first().copied().unwrap_or(0));
         }
         let mut text = expand_stars(text, std::mem::take(&mut b.stars));
         if !columns.is_empty() {
@@ -2570,16 +2760,13 @@ impl Session {
         }
         let mut shown: Vec<(String, Ty)> = Vec::new();
         for (i, (name, ty)) in names.into_iter().zip(tys).enumerate() {
-            let name = columns.get(i).cloned().unwrap_or(name);
-            if shown.iter().any(|c| c.0 == name) {
-                return err("42701", format!("column \"{name}\" specified more than once"));
-            }
-            shown.push((name, ty));
+            shown.push((columns.get(i).cloned().unwrap_or(name), ty));
         }
         // It is kept as what its names mean now, whatever else gets such names later.
         let own_names: Vec<String> = shown.iter().map(|c| c.0.clone()).collect();
         let own_tys: Vec<Ty> = shown.iter().map(|c| c.1).collect();
-        crate::derive::decided(&own_names, &own_tys, &colls)?;
+        crate::derive::decided(&own_names, &own_tys, &colls, !is_materialized)?;
+        check_columns(&shown.iter().map(|c| (&c.0, c.1)).collect::<Vec<_>>(), !is_materialized)?;
         let colls = own_colls(own_tys.into_iter(), &colls);
         let written = crate::writer::written(query, &own_names);
         if *is_materialized {
@@ -2651,6 +2838,9 @@ impl Session {
     }
 
     fn refresh(&mut self, name: &Name, is_concurrent: bool, with_data: bool) -> Res<String> {
+        if matches!(self.db.relation(name), Ok(Relation::View(_) | Relation::Sequence(_))) {
+            return err("42809", format!("\"{}\" is not a table or materialized view", name.name));
+        }
         roles::check(self.db.table(name)?.id, b'm', 0)?;
         let old = self.lock_named(name, if is_concurrent { QUIET } else { ALONE })?;
         let Some((text, is_populated)) = old.view.clone() else { return err("0A000", format!("\"{}\" is not a materialized view", old.name)) };
@@ -2684,7 +2874,7 @@ impl Session {
         }
         let mut t = Table::clone(&old);
         t.view = Some((text, with_data));
-        t.heap = self.db.new_heap(old.heap.keep);
+        t.heap = self.db.new_heap_for(&old.heap);
         self.fresh_indexes(&mut t)?;
         let t = self.store_table(t)?;
         crate::statements::note_rows(rows.len() as i64);
@@ -2715,12 +2905,13 @@ impl Session {
             let old = old.filter(|_| !index.is_by_text && index.is_valid && index.tree.is_ready());
             new.tree = match old {
                 Some(old) if Arc::ptr_eq(old, &t.heap) => index.tree.clone(),
-                Some(_) => Arc::new(index.tree.twin(self.db.new_heap(t.heap.keep))),
+                Some(_) => index.tree.twin(self.db.new_heap(t.heap.keep)).shared(),
                 None => self.db.new_tree(t.heap.keep),
             };
+            new.tree.heap.go_to(index.tree.heap.area());
             new.is_by_text = false;
             let db = self.db;
-            if !new.is_valid || old.is_some() {
+            if !new.is_valid && !new.is_hidden || old.is_some() {
                 // Only `REINDEX` makes one whole that isn't.
                 out.push(Arc::new(self.tending(t.owner, |s| s.lend(|| db.bind_index(new, &t.name, &named(&t.columns))))?));
                 continue;
@@ -2746,6 +2937,7 @@ impl Session {
         let writer = self.mover();
         t.tys = t.columns.iter().map(|c| c.ty).collect();
         t.heap = self.db.new_heap(if t.is_temporary { Keep::Never } else if t.is_unlogged { Keep::Unlogged } else { Keep::Always });
+        t.heap.go_to(old.heap.area());
         let mut bare = t.clone();
         bare.indexes.clear();
         // Nulls that were there before their constraint may stay.
@@ -2772,12 +2964,65 @@ impl Session {
         self.new_indexes(t, Some(&old.heap))
     }
 
+    /// Reads the keys of indexes and partitions anew that have the statement of an SQL function in place of its call.
+    pub fn follow_statement(&mut self, old: &db::Function, new: &db::Function) -> Res<()> {
+        if old.language != "sql" && new.language != "sql" {
+            return Ok(());
+        }
+        let keys = |t: &Table| -> Vec<String> {
+            let split = t.kin.split.iter().flat_map(|s| s.shown.iter().map(|k| k.text.clone()));
+            split.chain(t.indexes.iter().flat_map(|i| i.shown.iter().map(|k| k.text.clone()).chain(i.filter_text.clone()))).filter(|t| t.contains('(')).collect()
+        };
+        let tables: Vec<(u32, Vec<String>)> = self.db.tables().iter().map(|t| (t.id, keys(t))).filter(|t| !t.1.is_empty()).collect();
+        if tables.is_empty() {
+            return Ok(());
+        }
+        // Statements of other functions may have this one's in them.
+        let others: Vec<Arc<db::Function>> = self.db.which(&|o| matches!(o, Object::Function(f) if f.language == "sql")).into_iter().filter_map(|o| if let Object::Function(f) = o { Some(f) } else { None }).collect();
+        let mut names = vec![new.name.clone()];
+        let mut i = 0;
+        while let Some(name) = names.get(i).cloned() {
+            for f in &others {
+                if !names.contains(&f.name) && crate::follow::mentions(&f.body, &name) {
+                    names.push(f.name.clone());
+                }
+            }
+            i += 1;
+        }
+        let db = self.db;
+        let read = |t: Arc<Table>| {
+            let (mut now, columns) = (Table::clone(&t), named(&t.columns));
+            let mut is_other = false;
+            for index in &mut now.indexes {
+                // One that can't be read any more stays as it was.
+                let Ok(bound) = db.bind_index(copy_index(index), &t.name, &columns) else { continue };
+                if format!("{:?}{:?}", bound.keys, bound.filter) != format!("{:?}{:?}", index.keys, index.filter) {
+                    is_other = true;
+                    *index = Arc::new(bound);
+                }
+            }
+            if let Some(split) = &t.kin.split {
+                let mut bound = Split::clone(split);
+                is_other |= db.bind_split(&mut bound, &t.name, &columns).is_ok() && format!("{:?}", bound.keys) != format!("{:?}", split.keys);
+            }
+            Some(now).filter(|_| is_other)
+        };
+        for (id, _) in tables.iter().filter(|t| t.1.iter().any(|text| names.iter().any(|n| crate::follow::mentions(text, n)))) {
+            let Some(t) = db.table_by_id(*id).filter(|t| read(t.clone()).is_some()) else { continue };
+            self.lock(&t, TEND)?;
+            if let Some(now) = db.table_by_id(*id).and_then(read) {
+                self.store_table(now)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes a field out of all stored values of a composite type, which have their fields in order and none that is left out.
     fn cut_field(&mut self, id: u32, field: usize) -> Res<()> {
         let has = |ty: Ty| crate::domain::contains(ty, id);
         // shortcut: values inside ranges stay as they are, so those types can't change. Go through them too if anyone has such.
-        if let Some((table, column)) = self.db.keeper_of(id, &has) {
-            return err("0A000", format!("cannot alter type \"{}\" because column \"{table}.{column}\" uses it", Ty::Record(id).name()));
+        if let Some(user) = self.db.keeper_of(id, &has) {
+            return err("0A000", format!("cannot alter type \"{}\" because {user} uses it", Ty::Record(id).name()));
         }
         for old in self.db.tables() {
             if !old.columns.iter().any(|c| has(c.ty)) || old.id + 1 == id {
@@ -2876,8 +3121,14 @@ impl Session {
                 return err("42710", format!("enum label \"{to}\" already exists"));
             }
             new.labels.iter_mut().filter(|l| l.name == *from).for_each(|l| l.name = to.clone());
+            // Constants are kept with their label.
+            let followers = self.labelled(old.id, from)?;
             self.store(Object::Enum(Arc::new(new)))?;
+            self.follow(followers, &Change::default(), true)?;
             return done;
+        }
+        if matches!(ty, Ty::Record(_)) {
+            let _ = self.hold(ty.oid(), ALONE)?;
         }
         let old = match self.db.object(ty.oid()) {
             Some(Object::Composite(old)) => old,
@@ -2896,7 +3147,7 @@ impl Session {
         }
         for change in changes {
             let unused = |s: &Self| match s.db.keeper_of(old.id, &|_| false) {
-                Some((table, column)) => err("0A000", format!("cannot alter type \"{}\" because column \"{table}.{column}\" uses it", old.name)),
+                Some(user) => err("0A000", format!("cannot alter type \"{}\" because {user} uses it", old.name)),
                 None => Ok(()),
             };
             let find = |new: &Composite, field: &str| match new.columns.iter().position(|c| c.0 == *field) {
@@ -2915,6 +3166,9 @@ impl Session {
                     }
                     new.colls.push(known_collation(collation.as_ref(), *ty)?);
                     new.columns.push((field.clone(), *ty));
+                    let makers = self.shaped(old.id, &old.name)?;
+                    self.store(Object::Composite(Arc::new(new.clone())))?;
+                    self.follow(makers, &Change { shape: Some((old.id, None)), ..Change::default() }, false)?;
                 }
                 TypeChange::Drop(field, if_exists, is_cascade) => {
                     if *if_exists && find(&new, field).is_err() {
@@ -2922,11 +3176,33 @@ impl Session {
                         continue;
                     }
                     let i = find(&new, field)?;
+                    let what = format!("column {} of composite type {}", quote_name(field), old.name);
+                    let (mut objects, mut others, mut told) = (Vec::new(), Vec::new(), Vec::new());
+                    self.find_all_users(self.field_users(old.id, i, field), &what, &mut objects, &mut others, &mut |s, d, what, is_silent| {
+                        if !is_silent {
+                            told.push((format!("{} depends on {what}", s.dependent_name(&d)), d));
+                        }
+                    })?;
+                    told.reverse();
+                    let (lines, told): (Vec<String>, Vec<Dependent>) = told.into_iter().unzip();
+                    if !is_cascade && !lines.is_empty() {
+                        refuse(&what, lines)?;
+                    }
+                    self.tell_cascade(&told);
+                    self.drop_found(&objects, others)?;
+                    let makers = self.shaped(old.id, &old.name)?;
                     self.cut_field(old.id, i)?;
                     new.columns.remove(i);
+                    crate::heap::let_go(&mut new.gone, i + 1);
                     new.colls.remove(i);
+                    for o in self.db.which(&|o| matches!(o, Object::Comment(_))) {
+                        if let Object::Comment(c) = o {
+                            self.cut_comment(&c, old.id, i)?;
+                        }
+                    }
                     // What is read from now on has its fields as they now are.
                     self.store(Object::Composite(Arc::new(new.clone())))?;
+                    self.follow(makers, &Change { shape: Some((old.id, Some(i))), ..Change::default() }, false)?;
                 }
                 TypeChange::Type(field, ty, collation) => {
                     let i = find(&new, field)?;
@@ -2965,35 +3241,10 @@ impl Session {
                 }
             }
         }
-        let dropped = changes.iter().find_map(|c| if let TypeChange::Drop(field, _, is_cascade) = c { Some((field, *is_cascade)) } else { None });
-        for t in self.db.tables().iter().filter(|t| t.columns.iter().any(|c| crate::domain::contains(c.ty, old.id))) {
-            let is_broken = |c: &Check| self.db.bind_over(&**t, &named(&t.columns), &c.text).is_err();
-            let broken: Vec<String> = t.checks.iter().filter(|c| is_broken(c)).map(|c| c.name.clone()).collect();
-            let Some((field, is_cascade)) = dropped.filter(|_| !broken.is_empty()) else { continue };
-            for name in &broken {
-                let constraint = format!("constraint {name} on table {}", self.object_name(t.id).trim_start_matches("table "));
-                if !is_cascade {
-                    let what = format!("column {field} of composite type {}", old.name);
-                    refuse(&what, vec![format!("{constraint} depends on {what}")])?;
-                }
-                self.notice(format!("drop cascades to {constraint}"));
-            }
-            let mut new = Table::clone(t);
-            new.checks.retain(|c| !broken.contains(&c.name));
-            self.store_table(new)?;
-        }
         for o in self.db.all() {
             let Object::Domain(d) = o else { continue };
-            for (name, e) in d.broken() {
-                let Some((field, is_cascade)) = dropped else { return Err(e) };
-                if !is_cascade {
-                    let what = format!("column {field} of composite type {}", old.name);
-                    refuse(&what, vec![format!("constraint {name} depends on {what}")])?;
-                }
-                let mut parts = d.parts();
-                parts.checks.retain(|c| c.name != name);
-                self.notice(format!("drop cascades to constraint {name}"));
-                self.store(Object::Domain(Arc::new(parts.finish())))?;
+            if let Some((_, e)) = d.broken().into_iter().next() {
+                return Err(e);
             }
         }
         done
@@ -3002,6 +3253,10 @@ impl Session {
     /// Drops the views that a changed table broke, or fails.
     fn recheck_views(&mut self, id: u32, what: &str, is_cascade: bool) -> Res<()> {
         let mut broken = Vec::new();
+        // A function that means nothing for another reason has to stay.
+        let name = self.db.table_by_id(id).map(|t| t.name.clone()).unwrap_or_default();
+        let is_its = |ty: Ty| matches!(ty.base(), Ty::Record(o) | Ty::Array(o) if o == id || o == id + 1);
+        let may_use = |f: &crate::db::Function| is_its(f.ret) || f.args.iter().any(|a| is_its(a.ty)) || crate::follow::mentions(&f.body, &name);
         for o in self.db.all() {
             if let Object::Policy(p) = &o {
                 let table = self.db.table_by_id(p.table).filter(|_| p.needs.contains(&id));
@@ -3017,7 +3272,7 @@ impl Session {
             if matches!(&o, Object::View(v) if !v.needs.contains(&id)) {
                 continue;
             }
-            if self.is_view_broken(&o) || matches!(&o, Object::Function(f) if f.is_bare) && !self.is_fine(&o) {
+            if self.is_view_broken(&o) || matches!(&o, Object::Function(f) if f.is_bare && may_use(f)) && !self.is_fine(&o) {
                 broken.push(o.id());
             }
         }
@@ -3141,6 +3396,10 @@ impl Session {
                             let range = Ty::Range(crate::ranges::range_oid(ty)).name();
                             err_hint("42809", format!("cannot alter multirange type {}", ty.name()), &format!("You can alter type {range}, which will alter the multirange type as well."))
                         }
+                        Some(ty @ Ty::Array(of)) => {
+                            err_hint("42809", format!("cannot alter array type {}", ty.name()), &format!("You can alter type {}, which will alter the array type as well.", Ty::from_oid(of).name()))
+                        }
+                        Some(ty @ Ty::Record(id)) if id >= db::FIRST_OID => err_hint("42809", format!("{} is a table's row type", ty.name()), "Use ALTER TABLE instead."),
                         _ => err("42704", format!("type \"{}\" does not exist", name.show())),
                     },
                 }
@@ -3179,6 +3438,15 @@ impl Session {
                 Some(Object::Table(t)) => {
                     let is_split = t.kin.split.is_some();
                     return match actions {
+                        [Alter::Owner(owner)] => {
+                            self.check_owns(&Object::Table(t.clone()))?;
+                            if roles::needed(owner)?.id != t.owner {
+                                let e = err_hint("42809", format!("cannot change owner of index \"{}\"", name.name), "Change the ownership of the index's table instead.");
+                                crate::session::tell_all("WARNING", e);
+                            }
+                            Ok(tag)
+                        }
+                        [Alter::Schema(_)] => err_hint("42809", format!("cannot change schema of index \"{}\"", name.name), "Change the schema of the table instead."),
                         [Alter::Attach(..)] if is_split => err("42P17", format!("\"{}\" is not a partitioned table", name.name)),
                         [action, ..] if !action_name(action).0.is_empty() => check_action(&name.name, if is_split { 'I' } else { 'i' }, action).map(|()| tag),
                         _ => err("42809", format!("\"{}\" is not a table", name.name)),
@@ -3188,6 +3456,9 @@ impl Session {
                 None if if_exists => {
                     self.notice(format!("relation \"{}\" does not exist, skipping", name.name));
                     return Ok(tag);
+                }
+                None if matches!(self.db.object(catalog::type_named(name.schema.as_deref(), &name.name).map_or(0, |t| t.oid())), Some(Object::Composite(_))) => {
+                    return err_hint("42809", format!("\"{}\" is a composite type", name.name), "Use ALTER TYPE instead.");
                 }
                 None => return match self.db.relation(name)? {
                     Relation::System(s) => err("42501", format!("permission denied: \"{}\" is a system catalog", s.name)),
@@ -3200,6 +3471,9 @@ impl Session {
         }
         if kind == Kind::ForeignTable && !matches!(&found, Object::Table(t) if t.remote.is_some()) {
             return err("42809", format!("\"{}\" is not a foreign table", name.name));
+        }
+        if kind == Kind::Index {
+            return err("42809", format!("\"{}\" is not an index", name.name));
         }
         let id = found.id();
         let ordered = in_passes(actions);
@@ -3217,6 +3491,16 @@ impl Session {
                 }
                 Object::Table(t) => check_kind(t, action)?,
                 Object::View(v) => check_action(&v.name, 'v', action)?,
+                Object::Sequence(s) => match action {
+                    Alter::RenameColumn(..) => {
+                        return err_detail("42809", format!("cannot rename columns of relation \"{}\"", s.name), "This operation is not supported for sequences.".to_string());
+                    }
+                    Alter::Options(_) => {
+                        return err_detail("42809", format!("ALTER action SET cannot be performed on relation \"{}\"", s.name), "This operation is not supported for sequences.".to_string());
+                    }
+                    action if !action_name(action).0.is_empty() => check_action(&s.name, 'S', action)?,
+                    _ => {}
+                },
                 _ => {}
             }
             match action {
@@ -3225,14 +3509,17 @@ impl Session {
                     self.set_owner(&now, owner)?;
                 }
                 Alter::Schema(schema) => {
-                    catalog::check_schema(Some(schema))?;
-                    let Some(schema) = catalog::schema_oid(schema) else { return err("3F000", format!("schema \"{schema}\" does not exist")) };
-                    if self.db.is_temporary(&now) || self.db.object(schema).is_some_and(|s| s.is_temporary()) {
-                        return err("0A000", "cannot move objects into or out of temporary schemas".to_string());
-                    }
                     if let Some((s, part)) = if let Object::Sequence(s) = &now { s.part_of.map(|p| (s.clone(), p)) } else { None } {
                         let table = self.db.table_by_id(part.0).map_or(String::new(), |t| t.name.clone());
                         return err_detail("0A000", "cannot move an owned sequence into another schema".to_string(), format!("Sequence \"{}\" is linked to table \"{table}\".", s.name));
+                    }
+                    catalog::check_schema(Some(schema))?;
+                    let Some(schema) = catalog::schema_oid(schema) else { return err("3F000", format!("schema \"{schema}\" does not exist")) };
+                    if schema == 99 {
+                        return err("0A000", "cannot move objects into or out of TOAST schema".to_string());
+                    }
+                    if self.db.is_temporary(&now) || self.db.object(schema).is_some_and(|s| s.is_temporary()) {
+                        return err("0A000", "cannot move objects into or out of temporary schemas".to_string());
                     }
                     if now.schema() == Some(schema) {
                         continue;
@@ -3278,7 +3565,7 @@ impl Session {
                             };
                             let mut next = View::clone(&v);
                             next.defaults.retain(|d| d.0 != i);
-                            if let Some((e, _)) = default.as_ref().filter(|d| !matches!(d.0, Expr::Lit(Val::Null, _, _))) {
+                            if let Some((e, _)) = default.as_ref().filter(|d| !is_no_default(&d.0, at(&v.columns, i).1)) {
                                 next.defaults.push((i, self.default_text(e, at(&v.columns, i).1, name)?));
                             }
                             self.store(Object::View(Arc::new(next)))?;
@@ -3313,7 +3600,10 @@ impl Session {
         };
         let id = o.id();
         // What names a relation, a type or a function is written again when that has moved.
-        let old_name = o.name();
+        let old_name = match o {
+            Object::Thing(t) if matches!(t.sort, Sort::Collation | Sort::Operator | Sort::Configuration | Sort::Dictionary) => t.title(),
+            o => o.name(),
+        };
         let followers = if old_name.is_empty() { Vec::new() } else { self.namers(id, old_name)? };
         match o {
             Object::Table(t) => {
@@ -3440,9 +3730,13 @@ impl Session {
             _ => false,
         };
         let is_own = |l: &Retype| crate::domain::contains(l.ty, t.id + 1);
+        // Others may be making something of its rows' type.
+        if is_rewritten || matches!(action, Alter::Add(..) | Alter::Drop(..)) {
+            let _ = self.hold(t.id, ALONE)?;
+        }
         if is_rewritten && !matches!(action, Alter::Type(list) if list.iter().any(is_own)) {
-            if let Some((other, column)) = self.db.keeper_of(t.id + 1, &|_| false) {
-                return err("0A000", format!("cannot alter {} \"{}\" because column \"{other}.{column}\" uses its row type", t.word(), t.name));
+            if let Some(user) = self.db.keeper_of(t.id + 1, &|_| false) {
+                return err("0A000", format!("cannot alter {} \"{}\" because {user} uses its row type", t.word(), t.name));
             }
         }
         match action {
@@ -3512,7 +3806,7 @@ impl Session {
                 t.columns.push(column);
                 match &def.generated {
                     Some(Generated::Identity(_, options)) => self.column_sequence(&mut t, i, options, true)?,
-                    Some(Generated::Stored(..)) => self.finish_generated(&mut t, i)?,
+                    Some(Generated::Stored(e, ..)) => self.finish_generated(&mut t, i, Some(e))?,
                     None if def.is_serial => self.column_sequence(&mut t, i, &SequenceOptions::default(), false)?,
                     None => {}
                 }
@@ -3555,6 +3849,7 @@ impl Session {
                 }
             }
             Alter::Type(list) => return self.retype(old, list),
+            Alter::Default(name, _) if crate::plan::SYSTEM_COLUMNS.iter().any(|s| s.0 == name) => return err("0A000", format!("cannot alter system column \"{name}\"")),
             Alter::Default(name, default) => {
                 let i = t.find_column(name)?;
                 let c = at(&t.columns, i);
@@ -3571,7 +3866,7 @@ impl Session {
                 }
                 let text = match default {
                     None => None,
-                    Some((Expr::Lit(Val::Null, _, _), _)) if !matches!(c.ty, Ty::Domain(_)) => None,
+                    Some((e, _)) if is_no_default(e, c.ty) => None,
                     Some((e, _)) => Some(self.default_text(e, c.ty, name)?),
                 };
                 at_mut(&mut t.columns, i).default = text;
@@ -3593,7 +3888,8 @@ impl Session {
                     self.lend(|| check_rows(&c, &t, name, &x))?;
                     at_mut(&mut t.checks, i).is_valid = true;
                 } else if let Some(i) = t.foreigns.iter().position(|f| f.name == *name) {
-                    check_foreign(self.db, &c, &t, at(&t.foreigns, i))?;
+                    let db = self.db;
+                    self.lend(|| check_foreign(db, &c, &t, at(&t.foreigns, i)))?;
                     at_mut(&mut t.foreigns, i).is_valid = true;
                 } else {
                     return err("42704", format!("constraint \"{name}\" of relation \"{}\" does not exist", t.name));
@@ -3694,9 +3990,9 @@ impl Session {
                         let msg = "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints";
                         return err_detail("0A000", msg.to_string(), detail);
                     }
-                    Some((_, text)) => {
+                    Some((e, text)) => {
                         at_mut(&mut t.columns, i).default = Some(text.clone());
-                        self.finish_generated(&mut t, i)?;
+                        self.finish_generated(&mut t, i, Some(e))?;
                         if at(&t.columns, i).is_virtual {
                             if at(&t.columns, i).not_null {
                                 self.check_no_nulls(&t, i)?;
@@ -3805,7 +4101,7 @@ impl Session {
         }
         // Columns that were added may have the names of others that a view joins.
         if let Alter::Add(..) = action {
-            followers = Some((self.followers(t.id)?, Change::to(&t)));
+            followers = Some((self.shaped(t.id, &t.name)?, Change { shape: Some((t.id + 1, None)), ..Change::to(&t) }));
         }
         self.store_table(t)?;
         match followers {
@@ -3834,7 +4130,7 @@ impl Session {
             if crate::plan::SYSTEM_COLUMNS.iter().any(|s| s.0 == name) {
                 return placed(err("0A000", format!("cannot alter system column \"{name}\"")), *place);
             }
-            let i = placed(old.find_column(name), *place)?;
+            let i = old.find_column(name)?;
             if using.is_some() && at(&old.columns, i).is_generated {
                 let detail = format!("Column \"{name}\" is a generated column.");
                 return placed(err_detail("42P16", "cannot specify USING when altering type of generated column".to_string(), detail), *place);
@@ -3851,7 +4147,7 @@ impl Session {
             let x = match using {
                 Some(e) => {
                     let mut b = Binder::new(self.db, Vec::new());
-                    let mut scope = crate::expr::Scope::default();
+                    let mut scope = crate::expr::Scope { clause: "transform expressions", ..Default::default() };
                     for (name, ty, _) in &columns {
                         scope.columns.push(crate::expr::Column { table: t.name.as_str().into(), name: name.clone(), ty: *ty, is_merged: false, is_system: false });
                     }
@@ -3889,7 +4185,9 @@ impl Session {
             let triggers = self.db.triggers_of(t.id).into_iter().filter(|g| self.trigger_columns(old, g).is_ok_and(|u| u.contains(&i))).map(|g| (g.id, "in a trigger definition"));
             let kind = |o: &Object| if matches!(o, Object::Function(_)) { "by a function or procedure" } else { "by a view or rule" };
             let readers = self.db.which(&|o| !matches!(o, Object::Sequence(_) | Object::Comment(_))).into_iter().filter(|o| self.reads_column(o, t.id, i)).map(|o| (o.id(), kind(&o)));
-            if let Some((user, how)) = policies.chain(triggers).chain(readers).min() {
+            let shares = self.db.which(&|o| matches!(o, Object::Thing(_))).into_iter().filter(|o| crate::rare::is_published(self.db, o, old, i)).map(|o| (o.id(), "by a publication WHERE clause"));
+            let fields = self.field_users(t.id + 1, i, name).into_iter().filter_map(|d| if let Dependent::Object(id) = d { self.db.object(id).map(|o| (id, kind(&o))) } else { None });
+            if let Some((user, how)) = policies.chain(triggers).chain(readers).chain(shares).chain(fields).min() {
                 let own = if matches!(self.db.object(user), Some(Object::View(_) | Object::Table(_))) { "rule _RETURN on " } else { "" };
                 let detail = format!("{own}{} depends on column \"{name}\"", self.object_name(user));
                 return err_detail("0A000", format!("cannot alter type of a column used {how}"), detail);
@@ -3949,6 +4247,19 @@ impl Session {
                 at_mut(&mut t.checks, i).text = text;
             }
         }
+        let mut statistics = Vec::new();
+        for s in self.db.things_on(Sort::Statistics, t.id) {
+            let texts = crate::rare::kept_texts(&s);
+            if texts.is_empty() {
+                continue;
+            }
+            let mut new = Vec::new();
+            for text in texts {
+                unplaced(self.db.bind_over(&t, &columns, text))?;
+                new.push(Shown::of(&t, text, Want::Any)?.stored(&Change::to(&t)));
+            }
+            statistics.push(crate::rare::with_texts(&s, new));
+        }
         let env = self.env();
         let c = Ctx { env: &env, vars: &[] };
         // Values that stay as they are needn't be written.
@@ -3957,6 +4268,26 @@ impl Session {
             matches!(x, X::Col(k) if k == i) && is_wider(at(&old.columns, *i).ty, at(&t.columns, *i).ty) && at(&old.columns, *i).collation == at(&t.columns, *i).collation
         };
         let is_kept = changed.iter().all(is_kept);
+        for index in &mut t.indexes {
+            let mut new = copy_index(index);
+            for (key, x) in new.shown.iter_mut().zip(&index.keys) {
+                let X::Col(i) = x else { continue };
+                if !is_changed(i) {
+                    continue;
+                }
+                let ty = at(&t.columns, *i).ty;
+                if crate::classes::class_for(None, key.ty, &index.method).is_ok_and(|class| class == key.class) {
+                    check_tree(ty, &index.method)?;
+                    key.class = crate::classes::class_for(None, ty, &index.method)?;
+                } else {
+                    crate::classes::takes(key.class, ty)?;
+                }
+                if !index.is_btree {
+                    key.kind = invert::Kind::of(crate::classes::known_method(&index.method)?.works.name, key.class, ty);
+                }
+            }
+            *index = Arc::new(new);
+        }
         if is_kept {
             self.new_indexes(&mut t, Some(&old.heap))?;
         } else {
@@ -3975,6 +4306,9 @@ impl Session {
             self.verify(&t, *i)?;
         }
         self.store_table(t)?;
+        for s in statistics {
+            self.store(Object::Thing(Arc::new(s)))?;
+        }
         for (i, _) in &changed {
             self.forget_spread(old, *i, false)?;
         }
@@ -3991,7 +4325,8 @@ impl Session {
             self.lend(|| check_rows(&c, t, &check.name, &x))?;
         }
         for f in t.foreigns.iter().filter(|f| f.is_valid && f.columns.contains(&column) && f.target != t.id) {
-            check_foreign(self.db, &c, t, f)?;
+            let db = self.db;
+            self.lend(|| check_foreign(db, &c, t, f))?;
         }
         Ok(())
     }
@@ -4104,17 +4439,80 @@ impl Session {
         }
         let all = self.db.which(&|o| !matches!(o, Object::Sequence(_) | Object::Comment(_)));
         users.extend(all.iter().filter(|o| self.reads_column(o, old.id, i)).map(|o| Dependent::Object(o.id())));
-        users.extend(all.iter().filter(|o| crate::rare::is_published(o, old.id, i)).map(|o| Dependent::Object(o.id())));
+        users.extend(all.iter().filter(|o| crate::rare::is_published(self.db, o, old, i)).map(|o| Dependent::Object(o.id())));
+        for d in self.field_users(old.id + 1, i, &at(&old.columns, i).name) {
+            if !users.contains(&d) && d != Dependent::Column(old.id, i) {
+                users.push(d);
+            }
+        }
         users.sort_by_key(|d| match d {
             Dependent::Object(id) | Dependent::Foreign(_, id) | Dependent::Check(_, id) | Dependent::Index(_, id) | Dependent::Default(id, _) | Dependent::Column(id, _) => *id,
         });
         Ok(users)
     }
 
+    /// What needs a field of a row type, as `(x).field` does.
+    fn field_users(&self, ty: u32, i: usize, name: &str) -> Vec<Dependent> {
+        let mut out = Vec::new();
+        for o in self.db.all() {
+            if !crate::follow::texts(&o).0.iter().any(|t| crate::follow::mentions(t, name)) {
+                continue;
+            }
+            let id = o.id();
+            let needs = |is_fine: &dyn Fn() -> bool| is_fine() && !catalog::hiding(ty, i, || is_fine());
+            match &o {
+                Object::Table(t) if t.view.is_none() => {
+                    let columns = named(&t.columns);
+                    let all_fine = |texts: &[&str]| texts.iter().all(|text| self.db.bind_over(&**t, &columns, text).is_ok());
+                    for (c, column) in t.columns.iter().enumerate() {
+                        if needs(&|| all_fine(column.default.as_deref().as_slice())) {
+                            out.push(if column.is_generated { Dependent::Column(id, c) } else { Dependent::Default(id, c) });
+                        }
+                    }
+                    for c in t.checks.iter().filter(|c| needs(&|| all_fine(&[&c.text]))) {
+                        out.push(Dependent::Check(id, c.id));
+                    }
+                    for index in &t.indexes {
+                        let texts: Vec<&str> = index.shown.iter().map(|k| k.text.as_str()).chain(index.filter_text.as_deref()).collect();
+                        if needs(&|| all_fine(&texts)) {
+                            out.push(Dependent::Index(id, index.id));
+                        }
+                    }
+                    let keys: Vec<&str> = t.kin.split.iter().flat_map(|s| &s.shown).map(|k| k.text.as_str()).collect();
+                    if needs(&|| all_fine(&keys)) {
+                        out.push(Dependent::Object(id));
+                    }
+                }
+                Object::Trigger(t) => {
+                    if let Some((when, table)) = t.when.as_ref().zip(self.db.form(t.table)) {
+                        if needs(&|| crate::modify::when_needs(self.db, &table, when).is_ok()) {
+                            out.push(Dependent::Object(id));
+                        }
+                    }
+                }
+                Object::Domain(d) => {
+                    let broken = catalog::hiding(ty, i, || d.broken());
+                    out.extend(d.checks.iter().filter(|c| broken.iter().any(|b| b.0 == c.name)).map(|c| Dependent::Check(id, c.id)));
+                }
+                o if needs(&|| self.is_fine(o)) => out.push(Dependent::Object(id)),
+                _ => {}
+            }
+        }
+        out.sort_by_key(|d| match d {
+            Dependent::Object(id) | Dependent::Foreign(_, id) | Dependent::Check(_, id) | Dependent::Index(_, id) | Dependent::Default(id, _) | Dependent::Column(id, _) => *id,
+        });
+        out
+    }
+
     /// Finds all that needs a column, as `find_users` does for objects.
     fn find_column_users(&self, table: &Arc<Table>, i: usize, objects: &mut Vec<u32>, others: &mut Vec<Dependent>, tell: &mut dyn FnMut(&Self, Dependent, &str, bool)) -> Res<()> {
         let what = self.dependent_name(&Dependent::Column(table.id, i));
-        for d in self.column_users(table, i)?.into_iter().rev() {
+        self.find_all_users(self.column_users(table, i)?, &what, objects, others, tell)
+    }
+
+    /// Finds what needs the things that need something, which comes after them.
+    fn find_all_users(&self, users: Vec<Dependent>, what: &str, objects: &mut Vec<u32>, others: &mut Vec<Dependent>, tell: &mut dyn FnMut(&Self, Dependent, &str, bool)) -> Res<()> {
+        for d in users.into_iter().rev() {
             let is_known = if let Dependent::Object(id) = &d { objects.contains(id) } else { others.contains(&d) };
             if is_known {
                 continue;
@@ -4126,16 +4524,26 @@ impl Session {
                 }
                 d => {
                     others.push(d.clone());
-                    if let Dependent::Column(_, c) = d {
-                        self.find_column_users(table, *c, objects, others, tell)?;
+                    if let Dependent::Column(t, c) = d {
+                        if let Some(table) = self.db.table_by_id(*t) {
+                            self.find_column_users(&table, *c, objects, others, tell)?;
+                        }
                     }
                 }
             }
             // Those of partitions are made with their parent's.
             let is_silent = matches!(&d, Dependent::Object(id) if matches!(self.db.object(*id), Some(Object::Trigger(t)) if t.parent != 0));
-            tell(self, d, &what, is_silent);
+            tell(self, d, what, is_silent);
         }
         Ok(())
+    }
+
+    /// What a comment is when column `i` of a relation goes.
+    fn cut_comment(&mut self, c: &Comment, relation: u32, i: usize) -> Res<()> {
+        if c.class != 1259 || c.object != relation || c.column as usize <= i {
+            return Ok(());
+        }
+        if c.column as usize == i + 1 { self.remove(c.id) } else { self.store(Object::Comment(Arc::new(Comment { column: c.column - 1, ..c.clone() }))) }
     }
 
     /// Drops a column of some tables, with what needs it if that is wanted.
@@ -4204,6 +4612,7 @@ impl Session {
         }
         self.cut_field(t.id + 1, i)?;
         t.columns.remove(i);
+        crate::heap::let_go(&mut t.gone, i + 1);
         self.reshape(&old, &mut t, Reshape::cut(&old.tys, i))?;
         for t in self.db.triggers_of(old.id) {
             if t.columns.iter().any(|c| *c > i) {
@@ -4233,21 +4642,14 @@ impl Session {
                     }
                     _ => {}
                 },
-                Object::Comment(c) if c.class == 1259 && c.object == old.id && c.column > 0 => {
-                    let column = c.column as usize - 1;
-                    if column == i {
-                        self.remove(c.id)?;
-                    } else if column > i {
-                        self.store(Object::Comment(Arc::new(Comment { column: c.column - 1, ..Comment::clone(&c) })))?;
-                    }
-                }
+                Object::Comment(c) => self.cut_comment(&c, old.id, i)?,
                 _ => {}
             }
         }
-        let followers = self.followers(old.id)?;
+        let followers = self.shaped(old.id, &old.name)?;
         let columns = old.columns.iter().enumerate().map(|(k, c)| Some(c.name.clone()).filter(|_| k != i)).collect();
         self.store_table(t)?;
-        self.follow(followers, &Change { id: old.id, name: old.name.clone(), columns, ..Change::default() }, false)?;
+        self.follow(followers, &Change { id: old.id, name: old.name.clone(), columns, shape: Some((old.id + 1, Some(i))), ..Change::default() }, false)?;
         self.recheck_views(old.id, name, true)
     }
 
@@ -4326,7 +4728,7 @@ impl Session {
             [] => {}
             [one] => self.notice(one.clone()),
             many => {
-                let e = err_detail::<()>("00000", format!("drop cascades to {} other objects", many.len()), many.join("\n"));
+                let e = err_detail::<()>("00000", format!("drop cascades to {} other objects", many.len()), few(many));
                 self.tell_all("NOTICE", e);
             }
         }
@@ -4370,7 +4772,7 @@ impl Session {
     }
 
     /// What needs an object, and whether it goes silently along with it.
-    fn users_of(&self, id: u32) -> Vec<(Dependent, bool)> {
+    pub fn users_of(&self, id: u32) -> Vec<(Dependent, bool)> {
         let mut out = Vec::new();
         let is_relation = matches!(self.db.object(id), Some(Object::Table(_) | Object::View(_)));
         // A relation's rows have a type too.
@@ -4484,7 +4886,7 @@ impl Session {
                         out.push((Dependent::Object(f.id), is_range && f.language == "internal" && (id..id + 10).contains(&f.id)));
                     }
                 }
-                Object::Trigger(t) if t.table == id || t.function == id => out.push((Dependent::Object(t.id), t.table == id || t.parent != 0)),
+                Object::Trigger(t) if [t.table, t.function, t.other].contains(&id) => out.push((Dependent::Object(t.id), t.function != id || t.parent != 0)),
                 Object::Trigger(t) => {
                     let table = self.db.form(t.table);
                     if t.when.as_ref().zip(table).is_some_and(|(w, table)| may_use(w) && crate::modify::when_needs(self.db, &table, w).is_ok_and(|n| n.contains(&id))) {
@@ -4493,6 +4895,10 @@ impl Session {
                 }
                 Object::Rewrite(p) if p.table == id || p.needs.contains(&id) => out.push((Dependent::Object(p.id), p.table == id)),
                 Object::Policy(p) if p.table == id || p.needs.contains(&id) => out.push((Dependent::Object(p.id), p.table == id)),
+                Object::Comment(c) if c.class == db::LEAN && c.column == id => match self.db.index_by_id(c.object) {
+                    Some((t, _)) => out.push((Dependent::Index(t.id, c.object), true)),
+                    None => out.push((Dependent::Object(c.object), true)),
+                },
                 Object::Comment(c) if c.class == db::METHOD && c.text == id.to_string() => out.push((Dependent::Object(c.object), false)),
                 Object::Thing(t) if is_schema && t.schema == id || t.needs.contains(&id) => {
                     // The classes and families of an access method are a part of it.
@@ -4563,7 +4969,7 @@ impl Session {
             });
             for (d, is_silent) in users.into_iter().rev() {
                 // What is a part of an extension goes with all of it.
-                let whole = if let Dependent::Object(other) = &d { crate::ext::owner_of(*other) } else { None };
+                let whole = if let Dependent::Object(other) = &d { crate::ext::keeper_of(*other) } else { None };
                 let is_silent = is_silent || whole.as_ref().is_some_and(|e| objects.contains(&e.id));
                 let d = whole.filter(|e| e.id != id && !objects.contains(&e.id)).map_or(d, |e| Dependent::Object(e.id));
                 let is_known = if let Dependent::Object(other) = &d { objects.contains(other) } else { others.contains(&d) };
@@ -4682,11 +5088,20 @@ impl Session {
                 self.remove(*id)?;
             }
         }
+        let mut is_first = true;
         for (d, name) in others.iter().zip(&names) {
             let (Dependent::Column(table, _), Some(name)) = (d, name) else {
                 self.drop_dependent(d)?;
                 continue;
             };
+            // Functions that read a column go before it, but after the defaults that call them.
+            if std::mem::take(&mut is_first) {
+                for id in objects.iter().rev() {
+                    if matches!(self.db.object(*id), Some(Object::Function(f)) if f.is_bare) {
+                        self.remove(*id)?;
+                    }
+                }
+            }
             let place = self.db.table_by_id(*table).and_then(|t| t.columns.iter().position(|c| c.name == *name));
             if let Some(c) = place {
                 self.drop_dependent(&Dependent::Column(*table, c))?;
@@ -4703,6 +5118,10 @@ impl Session {
         let tag = format!("DROP {}", tag_name(kind));
         self.check_writable(&tag)?;
         let word = if kind == Kind::Domain { "type" } else { kind_name(kind) };
+        // Every role must be there before anything is said of one.
+        if let Some(name) = names.iter().find(|n| kind == Kind::Role && !if_exists && self.db.role_named(&n.name).is_none()) {
+            return err("42704", format!("role \"{}\" does not exist", name.name));
+        }
         let mut ids = Vec::new();
         if let (Kind::Rule, [name, table]) = (kind, names) {
             if let Some(schema) = table.schema.as_ref().filter(|s| !if_exists && catalog::schema_oid(s).is_none()) {
@@ -4729,18 +5148,17 @@ impl Session {
                         self.notice(format!("schema \"{schema}\" does not exist, skipping"));
                         return Ok(tag);
                     }
-                    self.notice(format!("relation \"{}\" does not exist, skipping", table.name));
+                    self.notice(format!("relation \"{}\" does not exist, skipping", table.show()));
                     return Ok(tag);
                 }
                 found => found?,
             };
             let Some(id) = found else {
-                let msg = format!("{word} \"{}\" for {} \"{}\" does not exist", name.name, if if_exists { "relation" } else { "table" }, table.name);
                 if if_exists {
-                    self.notice(format!("{msg}, skipping"));
+                    self.notice(format!("{word} \"{}\" for relation \"{}\" does not exist, skipping", name.name, table.show()));
                     return Ok(tag);
                 }
-                return err("42704", msg);
+                return err("42704", format!("{word} \"{}\" for table \"{}\" does not exist", name.name, table.name));
             };
             match self.db.relation(table)? {
                 Relation::View(v) => roles::check_owner(v.owner, "relation", &v.name)?,
@@ -4837,8 +5255,13 @@ impl Session {
                     }
                     None => {
                         if !if_exists {
-                            if self.db.lookup(name).is_some() {
-                                return err("42809", format!("\"{}\" is not an index", name.name));
+                            if let Some(o) = self.db.lookup(name) {
+                                let real = match &o {
+                                    Object::Table(t) => t.word(),
+                                    Object::View(_) => "view",
+                                    _ => "sequence",
+                                };
+                                return err_hint("42809", format!("\"{}\" is not an index", name.name), &format!("Use DROP {} to remove a {real}.", real.to_ascii_uppercase()));
                             }
                             missing("42704")?;
                         }
@@ -4850,6 +5273,9 @@ impl Session {
                         roles::check_owner(s.owner, "schema", &s.name)?;
                         Some(s.id)
                     }
+                    _ if !name.name.starts_with("pg_temp") && catalog::schema_oid(&name.name).is_some() => {
+                        return err("2BP01", format!("cannot drop schema {} because it is required by the database system", name.name));
+                    }
                     _ if if_exists => None,
                     _ => {
                         missing("3F000")?;
@@ -4857,12 +5283,27 @@ impl Session {
                     }
                 },
                 Kind::Type | Kind::Domain => match catalog::type_named(name.schema.as_deref(), &name.name).and_then(|t| self.db.object(t.oid())) {
-                    Some(o @ (Object::Enum(_) | Object::Composite(_) | Object::Domain(_) | Object::Range(_) | Object::Base(_))) => {
+                    Some(o) if kind == Kind::Domain && !matches!(o, Object::Domain(_)) => return err("42809", format!("\"{}\" is not a domain", name.show())),
+                    Some(o @ (Object::Enum(_) | Object::Composite(_) | Object::Domain(_) | Object::Range(_) | Object::Base(_))) if o.id() >= db::FIRST_OID => {
                         self.check_owns(&o)?;
                         Some(o.id())
                     }
+                    _ if catalog::type_named(name.schema.as_deref(), &name.name).is_some() => {
+                        let ty = catalog::type_named(name.schema.as_deref(), &name.name).unwrap_or(Ty::Unknown);
+                        let shown = ty.name();
+                        if ty.oid() < db::FIRST_OID {
+                            return err("2BP01", format!("cannot drop type {shown} because it is required by the database system"));
+                        }
+                        let (kind, whole) = match ty {
+                            Ty::Array(of) => ("type", Ty::from_oid(of).name()),
+                            _ if matches!(self.db.lookup(name), Some(Object::View(_))) => ("view", shown.clone()),
+                            _ => ("table", shown.clone()),
+                        };
+                        return err_hint("2BP01", format!("cannot drop type {shown} because {kind} {whole} requires it"), &format!("You can drop {kind} {whole} instead."));
+                    }
                     _ if if_exists => None,
                     _ => {
+                        catalog::check_schema(name.schema.as_deref())?;
                         missing("42704")?;
                         None
                     }
@@ -4870,10 +5311,7 @@ impl Session {
                 Kind::Role => {
                     self.may_drop_roles()?;
                     match self.db.role_named(&name.name) {
-                        Some(r) => {
-                            self.check_unused(&r)?;
-                            Some(r.id)
-                        }
+                        Some(r) => Some(r.id),
                         None if if_exists => None,
                         None => return err("42704", format!("role \"{}\" does not exist", name.name)),
                     }
@@ -4887,7 +5325,7 @@ impl Session {
                         Some(f.id)
                     }
                     Err(e) if if_exists && matches!(e.code, "42883" | "3F000") => {
-                        let text = match e.msg.strip_prefix(&format!("could not find a {word} named ")) {
+                        let text = match e.msg.strip_prefix(&format!("could not find a {} named ", if kind == Kind::Routine { "function" } else { word })) {
                             Some(name) => format!("{word} {}() does not exist, skipping", name.trim_matches('"')),
                             None => match name.signature() {
                                 (bare, Some(tys)) if e.code == "42883" => {
@@ -4922,6 +5360,12 @@ impl Session {
                         }
                         Some(id)
                     }
+                    Err(_) if if_exists && sort == crate::things::Sort::Cast => {
+                        let show = |oid: &str| oid.parse().map_or(String::new(), |o| spelled(Ty::from_oid(o)));
+                        let (from, to) = name.name.split_once('/').unwrap_or(("", ""));
+                        self.notice(format!("cast from type {} to type {} does not exist, skipping", show(from), show(to)));
+                        continue;
+                    }
                     Err(_) if if_exists && sort == crate::things::Sort::Operator && name.schema.as_ref().is_none_or(|s| catalog::schema_oid(s).is_some()) => {
                         self.notice(format!("operator {} does not exist, skipping", crate::operators::split_key(&name.name).0));
                         continue;
@@ -4948,8 +5392,15 @@ impl Session {
                 },
             }
         }
+        if kind == Kind::Role {
+            for id in &ids {
+                if let Some(r) = self.db.role(*id) {
+                    self.check_unused(&r, &ids)?;
+                }
+            }
+        }
         for id in &ids {
-            if let Some(e) = crate::ext::owner_of(*id).filter(|e| !ids.contains(&e.id)) {
+            if let Some(e) = crate::ext::keeper_of(*id).filter(|e| !ids.contains(&e.id)) {
                 let whole = self.object_name(e.id);
                 return err_hint("2BP01", format!("cannot drop {} because {whole} requires it", self.object_name(*id)), &format!("You can drop {whole} instead."));
             }
@@ -4961,10 +5412,13 @@ impl Session {
 
     fn truncate(&mut self, names: &[Name], restart: bool, is_cascade: bool) -> Res<String> {
         self.check_writable("TRUNCATE TABLE")?;
+        let may = |t: &Table| if roles::may(crate::roles::current(), t.owner, &t.rights, b'D') { Ok(()) } else { err("42501", format!("permission denied for table {}", t.name)) };
         let mut tables: Vec<Arc<Table>> = Vec::new();
         for name in names {
+            if matches!(self.db.lookup(name), Some(Object::Table(t)) if t.name != name.name || t.view.is_some()) {
+                return err("42809", format!("\"{}\" is not a table", name.name));
+            }
             // Nobody has to wait for a table that is not for them.
-            let may = |t: &Table| if roles::may(crate::roles::current(), t.owner, &t.rights, b'D') { Ok(()) } else { err("42501", format!("permission denied for table {}", t.name)) };
             may(&*self.db.table(name)?)?;
             let t = self.lock_named(name, ALONE)?;
             crate::foreign::check_change(&t, "TRUNCATE")?;
@@ -4982,30 +5436,42 @@ impl Session {
                 }
             }
         }
-        let mut i = 0;
-        while let Some(t) = tables.get(i).cloned() {
-            i += 1;
-            let mut referrers = self.db.referrers(t.id);
-            if t.kin.bound.is_some() {
-                crate::family::above(self.db, &t).iter().for_each(|a| referrers.extend(self.db.referrers(a.id)));
+        // All that refer to those before go at once, by their numbers.
+        let mut done = 0;
+        while done < tables.len() {
+            let mut next: Vec<Arc<Table>> = Vec::new();
+            for t in crate::safe::part(&tables, done, tables.len()) {
+                let mut referrers = self.db.referrers(t.id);
+                if t.kin.bound.is_some() {
+                    crate::family::above(self.db, t).iter().for_each(|a| referrers.extend(self.db.referrers(a.id)));
+                }
+                for (other, _) in referrers {
+                    if tables.iter().chain(&next).any(|o| o.id == other.id) {
+                        continue;
+                    }
+                    if !is_cascade {
+                        return Err(Box::new(PgErr {
+                            code: "0A000",
+                            msg: "cannot truncate a table referenced in a foreign key constraint".to_string(),
+                            detail: Some(format!("Table \"{}\" references \"{}\".", other.name, t.name)),
+                            hint: Some(format!("Truncate table \"{}\" at the same time, or use TRUNCATE ... CASCADE.", other.name)),
+                            at: 0,
+                            about: None, inner: None,
+                        }));
+                    }
+                    next.push(other);
+                }
             }
-            for (other, _) in referrers {
-                if tables.iter().any(|o| o.id == other.id) {
-                    continue;
-                }
-                if !is_cascade {
-                    return Err(Box::new(PgErr {
-                        code: "0A000",
-                        msg: "cannot truncate a table referenced in a foreign key constraint".to_string(),
-                        detail: Some(format!("Table \"{}\" references \"{}\".", other.name, t.name)),
-                        hint: Some(format!("Truncate table \"{}\" at the same time, or use TRUNCATE ... CASCADE.", other.name)),
-                        at: 0,
-                        about: None, inner: None,
-                    }));
-                }
+            done = tables.len();
+            next.sort_by_key(|t| t.id);
+            for other in next {
                 self.notice(format!("truncate cascades to table \"{}\"", other.name));
                 self.lock(&other, ALONE)?;
-                tables.push(self.db.table_by_id(other.id).unwrap_or(other));
+                let other = self.db.table_by_id(other.id).unwrap_or(other);
+                crate::foreign::check_change(&other, "TRUNCATE")?;
+                may(&*other)?;
+                other.check_own("truncate")?;
+                tables.push(other);
             }
         }
         for t in &tables {
@@ -5019,7 +5485,7 @@ impl Session {
         }
         for old in tables.iter().filter(|t| t.remote.is_none()) {
             let mut t = Table::clone(old);
-            t.heap = self.db.new_heap(old.heap.keep);
+            t.heap = self.db.new_heap_for(&old.heap);
             self.fresh_indexes(&mut t)?;
             self.store_table(t)?;
             self.forget_size(old)?;
@@ -5037,6 +5503,18 @@ impl Session {
         Ok("TRUNCATE TABLE".to_string())
     }
 
+    /// Whether a relation is of another kind than the command says. ALTER TABLE and ALTER INDEX rename every kind.
+    fn is_other_kind(&self, kind: Kind, name: &Name, found: &Object) -> bool {
+        let table = if let Object::Table(t) = found { Some(t).filter(|t| t.name == name.name) } else { None };
+        match kind {
+            Kind::View => !matches!(found, Object::View(_)),
+            Kind::Sequence => !matches!(found, Object::Sequence(_)),
+            Kind::MaterializedView => table.is_none_or(|t| t.view.is_none()),
+            Kind::ForeignTable => table.is_none_or(|t| t.remote.is_none()),
+            _ => false,
+        }
+    }
+
     fn rename(&mut self, kind: Kind, name: &Name, to: &str) -> Res<String> {
         let tag = format!("ALTER {}", tag_name(kind));
         self.check_writable(&tag)?;
@@ -5052,12 +5530,18 @@ impl Session {
                 if catalog::schema_oid(to).is_some() {
                     return err("42P06", format!("schema \"{to}\" already exists"));
                 }
+                if to.starts_with("pg_") {
+                    return err_detail("42939", format!("unacceptable schema name \"{to}\""), "The prefix \"pg_\" is reserved for system schemas.".to_string());
+                }
                 let followers = self.namers(old.id, &old.name)?;
                 self.store(Object::Schema(Arc::new(Schema { name: to.to_string(), ..Schema::clone(&old) })))?;
                 self.follow(followers, &Change::default(), true)?;
             }
             Kind::Type | Kind::Domain => {
                 let id = catalog::type_named(name.schema.as_deref(), &name.name).map_or(0, |t| t.oid());
+                if kind == Kind::Domain && id != 0 && !matches!(self.db.object(id), Some(Object::Domain(_))) {
+                    return err("42809", format!("{} is not a domain", name.show()));
+                }
                 match self.db.object(id) {
                     Some(o @ Object::Enum(_)) | Some(o @ Object::Composite(_)) | Some(o @ (Object::Domain(_) | Object::Range(_) | Object::Base(_))) => {
                         self.check_owns(&o)?;
@@ -5076,6 +5560,10 @@ impl Session {
             }
             Kind::Function | Kind::Aggregate | Kind::Procedure | Kind::Routine => {
                 let f = self.routine_named(name, kind)?;
+                if f.name == to {
+                    let args: Vec<String> = f.proc.args.iter().map(|t| Ty::from_oid(*t).name()).collect();
+                    return err("42723", format!("function {to}({}) already exists in schema \"{}\"", args.join(", "), catalog::schema_name(f.schema).unwrap_or_default()));
+                }
                 self.move_to(&Object::Function(f.clone()), f.schema, Some(to))?;
             }
             Kind::Trigger => {
@@ -5089,6 +5577,9 @@ impl Session {
                 let Some(old) = all.iter().find(|o| o.name == name.name) else {
                     return err("42704", format!("trigger \"{}\" for table \"{}\" does not exist", name.name, t.name));
                 };
+                if name.name == to {
+                    return Ok(tag);
+                }
                 if all.iter().any(|o| o.name == to) {
                     return err("42710", format!("trigger \"{to}\" for relation \"{}\" already exists", t.name));
                 }
@@ -5124,6 +5615,10 @@ impl Session {
                 self.move_to(&o, o.schema().unwrap_or(0), Some(to))?;
             }
             _ => match self.db.lookup(name) {
+                Some(o) if self.is_other_kind(kind, name, &o) => return err("42809", format!("\"{}\" is not a {}", name.name, kind_name(kind))),
+                None if matches!(self.db.object(catalog::type_named(name.schema.as_deref(), &name.name).map_or(0, |t| t.oid())), Some(Object::Composite(_))) => {
+                    return err_hint("42809", format!("\"{}\" is a composite type", name.name), "Use ALTER TYPE instead.");
+                }
                 Some(Object::Table(t)) if t.name != name.name => {
                     let Some((t, index)) = self.db.find_index(name) else { return err("42P01", format!("relation \"{}\" does not exist", name.show())) };
                     roles::check_owner(t.owner, "index", &index.name)?;
@@ -5131,6 +5626,7 @@ impl Session {
                     if self.is_taken(t.schema, to)? {
                         return err("42P07", format!("relation \"{to}\" already exists"));
                     }
+                    let followers = self.namers(index.id, &index.name)?;
                     let Some(now) = self.db.table_by_id(t.id) else { return Ok(tag) };
                     let mut new = Table::clone(&now);
                     for i in &mut new.indexes {
@@ -5141,6 +5637,7 @@ impl Session {
                         }
                     }
                     self.store_table(new)?;
+                    self.follow(followers, &Change::default(), true)?;
                 }
                 Some(Object::Table(t)) => {
                     self.lock(&t, ALONE)?;
@@ -5173,6 +5670,20 @@ impl Session {
                 self.set_comment(crate::large::PIECES, id, 0, text)?;
                 return Ok("COMMENT".to_string());
             }
+            Kind::Database if self.db.database_named(&name.name).is_none() => {
+                self.tell("WARNING", "3D000", format!("database \"{}\" does not exist", name.name));
+                return Ok("COMMENT".to_string());
+            }
+            Kind::Column => {
+                let what = match self.db.lookup(name) {
+                    Some(Object::Sequence(_)) => "sequences",
+                    Some(Object::Table(t)) if t.name != name.name => if t.kin.split.is_some() { "partitioned indexes" } else { "indexes" },
+                    _ => "",
+                };
+                if !what.is_empty() {
+                    return err_detail("42809", format!("cannot set comment on relation \"{}\"", name.name), format!("This operation is not supported for {what}."));
+                }
+            }
             _ => {}
         }
         let (class, object, _) = self.object_of(kind, name, column)?;
@@ -5200,7 +5711,8 @@ impl Session {
                     roles::check_owner(t.owner, "relation", &t.name)?;
                 }
                 // What is left belongs to the system.
-                (None, _) => roles::check_owner(db::FIRST_ROLE, "object", &name.name)?,
+                (None, 2601) if !db::the().role(roles::current()).is_some_and(|r| r.is_super) => return err("42501", "must be superuser".to_string()),
+                (None, class) => roles::check_owner(db::FIRST_ROLE, match class { 2612 => "language", 1213 => "tablespace", _ => "object" }, &name.name)?,
             },
         }
         self.set_comment(class, object, column, text)?;
@@ -5260,7 +5772,13 @@ impl Session {
             },
             Kind::Domain if column.is_some() => {
                 let wanted = column.unwrap_or("");
-                let d = self.own_domain(name)?;
+                let d = match self.own_domain(name) {
+                    Err(mut e) if e.code == "42809" => {
+                        e.msg = format!("\"{}\" is not a domain", name.show());
+                        return Err(e);
+                    }
+                    d => d?,
+                };
                 match d.checks.iter().find(|c| c.name == wanted) {
                     Some(c) => (2606, c.id, 0),
                     None if d.not_null.as_deref() == Some(wanted) => (2606, crate::system::domain_not_null_oid(d.id), 0),
@@ -5268,6 +5786,7 @@ impl Session {
                 }
             }
             Kind::Type | Kind::Domain => match catalog::type_named(name.schema.as_deref(), &name.name) {
+                Some(ty) if kind == Kind::Domain && !matches!(ty, Ty::Domain(_)) => return err("42809", format!("\"{}\" is not a domain", name.show())),
                 Some(ty) => (1247, ty.oid(), 0),
                 None => return err("42704", format!("type \"{}\" does not exist", name.show())),
             },
@@ -5289,7 +5808,7 @@ impl Session {
             }
             Kind::Function | Kind::Aggregate | Kind::Procedure | Kind::Routine => match (self.routine_named(name, kind), crate::classes::function(name)) {
                 (Ok(f), _) => (1255, f.id, 0),
-                (Err(_), Ok(p)) if p.oid < db::FIRST_OID => (1255, p.oid, 0),
+                (Err(_), Ok(p)) if p.oid < db::FIRST_OID && (kind != Kind::Aggregate || p.kind == b'a') => (1255, p.oid, 0),
                 (Err(e), _) => return Err(e),
             },
             Kind::Rule => (2618, self.rule_named(name, column.unwrap_or(""))?.id, 0),
@@ -5329,11 +5848,20 @@ fn of_default(mut e: Box<PgErr>) -> Box<PgErr> {
     e
 }
 
+/// The first hundred lines of a message, and how many more there are.
+fn few(lines: &[String]) -> String {
+    let more = match lines.len().saturating_sub(100) {
+        0 => String::new(),
+        n => format!("\nand {n} other object{} (see server log for list)", if n == 1 { "" } else { "s" }),
+    };
+    lines.iter().take(100).map(|l| l.as_str()).collect::<Vec<&str>>().join("\n") + &more
+}
+
 fn refuse(what: &str, lines: Vec<String>) -> Res<()> {
     Err(Box::new(PgErr {
         code: "2BP01",
         msg: format!("cannot drop {what} because other objects depend on {}", if what.ends_with("(s)") { "them" } else { "it" }),
-        detail: Some(lines.join("\n")),
+        detail: Some(few(&lines)),
         hint: Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
         at: 0,
         about: None, inner: None,
@@ -5395,7 +5923,7 @@ fn check_label(label: &str) -> Res<()> {
 }
 
 /// A type as the grammar takes its name: one that has words of its own gets the system's name.
-fn spelled(ty: Ty) -> String {
+pub fn spelled(ty: Ty) -> String {
     let name = ty.name();
     let (one, dims) = name.split_at(name.find("[]").unwrap_or(name.len()));
     let known = match one {
