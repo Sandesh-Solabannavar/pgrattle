@@ -126,7 +126,7 @@ For a quick look at part of it: `SCALE=5 SECONDS_EACH=3 ROUNDS=1 DATA=/dev/shm b
 - `wide.sh` runs 180 statements of many kinds once each on PostgreSQL and pgrattle, and lists them from our worst to our best. We used these to find slow spots, so they aren't neutral either. PostgreSQL's time for some is less than a millisecond, which is mostly noise.
 - `tpch.sql` has the 22 queries of TPC-H at about its scale 0.1, over tables that the file itself makes. Its rows aren't those of TPC-H's generator, and nothing about it follows TPC's rules, so don't call these TPC-H results. We used it to find slow joins.
 - `vectors.sh` makes 100,000 vectors of three kinds with [vectors.py](bench/vectors.py) and finds the 10 nearest, with the same settings on both servers. The same `hnsw.ef_search` doesn't find equally much on both, so compare rows of about the same share of right ones. The vectors are made up. Those of a real model may be easier or harder. Our results are in [vectors.txt](results/vectors.txt).
-- `scale.sh` runs each step once, so take its times as rough. Ours are in [scale.txt](results/scale.txt), from 0.12.0.
+- `scale.sh` runs each step once, so take its times as rough. Ours are in [scale.txt](results/scale.txt).
 
 ## What nobody has checked
 

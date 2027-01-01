@@ -5,7 +5,7 @@ Research experiment. Not a product, and not a complete port of PostgreSQL.
 > [!WARNING]
 > pgrattle is not security audited, and no person has reviewed its code or its cryptography. Do not use it in production, for data that you can't lose, or on a network that you don't trust.
 
-A server that speaks PostgreSQL 18's protocol and SQL, written in native [Rattle](https://github.com/anthropics/rattle), Anthropic's language: 185,848 lines in 194 `.rt` files. `psql`, `pg_dump`, `pgbench`, Django, SQLAlchemy, asyncpg, Sequelize, Knex and TypeORM work with it. 28 applications installed themselves on it and answered, such as Nextcloud, Odoo, Keycloak and Metabase.
+A server that speaks PostgreSQL 18's protocol and SQL, written in native [Rattle](https://github.com/anthropics/rattle), Anthropic's language: 187,279 lines in 194 `.rt` files. `psql`, `pg_dump`, `pgbench`, Django, SQLAlchemy, asyncpg, Sequelize, Knex and TypeORM work with it. 28 applications installed themselves on it and answered, such as Nextcloud, Odoo, Keycloak and Metabase.
 
 What to know first:
 
@@ -20,7 +20,7 @@ What to know first:
 | Claim | Check it with | What we got |
 |---|---|---|
 | The published binary is this source | `dev/build.sh` | the same file, bit for bit: [pgrattle.sha256](results/pgrattle.sha256) |
-| 96.1% of PostgreSQL 18.7's regression tests | `tests/regress.sh run/pgrattle` | 54,051 of 56,273 statements, but only 105 of 235 tests as a whole: [each test](results/regress.txt) |
+| 96.1% of PostgreSQL 18.7's regression tests | `tests/regress.sh run/pgrattle` | 54,063 of 56,273 statements, but only 107 of 235 tests as a whole: [each test](results/regress.txt) |
 | 95.3% of its tests for the extensions below | `tests/contrib.sh run/pgrattle` | 8,129 of 8,526 statements, 101 of 151 tests as a whole: [each test](results/contrib.txt) |
 | 90.3% of its tests of sessions that work at the same time | `tests/isolation.sh run/pgrattle` | 1,528 of 1,692 orders of steps, 105 of 130 tests as a whole: [each test](results/isolation.txt) |
 | Many of its tests in Perl of its programs, standbys, subscriptions and logins | `tests/programs.sh run/pgrattle` | 20,221 of the 20,317 checks that ran, 148 of 212 files as a whole: [each file](results/programs.txt). Four fifths of the checks are `pg_dump`'s. Files that need PostgreSQL's own file formats or modules in C can't pass. |
@@ -28,13 +28,13 @@ What to know first:
 | `pg_dump` and `pg_restore` move a database | `tests/dumps.sh run/pgrattle` | [What PostgreSQL's regression tests leave behind, 1,529 tables, views and more, is restored without an error](results/dumps.txt), and dumping the copy gives the same file |
 | Extensions that others wrote in SQL and PL/pgSQL work | `tests/extras.sh run/pgrattle` | [All 65 files of pg_partman's own tests print the same as with PostgreSQL, all 37 of pgTAP's and 7 of pgmq's 8](results/extras.txt) |
 | Usual clients work | `tests/clients.sh run/pgrattle` | [the same steps work as with PostgreSQL](results/clients.txt) |
-| Drivers' and frameworks' own tests run nearly as with PostgreSQL | `tests/drivers.sh run/pgrattle` | [35 of them ran about 222,000 tests. 3,051 fail with PostgreSQL too in this setup, and 20 fail only with pgrattle](results/drivers.txt). Measured with 0.12.0. |
+| Drivers' and frameworks' own tests run nearly as with PostgreSQL | `tests/drivers.sh run/pgrattle` | [35 of them ran about 222,000 tests. 3,051 fail with PostgreSQL too in this setup, and 19 fail only with pgrattle](results/drivers.txt). |
 | So do whole applications | `tests/apps.sh run/pgrattle` | [all 28 install themselves and answer](results/apps.txt). We tested little beyond that. |
 | Faster than PostgreSQL 18.7 and pgrust 0.4 on one benchmark | `bench/all.sh run/pgrattle` | [the table below](#benchmark) |
-| But not on everything | `bench/wide.sh run/pgrattle` | [8 of 180 statements are slower than on PostgreSQL, by up to 1.2 times](results/wide.txt) |
+| But not on everything | `bench/wide.sh run/pgrattle` | [7 of 180 statements are slower than on PostgreSQL, by up to 1.2 times](results/wide.txt) |
 | Faster on queries like TPC-H's | `bench/wide.sh run/pgrattle tpch.sql` | [none of 22 queries like TPC-H's is slower than on PostgreSQL](results/tpch.txt). They run on data of our own, so these are no TPC-H results. |
-| Works with 100 million rows and 4 GB of memory | `bench/scale.sh run/pgrattle` | [All sums agree, also after a crash. It loads them in 90 s and PostgreSQL in 388 s, and takes 7.7 GB on disk and not 15.6](results/scale.txt). `VACUUM ANALYZE`, adding up an indexed table and a normal stop and start take 2 to 8 times as long as with PostgreSQL. Run once, with 0.12.0. |
-| Finds the nearest vectors about as well as pgvector | `bench/vectors.sh run/pgrattle` | [Indexes of 100,000 vectors are made in less than 3 seconds, with pgvector in 19 to 95. For about the same share of right answers, some searches are faster than pgvector's and others take up to 2.5 times as long](results/vectors.txt). |
+| Works with 100 million rows and 4 GB of memory | `bench/scale.sh run/pgrattle` | [All sums agree, also after a crash. It loads them in 84 s and PostgreSQL in 373 s, and takes 7.6 GB on disk and not 15.6](results/scale.txt). `VACUUM ANALYZE`, adding up an indexed table and a normal stop and start take 1.5 to 4 times as long as with PostgreSQL. Run once. |
+| Finds the nearest vectors about as well as pgvector | `bench/vectors.sh run/pgrattle` | [Indexes of 100,000 vectors are made in less than 3 seconds, with pgvector in 19 to 92. For about the same share of right answers, some searches are faster than pgvector's and others take up to 2.5 times as long](results/vectors.txt). |
 
 [VERIFY.md](VERIFY.md) goes through it step by step, and says what each check doesn't show. [GitHub's machines](../../actions/workflows/verify.yml) also run the suites and the regression, extension, isolation and client tests for each pull request, which has to pass. They don't run the Perl tests, the drivers', the applications or the benchmarks.
 
@@ -105,7 +105,7 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 - **Own types** need input and output functions of a built-in type, since C can't be loaded. Index methods that users make are only remembered.
 - **Own orders:** `ORDER BY`, `DISTINCT`, `GROUP BY` and window functions sort by a user's operator class for btrees, also one written in SQL or PL/pgSQL. Unique indexes and partition keys that would need one are refused, and so are arrays and rows with such values and aggregates over `DISTINCT` ones, but for `count`. An index of that kind doesn't make sorting faster. Before 0.13.0 the type's own order was used without a word.
 - **XML:** the default attributes of a document's own DTD aren't filled in.
-- **Upgrades:** 0.13.0 can read the data folders of 0.6 to 0.12.0, which can't read them afterwards. The first start makes indexes on arrays anew: **versions before 0.13.0 took arrays with the same items for equal whatever their shape**, such as `{1,2}` and `{{1},{2}}`, also in unique indexes, `DISTINCT` and `GROUP BY`. From older ones, move the data with `pg_dump`. **Every version before 0.10.4 could lose rows of a table that is written anew while a checkpoint runs**, as by `ALTER TABLE … ADD COLUMN` or `VACUUM FULL`, if the server crashed soon after, and in copies that `pg_basebackup` began meanwhile. Nothing tells you of it, so compare such tables with a backup. **Standbys and copies restored to a point in time by a version before 0.10.4 can have rows that were deleted, or updated rows twice.** So make standbys anew. **Dumps that an older version made while `VACUUM FULL` or `CLUSTER` ran can lack that table's rows**, and tables that a subscription copied while others wrote can lack changes. **Every version before 0.10.3 could write over pages of other tables once a table had rows that take more than 1 MB on disk.** So make a dump while the old server still runs, and a copy of its folder. The first start of 0.10.3 or later with such a folder checks every page. It builds damaged indexes again. If pages of tables are damaged, it doesn't start, changes nothing and names them. With `-c zero_damaged_pages=on` it gives up the rows on those pages and keeps all others. Did an older one have columns that are arrays of an enum, a domain or another type of your own? Then it has forgotten their types if it was restarted. The log names these columns at the start, and `ALTER TABLE … ALTER COLUMN … TYPE` gives each its type back. Do this before anything reads them. A wrong type stops the server when the column is read. Views with `JSON_ARRAY(SELECT …)` that a version before 0.10.4 made have lost their query: make them again.
+- **Upgrades:** 0.14.0 can read the data folders of 0.6 to 0.13.0, which can't read them afterwards. If the folder is of a version before 0.13.0, the first start makes indexes on arrays anew: **versions before 0.13.0 took arrays with the same items for equal whatever their shape**, such as `{1,2}` and `{{1},{2}}`, also in unique indexes, `DISTINCT` and `GROUP BY`. From older ones, move the data with `pg_dump`. **Every version before 0.10.4 could lose rows of a table that is written anew while a checkpoint runs**, as by `ALTER TABLE … ADD COLUMN` or `VACUUM FULL`, if the server crashed soon after, and in copies that `pg_basebackup` began meanwhile. Nothing tells you of it, so compare such tables with a backup. **Standbys and copies restored to a point in time by a version before 0.10.4 can have rows that were deleted, or updated rows twice.** So make standbys anew. **Dumps that an older version made while `VACUUM FULL` or `CLUSTER` ran can lack that table's rows**, and tables that a subscription copied while others wrote can lack changes. **Every version before 0.10.3 could write over pages of other tables once a table had rows that take more than 1 MB on disk.** So make a dump while the old server still runs, and a copy of its folder. The first start of 0.10.3 or later with such a folder checks every page. It builds damaged indexes again. If pages of tables are damaged, it doesn't start, changes nothing and names them. With `-c zero_damaged_pages=on` it gives up the rows on those pages and keeps all others. Did an older one have columns that are arrays of an enum, a domain or another type of your own? Then it has forgotten their types if it was restarted. The log names these columns at the start, and `ALTER TABLE … ALTER COLUMN … TYPE` gives each its type back. Do this before anything reads them. A wrong type stops the server when the column is read. Views with `JSON_ARRAY(SELECT …)` that a version before 0.10.4 made have lost their query: make them again.
 - **Logins:** no PAM, BSD, SSPI or OAuth. LDAP takes no servers from DNS. Kerberos takes only AES keys, no SPNEGO, and as a client only tickets that were handed on or are in a file. `peer` knows only the users in `/etc/passwd`.
 - **`EXPLAIN`** has PostgreSQL's form and estimates rows like it, but its costs are rough.
 - **Slower than PostgreSQL**, by up to 1.2 times: inserts into a table with triggers, and some small PL/pgSQL functions that are called for each row or that loop a lot.
@@ -120,23 +120,23 @@ The compiler that this downloads is **someone else's build** of Rattle's source,
 
 | | PostgreSQL 18.7 | pgrust 0.4 | pgrattle |
 |---|---|---|---|
-| Read one row, 1 client | 21,585/s | 28,978/s | 38,266/s |
-| Read one row, 8 clients | 69,796/s | 92,416/s | 111,938/s |
-| Bank transfer, 1 client | 3,017/s | 3,268/s | 5,401/s |
-| Bank transfer, 8 clients | 10,138/s | 11,176/s | 16,058/s |
-| Bank transfer on disk, 1 client | 104/s | 100/s | 164/s |
-| Bank transfer on disk, 8 clients | 312/s | 313/s | 923/s |
-| Load 2 million rows | 2.18 s | 1.95 s | 1.72 s |
-| Count 2 million rows | 187.6 ms | 18.2 ms | 3.1 ms |
-| Filter and sum | 76.6 ms | 24.6 ms | 9.6 ms |
-| Group into 20 | 142.8 ms | 21.9 ms | 12.0 ms |
-| Group into 100,000 | 830.0 ms | 45.3 ms | 28.0 ms |
-| Join and group | 192.8 ms | 22.8 ms | 12.8 ms |
-| Sort, keep top 10 | 139.1 ms | 25.0 ms | 8.7 ms |
-| Search in text | 159.5 ms | 152.6 ms | 8.9 ms |
-| Index range, 50,000 rows | 14.6 ms | 4.6 ms | 2.3 ms |
+| Read one row, 1 client | 22,352/s | 29,516/s | 39,199/s |
+| Read one row, 8 clients | 70,390/s | 88,211/s | 113,627/s |
+| Bank transfer, 1 client | 3,055/s | 3,315/s | 5,645/s |
+| Bank transfer, 8 clients | 10,315/s | 11,224/s | 16,355/s |
+| Bank transfer on disk, 1 client | 126/s | 103/s | 171/s |
+| Bank transfer on disk, 8 clients | 312/s | 311/s | 950/s |
+| Load 2 million rows | 2.17 s | 1.89 s | 1.64 s |
+| Count 2 million rows | 187.8 ms | 18.1 ms | 3.0 ms |
+| Filter and sum | 77.1 ms | 24.4 ms | 9.5 ms |
+| Group into 20 | 142.5 ms | 21.7 ms | 11.3 ms |
+| Group into 100,000 | 815.0 ms | 44.9 ms | 27.7 ms |
+| Join and group | 192.7 ms | 22.8 ms | 11.7 ms |
+| Sort, keep top 10 | 139.5 ms | 25.0 ms | 8.9 ms |
+| Search in text | 159.6 ms | 152.4 ms | 9.3 ms |
+| Index range, 50,000 rows | 14.6 ms | 4.5 ms | 2.2 ms |
 
-Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: pgrattle's slowest run with one client gave 154/s and PostgreSQL's fastest 168/s, while its median is 104/s. PostgreSQL counts and makes 100,000 groups at one of two speeds, and which one it is seems to be chance. This time it was the slower one in all five rounds. With 0.10.3 two of five had the faster one, which takes 62 and 460 ms. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. All have 2 GB of `shared_buffers`.
+Medians on a 4-core i5-6500T with 15 GB, with the data in memory unless it says disk. Results on the disk vary: with one client PostgreSQL's runs gave 96 to 158/s and pgrattle's 169 to 172/s. PostgreSQL counts and makes 100,000 groups at one of two speeds, and which one it is seems to be chance. This time it was always the slower one. In earlier rounds the faster one took 62 and 460 ms. PostgreSQL and pgrust use their default of two parallel workers for each query, pgrattle all four cores. All have 2 GB of `shared_buffers`.
 
 What to keep in mind: we chose the benchmark, and tuned pgrattle for it but not the others. "Search in text" flatters it: `pgbench` fills that column with blanks only, which pgrattle doesn't store, so there is hardly any text to read. Counting reads only pages where something changed, as the server remembers how many rows each other page has. Two searches in other texts, in `bench/wide.sh`, take about a fifth of PostgreSQL's time. It does less than PostgreSQL, which helps it. pgrust has columnar tables, which are made for such queries and which we didn't measure. It is one machine, with few cores.
 

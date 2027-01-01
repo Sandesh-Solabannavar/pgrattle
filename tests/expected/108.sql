@@ -1,0 +1,63 @@
+-- Cursors whose rows the transaction itself changes, names of inherited constraints, `old` and `new` through rules, equal keys.
+create schema fetched; set search_path = fetched;
+create table t as select i as id, i % 10 as k, 'row ' || i as v from generate_series(1, 30000) i; create index on t (id); analyze t;
+begin;
+declare c cursor for select * from t;
+fetch 2 from c;
+update t set v = 'new', k = 100 where id % 2 = 0;
+fetch 2 from c;
+savepoint a; delete from t where id < 100; rollback to a; delete from t where id > 29990;
+move forward 29990 in c; fetch all from c; fetch backward 2 from c;
+close c;
+declare c cursor for select id, k from t order by id for update;
+fetch 2 from c; update t set k = -1 where id between 3 and 5; delete from t where id = 7; fetch 4 from c;
+update t set k = 55 where current of c; fetch 1 from c; select id, k from t where id < 12 order by id;
+move forward all in c; fetch 1 from c; fetch backward 1 from c;
+rollback;
+do $$
+declare c cursor for select * from t; r record; n int := 0; s bigint := 0;
+begin
+  for r in c loop
+    n := n + 1; s := s + r.k;
+    if r.id % 1000 = 0 then update t set k = 1000 where id > r.id and id < r.id + 10; insert into t values (r.id + 1000000, 0, 'more'); end if;
+  end loop;
+  raise notice '% rows, %', n, s;
+  n := 0;
+  for r in select * from t where k = 1000 for update loop
+    n := n + 1; update t set k = 0 where id = r.id + 1;
+  end loop;
+  raise notice 'locked %', n > 0;
+end $$;
+select count(*), sum(k) from t where id > 1000000 or k = 1000;
+create table queue (id int primary key, state text default 'new'); insert into queue select generate_series(1, 20);
+begin; declare q cursor for select id from queue where state = 'new' order by id for update skip locked;
+fetch 3 from q; update queue set state = 'done' where id <= 6; fetch 3 from q; fetch all from q; commit;
+select state, count(*) from queue group by state order by state;
+begin; declare c cursor for select id from queue where id > 2 order by id offset 2 limit 5 for update; update queue set state = 'x' where id in (4, 8); fetch 2 from c; savepoint s; update queue set state = 'y' where id = 9; fetch 1 from c; rollback to s; fetch all from c; update queue set state = 'z' where current of c; rollback;
+begin; declare c no scroll cursor for select id from queue order by id; savepoint s; fetch 2 from c; fetch prior from c; rollback to s; fetch 1 from c; rollback to s; update queue set state = 'z' where current of c; rollback to s; close c; rollback;
+begin; declare c no scroll cursor for select id from queue order by id; move backward all from c; move 0 from c; fetch 1 from c; move 0 from c; fetch 0 from c; rollback;
+begin; declare c no scroll cursor with hold for select id from queue order by id; savepoint s; fetch 2 from c; fetch prior from c; rollback to s; commit; fetch 1 from c;
+begin; declare c cursor for select id from t where id <= 3 order by id; fetch all from c; fetch all from c; fetch backward all from c; fetch all from c; move backward 2 in c; fetch 1 from c; fetch absolute -1 from c; fetch 5 from c; fetch prior from c; commit;
+begin; declare c cursor for select 10 / (3 - id) from t where id <= 3 order by id; fetch 2 from c; fetch all from c; rollback;
+begin; declare c no scroll cursor for select id from t where id <= 3 order by id; fetch 1 from c; fetch backward 1 from c; rollback;
+create table a (x int constraint nn not null); create table b (y int constraint nn not null, z int constraint nn2 not null); create table c (z int constraint nn2 not null);
+create table d1 () inherits (a, b); create table d2 (z int constraint nn not null) inherits (a, b); create table d3 (w int constraint nn not null) inherits (a, b, c);
+select conrelid::regclass, conname, conkey from pg_constraint where connamespace = 'fetched'::regnamespace and contype = 'n' order by 1, 2;
+create table foo (f1 int, f2 text); insert into foo values (4, 'x'), (5, 'y'), (6, 'z');
+create rule r as on delete to foo do instead update foo set f2 = f2 || ' gone' where f1 = old.f1 returning *;
+delete from foo where f1 = 4 returning old.*, new.*, *;
+with z as (delete from foo where f1 = 5 returning old.f2 a, new.f2 b, f2) select * from z;
+create table t2 (a int, b text); create rule r3 as on insert to t2 do instead insert into foo values (new.a, new.b) returning f1, f2 || '!';
+insert into t2 values (50, 'i') returning old.a, new.a, old.b, new.b, a, b;
+create table p (x float8, y numeric, primary key (x, y)); create table f (x float8, y numeric, foreign key (x, y) references p on update cascade);
+insert into p values (0, 1.0); insert into f values (0, 1.0); update p set x = '-0'; select * from f; update p set y = 1.000; select * from f;
+create function one() returns int language sql return 1; create function two(x int default one()) returns int language sql return x;
+select count(*) from pg_depend where objid = 'two'::regproc and refobjid = 'one'::regproc; drop function one();
+create table same (t text, n int, u uuid); insert into same select repeat('a', 300), i % 7, md5((i % 50)::text)::uuid from generate_series(1, 20000) i;
+create index st on same (t); create index sn on same (n); create index su on same (u, n);
+insert into same select case when i % 3 = 0 then repeat('a', 300) else 'b' || i end, i % 9, md5((i % 60)::text)::uuid from generate_series(1, 5000) i;
+delete from same where n = 3 and t like 'a%'; vacuum same;
+set enable_seqscan = off;
+select count(*) from same where t = repeat('a', 300); select n, count(*) from same where n > 2 group by n order by n; select count(*) from same where u = md5('7')::uuid; select min(t), max(t) from same where t > 'b';
+select pg_relation_size('st') < 1500000;
+drop schema fetched cascade;
