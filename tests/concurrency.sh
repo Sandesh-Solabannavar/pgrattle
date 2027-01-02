@@ -254,7 +254,7 @@ db -c 'drop table if exists v' 2> /dev/null
 db -c 'create table v (id int primary key, k int unique, g int, t text)' -c 'create index on v (g)' -c "insert into v select i, i * 10, i % 5, 'v' || i * 10 from generate_series(1, 5000) i"
 move() {
   local i id
-  for i in $(seq 1200); do
+  for i in $(seq 3000); do
     id=$((RANDOM % 500 * 8 + $1 + 1))
     echo "update v set k = -k, t = 'v' || -k, g = g + 5 where id = $id;"
     echo "begin; delete from v where id = $id; insert into v values ($id, $id * 10, $id % 5, 'v' || $id * 10) on conflict (k) do nothing; commit;"

@@ -2,7 +2,7 @@
 //! take too much memory.
 
 use crate::ast::Holding;
-use crate::eval::{Ctx, Env, Row};
+use crate::eval::{Ctx, Env, Row, eval};
 use crate::exec::Exec;
 use crate::expr::{SetCall, X, calls_routine, walk};
 use crate::heap::Table;
@@ -56,6 +56,17 @@ impl Shelf {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Moves out some rows from a number on, that nobody asks for again.
+    fn move_out(&mut self, i: usize, most: usize) -> Res<Vec<Vals>> {
+        let end = self.len.min(i.saturating_add(most));
+        let mut taken = Vec::with_capacity(end.saturating_sub(i));
+        for i in i..end {
+            let row = if let Some(row) = self.first.get_mut(i) { Some(std::mem::take(row)) } else { self.get(i)? };
+            taken.extend(row);
+        }
+        Ok(taken)
     }
 
     pub fn push(&mut self, row: &Row) -> Res<()> {
@@ -291,12 +302,12 @@ impl Drop for Finish {
 /// The rows of a query for someone who asks for them bit by bit. The thread stops when nobody can.
 pub struct Rows(Arc<Flow>, Option<Late>);
 
-/// What locks rows once they are asked for.
+/// What locks rows, or works out what volatile functions give for them, once they are asked for.
 #[derive(Drop)]
 struct Late {
-    /// A `Plan::Lock`, whose input gives the rows.
-    lock: Plan,
-    /// How many locked rows still are before the first that counts, and how many count.
+    /// A `Plan::Lock` or `Plan::Project`, whose input gives the rows.
+    top: Plan,
+    /// How many such rows still are before the first that counts, and how many count.
     counts: Mutex<(usize, usize)>,
     env: Mutex<Env>,
     /// How many of those rows it has tried.
@@ -307,37 +318,53 @@ struct Late {
 impl Late {
     /// Locks more rows until it has one of this number, or no more.
     fn fill(&self, from: &Flow, i: usize) -> Res<()> {
-        let Plan::Lock { targets, width, recheck, .. } = &self.lock else { return Ok(()) };
         if self.locked.is_done() || self.locked.state.lock().shelf.len > i {
             return Ok(());
         }
         let env = self.env.lock();
         let c = Ctx { env: &env, vars: &[] };
-        while self.locked.state.lock().shelf.len <= i {
-            if self.counts.lock().1 == 0 {
+        let exec = Exec::new(&c);
+        let mut counts = self.counts.lock();
+        let mut len = self.locked.state.lock().shelf.len;
+        while len <= i {
+            if counts.1 == 0 {
                 from.stop();
                 self.locked.is_done.store(true, Ordering::Release);
                 break;
             }
             let n = self.next.load(Ordering::Relaxed);
             from.wait(n, false)?;
-            let row = from.state.lock().shelf.get(n)?;
-            let Some(row) = row else {
+            // Of those that are there, no more than are wanted now.
+            let rows = from.state.lock().shelf.move_out(n, (i - len).saturating_add(1).min(counts.1).min(100))?;
+            if rows.is_empty() {
                 self.locked.state.lock().failure = from.state.lock().failure.take();
                 self.locked.is_done.store(true, Ordering::Release);
                 break;
-            };
-            self.next.store(n + 1, Ordering::Relaxed);
-            Exec::new(&c).lock_row(&Row::Vals(&row), (targets, recheck), *width, &mut |row| {
-                let mut counts = self.counts.lock();
-                if counts.0 > 0 {
-                    counts.0 -= 1;
-                    return Ok(true);
-                }
-                counts.1 -= 1;
-                self.locked.state.lock().shelf.push(row)?;
-                Ok(true)
-            })?;
+            }
+            self.next.store(n + rows.len(), Ordering::Relaxed);
+            let mut new: Vec<Vals> = Vec::with_capacity(rows.len());
+            for row in rows {
+                let row = Row::Vals(&row);
+                match &self.top {
+                    Plan::Lock { targets, width, recheck, .. } => exec.lock_row(&row, (targets, recheck), *width, &mut |row| {
+                        new.push(row.owned());
+                        Ok(true)
+                    })?,
+                    Plan::Project(_, list) => {
+                        new.push(list.iter().map(|x| eval(x, &row, &c).map(|v| v.into_owned())).collect::<Res<Vals>>()?);
+                        true
+                    }
+                    _ => true,
+                };
+            }
+            let skipped = counts.0.min(new.len());
+            counts.0 -= skipped;
+            counts.1 -= new.len() - skipped;
+            let shelf = &mut self.locked.state.lock().shelf;
+            for row in new.into_iter().skip(skipped) {
+                shelf.push_row(row)?;
+            }
+            len = shelf.len;
         }
         Ok(())
     }
@@ -350,9 +377,19 @@ impl Drop for Rows {
 }
 
 impl Rows {
-    /// Whether it still has rows to lock, for which it needs the ids that the transaction has by then.
-    pub fn locks(&self) -> bool {
+    /// Whether it still has rows to lock or to work out, for which it needs the session.
+    pub fn is_late(&self) -> bool {
         self.1.as_ref().is_some_and(|late| !late.locked.is_done())
+    }
+
+    /// Whether it is to lock them, for which it needs the ids that the transaction has by then.
+    pub fn locks(&self) -> bool {
+        self.is_late() && self.1.as_ref().is_some_and(|late| matches!(late.top, Plan::Lock { .. }))
+    }
+
+    /// What functions had to tell.
+    pub fn notices(&self) -> Vec<(&'static str, String)> {
+        self.1.as_ref().map_or(Vec::new(), |late| std::mem::take(&mut *late.env.lock().notices.lock()))
     }
 
     pub fn lock_as(&self, writer: crate::heap::Writer) {
@@ -384,15 +421,10 @@ impl Rows {
     }
 
     /// Moves out the rows from a number on that are there, but not all if there are many. None are left once it gives none.
-    pub fn take(&self, i: usize) -> Res<Vec<Vals>> {
-        let shelf = &mut self.ready(i)?.state.lock().shelf;
-        let end = shelf.len.min(i + 100);
-        let mut taken = Vec::with_capacity(end.saturating_sub(i));
-        for i in i..end {
-            let row = if let Some(row) = shelf.first.get_mut(i) { Some(std::mem::take(row)) } else { shelf.get(i)? };
-            taken.extend(row);
-        }
-        Ok(taken)
+    /// Those that it is late with are worked out in the numbers that are given.
+    pub fn take(&self, i: usize, count: usize) -> Res<Vec<Vals>> {
+        let shelf = &mut self.ready(if self.1.is_some() { i + count - 1 } else { i })?.state.lock().shelf;
+        shelf.move_out(i, 100)
     }
 
     /// How many there are, once that is known.
@@ -468,9 +500,14 @@ impl Output for Taker {
         !self.survives || self.least > 0
     }
 
-    fn take_locks(&mut self, lock: Plan, [limit, offset]: [Option<usize>; 2], env: Env) {
+    fn wants_late(&self, input: &Plan) -> bool {
+        // A loop asks for its only row at once.
+        self.least == 0 || !matches!(input, Plan::Once)
+    }
+
+    fn take_top(&mut self, top: Plan, [limit, offset]: [Option<usize>; 2], env: Env) {
         let locked = Flow { state: Mutex::default(), is_done: AtomicBool::new(false), aide: None, survives: false };
-        self.late = Some(Late { lock, counts: Mutex::new((offset.unwrap_or(0), limit.unwrap_or(usize::MAX))), env: Mutex::new(env), next: AtomicUsize::new(0), locked });
+        self.late = Some(Late { top, counts: Mutex::new((offset.unwrap_or(0), limit.unwrap_or(usize::MAX))), env: Mutex::new(env), next: AtomicUsize::new(0), locked });
     }
 
     fn take_query(&mut self, query: Arc<Query>, env: Env) -> Option<Arc<Flow>> {
@@ -498,12 +535,16 @@ fn run(flow: &Flow, query: &Query, env: Env, aide: Arc<Peer>) -> Res<()> {
     crate::walk::FOR_CURSOR.with(|f| f.set(true));
     let c = Ctx { env: &env, vars: &[] };
     let me = me();
-    Exec::new(&c).run(&query.plan, &mut |row| {
+    let mut push = |row: &Row| {
         // A sorted list, for one, doesn't look by itself whether it is still wanted.
         me.check()?;
         flow.state.lock().shelf.push(row)?;
         Ok(true)
-    })?;
+    };
+    let exec = Exec::new(&c);
+    if exec.run_soon(&query.plan, &mut push)?.is_none() {
+        exec.run(&query.plan, &mut push)?;
+    }
     Ok(())
 }
 
@@ -528,6 +569,17 @@ pub fn is_apart(plan: &Plan) -> bool {
     plan.each_x(&mut |x| all = all && is_x_apart(x));
     plan.each_input(&mut |p| all = all && is_apart(p));
     all
+}
+
+/// Whether what a query gives has to be worked out when the rows are asked for, as it calls volatile functions.
+pub fn comes_late(list: &[X]) -> bool {
+    let (mut has_sub, mut is_late) = (false, false);
+    list.iter().for_each(|x| walk(x, &mut |x| {
+        has_sub |= matches!(x, X::Sub(..));
+        // When a random number is made makes no difference.
+        is_late |= matches!(x, X::Call(info, _) if info.is_volatile && !(info.proc < crate::db::FIRST_OID && info.name.contains("random")));
+    }));
+    is_late && !has_sub
 }
 
 fn is_simple(s: &SetCall) -> bool {
