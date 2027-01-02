@@ -49,7 +49,7 @@ tests/run.sh run/pgrattle                # 15 minutes, or name some suites
 
 | Suite | What it checks |
 |---|---|
-| `expected`, `compat` | 107 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
+| `expected`, `compat` | 117 files and one long script print the same, byte for byte, as with PostgreSQL 18.7 |
 | `fuzz` | 906 statements made at random. None gives other rows than PostgreSQL. It refuses 10 that PostgreSQL runs, for a division by zero or a number out of range, and runs 1 or 2 that PostgreSQL refuses. |
 | `changes` | For each of a few seeds, all made at random: 400 statements that change rows, with subqueries, `WITH`, `MERGE`, foreign keys and triggers. 250 tables whose columns, types, keys and views change or go away. 150 partitioned tables whose partitions come and go, in transactions and savepoints. 150 tables with many nulls and all kinds of btree indexes. 150 tables of ranges, shapes, networks, cubes and segments with GiST and SP-GiST indexes or exclusion constraints. All have the same rows and definitions afterwards as with PostgreSQL, and refuse the same statements. They are also the same after a restart and after a kill. |
 | `concurrency` | Isolation levels, locks, deadlocks, and vacuums while rows change. Clients that stop reading or go away don't hold on to their locks. |
@@ -79,7 +79,7 @@ tests/run.sh run/pgrattle                # 15 minutes, or name some suites
 
 - `dev/expected.sh && git diff` makes the expected output again with PostgreSQL 18.7, in a minute. It shows that we didn't change it in our favour.
 - `ROUNDS=20 tests/run.sh run/pgrattle crash` kills it more often. **A kill isn't a power cut.** The suite `power` simulates those: it notes each write and sync of a server that works, and starts another on what a disk could have after some of them, where writes that weren't synced may be lost, or only their first part is there. A real disk can do worse.
-- `dev/rustcheck.sh test` runs 156 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported only two casts in `squeeze.rt`, which drop the higher bits on purpose. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
+- `dev/rustcheck.sh test` runs 157 unit tests, and `dev/checked.sh` runs the tests on a build that reports overflows and lossy casts. It reported only two casts in `squeeze.rt`, which drop the higher bits on purpose. Both need Rust, ours was 1.100.1 with clippy, and test the same source as rustc compiles it, not the server.
 
 ```sh
 BOX_MEMORY=4g tests/box.sh run/pgrattle bash /pgrattle/tests/large.sh /server       # 15 minutes and 40 GB of disk
