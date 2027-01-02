@@ -11,11 +11,11 @@ suite() {
         crash-16mb) MEMORY=16 tests/box.sh "$bin" bash $t/crash.sh /server 5505 "${ROUNDS:-3}" ;;
         power) docker build -q -t pgrattle-power tests/power > /dev/null && CUTS=${CUTS:-20} PG_IMAGE=pgrattle-power tests/box.sh "$bin" bash $t/crash.sh /server 5505 ;;
         fuzz) tests/box.sh "$bin" bash $t/with.sh /server $t/fuzz.sh > $o/fuzz.got && python3 tests/cmp.py tests/fuzz.want $o/fuzz.got 20 ;;
-        changes) tests/changes.sh "$bin" ${SEEDS:-1 2 3} ;;
+        changes-*) tests/changes.sh "$bin" "${1#changes-}" ;;
         *) echo "There is no suite $1."; false ;;
     esac
 }
-suites=${*:-expected compat protocol concurrency limits heavy login again prepared inverted spill fuzz changes settings replication backup standby archive tls foreign access failover network incremental rewind spaces extensions vectors crash crash-16mb}
+suites=${*:-changes-1 changes-2 changes-3 expected compat protocol concurrency limits heavy login again prepared inverted spill fuzz settings replication backup standby archive tls foreign access failover network incremental rewind spaces extensions vectors crash crash-16mb}
 for s in $suites; do while (( $(jobs -rp | wc -l) >= $(nproc) )); do wait -n; done; (suite "$s" > "$o/$s.txt" 2>&1; echo $? > "$o/$s.code") & done; wait
 for s in $suites; do
     echo "== $s: $([[ $(< "$o/$s.code") == 0 ]] && echo passed || echo FAILED)"; tail -n "${LINES_MAX:-6}" "$o/$s.txt" | sed 's/^/   /'

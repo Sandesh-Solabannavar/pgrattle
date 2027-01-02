@@ -19,9 +19,10 @@ run() { # PORT FOLDER EXTENSION
             files=(*.sql test_{pg17plus,no_search_path}/*.sql test_procedure/*.sql) ;;
         pgmq) cd /pgmq/pgmq-extension/test/sql; files=(*.sql) ;;
     esac
+    # Times are as long as their fraction of a second, and so is the space psql puts after them.
     for f in "${files[@]}"; do
         [[ $3 == pgmq ]] && fresh $1
-        timeout 200 psql -X -a -p $1 -d x -f $f 2>&1 | sed -E 's/[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9:]{8}(\.[0-9]+)?/TIME/g' > "$2/$3.$(basename $f .sql)"
+        timeout 200 psql -X -a -p $1 -d x -f $f 2>&1 | sed -E 's/[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9:]{8}(\.[0-9]+)?/TIME/g; s/ +\+$/ +/' > "$2/$3.$(basename $f .sql)"
     done
 }
 for e in $*; do

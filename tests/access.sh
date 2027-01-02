@@ -12,7 +12,7 @@ is() { # is NAME WANTED GOT
     [[ $3 == $2 ]] || { echo "$1: wanted $2"; echo "  got ${3:0:600}"; failed=1; }
 }
 rules() { printf '%s\n' "$@" > "$d/data/pg_hba.conf"; }
-unset PGSSLMODE; export PGSSLCERT=/none PGSSLKEY=/none
+unset PGSSLMODE; export PGSSLCERT=/none PGSSLKEY=/none SSL_CERT_FILE=$d/data/root.crt
 
 # postgresql.conf.
 start; stop
@@ -125,6 +125,8 @@ kill -0 $server; q "user=postgres sslmode=require" "create extension dblink" > /
 rules "hostssl all postgres all trust" "hostssl all all all cert"; cp ann.crt ann.key data/; chmod 600 data/ann.key
 link() { q "user=postgres sslmode=require" "select * from dblink('host=127.0.0.1 port=$port dbname=postgres user=ann sslmode=verify-full sslrootcert=root.crt $1', 'select system_user') as t (a text)"; }
 is "dblink" "cert:CN=ann,* " "$(link "sslcert=ann.crt sslkey=ann.key")"
+is "dblink with the system's certificates" "cert:CN=ann,* " "$(link "sslcert=ann.crt sslkey=ann.key sslrootcert=system")"
+is "dblink without a check of them" "*weak sslmode \"require\" may not be used with sslrootcert=system (use \"verify-full\")*" "$(link "sslrootcert=system sslmode=require")"
 is "dblink without one" "*connection requires a valid client certificate*" "$(link)"
 is "dblink without a key" "*certificate present, but not private key file*" "$(link "sslcert=ann.crt")"
 stop
